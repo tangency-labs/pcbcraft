@@ -233,9 +233,10 @@ to inspect the accepted physical state.
 
 Select a placed reference on the PCB and choose **Rename… → Preview rename** in
 Properties. The preview shows the current shared reference and the proposed
-replacement without changing the design. **Cancel rename** discards the proposal;
-**Rename part** remains the existing direct shared-field edit, not an Apply
-operation for this preview.
+replacement without changing the design. Choose **Rename part** to accept that
+change in one undo step, or **Cancel rename** to discard it. Editing the input
+clears the preview; a changed board or document requires reloading and previewing
+again.
 
 `pcb.preview_reference_rename` takes an explicit `board` UUID, placed `footprint`
 ID, proposed `reference`, and `expected_revision`. It returns `revision` and
@@ -247,11 +248,19 @@ labels are not alternate references. The command refuses unknown targets, stale
 revisions, board-only footprints, footprints pending removal, and invalid or
 already occupied references.
 
-The preview does not replace the cached forward review, consume an Apply token,
-or change saved bytes or undo. It is available through live and headless MCP,
-even with `inspect: false`. It handles one explicit reference proposal; bulk
-renumbering, selectable Apply, value/field/package/population proposals and
-connectivity changes are not part of this preview.
+The preview leaves the cached forward review, saved bytes and history alone.
+After reviewing a row, send the exact same board, footprint, reference and
+returned revision to `pcb.apply_reference_rename`. Here those explicit arguments
+are the approval; there is no session-local token. Apply revalidates them, edits
+only the shared reference and invalidates any previous forward review on success.
+An unchanged reference is a no-op, and a refused Apply leaves the document and
+history intact. Both commands are available through live and headless MCP; with
+`inspect: false` the preview still returns the row and Apply returns the revision.
+
+The rename persists with the normal project save. It changes neither placement,
+custom printed text nor accepted connectivity. An otherwise synchronized board
+has no pending changes on the next forward preview. Bulk renumbering, swaps and
+value/field/package/population proposals are outside this workflow.
 
 ## Following slices
 

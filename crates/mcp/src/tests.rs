@@ -311,11 +311,12 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], editor.0.inspect()["project"]);
 }
 
-/// Headless discovery exposes the board rename preview, and inspect:false still returns its row.
+/// Headless discovery exposes both review steps; inspect:false keeps the preview row and Apply
+/// publishes exactly one revision that can be undone using the ordinary command.
 #[test]
 fn board_reference_rename_preview_retains_its_report_in_headless_mcp() {
     use crate::Backend;
-    use pcbcraft_engine::{PLACE_FOOTPRINT, PREVIEW_REFERENCE_RENAME, SET_SYMBOL_FIELDS};
+    use pcbcraft_engine::{APPLY_REFERENCE_RENAME, PLACE_FOOTPRINT, PREVIEW_REFERENCE_RENAME, SET_SYMBOL_FIELDS};
 
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -329,17 +330,24 @@ fn board_reference_rename_preview_retains_its_report_in_headless_mcp() {
     let footprint = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
     let mut mcp = Headless::with_project(snapshot);
     let commands = mcp.call("engine.commands", json!({})).unwrap();
-    let preview = commands.as_array().unwrap().iter().find(|command| command["id"] == PREVIEW_REFERENCE_RENAME).unwrap();
-    assert!(preview["params"]["required"].as_array().unwrap().contains(&json!("board")));
-    assert_eq!(preview["params"]["properties"]["board"]["description"], "UUID of the physical board from project inspection");
+    for id in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
+        let descriptor = commands.as_array().unwrap().iter().find(|command| command["id"] == id).unwrap();
+        assert!(descriptor["params"]["required"].as_array().unwrap().contains(&json!("board")));
+        assert_eq!(descriptor["params"]["properties"]["board"]["description"], "UUID of the physical board from project inspection");
+    }
     let before = mcp.call("project.inspect", json!({})).unwrap();
-    let request = json!({"command":PREVIEW_REFERENCE_RENAME,"params":{"board":target.board,"footprint":footprint,"reference":"R50","expected_revision":before["revision"]},"inspect":false});
-    let response = mcp.call("engine.execute", request).unwrap();
+    let mut request = json!({"command":PREVIEW_REFERENCE_RENAME,"params":{"board":target.board,"footprint":footprint,"reference":"R50","expected_revision":before["revision"]},"inspect":false});
+    let response = mcp.call("engine.execute", request.clone()).unwrap();
     let changes = response["back_annotation_preview"]["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["before"], "R5");
     assert_eq!(changes[0]["after"], "R50");
     assert_eq!(mcp.call("project.inspect", json!({})).unwrap(), before);
+    request["command"] = json!(APPLY_REFERENCE_RENAME);
+    assert_eq!(mcp.call("engine.execute", request).unwrap(), json!({"revision":before["revision"].as_u64().unwrap()+1}));
+    let undo = mcp.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    assert_eq!(undo["project"], before["project"]);
+    assert_eq!(undo["can_undo"], false);
 }
 
 /// The split preview returns the same review data through live and headless dispatch with

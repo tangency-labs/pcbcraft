@@ -1188,7 +1188,7 @@ pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
-pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
+pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -1209,6 +1209,13 @@ pub use board::setup::groups::INSPECT_LAYER_GROUPS;
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
 pub const SET_SILKSCREEN: &str = "pcb.set_silkscreen";
+const REFERENCE_RENAME_PARAMS: &[Param] = &[
+    Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
+    Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
+    Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
+    EXPECTED_REVISION,
+];
+
 const BOARD: Param = Param {
     required: false,
     name: "board",
@@ -2179,12 +2186,13 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_REFERENCE_RENAME,
         title: "Preview Board Reference Rename",
         summary: "Review one proposed schematic reference rename by placed footprint identity without editing the project. Printed text is not a part reference.",
-        params: &[
-            Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
-            Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
-            Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
-            EXPECTED_REVISION,
-        ],
+        params: REFERENCE_RENAME_PARAMS,
+    },
+    Command {
+        id: APPLY_REFERENCE_RENAME,
+        title: "Apply Board Reference Rename",
+        summary: "Apply an explicit previewed reference proposal at the same revision in one undo step. A matching reference is a no-op.",
+        params: REFERENCE_RENAME_PARAMS,
     },
     Command {
         id: APPLY_UPDATE,
@@ -4151,6 +4159,7 @@ impl Session {
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
+            | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -4679,6 +4688,7 @@ impl Session {
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -4808,6 +4818,7 @@ impl Session {
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -5055,6 +5066,7 @@ impl Session {
             PREVIEW_REFERENCE_RENAME => {
                 self.preview_reference_rename(params)?;
             }
+            APPLY_REFERENCE_RENAME => self.apply_reference_rename(params)?,
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,

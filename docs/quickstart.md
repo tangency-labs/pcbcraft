@@ -606,7 +606,8 @@ select **Definition**, and edit the reference offsets in Properties.
 To check a reference rename without changing the design, select the placed PCB
 reference, choose **Rename…** in Properties, enter the proposed reference and
 choose **Preview rename**. The report uses the shared part reference, not custom
-printed text. **Cancel rename** leaves the design unchanged.
+printed text. After review, choose **Rename part** to accept the change in one
+undo step, or **Cancel rename** to leave the design unchanged.
 
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds

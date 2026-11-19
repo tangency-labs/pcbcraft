@@ -1,11 +1,16 @@
 # MCP board and connectivity commands
 
-## Board reference rename preview
+## Board reference rename
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
 returns one proposed shared part-reference change (or no rows) by explicit board
 and placed footprint ID. `inspect: false` still returns the report. The command
 never edits the project or issues an Apply token.
+
+After review, send the same `board`, `footprint` and `reference` and the reported
+revision as `expected_revision` to `pcb.apply_reference_rename`. Apply rechecks
+that proposal and edits the shared reference in one undo step. A stale revision
+or invalid proposal is refused without an edit; an unchanged reference is a no-op.
 
 ## Placement origin
 

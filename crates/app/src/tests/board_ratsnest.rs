@@ -79,9 +79,11 @@ fn board_reference_preview_uses_the_shared_command_and_never_renames() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R50");
+    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("Shared reference: R1 → R50");
-    assert!(h.query_all_by_label("Rename…").next().is_none(), "opening a new draft must not reset the active proposal");
+    assert!(!h.get_by_label("Rename part").accesskit_node().is_disabled());
+    assert!(h.query_all_by_label("Rename…").next().is_none(), "the opener must not reset the active proposal");
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = egui::Context::default();
@@ -95,13 +97,18 @@ fn board_reference_preview_uses_the_shared_command_and_never_renames() {
     }
     type_field(&mut h, "Reference", "R2");
     assert!(h.query_all_by_label("Shared reference: R1 → R50").next().is_none());
+    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("another component is already R2");
+    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Cancel rename");
     click(&mut h, "Rename…");
     assert!(h.query_all_by_label("another component is already R2").next().is_none());
+    assert!(h.query_all_by_label("Shared reference: R1 → R50").next().is_none());
+    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("No reference change");
+    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }
@@ -153,6 +160,7 @@ fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
     assert_eq!(changed.pads, pads);
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R99");
+    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let snapshot = h.state().session.snapshot().unwrap();
@@ -264,11 +272,12 @@ fn reference_properties_refuse_stale_drafts_and_duplicate_component_names() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R2");
-    click(&mut h, "Rename part");
+    click(&mut h, "Preview rename");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
-    assert!(h.state().message.is_some());
+    h.get_by_label("another component is already R2");
     h.get_by_label("Cancel rename");
     type_field(&mut h, "Reference", "R42");
+    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.get_by_label("Silkscreen text");
@@ -320,12 +329,25 @@ fn live_reference_selection_and_rename_reach_a_component_on_another_sheet() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R88");
+    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let snapshot = h.state().session.snapshot().unwrap();
     let scoped = snapshot.for_sheet(power).unwrap();
     assert_eq!(scoped.reference(scoped.symbols().last().unwrap()), "R88");
     assert_eq!(snapshot.for_sheet(main).unwrap().symbols(), main_symbols);
+    let revision = h.state().session.revision();
+    let target = snapshot.board_target().unwrap();
+    let params = json!({"board":target.board,"footprint":footprint,"reference":"R89","expected_revision":revision});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let preview = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::PREVIEW_REFERENCE_RENAME,"params":params,"inspect":false}});
+    let report = pcbcraft_mcp::live::call_editor(&mut editor, &preview).unwrap();
+    assert_eq!(report["back_annotation_preview"]["changes"][0]["before"], "R88");
+    let apply = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_REFERENCE_RENAME,"params":params,"inspect":false}});
+    assert_eq!(pcbcraft_mcp::live::call_editor(&mut editor, &apply).unwrap(), json!({"revision":revision+1}));
+    let snapshot = h.state().session.snapshot().unwrap();
+    let scoped = snapshot.for_sheet(power).unwrap();
+    assert_eq!(scoped.reference(scoped.symbols().last().unwrap()), "R89");
 }
 
 /// Real canvas strokes use engine-mapped centers, remain behind pads and track authored transforms/Undo.
