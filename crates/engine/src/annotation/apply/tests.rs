@@ -99,6 +99,48 @@ fn annotation_apply_refuses_stale_and_unrecognized_tokens_without_editing() {
     assert_eq!(session.inspect(), before);
 }
 
+/// A rejected cross-sheet duplicate changes neither the document nor its revision or undo
+/// history, and the valid annotation already reviewed for that sheet still applies.
+#[test]
+fn annotation_review_survives_rejected_cross_sheet_duplicate() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    place(&mut session, "resistor", 0);
+    session.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+    let second = session.project().unwrap().sheets().nth(1).unwrap().target.id();
+    session.apply(PLACE_RESISTOR, &json!({"sheet":second,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().all_symbols().last().unwrap().id();
+    let before_placeholder = archive(&session);
+    session
+        .apply(
+            SET_SYMBOL_FIELDS,
+            &json!({"sheet":second,"symbol":symbol,"reference":"R?","value":"fixture","designator_locked":false,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = archive(&session);
+    let revision = session.revision();
+    let review = session.execute(PREVIEW, &json!({"sheet":second,"expected_revision":revision})).unwrap();
+    let preview = &review["annotation_preview"];
+    assert_eq!(preview["errors"], json!([]));
+    let rows = preview["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["symbol"], json!(symbol));
+    assert_eq!(rows[0]["current"], "R?");
+    assert_eq!(rows[0]["proposed"], "R2");
+
+    let duplicate = json!({"sheet":second,"symbol":symbol,"reference":"R1","value":"Not published","expected_revision":revision});
+    assert!(matches!(session.apply(SET_SYMBOL_FIELDS, &duplicate), Err(CommandError::InvalidParams(message)) if message.contains("already R1")));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(archive(&session), before);
+
+    assert_eq!(session.apply(APPLY, &json!({"token":review["token"]})).unwrap(), revision + 1);
+    assert_eq!(session.project().unwrap().components().map(PartInstance::reference).collect::<Vec<_>>(), ["R1", "R2"]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(archive(&session), before);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(archive(&session), before_placeholder, "undo goes straight to before the placeholder edit");
+}
+
 /// Validate a cycle as one final set of names. A conflicting final name or a locked change is
 /// refused before publication; the batch helper never modifies the input snapshot.
 #[test]
