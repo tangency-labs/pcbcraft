@@ -52,19 +52,31 @@ impl Page {
         }
     }
 
-    /// Paint a nonempty polyline with optional closure and a solid ink or paper fill.
+    /// Set both stroking and nonstroking ink so strokes, fills and text share the print colour.
+    pub(super) fn set_ink(&mut self, rgb: [u8; 3]) {
+        let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+        let _ = writeln!(self.ink, "{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
+    }
+
+    /// Paint a nonempty polyline. A paper fill changes only nonstroking ink, and only for
+    /// this path; it must not change the outline or the colour of subsequent text.
     pub(super) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
-        let _ = writeln!(self.ink, "{width:.5} w");
-        if !path(&mut self.ink, points) {
+        let mut points = points.into_iter().peekable();
+        if points.peek().is_none() {
             return;
         }
+        if fill == Fill::Background {
+            self.ink.push_str("q\n1 g\n");
+        }
+        let _ = writeln!(self.ink, "{width:.5} w");
+        path(&mut self.ink, points);
         if closed {
             self.ink.push_str("h\n");
         }
         self.ink.push_str(match fill {
             Fill::None => "S\n",
             Fill::Solid => "B\n",
-            Fill::Background => "1 g B 0 g\n",
+            Fill::Background => "B\nQ\n",
         });
     }
 

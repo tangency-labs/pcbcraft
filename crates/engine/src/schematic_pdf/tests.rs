@@ -556,9 +556,9 @@ fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
     let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
     let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
     records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
-    let bytes = export_occurrences(&project, &records).unwrap();
+    let bytes = export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap();
     records.reverse();
-    assert_eq!(bytes, export_occurrences(&project, &records).unwrap());
+    assert_eq!(bytes, export_occurrences(&project, &records, PrintStyle::Monochrome).unwrap());
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(pages.len(), 6);
@@ -598,7 +598,7 @@ fn hierarchy_export_refuses_an_incomplete_document() {
     let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
     root.parent = Some(leaf);
     root.parent_slot = Some(1);
-    assert_eq!(export_occurrences(&project, &records), Err(PdfError::InvalidHierarchy));
+    assert_eq!(export_occurrences(&project, &records, PrintStyle::Monochrome), Err(PdfError::InvalidHierarchy));
     let mut active = project.for_sheet(shared).unwrap();
     active.sheet_mut().page = None;
     assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
@@ -956,4 +956,39 @@ fn lettering_on_a_solid_fill_prints_white() {
     assert!(!base.contains("1 g 1 G"), "{ink}");
     assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+/// Both entry points stay monochrome by default. Colour adds only print-ink selections to
+/// the command-built drawing; extracted content and drawing coordinates must stay identical.
+#[test]
+fn print_styles_change_ink_not_the_drawing() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let mono = export_with_style(project, target, PrintStyle::Monochrome).unwrap();
+    let colour = export_with_style(project, target, PrintStyle::Color).unwrap();
+    assert_eq!(export(project, target).unwrap(), mono);
+    assert_eq!(export_project(project).unwrap(), export_project_with_style(project, PrintStyle::Monochrome).unwrap());
+    let mono = objects(&mono);
+    let colour = objects(&colour);
+    let ink_change = |line: &str| line.ends_with(" RG") || line.ends_with(" rg");
+    assert!(mono[3].lines().all(|line| !ink_change(line)));
+    let inks: Vec<_> = colour[3].lines().filter(|line| ink_change(line)).collect();
+    assert_eq!(inks.len(), 6);
+    assert_eq!(inks.iter().map(|line| line.rsplit_once(' ').unwrap().0).collect::<std::collections::BTreeSet<_>>().len(), 3);
+    assert!(mono[3].lines().eq(colour[3].lines().filter(|line| !ink_change(line))));
+    assert_eq!(extract(&mono, 3), extract(&colour, 3));
+}
+
+/// A white knockout scopes its paper fill around the path, preserving both the coloured
+/// outline and the ink used by the next text object.
+#[test]
+fn paper_fill_does_not_leak_into_the_next_object() {
+    let mut page = pdf::Page::new([80., 60.]);
+    page.set_ink([255, 0, 0]);
+    page.path([[1., 2.], [3., 2.], [3., 4.]], 1., true, Fill::Background);
+    page.text([5., 7.], 2., 0., TextAlign::Start, "After").unwrap();
+    let data = page.finish().unwrap();
+    let objects = objects(&data);
+    let content = objects[3];
+    assert!(content.contains("1.00000 0.00000 0.00000 RG\n1.00000 0.00000 0.00000 rg\nq\n1 g\n1.00000 w\n"));
+    assert!(content.contains("h\nB\nQ\nBT\n"));
+    assert_eq!(extract(&objects, 3).trim_end(), "After");
 }
