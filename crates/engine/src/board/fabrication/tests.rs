@@ -538,6 +538,48 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
     assert_eq!(view(&s).gerber_part_layers().unwrap(), all_fitted);
 }
 
+/// Check the fitted-placement oracle before using it to compare decoded assembly layers.
+/// Expected positions are calculated from the authored origin in the Gerber Y-up frame,
+/// at the one-nanometre resolution of Ucamco Gerber rev. 2026.05 §4.2.2.
+#[test]
+fn gerber_x3_round_trip_fixture_has_expected_fitted_placements() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::schematic::fields::{Attributes, Metadata};
+    use std::collections::BTreeSet;
+
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = aperture_fixture_at(&[(PadShape::Circle, 800_000, 800_000, 0); 2], 90, true, p(123, 457), p(31_000_001, -21_000_003), None, None);
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_003, 9_000_007), 270);
+    let omitted = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 0);
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":omitted,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()}))?;
+    let board = s.project().and_then(|project| project.board_target()).ok_or("missing fixture board")?.board;
+    let origin = p(8_000_002, 10_000_001);
+    s.apply(
+        crate::SET_PLACEMENT_ORIGIN,
+        &json!({"board":board,"expected_revision":s.revision(),"origin":{"kind":"point","x_nm":origin.x_nm,"y_nm":origin.y_nm}}),
+    )?;
+
+    let project = s.project().ok_or("missing fixture project")?;
+    let board_view = view(&s);
+    assert_eq!(board_view.placement_origin()?.at, origin);
+    let placements: Vec<_> = board_view.footprints().collect();
+    assert_eq!(placements.len(), 3, "the omitted part must still be physically placed");
+    let mut fitted = BTreeMap::new();
+    for placement in placements {
+        let part = project.components().find(|part| part.reference() == placement.reference).ok_or("missing fixture part instance")?;
+        if part.metadata.attributes.do_not_populate {
+            assert_eq!(placement.reference, "R3");
+            continue;
+        }
+        let at = p(placement.position.x_nm - origin.x_nm, origin.y_nm - placement.position.y_nm);
+        let pins = placement.pads.into_iter().map(|pad| pad.number).collect::<BTreeSet<_>>();
+        assert!(fitted.insert(placement.reference, (placement.bottom, at, pins)).is_none());
+    }
+    let pins = || BTreeSet::from([String::from("1"), String::from("2")]);
+    assert_eq!(fitted, BTreeMap::from([("R1", (true, p(22_999_999, 31_000_004), pins())), ("R2", (false, p(-999_999, 999_994), pins()))]));
+    Ok(())
+}
+
 /// Test-only read-back of the emitted Gerber subset, independent of the writer's aperture key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadAperture {
