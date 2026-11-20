@@ -17,8 +17,8 @@ fn reference_proposal<'a>(
     project: &'a Project,
     params: &'a Value,
 ) -> Result<(super::view::BoardTarget, &'a schematic::PartInstance, &'a str), CommandError> {
-    let target = project.resolve_board(params["board"].as_str())?;
-    let id = params["footprint"].as_str().unwrap_or_default();
+    let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+    let id = params.get("footprint").and_then(Value::as_str).unwrap_or_default();
     let placement =
         project.board_view(target).and_then(|board| board.placement(id)).ok_or_else(|| CommandError::NotFound("unknown placed footprint".into()))?;
     let owner = placement
@@ -31,7 +31,7 @@ fn reference_proposal<'a>(
     if !project.component_is_board_eligible(owner) {
         return Err(CommandError::Unavailable("the footprint is pending removal: its schematic part instance is excluded from the board".into()));
     }
-    let reference = params["reference"].as_str().unwrap_or_default().trim();
+    let reference = params.get("reference").and_then(Value::as_str).unwrap_or_default().trim();
     schematic::check_reference(reference).map_err(CommandError::InvalidParams)?;
     if reference != part.reference() {
         project.check_reference_available(owner, reference)?;
@@ -46,7 +46,7 @@ impl Session {
         let mut changes = Vec::new();
         if reference != part.reference() {
             changes.push(json!({
-                "kind":"reference", "part_instance":part.id(), "footprint":params["footprint"],
+                "kind":"reference", "part_instance":part.id(), "footprint":params.get("footprint"),
                 "before":part.reference(), "after":reference
             }));
         }
