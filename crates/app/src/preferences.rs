@@ -1003,7 +1003,7 @@ mod tests {
         let export = |theme| {
             let prefs = Preferences { theme, ..Preferences::default() };
             pcbcraft_chrome::theme::apply(&ctx, prefs.is_dark(None));
-            assert_eq!(ctx.style().visuals.dark_mode, theme == ThemeChoice::Dark);
+            assert_eq!(ctx.global_style().visuals.dark_mode, theme == ThemeChoice::Dark);
             [PrintStyle::Monochrome, PrintStyle::Color].map(|style| export_project_with_style(project, style).unwrap())
         };
         let dark = export(ThemeChoice::Dark);
