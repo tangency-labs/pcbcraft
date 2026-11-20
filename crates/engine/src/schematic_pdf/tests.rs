@@ -973,7 +973,12 @@ fn print_styles_change_ink_not_the_drawing() {
     let inks: Vec<_> = colour[3].lines().filter(|line| ink_change(line)).collect();
     assert_eq!(inks.len(), 6);
     assert_eq!(inks.iter().map(|line| line.rsplit_once(' ').unwrap().0).collect::<std::collections::BTreeSet<_>>().len(), 3);
-    assert!(mono[3].lines().eq(colour[3].lines().filter(|line| !ink_change(line))));
+    // Compare the stream bodies: the `/Length` headers differ by exactly the added ink lines.
+    let body = |object: &str| object.split_once("\nstream\n").unwrap().1.to_owned();
+    let (mono_body, colour_body) = (body(mono[3]), body(colour[3]));
+    assert!(mono_body.lines().eq(colour_body.lines().filter(|line| !ink_change(line))));
+    let length = |object: &str| -> usize { object.split_once("/Length ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap() };
+    assert_eq!(length(colour[3]) - length(mono[3]), inks.iter().map(|line| line.len() + 1).sum::<usize>());
     assert_eq!(extract(&mono, 3), extract(&colour, 3));
 }
 
