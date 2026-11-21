@@ -87,6 +87,30 @@ pub(crate) fn pad_address(value: &Value) -> Option<super::super::Pad> {
     super::super::Pad::parse(value["footprint"].as_str()?, value["pad"].as_str()?)
 }
 
+#[derive(serde::Serialize)]
+struct KeptCopper {
+    id: Uuid,
+    reason: &'static str,
+}
+
+impl KeptCopper {
+    /// Identify a track or via left in place because it is locked.
+    fn locked(id: Uuid) -> Self {
+        Self { id, reason: "locked" }
+    }
+}
+
+/// Resolve a copper node to its ID only if it is locked; pads cannot be locked copper.
+fn locked_id(pads: usize, tracks: &[Track], vias: &[Via], node: usize) -> Option<Uuid> {
+    let index = node.checked_sub(pads)?;
+    if let Some(track) = tracks.get(index) {
+        track.locked.then_some(track.id)
+    } else {
+        let via = vias.get(index.checked_sub(tracks.len())?)?;
+        via.locked.then_some(via.id)
+    }
+}
+
 impl Session {
     /// Plan against the requested revision, validate the same deletion for preview or apply,
     /// and publish at most one authored change, through the same job as the live editor.
@@ -98,11 +122,11 @@ impl Session {
     }
 }
 
-/// Plan and validate deletion against the captured board. A preview checks the same locks but
-/// does not send a candidate for publication. No connectivity work runs during publication.
+/// Plan and validate the same unlocked deletion for preview and apply. A kept-only report
+/// does not publish a candidate. No connectivity work runs during publication.
 async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prepared {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let Cut { tracks, vias, unrouted } = plan(view, &params["from"], &params["to"]).await?;
+    let Cut { tracks, vias, kept, unrouted } = plan(view, &params["from"], &params["to"]).await?;
     let mut removed = Map::new();
     for (key, ids) in [("tracks", &tracks), ("vias", &vias)] {
         let mut report_ids = Vec::new();
@@ -112,12 +136,14 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
         }
         removed.insert(key.to_owned(), Value::Array(report_ids));
     }
-    let candidate = delete_candidate(project, &tracks, &vias).await?;
+    // A report of locked copper alone has nothing to delete and publishes nothing.
+    let candidate = if tracks.is_empty() && vias.is_empty() { None } else { delete_candidate(project, &tracks, &vias).await? };
     yield_unit().await;
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut report = Map::new();
     report.insert("dry_run".into(), Value::Bool(dry_run));
     report.insert("removed".into(), Value::Object(removed));
+    report.insert("kept".into(), json!(kept));
     report.insert("requested".into(), json!({"from":params["from"],"to":params["to"]}));
     report.insert("unrouted".into(), Value::Array(unrouted));
     Ok((candidate.filter(|_| !dry_run), Value::Object(report)))
@@ -269,6 +295,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
 struct Cut {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
+    kept: Vec<KeptCopper>,
     unrouted: Vec<Value>,
 }
 
@@ -440,6 +467,24 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         }
     }
 
+    // Restore locked arm nodes before deciding what actually lost its connections.
+    // Adding back nodes cannot break retained paths, but it can keep `from` joined.
+    let mut kept = BTreeSet::new();
+    for &node in &original {
+        yield_unit().await;
+        if let Some(id) = locked_id(lands.len(), tracks, vias, node)
+            && let Some(slot) = remove.get_mut(node)
+            && std::mem::replace(slot, false)
+        {
+            kept.insert(id);
+        }
+    }
+    if !kept.is_empty() {
+        after.fill(None);
+        contacts.walk(to, &remove, &mut after).await;
+    }
+    let separated = after.get(from).is_some_and(|parent| parent.is_none());
+
     // End caps can also shortcut a segment between two cut segments. Only walk
     // residual components touching the cut; copper isolated before it is unrelated.
     // The retained side is already marked and none of the stub removals touched it.
@@ -450,20 +495,33 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 continue;
             }
             let component = contacts.walk(node, &remove, &mut after).await;
-            // Retained pads and locked or explicitly assigned vias anchor the group.
-            // A required locked track is refused by shared deletion.
+            // Retained pads and explicitly assigned vias anchor the group.
             let mut anchored = false;
             for &n in &component {
                 yield_unit().await;
-                if n < lands.len() || (n >= via_start && (vias[n - via_start].locked || vias[n - via_start].net_assignment.is_some())) {
+                let via = n.checked_sub(via_start).and_then(|index| vias.get(index));
+                if n < lands.len() || via.is_some_and(|via| via.net_assignment.is_some()) {
                     anchored = true;
                     break;
                 }
             }
-            if !anchored {
-                for n in component {
-                    yield_unit().await;
-                    remove[n] = true;
+            if anchored {
+                continue;
+            }
+            // A surviving lock anchors a floating component, just as an explicit via does.
+            let mut locks = Vec::new();
+            for &n in &component {
+                yield_unit().await;
+                locks.extend(locked_id(lands.len(), tracks, vias, n));
+            }
+            if !locks.is_empty() {
+                kept.extend(locks);
+                continue;
+            }
+            for n in component {
+                yield_unit().await;
+                if let Some(slot) = remove.get_mut(n) {
+                    *slot = true;
                 }
             }
         }
@@ -483,8 +541,10 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             via_ids.push(via.id);
         }
     }
-    let unrouted = airwire_delta(view, &contacts, &lands, (from, to), &affected, &no_removals, &mut before).await;
-    Ok(Cut { tracks: track_ids, vias: via_ids, unrouted })
+    let unrouted =
+        if separated { airwire_delta(view, &contacts, &lands, (from, to), &affected, &no_removals, &mut before).await } else { Vec::new() };
+    let kept = kept.into_iter().map(KeptCopper::locked).collect();
+    Ok(Cut { tracks: track_ids, vias: via_ids, kept, unrouted })
 }
 
 /// Search only for the two mapped terminals; the accepted baseline keeps last-match precedence.

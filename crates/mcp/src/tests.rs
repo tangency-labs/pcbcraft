@@ -3090,7 +3090,7 @@ fn unroute_part_retains_its_report_with_inspection_disabled() {
     let mut request = json!({"command":pcbcraft_engine::UNROUTE_PART,"inspect":false,"params":{
         "board":board.board,"footprint":footprint,"expected_revision":before["revision"],"dry_run":true}});
     let report = body(&call(&mut server, "execute", request.clone()));
-    assert_eq!(report, json!({"revision":before["revision"],"footprint":footprint,"dry_run":true,"removed_by_net":[]}));
+    assert_eq!(report, json!({"revision":before["revision"],"footprint":footprint,"dry_run":true,"removed_by_net":[],"kept":[]}));
     request["params"]["footprint"] = json!("footprint-999");
     let missing = call(&mut server, "execute", request.clone());
     assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");

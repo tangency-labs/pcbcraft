@@ -99,6 +99,7 @@ fn unroute_part_removes_two_nets_in_one_undo() {
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(preview["revision"], revision);
+    assert_eq!(preview["kept"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let groups = preview["removed_by_net"].as_array().unwrap();
     assert_eq!(groups.len(), 2);
@@ -428,18 +429,29 @@ fn unroute_part_six_routed_nets_in_one_undo() {
 /// eligible. Repeating the command when nothing else is removable must not add an undo step.
 #[test]
 fn unroute_part_keeps_locked_copper_and_applies_other_net() {
-    let TwoNets { mut session, mut args, second_net, trunk, arm, branch_via, second, .. } = two_nets();
+    let TwoNets { mut session, mut args, second_net, trunk, arm, branch_via, isolated_via, second, .. } = two_nets();
     session
         .apply(
             SET_COPPER_LOCKED,
-            &json!({"board":args["board"],"tracks":[arm],"vias":[branch_via],"locked":true,
+            &json!({"board":args["board"],"tracks":[arm],"vias":[branch_via,isolated_via],"locked":true,
         "expected_revision":session.revision()}),
         )
         .unwrap();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
     args["expected_revision"] = json!(revision);
+    args["dry_run"] = json!(true);
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    let mut kept = [arm, branch_via];
+    kept.sort_unstable();
+    let kept = json!(kept.map(|id| json!({"id":id,"reason":"locked"})));
+    assert_eq!(preview["kept"], kept);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["kept"], kept);
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
     let groups = applied["removed_by_net"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["net"], second_net);
@@ -451,6 +463,7 @@ fn unroute_part_keeps_locked_copper_and_applies_other_net() {
     args["expected_revision"] = json!(revision + 1);
     let noop = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(noop["removed_by_net"], json!([]));
+    assert_eq!(noop["kept"], kept);
     assert_eq!(session.revision(), revision + 1);
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);

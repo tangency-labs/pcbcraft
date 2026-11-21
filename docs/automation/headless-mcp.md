@@ -52,23 +52,28 @@ changes; explicit drills must be smaller than their pads.
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
 arm to remove and `to` on the retained side. `execute` returns `revision`,
-`dry_run`, `removed` (sorted `tracks` and `vias` UUID lists), `requested` (the
-input pair), and `unrouted` (new ratsnest edges from the change to authored
-copper, as pairs of pad addresses), even with project inspection disabled. An
-edge may end at a different pad on the retained side than the requested `to`.
-Refilled zones can reconnect the pads and clear those edges. Without accepted
-connectivity there are no edges to report. Set `dry_run: true` to get the same
-report without changing copper, revision or undo. A stale revision returns `stale_revision` with `current_revision` in
+`dry_run`, `removed` (sorted `tracks` and `vias` UUID lists), `kept`, `requested`
+(the input pair), and `unrouted` (new ratsnest edges from the change to authored
+copper, as pairs of pad addresses), even with project inspection disabled.
+`kept` lists locks skipped on the arm or during orphan cleanup as
+`{"id":"<uuid>","reason":"locked"}` entries sorted by UUID. An edge may end at
+a different pad on the retained side than the requested `to`. Refilled zones
+can reconnect the pads and clear those edges. If the pads stay joined or there
+is no accepted connectivity, `unrouted` is empty. Set `dry_run: true` to get
+the same report without changing copper, revision or Undo. A stale revision
+returns `stale_revision` with `current_revision` in
 `details`; a missing copper endpoint returns `not_found`. See
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
 `pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
-It returns `revision`, `dry_run`, `footprint` and `removed_by_net` even with
-`inspect: false`. Each nonempty group has a snapshot-local `net` index, a
-nullable display `name`, and sorted `tracks` and `vias` UUID lists. The index
-is not a saved net identity. Reports list only actual deletions (or would-be
-deletions in a dry run). An unknown footprint returns `not_found`. See
+It returns `revision`, `dry_run`, `footprint`, `removed_by_net` and `kept` even
+with `inspect: false`. Each nonempty removal group has a snapshot-local `net`
+index, a nullable display `name`, and sorted `tracks` and `vias` UUID lists.
+The index is not a saved net identity. `kept` uses the same sorted locked-object
+entries as connection unroute, for eligible islands reached from the footprint.
+It can be nonempty when there are no deletions. An unknown footprint returns
+`not_found`. See
 [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
@@ -142,7 +147,9 @@ or unlocks the whole selection in one undo step, with no geometry or connectivit
 change. `project.boards[].tracks[]` and `.vias[]` always report `locked`, including
 false; the typed board snapshot exposes the same flag. Geometry, size and deletion
 commands refuse the whole edit when they would modify existing locked copper,
-including indirect footprint/segment transforms. No-op operations remain no-ops.
+including indirect footprint/segment transforms. The unroute commands plan
+around locks rather than requesting a locked deletion. No-op operations remain
+no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique

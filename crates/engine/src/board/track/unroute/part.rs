@@ -13,9 +13,15 @@ struct NetRemoval {
     vias: Vec<Uuid>,
 }
 
+#[derive(Default)]
+struct PartRemoval {
+    removed_by_net: Vec<NetRemoval>,
+    kept: Vec<KeptCopper>,
+}
+
 impl Session {
-    /// Plan all affected pads against one revision; preview validates the same candidate
-    /// and a nonempty apply publishes a single authored change for every affected net.
+    /// Plan all affected pads against one revision, reporting in-scope locks separately.
+    /// Preview validates the same candidate; only a nonempty deletion publishes a change.
     pub(crate) fn unroute_part(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(UNROUTE_PART, params)?;
         while !job.step(1024) {}
@@ -34,25 +40,26 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
     if !view.placement(footprint).is_some_and(|placement| placement.reference_on(project).is_some()) {
         return Err(CommandError::NotFound("Unknown placed footprint on the addressed board.".into()));
     }
-    let report = plan(view, footprint).await?;
+    let PartRemoval { removed_by_net, kept } = plan(view, footprint).await?;
     let dry_run = params["dry_run"].as_bool() == Some(true);
-    let mut candidate = None;
-    if !report.is_empty() {
-        let tracks: Vec<_> = report.iter().flat_map(|net| net.tracks.iter().copied()).collect();
-        let vias: Vec<_> = report.iter().flat_map(|net| net.vias.iter().copied()).collect();
-        candidate = delete_candidate(project, &tracks, &vias).await?;
-    }
-    Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":report})))
+    let candidate = if removed_by_net.is_empty() {
+        None
+    } else {
+        let tracks: Vec<_> = removed_by_net.iter().flat_map(|net| net.tracks.iter().copied()).collect();
+        let vias: Vec<_> = removed_by_net.iter().flat_map(|net| net.vias.iter().copied()).collect();
+        delete_candidate(project, &tracks, &vias).await?
+    };
+    Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":removed_by_net,"kept":kept})))
 }
 
 /// Resolve by intrinsic membership, never by the display name, and only walk islands
 /// reached from the part's assigned pads. An overlapping land or conflicting intent
 /// makes an island ambiguous; leave that island alone without blocking other nets.
-async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, CommandError> {
+async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, CommandError> {
     let lands = project_lands(view, "Unroute part does not yet support layer-specific plated pads.").await?;
     let (tracks, vias) = (view.tracks(), view.vias());
     if tracks.is_empty() && vias.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PartRemoval::default());
     }
     let project = view.project();
     let accepted = if let Some(baseline) = &project.board.baseline {
@@ -116,7 +123,7 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
         }
     }
     if !any_selected {
-        return Ok(Vec::new());
+        return Ok(PartRemoval::default());
     }
     let contacts = Contacts::new(&lands, tracks, vias).await;
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
@@ -136,6 +143,7 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
     let no_removals = vec![false; nodes];
     let mut protected = vec![false; nodes];
     let mut report = BTreeMap::new();
+    let mut kept = Vec::new();
     for root in (0..pads).filter(|&node| selected(node)) {
         yield_unit().await;
         if seen.get_mut(root).map(|seen| std::mem::replace(seen, true)) != Some(false) {
@@ -160,6 +168,10 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
             continue;
         }
         island.sort_unstable();
+        for &node in &island {
+            yield_unit().await;
+            kept.extend(locked_id(pads, tracks, vias, node).map(KeptCopper::locked));
+        }
         if !reserve_paths(&contacts, &island, anchor, &no_removals, &mut parent, &mut protected).await {
             continue;
         }
@@ -189,14 +201,16 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<Vec<NetRemoval>, C
             }
         }
     }
-    Ok(report
+    let removed_by_net = report
         .into_values()
         .map(|mut group| {
             group.tracks.sort_unstable();
             group.vias.sort_unstable();
             group
         })
-        .collect())
+        .collect();
+    kept.sort_unstable_by_key(|entry| entry.id);
+    Ok(PartRemoval { removed_by_net, kept })
 }
 
 /// Strict pad overlap on a shared layer makes membership ambiguous, so the island is left alone.

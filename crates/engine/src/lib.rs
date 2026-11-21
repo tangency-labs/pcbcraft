@@ -3048,7 +3048,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: UNROUTE_CONNECTION,
         title: "Unroute Connection",
-        summary: "Remove the routed arm leaving one pad toward another, keeping other routed pads connected and refusing locked deletions. Execute returns removed IDs and the separated pair; dry_run changes nothing.",
+        summary: "Remove unlocked copper on one routed arm, keeping other pads connected. Execute reports removed IDs, skipped locks, and new ratsnest edges; dry_run changes nothing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -3060,7 +3060,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: UNROUTE_PART,
         title: "Unroute Part",
-        summary: "Remove routed copper leading from a footprint's assigned pads, keeping shared paths and locked copper. Execute reports removed IDs by net; dry_run changes nothing.",
+        summary: "Remove routed copper leading from a footprint's assigned pads, keeping shared paths and locks. Execute reports removed IDs by net and locked kept IDs; dry_run changes nothing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
