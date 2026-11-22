@@ -2,6 +2,7 @@
 
 ## 0.1.0 (unreleased)
 
+- Add `pcb.route_offset_arc` for concentric circular copper arc routing around an existing circular drawing or circular copper arc at an inside or outside edge clearance using deterministic integer-nanometre radial projection, board width-rule defaults/minima, `dry_run` preview diffs, one-step undo/redo, and shared live/headless MCP dispatch; see [exact circular copper records](docs/circular-copper-records.md).
 - Add `pcb.route_radius_arc` for numeric-radius circular copper arc routing between two anchors using deterministic integer-nanometre center solving, board width-rule defaults/minima, `dry_run` preview diffs, one-step undo/redo, and shared live/headless MCP dispatch. Conductive consumers continue to refuse arc-bearing boards until circular-copper geometry support lands; see [exact circular copper records](docs/circular-copper-records.md).
 
 Pane headers support explicit up/down and left/right splits, with previews and

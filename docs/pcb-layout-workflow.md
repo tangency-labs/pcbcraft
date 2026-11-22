@@ -153,8 +153,10 @@ up only when DRC runs.
   refuses shorts.
 
 [Exact circular copper records](circular-copper-records.md) support exact
-record replacement (`pcb.set_arc_tracks`) and numeric-radius arc routing
-between two anchors (`pcb.route_radius_arc`). Boards containing arcs still
+record replacement (`pcb.set_arc_tracks`), numeric-radius arc routing between
+two anchors (`pcb.route_radius_arc`) and concentric offset routing around a
+selected circular drawing or copper arc (`pcb.route_offset_arc`). Boards
+containing arcs still
 refuse straight-copper geometry consumers rather than substituting straight
 chords; curved conductive consumers remain separate work.
 

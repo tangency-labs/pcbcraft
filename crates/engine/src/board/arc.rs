@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod offset;
 pub mod radius;
+pub use offset::ROUTE_OFFSET_ARC;
 pub use radius::ROUTE_RADIUS_ARC;
 
 /// Replace the addressed board's exact arc records without running conductive validation.

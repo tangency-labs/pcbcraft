@@ -208,6 +208,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::CHECK_DESIGN
                         | pcbcraft_engine::EXPORT_FABRICATION
                         | pcbcraft_engine::board::arc::SET_ARCS
+                        | pcbcraft_engine::board::arc::ROUTE_OFFSET_ARC
                         | pcbcraft_engine::board::arc::ROUTE_RADIUS_ARC
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST

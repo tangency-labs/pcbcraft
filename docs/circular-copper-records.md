@@ -1,9 +1,10 @@
 # Exact circular copper records
 
 Part of [#259](https://github.com/tangency-labs/pcbcraft/issues/259). Native
-storage, validation and numeric-radius arc routing (`pcb.route_radius_arc`) are
-available; conductive geometry consumers (connectivity, DRC, clearance,
-rendering and fabrication) remain separate work.
+storage, validation, numeric-radius arc routing (`pcb.route_radius_arc`) and
+concentric offset arc routing (`pcb.route_offset_arc`) are available;
+conductive geometry consumers (connectivity, DRC, clearance, rendering and
+fabrication) remain separate work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and
@@ -24,9 +25,22 @@ platform trigonometry) and rounded to the nearest valid integer-nanometre
 lattice point within the 1 nm endpoint rule; when an exact integer center
 exists, `stored_radius_squared_nm2` equals `radius_nm^2` exactly
 (`exact_center: true`). `dry_run: true` solves, validates and reports the full
-diff without changing revision or undo history; apply is one undo step. Both
-commands are shared by live and headless MCP; there is no interactive
-curved-route tool yet.
+diff without changing revision or undo history; apply is one undo step.
+
+`pcb.route_offset_arc` routes one concentric circular copper arc around an
+existing circular board drawing (closed polygon of at least 8 vertices within
+1 nm of its circle) or an existing circular copper arc (`guide`), on either
+`side` (`inside` or `outside`) at a requested integer-nanometre edge clearance
+(`offset_nm`), spanning the radial rays from the guide center through `start`
+and `end` in `direction`. The target centerline radius is
+`guide_radius ± (offset_nm + width_nm / 2)` for circular drawings and also
+accounts for `guide_width_nm / 2` when following an existing copper arc; odd
+nanometre widths round away from the guide edge so requested clearance is never
+weakened. Both endpoints are projected onto the target circle using pure
+integer `i128`/`u128` arithmetic within the 1 nm endpoint rule. `dry_run: true`
+reports the full diff without changing revision or undo history; apply is one
+undo step. All three commands are shared by live and headless MCP; there is no
+interactive curved-route tool yet.
 
 Each record has these fields:
 
@@ -73,8 +87,8 @@ Via inspection retains authored `net_assignment`, `assignment_mode` and registry
 `geometry_error` rather than a false disconnected result. Logical schematic
 inspection remains independent of physical geometry.
 
-Saving, reopening, undo/redo, `pcb.set_arc_tracks` and `pcb.route_radius_arc`
-remain available. Native
+Saving, reopening, undo/redo, `pcb.set_arc_tracks`, `pcb.route_radius_arc` and
+`pcb.route_offset_arc` remain available. Native
 folder/archive saves preserve exact records. The diagnostic single-document
 writer refuses arcs. Clearing the last arc restores the format required by the
 remaining board data. Arc-bearing boards use format 26 unless they also have

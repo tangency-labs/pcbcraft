@@ -168,6 +168,8 @@ enum ParamKind {
     TrackEnds,
     ArcTracks,
     ArcRadius,
+    ArcOffset,
+    OffsetSide,
     ArcDirection,
     TeardropEdits,
     AlignMode,
@@ -291,6 +293,8 @@ impl ParamKind {
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcRadius => json!({"type":"integer","minimum":1,"maximum":board::arc::radius::MAX_RADIUS_NM}),
+            Self::ArcOffset => json!({"type":"integer","minimum":0,"maximum":board::arc::radius::MAX_RADIUS_NM}),
+            Self::OffsetSide => json!({"type":"string","enum":["inside","outside"]}),
             Self::ArcDirection => json!({"type":"string","enum":["clockwise","counterclockwise"]}),
             Self::TeardropEdits => board::teardrop::schema(),
             Self::PreviousRoute => {
@@ -638,6 +642,10 @@ impl ParamKind {
             }
             Self::ArcRadius if value.as_i64().is_some_and(|n| (1..=board::arc::radius::MAX_RADIUS_NM).contains(&n)) => Ok(()),
             Self::ArcRadius => Err("must be a whole-nanometer centerline radius from 1 to 1974600000"),
+            Self::ArcOffset if value.as_i64().is_some_and(|n| (0..=board::arc::radius::MAX_RADIUS_NM).contains(&n)) => Ok(()),
+            Self::ArcOffset => Err("must be a whole-nanometer clearance offset from 0 to 1974600000"),
+            Self::OffsetSide if serde_json::from_value::<board::arc::offset::OffsetSide>(value.clone()).is_ok() => Ok(()),
+            Self::OffsetSide => Err("must be inside or outside"),
             Self::ArcDirection if serde_json::from_value::<board::arc::Direction>(value.clone()).is_ok() => Ok(()),
             Self::ArcDirection => Err("must be clockwise or counterclockwise"),
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
@@ -2106,6 +2114,70 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::arc::ROUTE_OFFSET_ARC,
+        title: "Route Offset Arc",
+        summary: "Route one concentric circular copper arc around a selected circular drawing or arc track at a requested edge clearance in one undo step. Width defaults to board preference and cannot weaken the board minimum; dry_run returns the solved arc and diff without changes.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "id",
+                required: true,
+                summary: "Caller-owned stable non-nil UUID unique across arcs, tracks and vias",
+                kind: ParamKind::DrawingId,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID from board inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "guide",
+                required: true,
+                summary: "UUID of an existing circular board drawing or circular copper arc track to follow",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "side",
+                required: true,
+                summary: "Which side of the circular guide to route on: inside or outside",
+                kind: ParamKind::OffsetSide,
+            },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Requested edge clearance from the selected circular guide in integer nanometres",
+                kind: ParamKind::ArcOffset,
+            },
+            Param {
+                name: "start",
+                required: true,
+                summary: "Reference point defining the starting radial ray from the guide center in integer nanometres",
+                kind: ParamKind::Point,
+            },
+            Param {
+                name: "end",
+                required: true,
+                summary: "Reference point defining the ending radial ray from the guide center in integer nanometres",
+                kind: ParamKind::Point,
+            },
+            Param {
+                name: "direction",
+                required: true,
+                summary: "Sweep direction from start to end in board coordinates: clockwise or counterclockwise",
+                kind: ParamKind::ArcDirection,
+            },
+            Param {
+                name: "width_nm",
+                required: false,
+                summary: "Track width in nanometres; defaults to board preference and cannot weaken board minimum",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Solve, validate and report the full diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: board::arc::ROUTE_RADIUS_ARC,
         title: "Route Radius Arc",
         summary: "Route one exact circular copper arc between two anchors at a numeric centerline radius in one undo step. Width defaults to board preference and cannot weaken the board minimum; dry_run returns the solved arc and diff without changes.",
@@ -3361,6 +3433,7 @@ impl Session {
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
+            | board::arc::ROUTE_OFFSET_ARC
             | board::arc::ROUTE_RADIUS_ARC
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
@@ -3514,10 +3587,11 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_OFFSET_ARC | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
             let result = match id {
                 board::arc::SET_ARCS => self.set_arc_tracks(params)?,
+                board::arc::ROUTE_OFFSET_ARC => self.route_offset_arc(params)?,
                 board::arc::ROUTE_RADIUS_ARC => self.route_radius_arc(params)?,
                 _ => self.edit_teardrops(params)?,
             };
@@ -3673,6 +3747,10 @@ impl Session {
             self.set_arc_tracks(params)?;
             return Ok(self.revision());
         }
+        if id == board::arc::ROUTE_OFFSET_ARC {
+            self.route_offset_arc(params)?;
+            return Ok(self.revision());
+        }
         if id == board::arc::ROUTE_RADIUS_ARC {
             self.route_radius_arc(params)?;
             return Ok(self.revision());
@@ -3702,7 +3780,7 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         if id.starts_with("pcb.")
-            && !matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC)
+            && !matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_OFFSET_ARC | board::arc::ROUTE_RADIUS_ARC)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -3763,7 +3841,7 @@ impl Session {
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
-        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::ROUTE_OFFSET_ARC | board::arc::ROUTE_RADIUS_ARC | board::teardrop::EDIT_TEARDROPS) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return Ok(());
         }

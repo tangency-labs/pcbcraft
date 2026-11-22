@@ -70,8 +70,9 @@ board, snapshot, revision and effective-clearance authority, with conservative
 candidates and an exhaustive reference. Circular conductive contours remain separate
 work. [Exact circular copper records](circular-copper-records.md) support shared
 revision-checked replacement (`pcb.set_arc_tracks`), numeric-radius arc routing
-between two anchors (`pcb.route_radius_arc`), dry-run diffs and native
-save/reopen; geometry consumers, PCB rendering/editing and fabrication
+between two anchors (`pcb.route_radius_arc`), concentric offset routing around a
+selected circular drawing or copper arc (`pcb.route_offset_arc`), dry-run diffs
+and native save/reopen; geometry consumers, PCB rendering/editing and fabrication
 explicitly refuse boards containing arcs rather than returning incomplete
 straight-only results.
 [Straight via teardrop intents](teardrop-records.md) use a shared
