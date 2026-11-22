@@ -152,9 +152,11 @@ up only when DRC runs.
   physically separate. DRC reports those violations, and the router still
   refuses shorts.
 
-[Exact circular copper records](circular-copper-records.md) are a storage-only
-extension. Boards containing arcs refuse these geometry operations rather than
-substituting straight chords; curved routing and consumers remain separate work.
+[Exact circular copper records](circular-copper-records.md) support exact
+record replacement (`pcb.set_arc_tracks`) and numeric-radius arc routing
+between two anchors (`pcb.route_radius_arc`). Boards containing arcs still
+refuse straight-copper geometry consumers rather than substituting straight
+chords; curved conductive consumers remain separate work.
 
 **Model and commands.** The clearance-query slice itself makes no format change.
 The engine exposes one clearance query

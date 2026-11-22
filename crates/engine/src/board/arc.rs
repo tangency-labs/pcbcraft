@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod radius;
+pub use radius::ROUTE_RADIUS_ARC;
+
 /// Replace the addressed board's exact arc records without running conductive validation.
 pub const SET_ARCS: &str = "pcb.set_arc_tracks";
 /// Storage bound independent of the straight-segment budget.

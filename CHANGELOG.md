@@ -2,6 +2,8 @@
 
 ## 0.1.0 (unreleased)
 
+- Add `pcb.route_radius_arc` for numeric-radius circular copper arc routing between two anchors using deterministic integer-nanometre center solving, board width-rule defaults/minima, `dry_run` preview diffs, one-step undo/redo, and shared live/headless MCP dispatch. Conductive consumers continue to refuse arc-bearing boards until circular-copper geometry support lands; see [exact circular copper records](docs/circular-copper-records.md).
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window
