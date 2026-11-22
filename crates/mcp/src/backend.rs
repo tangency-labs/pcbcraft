@@ -200,6 +200,8 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
             if params["inspect"].as_bool() == Some(false)
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
+                && !(id == pcbcraft_engine::ADD_TRACKS
+                    && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
                 && !read_command_keeps_result(id)
                 && !matches!(
                     id,

@@ -76,6 +76,8 @@ pub struct PreparedCopperEdit {
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
+    loop_removal: Option<LoopRemovalReport>,
+    dry_run: bool,
 }
 impl PreparedCopperEdit {
     /// Return displaced neighbors for a fully validated D-drag preview.
@@ -102,7 +104,15 @@ impl PreparedCopperEdit {
     }
     /// Whether publishing this prepared edit mutates the open project.
     pub fn is_effectful(&self) -> bool {
-        self.candidate.is_some()
+        !self.dry_run && self.candidate.is_some()
+    }
+    /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`.
+    pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
+        self.loop_removal.as_ref()
+    }
+    /// Whether this prepared edit is a dry run that must not publish or touch history.
+    pub fn dry_run(&self) -> bool {
+        self.dry_run
     }
 }
 
@@ -129,6 +139,7 @@ pub struct CopperEditJob {
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
+    loop_members: Option<Vec<Vec<usize>>>,
     drag: Option<crate::board::route::Search>,
     displacements: Option<replacements::Changes>,
     check_route_vias: bool,
@@ -261,6 +272,7 @@ impl Session {
             work: 0,
             result: None,
             class_islands: None,
+            loop_members: None,
             drag: None,
             displacements: None,
             check_route_vias: false,
@@ -307,7 +319,9 @@ impl Session {
         if !prepared.source.is_current(self) {
             return Err(CommandError::InvalidParams("prepared copper edit is stale".into()));
         }
-        if let Some(candidate) = prepared.candidate {
+        if !prepared.dry_run
+            && let Some(candidate) = prepared.candidate
+        {
             if let Some(highest) = prepared.prepared_highest {
                 let candidate = self.retain_allocation_watermark(candidate);
                 self.publish_change(candidate, highest);
@@ -343,6 +357,8 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: None,
             report: Some(report),
+            loop_removal: None,
+            dry_run: false,
         }));
         Ok(true)
     }
@@ -440,6 +456,7 @@ impl CopperEditJob {
     /// the worker so committing on the editor thread only publishes the prepared snapshot.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
+        let (loop_removal, dry_run) = self.remove_loops_from(&mut candidate);
         let mut prepared_highest = None;
         if self.command == MERGE_TRACKS
             && let Some(project) = candidate.take()
@@ -462,9 +479,38 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
             report: self.report.take(),
+            loop_removal,
+            dry_run,
         }));
         self.phase = 5;
         Ok(())
+    }
+    /// For `pcb.add_tracks` with `remove_loops`, drop the old copper that the checked candidate
+    /// made redundant, in the same edit; with `dry_run`, only report the would-be diff.
+    fn remove_loops_from(&mut self, candidate: &mut Option<Arc<Project>>) -> (Option<LoopRemovalReport>, bool) {
+        let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        let members = self.loop_members.take();
+        let loop_removal = if (remove_loops || dry_run)
+            && let (Some(lands), Some(project)) = (&self.lands, candidate.as_mut())
+        {
+            let added_tracks: BTreeSet<Uuid> = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
+            let added_vias: BTreeSet<Uuid> = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
+            if remove_loops {
+                let new_width_nm = project.board.tracks.iter().find(|t| added_tracks.contains(&t.id)).map_or(0, |t| t.width_nm);
+                let members = members.unwrap_or_default();
+                let board = Arc::make_mut(&mut Arc::make_mut(project).board);
+                Some(loops::remove_redundant_loops(lands, &mut board.tracks, &mut board.vias, &members, &added_tracks, &added_vias, new_width_nm))
+            } else {
+                Some(LoopRemovalReport {
+                    added_tracks: added_tracks.into_iter().collect(),
+                    added_vias: added_vias.into_iter().collect(),
+                    ..LoopRemovalReport::default()
+                })
+            }
+        } else {
+            None
+        };
+        (loop_removal, dry_run)
     }
     /// Advance one bounded stage of connected-drag planning before constructing the private edit.
     /// Dropping the job discards the search, including any partial displacements.
@@ -537,6 +583,7 @@ impl CopperEditJob {
             }
             0 => {
                 if self.command == ADD_TRACKS {
+                    refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
                 let CandidateEdit { candidate, added, replacements } =
@@ -545,6 +592,7 @@ impl CopperEditJob {
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
                 if self.candidate.is_none() || self.added.is_empty() {
+                    let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
                         displacements: None,
@@ -555,6 +603,8 @@ impl CopperEditJob {
                         params: self.params.clone(),
                         class_rules: None,
                         report: None,
+                        loop_removal: (remove_loops || dry_run).then(LoopRemovalReport::default),
+                        dry_run,
                     }));
                     return Ok(true);
                 }
@@ -625,6 +675,8 @@ impl CopperEditJob {
                     {
                         self.builder = Some(IslandBuilder::pad_contacts(lands, &candidate.board.tracks, &candidate.board.vias, &members));
                         self.class_islands = Some((copper, members));
+                    } else if add_tracks_loop_flags(self.command, &self.params).0 {
+                        self.loop_members = Some(members);
                     }
                 }
             }
@@ -662,6 +714,9 @@ impl CopperEditJob {
                     let (_, merged) = builder.finish(lands, view.tracks(), view.vias());
                     if let Some((a, b)) = short_from_members(candidate, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new()) {
                         reject_short(CommandError::InvalidParams(format!("This copper would connect nets {a} and {b}.")))?;
+                    }
+                    if add_tracks_loop_flags(self.command, &self.params).0 {
+                        self.loop_members = Some(merged.clone());
                     }
                     let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
                     let context = crate::board::class_rules::NetRules::new(view, self.context.source.effective.clone())?
@@ -760,9 +815,32 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: None,
             report: None,
+            loop_removal: None,
+            dry_run: false,
         }));
         self.phase = 5;
     }
+}
+
+/// Loop removal treats every copper item the route did not add as old copper, so it would
+/// remove or report the tracks and vias this same command displaces. Refuse the combination
+/// until loop removal can tell displaced copper apart.
+fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
+    let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
+    if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
+        return Err(CommandError::InvalidParams(
+            "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read the optional `remove_loops` and `dry_run` flags for `pcb.add_tracks` edits.
+fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool) {
+    if command != ADD_TRACKS {
+        return (false, false);
+    }
+    (params.get("remove_loops").and_then(Value::as_bool) == Some(true), params.get("dry_run").and_then(Value::as_bool) == Some(true))
 }
 
 #[cfg(test)]
@@ -1073,5 +1151,16 @@ mod tests {
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    }
+
+    /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` edits, including Phase 0 no-ops.
+    #[test]
+    fn phase0_loop_flags_follow_add_tracks_only() {
+        let both = json!({"remove_loops": true, "dry_run": true});
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true));
+        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false));
+        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false));
     }
 }

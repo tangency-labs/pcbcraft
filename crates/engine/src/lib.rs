@@ -2611,6 +2611,18 @@ const CATALOG: &[Command] = &[
                 summary: "Via drill diameter in integer nanometers, smaller than the pad; omitted uses the board preference",
                 kind: ParamKind::ViaDrill,
             },
+            Param {
+                name: "remove_loops",
+                required: false,
+                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, and paths with internal vias that have an explicit net assignment or a test-point mark",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Report the loop removal diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -4298,12 +4310,14 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
-    /// record replacement and track merging return their full authored diff. Library
+    /// record replacement, track merging, and `pcb.add_tracks` with `remove_loops` or
+    /// `dry_run` return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
-    /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
+    /// Authorized symbol-field dry runs, annotation and split previews, and `pcb.add_tracks`
+    /// dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
@@ -4320,6 +4334,11 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if id == ADD_TRACKS
+            && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
+        {
+            return self.add_tracks_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;

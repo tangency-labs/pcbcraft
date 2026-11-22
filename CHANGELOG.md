@@ -96,6 +96,14 @@ The whole merge is one undo step, and a dry run returns the same diff without
 changing the project. In the PCB editor, **Layout → Modify → Merge Tracks** runs
 it on the selected tracks.
 
+`pcb.add_tracks` accepts optional `remove_loops` and `dry_run` flags: when
+`remove_loops` is true, routing a new path that closes a cycle with existing
+copper on the same island removes the redundant old segments (and redundant
+internal vias) in the same undo step, leaving connectivity and copper outside
+the cycle unchanged. Old paths that are wider than the new route, locked, or
+contain a via with an explicit net assignment are kept and reported in the
+`loop_removal` diff.
+
 Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points
 on one copper layer that go round existing pads, tracks and vias, locked or not,
 keeping the effective track width, net-class clearances and board-edge clearance.

@@ -3021,6 +3021,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -3079,6 +3082,9 @@
             "maxItems": 256,
             "minItems": 2,
             "type": "array"
+          },
+          "remove_loops": {
+            "type": "boolean"
           },
           "replacements": {
             "items": {
