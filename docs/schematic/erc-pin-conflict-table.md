@@ -7,10 +7,12 @@ plus the 5 hierarchical sheet interface directions from
 [hierarchical sheets](hierarchical-sheets.md) (16 connection kinds, 136 unordered
 pairs).
 
-> **Scope and status:** This document describes the default conflict table data
-> model and its documented rationale. Per-net ERC evaluation, project-file
-> storage and editing commands, unspecified-pin library warnings and the GUI grid
-> editor remain follow-up work under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
+> **Scope and status:** This document defines the default conflict table data
+> model, its documented rationale, and the per-net `pin_conflict` ERC rule in
+> `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
+> Project-file storage and editing commands, unspecified-pin library warnings
+> and the GUI grid editor remain follow-up work under
+> [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
 ## Axes and orientation
 
@@ -135,6 +137,27 @@ drive or constrain a net by themselves.
 | Pair | Severity | Reason |
 | --- | --- | --- |
 | `no_connect` with `input`, `output`, `bidirectional`, `power_in`, `power_out`, `unspecified`, `tri_state`, `open_collector`, `open_emitter`, `no_connect`, `interface_input`, `interface_output`, `interface_bidirectional`, `interface_tri_state` | `error` | A pin declared `no_connect` in its symbol library is reserved or internally connected and must not be wired to active signals, supplies, interfaces or other `no_connect` pins. |
+
+## Per-net evaluation (`pin_conflict`)
+
+The `pin_conflict` rule in `crates/engine/src/erc/pin_conflict.rs` runs as part
+of `schematic.run_erc` using the default table:
+
+- **Per-net type counts, never pin pairs:** each electrical net is aggregated
+  into 16 fixed-size connection-kind counts (`11` pin types and `5` interface
+  directions) and evaluated against at most `136` symmetric table cells per net.
+  Large nets (for example, hundreds of `passive` pins with one `output` pin)
+  never enumerate pin pairs.
+- **Whole-project pin pairs and sheet-side interfaces:** `pin x pin` cells are
+  evaluated on whole-project electrical nets (deduplicating logical terminals
+  drawn across multiple units of a part). `pin x interface` and
+  `interface x interface` cells are evaluated on each sheet's side of the
+  boundary (`from_sheet_pin` on parent sheets, `from_hierarchical_label` on
+  child sheets).
+- **Bounded findings with exact totals:** each non-`ok` cell on a net produces
+  one finding naming the table cell, severity, exact per-kind counts and a
+  deterministically ordered, bounded list of participating pins/interfaces with
+  navigable appearances.
 
 ## What a pairwise table does not check
 

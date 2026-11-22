@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub mod conflict_table;
+pub mod pin_conflict;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -39,9 +40,11 @@ impl Rule {
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -53,12 +56,19 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
+fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
 }
 
 impl RuleResult {
@@ -66,6 +76,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
         }
     }
 
@@ -73,6 +84,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
         }
     }
 
@@ -80,6 +92,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::PinConflictCheck(_) => None,
+        }
+    }
+
+    /// This result as the pin-conflict report, when it is the pin-conflict rule's result.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -124,6 +145,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
     }
 }
 

@@ -158,9 +158,16 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The registered rules are:
+
+- `no_connect`: `result.no_connect_check` matches what
+  `schematic.check_no_connects` returns under that key.
+- `pin_conflict`: `result.pin_conflict_check` evaluates pin-type and
+  hierarchical-interface conflicts from connection-kind counts against the
+  [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
+  totals and bounded participating-endpoint lists.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or

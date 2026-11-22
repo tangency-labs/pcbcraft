@@ -1,0 +1,483 @@
+//! Per-net pin-type and hierarchical-interface conflict evaluation.
+//!
+//! Each electrical net is aggregated into fixed-size per-kind buckets (11 component pin
+//! [`crate::schematic::ElectricalType`] values and 5 hierarchical interface
+//! [`crate::hierarchy::Direction`] values) and evaluated against [`ConflictTable`] using only
+//! those 16 per-net counts. A net with 500 passive pins and one output performs at most two
+//! table lookups (`passive:passive` and `passive:output`), never enumerating pin pairs.
+//!
+//! Whole-project nets evaluate all `pin x pin` cells across sheets (deduplicating logical
+//! terminals drawn across multiple units of one part). Hierarchical interface cells
+//! (`pin x interface` and `interface x interface`) are evaluated on each sheet's side of the
+//! boundary using [`ConnectionKind::from_sheet_pin`] on parent sheets and
+//! [`ConnectionKind::from_hierarchical_label`] on child sheets, so a valid parent-to-child
+//! connection never false-positives against its own inverted child-side label.
+
+use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
+use crate::no_connect::Appearance;
+use crate::schematic::Point;
+use crate::{Project, SheetTarget, WireEndpoint};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Stable rule identity in the shared ERC registry.
+pub const RULE_ID: &str = "pin_conflict";
+/// Maximum number of detailed conflict findings retained in one report.
+pub const MAX_FINDINGS: usize = 256;
+/// Maximum number of participating endpoints retained in one finding's `members` list.
+pub const MAX_FINDING_MEMBERS: usize = 64;
+
+const PIN_KIND_COUNT: usize = ConnectionKind::PIN_TYPES.len();
+
+/// Which schematic object contributed a connection kind to a net.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "object", rename_all = "snake_case")]
+pub enum Endpoint {
+    /// A logical component pin (deduplicated across multi-unit appearances).
+    Pin {
+        part: String,
+        reference: String,
+        terminal: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        appearances: Vec<Appearance>,
+    },
+    /// A parent-side sheet symbol pin exposing a child sheet's hierarchical label.
+    SheetPin { sheet: SheetTarget, sheet_symbol: String, label: String, name: String, at: Point },
+    /// A child-side hierarchical label on its owning sheet.
+    HierarchicalLabel { sheet: SheetTarget, label: String, name: String, at: Point },
+}
+
+/// One pin or hierarchical interface participating in a pin-conflict finding.
+#[derive(Clone, Debug, Serialize)]
+pub struct Member {
+    /// Conflict-table axis kind (`output`, `input`, `interface_output`, ...).
+    pub kind: ConnectionKind,
+    /// Stable identity and navigable location(s) of this endpoint.
+    pub endpoint: Endpoint,
+}
+
+/// One pin-type or hierarchical-interface conflict on a net, produced by a single non-`ok`
+/// cell of [`ConflictTable`] from per-net connection-kind counts.
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    /// Stable finding key derived only from rule identity, net/sheet anchor and table cell.
+    pub key: String,
+    /// Stable rule identity (`"pin_conflict"`).
+    pub rule: &'static str,
+    /// Severity from the conflict table cell (`"warning"` or `"error"`).
+    pub severity: ConflictSeverity,
+    /// Canonical symmetric table cell key (`<first>:<second>`).
+    pub cell: String,
+    /// Lower-indexed connection kind of the conflicting cell.
+    pub first_kind: ConnectionKind,
+    /// Higher-indexed connection kind of the conflicting cell.
+    pub second_kind: ConnectionKind,
+    /// Persistent net UUID when the net registry assigns one; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_id: Option<Uuid>,
+    /// Net display name (same name the Net Inspector and netlist show).
+    pub net: String,
+    /// Sheet where a sheet-local interface conflict was evaluated; absent for whole-project
+    /// pin-pin conflicts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<SheetTarget>,
+    /// Documented default rationale for this cell when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Exact count of endpoints of `first_kind` on this net (or sheet-local net).
+    pub first_count: usize,
+    /// Exact count of endpoints of `second_kind` on this net (or sheet-local net).
+    /// Equals `first_count` for a diagonal (same-kind) cell.
+    pub second_count: usize,
+    /// Exact total number of participating endpoints across the conflicting kind(s).
+    pub total_members: usize,
+    /// Whether `members` is a bounded prefix of the participating endpoints.
+    pub members_truncated: bool,
+    /// Participating pins/interfaces, ordered deterministically and capped at
+    /// [`MAX_FINDING_MEMBERS`].
+    pub members: Vec<Member>,
+}
+
+impl Finding {
+    /// Return the canonical symmetric table cell that produced this finding.
+    pub fn pair(&self) -> ConflictPair {
+        ConflictPair::new(self.first_kind, self.second_kind)
+    }
+}
+
+/// Bounded per-net pin-type and hierarchical-interface conflict report for one project snapshot.
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub project: Uuid,
+    pub revision: u64,
+    /// Detailed findings, ordered deterministically and capped at [`MAX_FINDINGS`].
+    pub findings: Vec<Finding>,
+    /// Exact total number of conflict findings across all nets (including truncated ones).
+    pub total_findings: usize,
+    /// Exact number of error-severity findings across all nets.
+    pub error_count: usize,
+    /// Exact number of warning-severity findings across all nets.
+    pub warning_count: usize,
+    /// Number of distinct electrical nets evaluated (with at least two connection endpoints).
+    pub nets_checked: usize,
+    /// Number of conflict-table cell evaluations performed across all nets.
+    pub cell_checks: usize,
+    /// Whether `findings` omits findings counted in `total_findings`, or any finding truncated
+    /// its `members` list.
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct KindBucket {
+    count: usize,
+    members: Vec<Member>,
+}
+
+impl KindBucket {
+    fn push(&mut self, member: Member) {
+        self.count += 1;
+        if self.members.len() < MAX_FINDING_MEMBERS {
+            self.members.push(member);
+        }
+    }
+}
+
+/// Canonical sort key for an interface endpoint on a sheet (`0` = sheet pin, `1` = label).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InterfaceOrder {
+    is_label: bool,
+    owner_id: u64,
+    label_id: u64,
+}
+
+impl InterfaceOrder {
+    fn key_token(self) -> String {
+        if self.is_label { format!("label-{}", self.label_id) } else { format!("sheet-symbol-{}/label-{}", self.owner_id, self.label_id) }
+    }
+}
+
+type PinKey = (u64, usize);
+type PinAppearances = BTreeMap<PinKey, Vec<Appearance>>;
+type OrderedPinNet = (PinKey, usize, PinAppearances);
+
+struct SheetNetData {
+    target: SheetTarget,
+    pins: PinAppearances,
+    interfaces: BTreeMap<InterfaceOrder, Member>,
+}
+
+struct NetContext<'a> {
+    net_id: Option<Uuid>,
+    net_name: &'a str,
+    sheet: Option<SheetTarget>,
+    scope_key: &'a str,
+}
+
+impl Project {
+    /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net using the
+    /// documented default [`ConflictTable`]. Read-only: changes no project data or revision.
+    pub fn check_pin_conflicts(&self, revision: u64) -> Report {
+        self.check_pin_conflicts_with_table(revision, &ConflictTable::defaults())
+    }
+
+    /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net against
+    /// `table` using per-net connection-kind counts (no pin-pair enumeration). Read-only.
+    pub fn check_pin_conflicts_with_table(&self, revision: u64, table: &ConflictTable) -> Report {
+        let electrical = self.borrowed_electrical_connectivity();
+        let net_ids = self.persistent_net_ids().unwrap_or_default();
+
+        // Whole-project logical terminals per net, deduplicated by `(part_ordinal, pin_index)`.
+        let mut net_pins: BTreeMap<usize, PinAppearances> = BTreeMap::new();
+        // Sheet-local pins and hierarchical interfaces, populated only for sheets with hierarchy.
+        let mut sheet_nets: BTreeMap<(Uuid, usize), SheetNetData> = BTreeMap::new();
+
+        for sheet in self.sheets() {
+            let sheet_target = sheet.target;
+            let Some(view) = self.for_sheet(sheet_target) else {
+                continue;
+            };
+            let has_hierarchy = !view.sheet_symbols().is_empty() || !view.hierarchical_labels().is_empty();
+
+            for symbol in view.symbols() {
+                let Some(part) = self.components.get(&symbol.component) else {
+                    continue;
+                };
+                for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                    let Some(net_index) = electrical.net_index_for(terminal) else {
+                        continue;
+                    };
+                    let Some(pin_index) = part.definition.pin_index(terminal.number()) else {
+                        continue;
+                    };
+                    let appearance = Appearance { sheet: sheet_target, symbol: symbol.id(), at };
+                    net_pins.entry(net_index).or_default().entry((symbol.component, pin_index)).or_default().push(appearance.clone());
+
+                    if has_hierarchy {
+                        let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                            target: sheet_target,
+                            pins: BTreeMap::new(),
+                            interfaces: BTreeMap::new(),
+                        });
+                        entry.pins.entry((symbol.component, pin_index)).or_default().push(appearance);
+                    }
+                }
+            }
+
+            if !has_hierarchy {
+                continue;
+            }
+
+            for block in view.sheet_symbols() {
+                for pin in view.sheet_pins(block) {
+                    let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::SheetPin(pin.label.id)) else {
+                        continue;
+                    };
+                    let kind = ConnectionKind::from_sheet_pin(pin.label.direction);
+                    let order = InterfaceOrder { is_label: false, owner_id: block.id, label_id: pin.label.id };
+                    let member = Member {
+                        kind,
+                        endpoint: Endpoint::SheetPin {
+                            sheet: sheet_target,
+                            sheet_symbol: format!("sheet-symbol-{}", block.id),
+                            label: format!("label-{}", pin.label.id),
+                            name: pin.label.name.clone(),
+                            at: pin.at,
+                        },
+                    };
+                    let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                        target: sheet_target,
+                        pins: BTreeMap::new(),
+                        interfaces: BTreeMap::new(),
+                    });
+                    entry.interfaces.insert(order, member);
+                }
+            }
+
+            for label in view.hierarchical_labels() {
+                let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::Label(label.id)) else {
+                    continue;
+                };
+                let kind = ConnectionKind::from_hierarchical_label(label.direction);
+                let order = InterfaceOrder { is_label: true, owner_id: 0, label_id: label.id };
+                let member = Member {
+                    kind,
+                    endpoint: Endpoint::HierarchicalLabel {
+                        sheet: sheet_target,
+                        label: format!("label-{}", label.id),
+                        name: label.name.clone(),
+                        at: label.at,
+                    },
+                };
+                let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                    target: sheet_target,
+                    pins: BTreeMap::new(),
+                    interfaces: BTreeMap::new(),
+                });
+                entry.interfaces.insert(order, member);
+            }
+        }
+
+        let mut report = Report {
+            project: self.id(),
+            revision,
+            findings: Vec::new(),
+            total_findings: 0,
+            error_count: 0,
+            warning_count: 0,
+            nets_checked: 0,
+            cell_checks: 0,
+            truncated: false,
+        };
+        let mut checked_nets = BTreeSet::new();
+
+        // Pass 1: whole-project pin x pin conflicts, sorted by each net's canonical first terminal.
+        let mut ordered_pin_nets: Vec<OrderedPinNet> =
+            net_pins.into_iter().filter_map(|(net_index, pins)| pins.keys().next().copied().map(|first| (first, net_index, pins))).collect();
+        ordered_pin_nets.sort_by_key(|(first, _, _)| *first);
+
+        for ((first_part, first_pin_index), net_index, pins) in ordered_pin_nets {
+            if pins.len() < 2 {
+                continue;
+            }
+            checked_nets.insert(net_index);
+
+            let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
+            for ((part_ordinal, pin_index), appearances) in pins {
+                if let Some(member) = self.pin_member(part_ordinal, pin_index, appearances)
+                    && let Some(bucket) = buckets.get_mut(member.kind.index())
+                {
+                    bucket.push(member);
+                }
+            }
+
+            let net_id = net_ids.get(net_index).copied().flatten();
+            let net_name = electrical.net_name(net_index);
+            let scope_key = match net_id {
+                Some(id) => format!("net/{id}"),
+                None => {
+                    let terminal = self
+                        .components
+                        .get(&first_part)
+                        .and_then(|part| part.definition.pins().get(first_pin_index))
+                        .map_or("", |pin| pin.number.as_str());
+                    format!("terminal/component-{first_part}/{terminal}")
+                }
+            };
+            let context = NetContext { net_id, net_name: &net_name, sheet: None, scope_key: &scope_key };
+            evaluate_buckets(&mut report, table, &buckets, 0..PIN_KIND_COUNT, 0..PIN_KIND_COUNT, &context);
+        }
+
+        // Pass 2: sheet-local pin x interface and interface x interface conflicts.
+        let mut ordered_sheet_nets: Vec<((Uuid, InterfaceOrder), usize, SheetNetData)> = sheet_nets
+            .into_iter()
+            .filter_map(|((sheet_id, net_index), data)| {
+                let first_iface = *data.interfaces.keys().next()?;
+                Some(((sheet_id, first_iface), net_index, data))
+            })
+            .collect();
+        ordered_sheet_nets.sort_by_key(|(sort_key, _, _)| *sort_key);
+
+        for ((sheet_id, first_iface), net_index, data) in ordered_sheet_nets {
+            if data.pins.len() + data.interfaces.len() < 2 {
+                continue;
+            }
+            checked_nets.insert(net_index);
+
+            let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
+            for ((part_ordinal, pin_index), appearances) in data.pins {
+                if let Some(member) = self.pin_member(part_ordinal, pin_index, appearances)
+                    && let Some(bucket) = buckets.get_mut(member.kind.index())
+                {
+                    bucket.push(member);
+                }
+            }
+            for member in data.interfaces.into_values() {
+                if let Some(bucket) = buckets.get_mut(member.kind.index()) {
+                    bucket.push(member);
+                }
+            }
+
+            let net_id = net_ids.get(net_index).copied().flatten();
+            let net_name = electrical.net_name(net_index);
+            let scope_key = match net_id {
+                Some(id) => format!("sheet/{sheet_id}/net/{id}"),
+                None => format!("sheet/{sheet_id}/interface/{}", first_iface.key_token()),
+            };
+            let context = NetContext { net_id, net_name: &net_name, sheet: Some(data.target), scope_key: &scope_key };
+            evaluate_buckets(&mut report, table, &buckets, 0..ConnectionKind::COUNT, PIN_KIND_COUNT..ConnectionKind::COUNT, &context);
+        }
+
+        report.nets_checked = checked_nets.len();
+        report.truncated = report.total_findings > report.findings.len() || report.findings.iter().any(|finding| finding.members_truncated);
+        report
+    }
+
+    /// Build a canonical pin [`Member`] from a logical component terminal and its appearances.
+    fn pin_member(&self, part_ordinal: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
+        let part = self.components.get(&part_ordinal)?;
+        let pin = part.definition.pins().get(pin_index)?;
+        Some(Member {
+            kind: ConnectionKind::Pin(pin.electrical_type),
+            endpoint: Endpoint::Pin {
+                part: part.id(),
+                reference: part.reference().to_owned(),
+                terminal: pin.number.clone(),
+                name: pin.name.clone(),
+                appearances,
+            },
+        })
+    }
+}
+
+/// Evaluate all unordered `(first, second)` cells with `first in first_range`,
+/// `second in second_range` and `first <= second`, strictly from per-kind counts.
+fn evaluate_buckets(
+    report: &mut Report,
+    table: &ConflictTable,
+    buckets: &[KindBucket; ConnectionKind::COUNT],
+    first_range: std::ops::Range<usize>,
+    second_range: std::ops::Range<usize>,
+    context: &NetContext<'_>,
+) {
+    for first_idx in first_range {
+        let Some(first_bucket) = buckets.get(first_idx) else {
+            continue;
+        };
+        if first_bucket.count == 0 {
+            continue;
+        }
+        let Some(&first_kind) = ConnectionKind::ALL.get(first_idx) else {
+            continue;
+        };
+
+        let second_start = first_idx.max(second_range.start);
+        for second_idx in second_start..second_range.end {
+            let Some(second_bucket) = buckets.get(second_idx) else {
+                continue;
+            };
+            let required = if second_idx == first_idx { 2 } else { 1 };
+            if second_bucket.count < required {
+                continue;
+            }
+            let Some(&second_kind) = ConnectionKind::ALL.get(second_idx) else {
+                continue;
+            };
+
+            report.cell_checks += 1;
+            let severity = table.get(first_kind, second_kind);
+            if severity == ConflictSeverity::Ok {
+                continue;
+            }
+
+            report.total_findings += 1;
+            match severity {
+                ConflictSeverity::Error => report.error_count += 1,
+                ConflictSeverity::Warning => report.warning_count += 1,
+                ConflictSeverity::Ok => {}
+            }
+
+            if report.findings.len() >= MAX_FINDINGS {
+                continue;
+            }
+
+            let pair = ConflictPair::new(first_kind, second_kind);
+            let cell = pair.key();
+            let (first_count, second_count, total_members, members) = if first_idx == second_idx {
+                let members: Vec<Member> = first_bucket.members.iter().take(MAX_FINDING_MEMBERS).cloned().collect();
+                (first_bucket.count, first_bucket.count, first_bucket.count, members)
+            } else {
+                let half = MAX_FINDING_MEMBERS / 2;
+                let take_first = first_bucket.members.len().min(half + (MAX_FINDING_MEMBERS - half).saturating_sub(second_bucket.members.len()));
+                let take_second = second_bucket.members.len().min(MAX_FINDING_MEMBERS.saturating_sub(take_first));
+                let mut members = Vec::with_capacity(take_first + take_second);
+                members.extend(first_bucket.members.iter().take(take_first).cloned());
+                members.extend(second_bucket.members.iter().take(take_second).cloned());
+                (first_bucket.count, second_bucket.count, first_bucket.count + second_bucket.count, members)
+            };
+            let members_truncated = total_members > members.len();
+
+            report.findings.push(Finding {
+                key: format!("{RULE_ID}/{}/{cell}", context.scope_key),
+                rule: RULE_ID,
+                severity,
+                cell,
+                first_kind: pair.first(),
+                second_kind: pair.second(),
+                net_id: context.net_id,
+                net: context.net_name.to_owned(),
+                sheet: context.sheet,
+                reason: ConflictTable::default_reason(pair.first(), pair.second()),
+                first_count,
+                second_count,
+                total_members,
+                members_truncated,
+                members,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
