@@ -329,7 +329,10 @@ impl Session {
     /// Return one source-revision-qualified focused check through the shared ERC rule registry.
     /// Only the no-connect rule runs, and the response keeps its original shape and keys.
     pub(crate) fn no_connect_report(&self) -> Result<Value, CommandError> {
-        let crate::erc::RuleResult::NoConnectCheck(check) = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let result = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision());
+        let Some(check) = result.no_connect() else {
+            return Err(CommandError::Unavailable("no-connect rule returned an unexpected result".into()));
+        };
         Ok(json!({"revision": self.revision(), "no_connect_check": check}))
     }
 }

@@ -489,8 +489,46 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert!(std::sync::Arc::ptr_eq(&report, &s.erc_report().unwrap().0));
     assert_eq!(ran["erc_report"]["rules"][0]["rule"], "no_connect");
     assert_eq!(ran["erc_report"]["rules"][0]["result"]["no_connect_check"], call(&mut s, no_connect::CHECK)["no_connect_check"]);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "hierarchy_pairing");
+    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 0);
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+}
+
+/// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and
+/// `schematic.erc_report` MCP commands without editing the project.
+#[test]
+fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
+    use pcbcraft_engine::{
+        erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD, REMOVE_SHEET},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    s.apply(ADD_LABEL, &json!({"sheet": child.id(), "name": "EN", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    let block = s.project().unwrap().sheet_symbols()[0].id;
+    s.apply(REMOVE_SHEET, &json!({"sheet": main.id(), "id": format!("sheet-symbol-{block}"), "expected_revision": s.revision()})).unwrap();
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "hierarchy_pairing");
+    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 1);
+    let finding = &ran["erc_report"]["rules"][1]["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "EN");
+    assert_eq!(finding["child"]["sheet"]["path"], "Power");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even

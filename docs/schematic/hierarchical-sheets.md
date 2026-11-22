@@ -30,9 +30,13 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 Names are case-sensitive and unique within a child. Label properties (**E** while
 hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
-pins occupy the left edge; output and tri-state pins occupy the right. Direction
-does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
-slots so removing one does not move neighboring pins.
+pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
+(`schematic.run_erc`) checks that each sheet pin matches a child label by exact name,
+and that each hierarchical label has a matching parent pin. Deleting a child label also
+removes its derived parent pin, so that edit leaves no pairing error. Removing the sheet
+symbol instead leaves the child sheet intact: ERC reports each remaining hierarchical
+label on that now-unparented sheet. The pairing check does not compare directions. Up to 64 labels fit on a sheet, with stable slots so removing one does not
+move neighboring pins.
 
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of

@@ -158,9 +158,16 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
-revision return identical bytes.
+The rules are:
+
+- `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
+  returns under that key.
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains `unmatched_sheet_pin`
+  and `unmatched_hierarchical_label` errors. Findings name the interface, give the
+  child sheet path and include the parent sheet when one exists. The result includes
+  at most 256 detailed findings, with the exact `total_findings` and a `truncated` flag.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
