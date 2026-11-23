@@ -123,6 +123,8 @@ pub struct GraphicView {
     pub exact: bool,
     /// This path belongs to the generated reference text rather than fixed footprint artwork.
     pub reference: bool,
+    /// The vertical space a courtyard claims; the default band for every other graphic.
+    pub height: super::definition::HeightBand,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -547,6 +549,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             closed: true,
             exact: true,
             reference: false,
+            height: Default::default(),
         })
         .collect();
     for artwork in &definition.artwork {
@@ -567,6 +570,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     closed: false,
                     exact: false,
                     reference: false,
+                    height: Default::default(),
                 }));
             } else {
                 result.push(GraphicView {
@@ -580,6 +584,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                         crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
                     ),
                     reference: false,
+                    height: artwork.height_band(),
                 });
             }
         }
@@ -603,6 +608,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         closed: false,
         exact: false,
         reference: false,
+        height: Default::default(),
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
@@ -626,6 +632,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             closed: false,
             exact: false,
             reference: true,
+            height: Default::default(),
         })
         .collect()
 }

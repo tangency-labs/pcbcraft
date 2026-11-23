@@ -162,6 +162,8 @@ impl Primitive {
                         mirror_y: false,
                     })?,
                     purpose: artwork.purpose,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
                 },
             },
             Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
@@ -229,6 +231,9 @@ pub struct Item {
     pub reference_offset: Option<Point>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
+    /// A footprint flag the library check uses to report pads drawn without a courtyard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub courtyard_required: bool,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -353,6 +358,9 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Footprints only: set or clear the flag that makes the library check require a courtyard.
+        #[serde(default)]
+        courtyard_required: Option<bool>,
     },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
@@ -411,6 +419,7 @@ impl Item {
             reference_font: None,
             reference_offset: None,
             original_source: None,
+            courtyard_required: false,
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -585,6 +594,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.courtyard_required = definition.courtyard_required;
         item.original_source = Some(definition.source.clone());
         for primitive in definition
             .pads
@@ -738,8 +748,9 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
+            let has_heights = self.courtyard_required || artwork.iter().any(footprint::Artwork::has_height);
             let definition = footprint::FootprintDefinition {
-                format: footprint::FootprintDefinition::format_for(!non_plated_holes.is_empty(), &pads).into(),
+                format: footprint::FootprintDefinition::format_for(!non_plated_holes.is_empty(), &pads, has_heights).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -753,6 +764,7 @@ impl Item {
                 silkscreen,
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
+                courtyard_required: self.courtyard_required,
             };
             if draft {
                 definition.validate_draft()?;
@@ -792,7 +804,7 @@ impl Item {
             || self.reference_prefix.len() > 4
             || self.default_value.len() > 256
             || self.unit.len() > 64
-            || (self.kind == Kind::Symbol && self.reference_offset.is_some())
+            || (self.kind == Kind::Symbol && (self.reference_offset.is_some() || self.courtyard_required))
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1000,7 +1012,16 @@ impl Session {
                             }
                         }
                     }
-                    Action::Metadata { name, license, source, reference_prefix, default_value, symbol_settings, footprint_reference } => {
+                    Action::Metadata {
+                        name,
+                        license,
+                        source,
+                        reference_prefix,
+                        default_value,
+                        symbol_settings,
+                        footprint_reference,
+                        courtyard_required,
+                    } => {
                         next.name = name;
                         next.license = license;
                         next.source = source;
@@ -1027,6 +1048,12 @@ impl Session {
                                 next.reference_font = None;
                                 next.reference_offset = None;
                             }
+                        }
+                        if let Some(required) = courtyard_required {
+                            if next.kind != Kind::Footprint {
+                                return Err("A courtyard requirement needs a footprint document.".into());
+                            }
+                            next.courtyard_required = required;
                         }
                     }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {

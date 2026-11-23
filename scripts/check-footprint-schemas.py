@@ -32,7 +32,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     root = Path(__file__).resolve().parent.parent
     schemas = [
         json.loads((root / "docs/schemas" / name).read_text(encoding="utf-8"))
-        for name in ("footprint-v1.schema.json", "footprint-v4.schema.json", "footprint-v5.schema.json",
+        for name in ("footprint-v1.schema.json", "footprint-v4.schema.json", "footprint-v5.schema.json", "footprint-v8.schema.json",
                      f"footprint-placement-v{placement_version}.schema.json", "library-common-v1.schema.json")
     ]
     for schema in schemas:
@@ -40,8 +40,8 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas
     )
-    legacy, npth, slots, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
-    successors = {"pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots}
+    legacy, npth, slots, heights, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
+    successors = {"pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots, "pcbcraft-footprint/8": heights}
     bundled = sorted((root / "libraries/basic-components/footprints").glob("*.json"))
     if not bundled:
         raise ValueError("No bundled footprint definitions found.")

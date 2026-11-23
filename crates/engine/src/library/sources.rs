@@ -1007,6 +1007,9 @@ impl Catalog {
                 if let Some(record) = item.manufacturer_part() && let Err(error) = self.manufacturer_part(&record.reference()) {
                     problems.push(format!("{}: {error}",item.file));
                 }
+                if let Some(problem) = item.footprint().and_then(|footprint| footprint.missing_courtyard()) {
+                    problems.push(format!("{}: {problem}",item.file));
+                }
                 if let Some(symbol) = item.symbol()
                     && let Some(binding) = &symbol.category
                     && let Err(error) = self.category(&binding.definition).and_then(|category| binding.validate_category(&category))

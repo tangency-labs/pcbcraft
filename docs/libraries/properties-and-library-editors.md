@@ -120,6 +120,11 @@ alignment and rotation rather than becoming anonymous line segments.
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows `REF` at that position, and the
 native definition retains the offset when exported or forked.
+The same properties can mark the footprint as requiring a courtyard, so the
+library check reports it while it has pads and no courtyard outline. A selected
+courtyard outline shows optional minimum and maximum heights in millimeters;
+leaving a field empty keeps the board surface or no upper limit. Design checking
+allows courtyards whose height bands do not overlap to share plan area.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal

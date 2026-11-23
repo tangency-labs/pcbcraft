@@ -79,6 +79,7 @@ pub fn courtyard_polygon(primitive: &Primitive) -> Option<(&[Point], i64)> {
                 footprint::Artwork {
                     purpose: GraphicPurpose::Courtyard,
                     graphic: Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm, .. },
+                    ..
                 },
         } => Some((points.as_slice(), *stroke_nm)),
         _ => None,
@@ -92,7 +93,17 @@ fn build_courtyard_polygon(points: Vec<Point>, stroke_nm: i64) -> Result<Primiti
     validate_polygon(&points)?;
     let graphic = Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm, fill: Fill::None };
     graphic.validate(footprint::MAX_OFFSET_NM)?;
-    Ok(Primitive::Artwork { artwork: footprint::Artwork { purpose: GraphicPurpose::Courtyard, graphic } })
+    Ok(Primitive::Artwork { artwork: footprint::Artwork { purpose: GraphicPurpose::Courtyard, graphic, height_min_nm: None, height_max_nm: None } })
+}
+
+/// Carry the height band of the edited outline over to its rebuilt geometry, so vertex edits
+/// never change the vertical space a courtyard claims.
+fn with_height_of(source: &Primitive, mut built: Primitive) -> Primitive {
+    if let (Primitive::Artwork { artwork: from }, Primitive::Artwork { artwork: to }) = (source, &mut built) {
+        to.height_min_nm = from.height_min_nm;
+        to.height_max_nm = from.height_max_nm;
+    }
+    built
 }
 
 /// Build and validate a closed courtyard polygon primitive from `points` and `stroke_nm`.
@@ -164,7 +175,7 @@ pub fn with_moved_vertex(primitive: &Primitive, index: usize, to: Point) -> Resu
     let mut updated = points.to_vec();
     let slot = updated.get_mut(index).ok_or("Courtyard vertex index is out of range.")?;
     *slot = to;
-    build_courtyard_polygon(updated, stroke_nm)
+    build_courtyard_polygon(updated, stroke_nm).map(|built| with_height_of(primitive, built))
 }
 
 /// Insert a new vertex immediately after `edge_index` (between `edge_index` and the next vertex).
@@ -181,7 +192,7 @@ pub fn with_inserted_vertex(primitive: &Primitive, edge_index: usize, point: Poi
     }
     let mut updated = points.to_vec();
     updated.insert(edge_index + 1, point);
-    build_courtyard_polygon(updated, stroke_nm)
+    build_courtyard_polygon(updated, stroke_nm).map(|built| with_height_of(primitive, built))
 }
 
 /// Remove vertex `index` from a courtyard polygon, requiring at least [`MIN_VERTICES`] to remain.
@@ -195,7 +206,7 @@ pub fn with_removed_vertex(primitive: &Primitive, index: usize) -> Result<Primit
     }
     let mut updated = points.to_vec();
     updated.remove(index);
-    build_courtyard_polygon(updated, stroke_nm)
+    build_courtyard_polygon(updated, stroke_nm).map(|built| with_height_of(primitive, built))
 }
 
 /// Compute the midpoint of edge `edge_index` (wrapping from the last vertex to the first),
@@ -472,6 +483,8 @@ mod tests {
                         stroke_nm: 120_000,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 },
             },
         );
@@ -502,6 +515,8 @@ mod tests {
                         stroke_nm: 120_000,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 },
             },
         );
@@ -532,6 +547,8 @@ mod tests {
                             stroke_nm: stroke,
                             fill: Fill::None,
                         },
+                        height_min_nm: None,
+                        height_max_nm: None,
                     },
                 },
             );
@@ -557,6 +574,8 @@ mod tests {
                         stroke_nm: stroke,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 },
             },
         );
@@ -584,6 +603,8 @@ mod tests {
                         stroke_nm: 600_000,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 },
             },
         );
@@ -773,6 +794,8 @@ mod tests {
                     stroke_nm: DEFAULT_STROKE_NM,
                     fill: Fill::None,
                 },
+                height_min_nm: None,
+                height_max_nm: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -808,6 +831,8 @@ mod tests {
                     stroke_nm,
                     fill: Fill::None,
                 },
+                height_min_nm: None,
+                height_max_nm: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -836,6 +861,8 @@ mod tests {
             artwork: footprint::Artwork {
                 purpose: GraphicPurpose::Courtyard,
                 graphic: Graphic { geometry: Geometry::Rectangle { min: pt(0, 0), max: pt(2_000_000, 2_000_000) }, stroke_nm, fill: Fill::None },
+                height_min_nm: None,
+                height_max_nm: None,
             },
         };
         let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();

@@ -18,15 +18,17 @@ placement schema below remains frozen and does not accept this newer field.
 
 Board format 15 adds local reference position and print overrides. Earlier board
 formats retain their existing encodings when these fields are absent. Footprint
-library definitions are independently versioned: definitions with a plated slot
-use format 5, those with only circular non-plated holes use format 4, and ordinary
-surface and circular-plated definitions still use format 1.
+library definitions are independently versioned: definitions with a courtyard
+height band or a required courtyard use format 8, other definitions with a plated
+slot use format 5, those with only circular non-plated holes use format 4, and
+ordinary surface and circular-plated definitions still use format 1.
 
 | Document | Format | Machine-readable schema |
 | --- | --- | --- |
 | Published footprint with surface or circular-plated lands only | `pcbcraft-footprint/1` | [Format 1 schema](../schemas/footprint-v1.schema.json) |
 | Published footprint with circular non-plated through holes and no slots | `pcbcraft-footprint/4` | [Format 4 schema](../schemas/footprint-v4.schema.json) |
 | Published footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
+| Published footprint with courtyard height bands or a required courtyard | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -350,6 +352,32 @@ silently replacing a slot with a circle. Slot-bearing drafts use
 `pcbcraft-library-item/4`; schematic and board clipboard envelopes carrying them
 use `pcbcraft-clipboard/7` and `/8` respectively. With device supply ranges in
 the same fragment, they use `/10` and `/11`.
+
+### Courtyard heights and required courtyards
+
+A courtyard artwork object may record `height_min_nm` and `height_max_nm`, the
+vertical space the part claims above the board surface. Both are optional
+integers from 0 to 100 mm. An absent minimum means the board surface and an
+absent maximum means no limit, so a courtyard without either field claims all
+the space above the board, as before. The minimum must not exceed the maximum;
+equal values are allowed. Only courtyard artwork may carry a height. A footprint
+may draw several courtyard outlines with different bands, for example a low
+body and a raised part above it.
+
+Design checking reports two same-side courtyards only when their outlines
+overlap in plan and their bands share a positive thickness. Bands that only
+touch, such as one ending at 1 mm and another starting at 1 mm, are allowed.
+A finding between banded courtyards names both bands in millimeters.
+
+`courtyard_required: true` asks the library check to report the footprint
+when it has pads and draws no courtyard. The field is written only when true.
+
+A definition carrying either addition uses `pcbcraft-footprint/8`, which also
+accepts plated slots and round non-plated holes. Earlier readers refuse format 8
+rather than silently dropping a height. Removing every band and the flag returns the definition to its
+earlier format and bytes. Editable drafts and clipboard envelopes keep their
+existing format numbers; the fields are optional there.
+
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their
 own version and compatibility review.

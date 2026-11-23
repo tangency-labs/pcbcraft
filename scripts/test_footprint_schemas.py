@@ -39,6 +39,23 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_courtyard_heights_require_new_format_and_courtyard_purpose(self):
+        """Accept bounded courtyard bands and the courtyard flag only in format 8."""
+        names = ("footprint-v1", "footprint-v4", "footprint-v5", "footprint-v8")
+        schemas = [json.loads((ROOT / f"docs/schemas/{name}.schema.json").read_text()) for name in names]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
+        validator = Draft202012Validator(schemas[-1], registry=registry)
+        square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
+        courtyard = {"purpose": "courtyard", "graphic": {"geometry": square, "stroke_nm": 50000, "fill": "none"}}
+        banded = dict(courtyard, height_min_nm=0, height_max_nm=1200000)
+        value = dict(self.definition, format="pcbcraft-footprint/8", artwork=[banded, dict(courtyard, height_min_nm=1200000)])
+        validator.validate(value)
+        validator.validate(dict(self.definition, format="pcbcraft-footprint/8", courtyard_required=True))
+        self.assertFalse(self.validator.is_valid(dict(value, format="pcbcraft-footprint/1")))
+        self.assertFalse(validator.is_valid(dict(self.definition, format="pcbcraft-footprint/8")))
+        for invalid in (dict(banded, purpose="silkscreen"), dict(banded, height_min_nm=-1), dict(banded, height_max_nm=100000001)):
+            self.assertFalse(validator.is_valid(dict(value, artwork=[invalid])))
+
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""
         paths = [

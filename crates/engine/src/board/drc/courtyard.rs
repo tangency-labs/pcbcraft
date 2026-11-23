@@ -10,9 +10,17 @@
 //! or self-intersecting polygons are unsupported. Their combined bounds keep the previous
 //! conservative comparison, and such a finding says that it is conservative. Footprints without
 //! courtyard graphics are not checked.
+//!
+//! Each courtyard graphic also claims a height band above the board, by default from the surface
+//! up without limit. Two outlines conflict only when their plan interiors overlap and their bands
+//! share a positive thickness, so a low part may sit under a raised one. A finding between outlines
+//! that carry a band names both bands.
 use super::{Kind, Violation};
 use crate::{
-    board::{definition::GraphicPurpose, view::FootprintView},
+    board::{
+        definition::{GraphicPurpose, HeightBand},
+        view::FootprintView,
+    },
     schematic::Point,
 };
 use std::cmp::Ordering;
@@ -36,6 +44,8 @@ pub(super) struct Courtyard {
     polygons: Vec<Polygon>,
     /// Combined bounds of graphics that cannot be decided exactly.
     unsupported: Option<Bounds>,
+    /// The smallest band containing every unsupported graphic's band.
+    unsupported_height: HeightBand,
 }
 
 impl Courtyard {
@@ -44,14 +54,31 @@ impl Courtyard {
     pub(super) fn capture(footprint: &FootprintView) -> Option<Self> {
         let mut polygons = Vec::new();
         let mut unsupported = None;
+        let mut unsupported_height: Option<HeightBand> = None;
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard) {
             match (graphic.exact && graphic.closed).then(|| Polygon::new(&graphic.points)).flatten() {
-                Some(polygon) => polygons.push(polygon),
-                None => unsupported = join(unsupported, bounds(&graphic.points)),
+                Some(polygon) => polygons.push(Polygon { height: graphic.height, ..polygon }),
+                None => {
+                    unsupported = join(unsupported, bounds(&graphic.points));
+                    unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
+                }
             }
         }
         let all = polygons.iter().map(|polygon| polygon.bounds).fold(unsupported, |all, b| join(all, Some(b)))?;
-        Some(Self { id: footprint.id.clone(), bottom: footprint.bottom, bounds: all, polygons, unsupported })
+        Some(Self {
+            id: footprint.id.clone(),
+            bottom: footprint.bottom,
+            bounds: all,
+            polygons,
+            unsupported,
+            unsupported_height: unsupported_height.unwrap_or_default(),
+        })
+    }
+
+    /// The smallest band containing every courtyard graphic of this footprint.
+    fn height(&self) -> HeightBand {
+        let unsupported = self.unsupported.map(|_| self.unsupported_height);
+        self.polygons.iter().map(|polygon| polygon.height).chain(unsupported).reduce(HeightBand::union).unwrap_or_default()
     }
 
     /// Report the pair when same-side courtyards overlap. An exact interior overlap of
@@ -65,23 +92,30 @@ impl Courtyard {
             .polygons
             .iter()
             .flat_map(|a| other.polygons.iter().map(move |b| (a, b)))
-            .filter(|(a, b)| bounds_overlap(a.bounds, b.bounds))
-            .find_map(|(a, b)| a.overlap_witness(b));
-        let (message, at) = match exact {
-            Some(at) => (OVERLAP, at),
+            .filter(|(a, b)| a.height.meets(b.height) && bounds_overlap(a.bounds, b.bounds))
+            .find_map(|(a, b)| a.overlap_witness(b).map(|at| (at, a.height, b.height)));
+        let (message, at, heights) = match exact {
+            Some((at, a, b)) => (OVERLAP, at, (a, b)),
             None => {
-                let pairs = [(self.unsupported, other.bounds), (other.unsupported, self.bounds)];
-                let (a, b) = pairs.into_iter().find_map(|(a, b)| a.filter(|a| bounds_overlap(*a, b)).map(|a| (a, b)))?;
-                (CONSERVATIVE, Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 })
+                // Each pair keeps `self`'s band first, matching the order of the reported items.
+                let pairs = [
+                    (self.unsupported, other.bounds, self.unsupported_height, other.height(), true),
+                    (other.unsupported, self.bounds, other.unsupported_height, self.height(), false),
+                ];
+                let (a, b, heights) = pairs.into_iter().find_map(|(a, b, a_height, b_height, self_first)| {
+                    let heights = if self_first { (a_height, b_height) } else { (b_height, a_height) };
+                    a.filter(|a| a_height.meets(b_height) && bounds_overlap(*a, b)).map(|a| (a, b, heights))
+                })?;
+                let at = Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 };
+                (CONSERVATIVE, at, heights)
             }
         };
-        Some(Violation {
-            kind: Kind::CourtyardOverlap,
-            message: message.into(),
-            at,
-            items: vec![self.id.clone(), other.id.clone()],
-            nets: Vec::new(),
-        })
+        let message = if heights.0.is_default() && heights.1.is_default() {
+            message.to_owned()
+        } else {
+            format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
+        };
+        Some(Violation { kind: Kind::CourtyardOverlap, message, at, items: vec![self.id.clone(), other.id.clone()], nets: Vec::new() })
     }
 }
 
@@ -90,6 +124,8 @@ impl Courtyard {
 struct Polygon {
     points: Vec<Point>,
     bounds: Bounds,
+    /// The vertical space this outline claims.
+    height: HeightBand,
 }
 
 /// Where a point lies relative to a polygon, decided exactly.
@@ -140,7 +176,7 @@ impl Polygon {
             Ordering::Less => kept.reverse(),
             Ordering::Greater => {}
         }
-        let polygon = Self { bounds: bounds(&kept)?, points: kept };
+        let polygon = Self { bounds: bounds(&kept)?, points: kept, height: HeightBand::default() };
         polygon.is_simple().then_some(polygon)
     }
 
