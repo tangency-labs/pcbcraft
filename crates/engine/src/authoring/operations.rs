@@ -38,7 +38,7 @@ impl Primitive {
             },
             Self::Graphic { graphic } => Self::Graphic { graphic: graphic.transformed(t)? },
             Self::Artwork { artwork } => {
-                Self::Artwork { artwork: footprint::Artwork { purpose: artwork.purpose, graphic: artwork.graphic.transformed(t)? } }
+                Self::Artwork { artwork: footprint::Artwork { graphic: artwork.graphic.transformed(t)?, ..artwork.clone() } }
             }
             Self::Line { from, to } => Self::Line { from: t.point(*from)?, to: t.point(*to)? },
             Self::Rectangle { min, max } => {

@@ -684,7 +684,7 @@ impl Document {
             return Ok(if item.kind == Kind::Symbol {
                 Primitive::Graphic { graphic }
             } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic } }
+                Primitive::Artwork { artwork: foot::Artwork { purpose: self.drawing_purpose, graphic, height_min_nm: None, height_max_nm: None } }
             });
         }
         primitive(item, kind, start, end)
@@ -750,7 +750,7 @@ impl Document {
             if item.kind == Kind::Symbol {
                 Primitive::Graphic { graphic }
             } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } }
+                Primitive::Artwork { artwork: foot::Artwork { purpose, graphic, height_min_nm: None, height_max_nm: None } }
             }
         };
         let show_courtyard = self.show_courtyard;

@@ -15,8 +15,12 @@ pub(crate) const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 /// Historical format for any supported mix of holes, without an orientation statement.
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
-/// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
-pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Historical format for mixed holes and an optional orientation statement.
+pub(crate) const ORIENTATION_FORMAT: &str = "pcbcraft-footprint/7";
+/// Native format for all newly authored footprints, including optional courtyard metadata.
+pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/15";
+/// Highest courtyard height above the board surface that a footprint may record: 100 mm.
+pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -125,6 +129,100 @@ pub enum GraphicPurpose {
 pub struct Artwork {
     pub purpose: GraphicPurpose,
     pub graphic: crate::library_graphics::Graphic,
+    /// Lowest height the part occupies inside a courtyard, above the board surface. Absent
+    /// means the board surface. Only courtyard artwork may carry a height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_min_nm: Option<i64>,
+    /// Highest height the part occupies inside a courtyard. Absent means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_max_nm: Option<i64>,
+}
+
+impl Artwork {
+    /// Artwork with no height band, which keeps the format and bytes it had before bands existed.
+    pub fn new(purpose: GraphicPurpose, graphic: crate::library_graphics::Graphic) -> Self {
+        Self { purpose, graphic, height_min_nm: None, height_max_nm: None }
+    }
+
+    /// The vertical space this artwork claims, defaulting to the whole space above the board.
+    pub fn height_band(&self) -> HeightBand {
+        HeightBand { min_nm: self.height_min_nm.unwrap_or(0), max_nm: self.height_max_nm }
+    }
+
+    /// Whether either height bound is recorded.
+    pub fn has_height(&self) -> bool {
+        self.height_min_nm.is_some() || self.height_max_nm.is_some()
+    }
+
+    /// Heights are only meaningful on courtyards, must lie between the board surface and
+    /// [`MAX_HEIGHT_NM`], and the minimum must not exceed the maximum.
+    fn validate_height(&self) -> Result<(), String> {
+        if !self.has_height() {
+            return Ok(());
+        }
+        if self.purpose != GraphicPurpose::Courtyard {
+            return Err("only courtyard artwork may carry a height band".into());
+        }
+        if [self.height_min_nm, self.height_max_nm].into_iter().flatten().any(|height| !(0..=MAX_HEIGHT_NM).contains(&height)) {
+            return Err("courtyard heights must be between 0 and 100 mm".into());
+        }
+        if let (Some(min), Some(max)) = (self.height_min_nm, self.height_max_nm)
+            && min > max
+        {
+            return Err("courtyard minimum height must not exceed its maximum height".into());
+        }
+        Ok(())
+    }
+}
+
+/// A vertical extent above the board surface, in nanometers. `max_nm` of `None` is unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeightBand {
+    pub min_nm: i64,
+    pub max_nm: Option<i64>,
+}
+
+impl HeightBand {
+    /// Whether the band is the default from the board surface up without limit.
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Two bands conflict when they share a height interval of positive thickness. Bands
+    /// that only touch, such as a part ending where another begins, leave room for both.
+    pub fn meets(self, other: Self) -> bool {
+        let below = |band: Self, height: i64| band.max_nm.is_none_or(|max| height < max);
+        below(self, other.min_nm) && below(other, self.min_nm)
+    }
+
+    /// The smallest band containing both, used when several outlines are compared together.
+    pub fn union(self, other: Self) -> Self {
+        let max_nm = match (self.max_nm, other.max_nm) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        Self { min_nm: self.min_nm.min(other.min_nm), max_nm }
+    }
+
+    /// Describe the band in millimeters, for example `0 to 1.2 mm` or `from 2 mm up`.
+    pub fn describe(self) -> String {
+        match self.max_nm {
+            Some(max) => format!("{} to {} mm", millimeters(self.min_nm), millimeters(max)),
+            None => format!("from {} mm up", millimeters(self.min_nm)),
+        }
+    }
+}
+
+/// Exact decimal millimeters for a nanometer length, without trailing zeros.
+fn millimeters(nm: i64) -> String {
+    let sign = if nm < 0 { "-" } else { "" };
+    let (whole, fraction) = (nm.unsigned_abs() / 1_000_000, nm.unsigned_abs() % 1_000_000);
+    if fraction == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let digits = format!("{fraction:06}");
+        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
+    }
 }
 
 /// One unfilled rectangle with physical dimensions and local orientation.
@@ -207,10 +305,12 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement. Only format 7 can carry it; historical formats
-    /// read without one keep their format and bytes.
+    /// Optional assembly orientation statement, supported by format 7 and the current format.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
+    /// The library check reports this footprint when it has pads but no courtyard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub courtyard_required: bool,
 }
 
 /// How a package is meant to sit on the board for assembly. `polarized` says that turning the
@@ -259,6 +359,7 @@ fn zero_orientation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         "ipc-7351" => Ok(Some(ZeroOrientation::Ipc7351)),
         _ => Err(serde::de::Error::unknown_variant(&name, &["ipc-7351"])),
     }
+
 }
 
 /// Validate portable identity segments before using them in a native relative filename.
@@ -379,14 +480,37 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
-    /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and 7. Only the current format 7 can carry an orientation statement, which stays
-    /// optional there. Pad and hole dimensions are validated separately.
+    /// Whether the definition records a courtyard height band or requires a courtyard.
+    pub(crate) fn has_height_content(&self) -> bool {
+        self.courtyard_required || self.artwork.iter().any(Artwork::has_height)
+    }
+
+    /// Whether any courtyard outline is drawn, as a rectangle or as artwork.
+    pub fn has_courtyard(&self) -> bool {
+        self.graphics.iter().any(|graphic| graphic.purpose == GraphicPurpose::Courtyard)
+            || self.artwork.iter().any(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+    }
+
+    /// The library check's finding for a footprint that requires a courtyard, has pads and
+    /// draws none. Footprints that do not require one are never reported.
+    pub fn missing_courtyard(&self) -> Option<String> {
+        (self.courtyard_required && !self.pads.is_empty() && !self.has_courtyard())
+            .then(|| format!("footprint {} requires a courtyard but has none", self.id))
+    }
+
+    /// Keep historical hole and orientation requirements, and reject courtyard metadata in older formats.
+    /// Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
-        let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT => true,
+        let format = self.format.as_str();
+        if matches!(format, LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT)
+            && self.has_height_content()
+        {
+            return Err(format!("footprint format must be {CURRENT_FORMAT} for a courtyard height band or requirement"));
+        }
+        let matches_content = match format {
+            ORIENTATION_FORMAT | CURRENT_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
+                return Err(format!("footprint format must be {ORIENTATION_FORMAT} or {CURRENT_FORMAT} for a definition with an orientation statement"));
             }
             MIXED_HOLES_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
@@ -421,6 +545,9 @@ impl FootprintDefinition {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
         self.validate_format()?;
+        for artwork in &self.artwork {
+            artwork.validate_height()?;
+        }
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }

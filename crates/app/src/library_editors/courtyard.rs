@@ -357,6 +357,7 @@ impl Document {
 
         if let Some(draft) = self.draft.as_mut() {
             enter_apply |= draft.show_courtyard_stroke(ui);
+            enter_apply |= draft.show_courtyard_heights(ui);
         }
 
         let pending = self.pending();
@@ -2482,6 +2483,8 @@ mod tests {
             artwork: Artwork {
                 purpose: GraphicPurpose::Fabrication,
                 graphic: Graphic { geometry: Geometry::Polyline { points: body_points, closed: true }, stroke_nm: 150_000, fill: Fill::None },
+                height_min_nm: None,
+                height_max_nm: None,
             },
         });
         let rev = session.execute(0, Action::Paste { primitives, offset: Point { x_nm: 0, y_nm: 0 } }).unwrap();

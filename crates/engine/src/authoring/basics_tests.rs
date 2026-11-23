@@ -102,7 +102,12 @@ fn footprint_arrays_and_layered_artwork_roundtrip() {
             &mut s,
             Action::Insert {
                 primitive: Primitive::Artwork {
-                    artwork: footprint::Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } },
+                    artwork: footprint::Artwork {
+                        purpose,
+                        graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None },
+                        height_min_nm: None,
+                        height_max_nm: None,
+                    },
                 },
             },
         );

@@ -368,7 +368,7 @@ fn symbol_and_footprint_polygons_share_the_canvas_path_editor() {
             if kind == Kind::Symbol {
                 Primitive::Graphic { graphic: graphic(points) }
             } else {
-                Primitive::Artwork { artwork: Artwork { purpose: GraphicPurpose::Silkscreen, graphic: graphic(points) } }
+                Primitive::Artwork { artwork: Artwork::new(GraphicPurpose::Silkscreen, graphic(points)) }
             }
         };
         let mut app = PcbApp::default();

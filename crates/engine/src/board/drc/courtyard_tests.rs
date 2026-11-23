@@ -156,6 +156,7 @@ fn definition(id: &str, graphics: Vec<GraphicRect>, artwork: Vec<Artwork>) -> Fo
     definition.graphics = graphics;
     definition.artwork = artwork;
     definition.silkscreen.clear();
+    definition.format = FootprintDefinition::format_for(false, &definition.pads, definition.has_height_content()).into();
     definition.validate().unwrap();
     definition
 }
@@ -165,7 +166,7 @@ fn courtyard_rect(cx: i64, cy: i64, width_nm: i64, height_nm: i64) -> GraphicRec
 }
 
 fn courtyard_art(geometry: Geometry) -> Artwork {
-    Artwork { purpose: GraphicPurpose::Courtyard, graphic: Graphic { geometry, stroke_nm: 50_000, fill: Fill::None } }
+    Artwork::new(GraphicPurpose::Courtyard, Graphic { geometry, stroke_nm: 50_000, fill: Fill::None })
 }
 
 /// Seed two validated definitions, then assign and place one per resistor through commands.
@@ -352,7 +353,14 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
             polygons.extend(Polygon::new(&points.into_iter().map(|(x, y)| p(x, y)).collect::<Vec<_>>()));
         }
         let all = polygons.iter().map(|polygon| polygon.bounds).fold(None, |all, b| join(all, Some(b))).unwrap();
-        Courtyard { id: format!("footprint-{id}"), bottom: false, bounds: all, polygons, unsupported: None }
+        Courtyard {
+            id: format!("footprint-{id}"),
+            bottom: false,
+            bounds: all,
+            polygons,
+            unsupported: None,
+            unsupported_height: HeightBand::default(),
+        }
     };
     let (mut reported, mut clear) = (0, 0);
     for case in 0..5_000 {
@@ -362,4 +370,55 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
         if exhaustive { reported += 1 } else { clear += 1 }
     }
     assert!(reported > 500 && clear > 500, "{reported} reported, {clear} clear");
+}
+
+/// A 2 mm square courtyard claiming the height band from `min_nm` to `max_nm`.
+fn banded(id: &str, min_nm: Option<i64>, max_nm: Option<i64>) -> FootprintDefinition {
+    let mut artwork = courtyard_art(Geometry::Rectangle { min: p(-1_000_000, -1_000_000), max: p(1_000_000, 1_000_000) });
+    artwork.height_min_nm = min_nm;
+    artwork.height_max_nm = max_nm;
+    definition(id, Vec::new(), vec![artwork])
+}
+
+/// Two outlines overlapping in plan, the second placed half a millimeter from the first.
+fn overlapping_in_plan(a: FootprintDefinition, b: FootprintDefinition) -> Session {
+    let mut s = board(a, b);
+    pose(&mut s, 1, 500_000, 0, 0, false);
+    s
+}
+
+/// A low part may sit under a raised one: bands that are apart, or that only touch, leave
+/// room for both, though the outlines overlap in plan.
+#[test]
+fn overlap_allowed_when_bands_disjoint() {
+    let s = overlapping_in_plan(banded("low", Some(0), Some(1_000_000)), banded("high", Some(2_000_000), Some(5_000_000)));
+    assert!(bounds_overlap_now(&s));
+    assert!(courtyard_findings(&s).is_empty());
+    let s = overlapping_in_plan(banded("low", Some(0), Some(1_000_000)), banded("stacked", Some(1_000_000), Some(5_000_000)));
+    assert!(courtyard_findings(&s).is_empty(), "bands that only touch are allowed");
+}
+
+/// Bands that share a thickness are reported, naming both bands in the order of the items.
+#[test]
+fn overlap_reported_when_bands_meet() {
+    let s = overlapping_in_plan(banded("low", Some(0), Some(1_000_000)), banded("tall", Some(500_000), Some(5_000_000)));
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, "Footprint courtyards overlap in height: 0 to 1 mm and 0.5 to 5 mm");
+    let ids: Vec<_> = view(&s).footprints().map(|f| f.id).collect();
+    assert_eq!(findings[0].items, ids);
+}
+
+/// Courtyards without a band claim all the space above the board, so they keep the former
+/// finding and message, and conflict with any band they overlap in plan.
+#[test]
+fn overlap_default_band_is_violation() {
+    let s = overlapping_in_plan(banded("plain", None, None), banded("other", None, None));
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, OVERLAP);
+    let s = overlapping_in_plan(banded("plain", None, None), banded("high", Some(2_000_000), Some(5_000_000)));
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, "Footprint courtyards overlap in height: from 0 mm up and 2 to 5 mm");
 }

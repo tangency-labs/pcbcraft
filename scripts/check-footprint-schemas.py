@@ -38,6 +38,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v5.schema.json",
             "footprint-v6.schema.json",
             "footprint-v7.schema.json",
+            "footprint-v15.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -47,9 +48,11 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
     registry = Registry().with_resources(
         (schema["$id"], Resource.from_contents(schema)) for schema in schemas
     )
-    legacy, npth, slots, current, oriented, placement, _common = [Draft202012Validator(schema, registry=registry) for schema in schemas]
+    legacy, npth, slots, mixed, oriented, current, placement, _common = [
+        Draft202012Validator(schema, registry=registry) for schema in schemas
+    ]
     # Other or malformed format fields are rejected by the format-1 validator.
-    by_format = {"pcbcraft-footprint/4": npth, "pcbcraft-footprint/5": slots, "pcbcraft-footprint/6": current, "pcbcraft-footprint/7": oriented}
+    by_format = dict(zip((f"pcbcraft-footprint/{n}" for n in (4, 5, 6, 7, 15)), (npth, slots, mixed, oriented, current)))
     bundled = sorted((root / "libraries/basic-components/footprints").glob("*.json"))
     if not bundled:
         raise ValueError("No bundled footprint definitions found.")
