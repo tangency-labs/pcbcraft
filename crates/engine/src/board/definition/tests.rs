@@ -194,7 +194,6 @@ fn missing_courtyard_reported() {
         },
     ]
     .into_iter()
-    .map(|(path, text)| (path.into(), text))
     .collect();
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
