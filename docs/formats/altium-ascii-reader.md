@@ -69,3 +69,14 @@ Each name table lists at most 4,096 names; further names are still counted, in
 overflow totals, so memory stays bounded on a damaged file. The inventory
 serialises with serde for inclusion in an import report. A framing error ends
 the inventory with that error instead of a partial result.
+
+## Fuzzing
+
+`crates/altium-ascii/fuzz` holds a cargo-fuzz target that frames arbitrary input
+with limits chosen by its first byte, decodes every property with every decoder
+and takes the inventory twice. It asserts that no record exceeds its limits,
+record offsets increase, decoded values stay in range, framing stops after its
+first error and both inventories agree. The scheduled run is described in
+[Continuous integration](../testing/continuous-integration.md#scheduled-fuzzing); the ordinary
+tests run the same check over the synthetic seeds, their cut and changed copies,
+and every input kept in `fuzz/regressions`.
