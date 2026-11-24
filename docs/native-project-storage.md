@@ -18,6 +18,8 @@ in the entry point; only projects with authored classes select that version.
 Active [designator locks](#designator-locks) select project/51, or project/56
 together with [alternate pin functions](#alternate-pin-function-records), retaining the
 optional records and membership representations of the earlier envelopes.
+Project/62 adds [design rules](#design-rule-records) and carries every record
+project/56 accepts.
 Project/22 adds [project parameters](#parameter-records); project/23 adds generated
 net numbers and can also store project parameters.
 Project/24 adds the [part-group catalog](part-groups.md); its expanded
@@ -299,9 +301,8 @@ authored data.
 ### Named layer groups
 
 Board format `pcbcraft-board/41` is written only when `setup.stackup.layer_groups`
-contains at least one named group and the board has no design rules (board
-format `pcbcraft-board/42` then carries the groups), and requires a board setup
-with at least one named group. It retains every earlier authored board field, including teardrops,
+contains at least one named group, and requires a board setup with at least one
+named group. It retains every earlier authored board field, including teardrops,
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
@@ -309,19 +310,6 @@ when empty. Removing the last named group restores the format required by the
 remaining authored data, and unchanged group-free boards keep their existing format
 and bytes across Save, Save As and browser Download. Formats 27–33, 36 and 38–40
 remain unsupported.
-
-### Design rules
-
-Board format `pcbcraft-board/42` requires a `design_rules` record with format
-`pcbcraft-design-rules/1` and at least one rule, and, like format 41, may carry
-every earlier board field. Each rule stores its UUID, revision, name, kind,
-scope, integer-nanometre value, priority and live/full enabling, one rule per
-line in ascending UUID order. Decoding refuses unknown fields, repeated or
-unsorted identities, out-of-range values, and scopes that name classes missing
-from the project catalog. Older board formats reject the record. Removing the
-last rule restores the format required by the remaining data, so an unchanged
-board without rules keeps its bytes. The legacy single-document encoder refuses
-to discard rules. See [design-rules.md](design-rules.md).
 
 ### Straight-via teardrop intents
 
@@ -477,7 +465,7 @@ advance the footprint format.
 | `project.json` | `pcbcraft-project/6`, `/7`, `/9`, `/11`, `/12`, `/13`, `/14`, `/15`, `/16`, `/17`, `/19`, `/20`, `/21`, `/22`, `/23`, `/24`, `/36`, `/39`, `/45` or `/51` | Project UUID, name, ordered sheets and components; version 7 adds the numeric allocation watermark, version 9 adds explicit zero-or-one board registration, version 11 adds component metadata for legacy ownership, version 12 combines metadata with explicit board registration, version 13 adds schematic-only package choices, and version 14 combines these fields with `layout_root` and board-folder registrations; version 15 adds native part selections, version 16 adds required single-use occurrence identities, version 17 adds the sparse net registry, and version 19 adds pin and wire-end no-connect intent; versions 20/21 add class catalogs and bindings, version 22 adds project parameters, version 23 adds net-owned generated numbers with optional project parameters, version 24 adds the part-group catalog with the earlier records optional, and version 39 adds compact part-group membership with the same catalog; version 36 adds pinned immutable assembly output profiles and can carry either membership representation; version 45 requires differential pairs and keeps the earlier extensions optional; version 51 requires an active designator lock and can also carry differential pairs |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/1` through `/5`, `/7` or `/8` | Matching board UUID header, one circuit use and one occurrence per sheet; version 2 adds a net registry, version 3 adds class bindings, version 4 adds generated net numbers, version 5 adds part-group memberships, and version 7 compresses memberships through an explicit UUID dictionary; version 8 requires differential pairs and allows either membership representation; schematic-only projects embed these records in `project.json` instead |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/1` through `/8` | Sheet UUID, unit placements, junctions and wires; version 2 adds hierarchical labels and child sheet symbols; version 3 adds named electrical anchors; version 4 adds per-unit field appearance; version 5 adds net-name appearance; version 6 adds placed-symbol mirroring; version 7 adds persisted provenance for generated named-contact legs; version 8 adds intentional wire-end records |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/1` through `/26`, `/34`, `/35`, `/37`, `/41` or `/42` | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; versions 27–33, 36 and 38–40 remain unsupported |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/1` through `/26`, `/34`, `/35`, `/37` or `/41` | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; versions 27–33, 36 and 38–40 remain unsupported |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](footprint-schema.md#compatibility-and-versioning) | One full pinned physical footprint copy, including provenance, copper lands and finished holes |
 
@@ -606,6 +594,21 @@ refuses choices rather than omitting them.
 `designator_locked: true` under the rules of project/48 and project/51. The encoder
 selects /56 only when both are present, /48 for pin functions alone and /51 for
 locks alone. Readers accept /48, /51 and /56 and every earlier format.
+
+### Design rule records
+
+`pcbcraft-project/62` requires a `design_rules` record in `project.json`, after
+the net-class catalog, with format `pcbcraft-design-rules/1` and at least one
+rule. It may carry every record project/56 accepts, with the same document
+layout. Each rule stores its UUID, revision, name, kind, scope, integer-nanometre
+value, priority and live/full enabling, one rule per line in ascending UUID
+order. Decoding refuses unknown fields, repeated or unsorted identities,
+out-of-range values, and scopes that name boards or classes missing from the
+project. Older project formats reject the record. Removing the last rule
+restores the format required by the remaining data, so an unchanged project
+without rules keeps its bytes. Rules need adopted storage; the legacy
+single-document encoder refuses to discard them. The version number is
+tentative until integration. See [design-rules.md](design-rules.md).
 
 ### Intentional no-connect records
 

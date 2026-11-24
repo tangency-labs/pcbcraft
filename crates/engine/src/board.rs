@@ -15,7 +15,6 @@ pub mod clearance;
 pub mod clipboard;
 pub mod correspondence;
 pub mod definition;
-pub mod design_rules;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
@@ -374,8 +373,6 @@ pub(crate) struct Board {
     pub(crate) setup: Option<setup::BoardSetup>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
-    /// Scoped design rules in ascending identity order; empty boards omit the saved record.
-    pub(crate) design_rules: Vec<design_rules::Rule>,
     /// The named origin outputs are measured from; absent boards use board zero.
     pub(crate) placement_origin: Option<origin::Origin>,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.

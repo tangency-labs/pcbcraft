@@ -2,12 +2,12 @@
 
 ## 0.1.0 (unreleased)
 
-Boards can hold scoped design rules: `rules.create`, `rules.update`,
+Projects can hold scoped design rules: `rules.create`, `rules.update`,
 `rules.remove` and `rules.inspect` add, edit, remove and list rules with a stable
-id, a kind, a board-wide or net-class scope, a value, a priority and separate
-live and full-check enabling, each edit as one undo step. A net class named by a
-rule cannot be removed until the rule is changed. Boards with rules save as
-board format 42; see [design rules](docs/design-rules.md).
+id, a kind, a project-wide, board or net-class scope, a value, a priority and
+separate live and full-check enabling, each edit as one undo step. A net class
+named by a rule cannot be removed until the rule is changed. Projects with rules
+save as project format 62; see [design rules](docs/design-rules.md).
 
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses

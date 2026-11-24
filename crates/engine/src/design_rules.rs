@@ -1,9 +1,9 @@
-//! Board-owned design rules: a typed kind, a structured scope, one value, an explicit priority and
-//! separate enabling for live and full checks. Each rule keeps a stable UUID across edits.
+//! Project-owned design rules: a typed kind, a structured scope, one value, an explicit priority and
+//! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
+//! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
 //! This module stores and edits rules only. Choosing a winner among matching rules, explaining the
 //! choice and reporting rule ids on check results are separate resolver and checker concerns.
-use super::view::BoardView;
 use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,15 +12,15 @@ use uuid::Uuid;
 
 /// Versioned vocabulary of the saved `design_rules` record.
 pub const FORMAT: &str = "pcbcraft-design-rules/1";
-/// Bound the saved list and the work of every later resolver independently of board size.
+/// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
-/// Create a rule with a fresh stable identity on the addressed board.
+/// Create a rule with a fresh stable identity.
 pub const CREATE: &str = "rules.create";
 /// Replace a rule's authored fields, keeping its identity.
 pub const UPDATE: &str = "rules.update";
 /// Remove one rule by identity.
 pub const REMOVE: &str = "rules.remove";
-/// Read the addressed board's rules without changing history.
+/// Read the project's rules without changing history.
 pub const INSPECT: &str = "rules.inspect";
 
 /// Whether a rule takes part in checking while editing and in a full design check.
@@ -33,11 +33,18 @@ pub struct Enabled {
     pub full: bool,
 }
 
-/// The objects a rule applies to: the AND of its present terms. An empty scope is the whole
-/// board. Later terms (layers, nets, part groups, regions) are added as further optional fields.
+/// The most ids one scope term may list.
+pub const MAX_SCOPE_IDS: usize = 256;
+
+/// The objects a rule applies to: the AND of its present terms; each term is an OR of its ids. An
+/// empty scope is the whole project. Later terms (layers, nets, part groups, regions) are added
+/// as further optional fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
+    /// Objects on any of these boards, as ascending board UUIDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<Vec<Uuid>>,
     /// Objects whose net belongs to any of these net classes, as ascending class UUIDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_classes: Option<Vec<Uuid>>,
@@ -47,7 +54,9 @@ pub struct Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
-    /// Every object on the board.
+    /// Every object in the project.
+    Project,
+    /// Objects on the selected boards.
     Board,
     /// Objects selected through a class set.
     Class,
@@ -56,7 +65,18 @@ pub enum Level {
 impl Scope {
     /// The specificity level of this scope; a resolver compares levels before priorities.
     pub fn level(&self) -> Level {
-        if self.net_classes.is_some() { Level::Class } else { Level::Board }
+        if self.net_classes.is_some() {
+            Level::Class
+        } else if self.boards.is_some() {
+            Level::Board
+        } else {
+            Level::Project
+        }
+    }
+
+    /// Whether this scope names the board.
+    pub fn names_board(&self, board: Uuid) -> bool {
+        self.boards.as_ref().is_some_and(|boards| boards.contains(&board))
     }
 
     /// Whether this scope names the class, so the class cannot be removed silently.
@@ -66,26 +86,38 @@ impl Scope {
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
     fn normalize(&mut self) {
-        if let Some(classes) = &mut self.net_classes {
-            classes.sort();
+        for ids in [&mut self.boards, &mut self.net_classes].into_iter().flatten() {
+            ids.sort();
         }
     }
 
-    /// A present set is nonempty, bounded, ascending without repeats and names existing classes.
+    /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
     fn validate(&self, project: &Project) -> Result<(), String> {
+        if let Some(boards) = &self.boards {
+            check_ids("board", boards)?;
+            if let Some(missing) = boards.iter().find(|board| !project.boards().any(|view| view.target.board == **board)) {
+                return Err(format!("Rule scope names an unknown board {missing}."));
+            }
+        }
         if let Some(classes) = &self.net_classes {
-            if classes.is_empty() || classes.len() > crate::net_classes::MAX_CLASSES {
-                return Err("A net-class scope needs 1 to 256 classes; omit it for the whole board.".into());
-            }
-            if classes.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err("A net-class scope must list each class once, in ascending order.".into());
-            }
+            check_ids("net-class", classes)?;
             if let Some(missing) = classes.iter().find(|class| project.net_classes().get(**class).is_none()) {
                 return Err(format!("Rule scope names an unknown net class {missing}."));
             }
         }
         Ok(())
     }
+}
+
+/// A scope term lists 1 to [`MAX_SCOPE_IDS`] ids, each once, in ascending order.
+fn check_ids(noun: &str, ids: &[Uuid]) -> Result<(), String> {
+    if ids.is_empty() || ids.len() > MAX_SCOPE_IDS {
+        return Err(format!("A {noun} scope needs 1 to {MAX_SCOPE_IDS} ids; omit it to match every {noun}."));
+    }
+    if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(format!("A {noun} scope must list each id once, in ascending order."));
+    }
+    Ok(())
 }
 
 /// The authored fields of a rule, as given to create and update.
@@ -169,20 +201,20 @@ impl Rule {
     }
 }
 
-/// The saved `design_rules` record of a board. A board without rules omits it.
+/// The saved `design_rules` record of a project. A project without rules omits it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     /// Supported vocabulary, currently `pcbcraft-design-rules/1`.
     pub format: String,
     /// Rules in ascending identity order.
-    pub rules: Vec<Rule>,
+    pub rules: Vec<Arc<Rule>>,
 }
 
 /// Validate a complete rule list against the project's catalogs before it is saved or published.
-pub(crate) fn validate(project: &Project, rules: &[Rule]) -> Result<(), String> {
+pub(crate) fn validate(project: &Project, rules: &[Arc<Rule>]) -> Result<(), String> {
     if rules.len() > MAX_RULES {
-        return Err(format!("A board holds at most {MAX_RULES} design rules."));
+        return Err(format!("A project holds at most {MAX_RULES} design rules."));
     }
     if rules.windows(2).any(|pair| pair[0].id >= pair[1].id) {
         return Err("Design rules must have unique identities in ascending order.".into());
@@ -191,7 +223,7 @@ pub(crate) fn validate(project: &Project, rules: &[Rule]) -> Result<(), String> 
 }
 
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.
-pub(crate) fn decode(record: Record) -> Result<Vec<Rule>, String> {
+pub(crate) fn decode(record: Record) -> Result<Vec<Arc<Rule>>, String> {
     if record.format != FORMAT || record.rules.is_empty() {
         return Err("Unsupported design-rule format, or an empty rule list.".into());
     }
@@ -199,7 +231,7 @@ pub(crate) fn decode(record: Record) -> Result<Vec<Rule>, String> {
 }
 
 /// Encode a nonempty list as one JSON value, one rule per line, for diffable saves.
-pub(crate) fn encode(rules: &[Rule]) -> Result<String, String> {
+pub(crate) fn encode(rules: &[Arc<Rule>]) -> Result<String, String> {
     let mut text = format!("{{\"format\":\"{FORMAT}\",\"rules\":[\n");
     for (index, rule) in rules.iter().enumerate() {
         text.push_str("    ");
@@ -210,9 +242,9 @@ pub(crate) fn encode(rules: &[Rule]) -> Result<String, String> {
     Ok(text)
 }
 
-/// The ids of the board's rules whose scope names the class, in ascending order.
+/// The ids of the project's rules whose scope names the class, in ascending order.
 pub fn referencing(project: &Project, class: Uuid) -> Vec<Uuid> {
-    project.board.design_rules.iter().filter(|rule| rule.scope.names_class(class)).map(|rule| rule.id).collect()
+    project.design_rules.iter().filter(|rule| rule.scope.names_class(class)).map(|rule| rule.id).collect()
 }
 
 /// The command-catalog schema of a draft, with the same bounds as native validation.
@@ -223,7 +255,7 @@ pub(crate) fn draft_schema() -> Value {
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
             "kind":{"type":"string","enum":kinds},
-            "scope":{"type":"object","properties":{"net_classes":crate::net_classes::set_schema()},"additionalProperties":false},
+            "scope":{"type":"object","properties":{"boards":crate::net_classes::set_schema(),"net_classes":crate::net_classes::set_schema()},"additionalProperties":false},
             "value_nm":{"type":"integer"},
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
@@ -238,10 +270,10 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
     serde_json::from_value(value.clone()).map_err(|error| error.to_string())
 }
 
-impl<'a> BoardView<'a> {
-    /// The board's rules in ascending identity order.
-    pub fn design_rules(self) -> &'a [Rule] {
-        &self.project().board.design_rules
+impl Project {
+    /// The project's rules in ascending identity order.
+    pub fn design_rules(&self) -> &[Arc<Rule>] {
+        &self.design_rules
     }
 }
 
@@ -251,8 +283,8 @@ impl Session {
     pub(crate) fn edit_design_rule(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let mut rules = project.board.design_rules.clone();
+        // Only pointers are copied; an edit allocates just the rule it adds or replaces.
+        let mut rules = (*project.design_rules).clone();
         let rule_id = || -> Result<Uuid, CommandError> {
             serde_json::from_value(params["rule"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))
         };
@@ -264,10 +296,10 @@ impl Session {
         match command {
             CREATE => {
                 if rules.len() >= MAX_RULES {
-                    return Err(CommandError::CapExceeded(format!("A board holds at most {MAX_RULES} design rules.")));
+                    return Err(CommandError::CapExceeded(format!("A project holds at most {MAX_RULES} design rules.")));
                 }
                 let draft = draft()?;
-                rules.push(Rule::from_draft(crate::fresh_id()?, 1, draft));
+                rules.push(Arc::new(Rule::from_draft(crate::fresh_id()?, 1, draft)));
             }
             UPDATE => {
                 let id = rule_id()?;
@@ -277,7 +309,7 @@ impl Session {
                     return Ok(());
                 }
                 let revision = rule.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Design rule revision exhausted.".into()))?;
-                *rule = Rule::from_draft(id, revision, draft);
+                *rule = Arc::new(Rule::from_draft(id, revision, draft));
             }
             REMOVE => {
                 let id = rule_id()?;
@@ -292,16 +324,14 @@ impl Session {
         rules.sort_by_key(|rule| rule.id);
         validate(project, &rules).map_err(CommandError::InvalidParams)?;
         let mut candidate = project.clone();
-        Arc::make_mut(&mut candidate.board).design_rules = rules;
+        candidate.design_rules = Arc::new(rules);
         self.change(candidate)
     }
 
-    /// Return the addressed board's rules and the current revision, without changing history.
-    pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
+    /// Return the project's rules and the current revision, without changing history.
+    pub(crate) fn design_rule_query(&self) -> Result<Value, CommandError> {
         let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let board = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board ID".into()))?;
-        Ok(json!({"revision":self.revision(),"board":target.board,"rules":board.design_rules()}))
+        Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
 }
 

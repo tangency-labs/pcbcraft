@@ -13,6 +13,7 @@ pub mod board;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
+pub mod design_rules;
 pub mod edits;
 pub mod error_codes;
 pub mod hierarchy;
@@ -335,7 +336,7 @@ impl ParamKind {
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
-            Self::DesignRuleDraft => board::design_rules::draft_schema(),
+            Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
@@ -696,9 +697,7 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
-            Self::DesignRuleDraft => {
-                board::design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition")
-            }
+            Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -2398,11 +2397,10 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
-        id: board::design_rules::CREATE,
+        id: design_rules::CREATE,
         title: "Create Design Rule",
-        summary: "Add a scoped design rule to the addressed board in one undo step, with a fresh stable UUID.",
+        summary: "Add a scoped project design rule in one undo step, with a fresh stable UUID.",
         params: &[
-            Param { required: true, ..BOARD },
             EXPECTED_REVISION,
             Param {
                 name: "definition",
@@ -2413,31 +2411,29 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
-        id: board::design_rules::UPDATE,
+        id: design_rules::UPDATE,
         title: "Update Design Rule",
         summary: "Replace a rule's authored fields in one undo step, keeping its UUID and increasing its revision only on change.",
         params: &[
-            Param { required: true, ..BOARD },
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
             Param { name: "definition", kind: ParamKind::DesignRuleDraft, required: true, summary: "Complete replacement fields" },
         ],
     },
     Command {
-        id: board::design_rules::REMOVE,
+        id: design_rules::REMOVE,
         title: "Remove Design Rule",
-        summary: "Remove one rule from the addressed board in one undo step.",
+        summary: "Remove one project design rule in one undo step.",
         params: &[
-            Param { required: true, ..BOARD },
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
         ],
     },
     Command {
-        id: board::design_rules::INSPECT,
+        id: design_rules::INSPECT,
         title: "Inspect Design Rules",
-        summary: "Read the addressed board's design rules without changing history.",
-        params: &[Param { required: true, ..BOARD }],
+        summary: "Read the project's design rules without changing history.",
+        params: &[],
     },
     Command {
         id: SET_PLACEMENT_ORIGIN,
@@ -3025,6 +3021,8 @@ pub struct Project {
     net_registry: Arc<nets::Registry>,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
+    /// Scoped design rules in ascending identity order, owned by the project beside its classes.
+    design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -3573,6 +3571,10 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | design_rules::CREATE
+            | design_rules::UPDATE
+            | design_rules::REMOVE
+            | design_rules::INSPECT
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
             | part_groups::CREATE
@@ -3609,10 +3611,6 @@ impl Session {
             | SET_FOOTPRINT_REFERENCE_TEXT
             | DELETE_FOOTPRINTS
             | SET_RULES
-            | board::design_rules::CREATE
-            | board::design_rules::UPDATE
-            | board::design_rules::REMOVE
-            | board::design_rules::INSPECT
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
             | board::teardrop::EDIT_TEARDROPS
@@ -3706,7 +3704,8 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "design_rules":board.design_rules(), "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "design_rules":p.design_rules(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -3864,9 +3863,9 @@ impl Session {
             let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return self.zone_fill_status(target);
         }
-        if id == board::design_rules::INSPECT {
+        if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
-            return self.design_rule_query(params);
+            return self.design_rule_query();
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -4031,10 +4030,6 @@ impl Session {
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
                 | SET_RULES
-                | board::design_rules::CREATE
-                | board::design_rules::UPDATE
-                | board::design_rules::REMOVE
-                | board::design_rules::INSPECT
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -4102,6 +4097,10 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | design_rules::CREATE
+                | design_rules::UPDATE
+                | design_rules::REMOVE
+                | design_rules::INSPECT
                 | net_classes::RESOLVE
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
@@ -4139,10 +4138,6 @@ impl Session {
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
                 | SET_RULES
-                | board::design_rules::CREATE
-                | board::design_rules::UPDATE
-                | board::design_rules::REMOVE
-                | board::design_rules::INSPECT
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -4199,6 +4194,7 @@ impl Session {
                 circuit_use: Some(fresh_id()?),
                 net_registry: Arc::default(),
                 net_classes: Arc::default(),
+                design_rules: Arc::default(),
                 parameters: Arc::default(),
                 assembly_profiles: Arc::default(),
                 part_groups: Arc::default(),
@@ -4358,9 +4354,9 @@ impl Session {
             PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
-            board::design_rules::CREATE | board::design_rules::UPDATE | board::design_rules::REMOVE => self.edit_design_rule(id, params)?,
-            board::design_rules::INSPECT => {
-                self.design_rule_query(params)?;
+            design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::INSPECT => {
+                self.design_rule_query()?;
             }
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,

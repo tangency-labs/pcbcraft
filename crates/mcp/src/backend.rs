@@ -199,7 +199,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
-                        | pcbcraft_engine::board::design_rules::INSPECT
+                        | pcbcraft_engine::design_rules::INSPECT
                         | pcbcraft_engine::net_classes::RESOLVE
                         | pcbcraft_engine::part_groups::INSPECT
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS

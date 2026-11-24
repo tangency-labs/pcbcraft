@@ -79,7 +79,7 @@ fn is_read_command(id: &str) -> bool {
             | CHECK_DESIGN
             | EXPORT_FABRICATION
             | net_classes::INSPECT
-            | board::design_rules::INSPECT
+            | design_rules::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | part_groups::INSPECT

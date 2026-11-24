@@ -1,9 +1,10 @@
 # Design rules
 
 A design rule sets one dimension for the objects its scope selects. Rules
-belong to a board and are saved in its board document. They sit beside the
-[board defaults](board-rules.md) and the project's
-[net classes](net-classes.md); they do not change either one.
+belong to the project and are saved in `project.json` beside the
+[net classes](net-classes.md), so class rules can be written before a board
+exists. A `boards` scope term limits a rule to chosen boards. Rules do not
+change the [board defaults](board-rules.md) or the classes.
 
 This page describes the rule record, its commands and its storage. Choosing a
 winner among rules that match the same object, explaining that choice, and
@@ -29,17 +30,20 @@ A scope is the AND of its present terms. Each set term is an OR of its ids.
 
 | Term | Selects | Specificity |
 | --- | --- | --- |
-| (none: `{}`) | Every object on the board | board |
+| (none: `{}`) | Every object in the project | project |
+| `boards` | Objects on any listed board | board |
 | `net_classes` | Objects whose net belongs to any listed class | class |
 
-A `net_classes` list holds 1–256 existing class UUIDs, each once. Commands sort
-it; saved files keep it in ascending order. Later terms (layers and layer
+A `boards` list holds 1–256 board UUIDs of the project, and a `net_classes`
+list 1–256 existing class UUIDs, each once. Commands sort them; saved files
+keep them in ascending order. A scope with both terms selects objects on the
+listed boards whose net is in a listed class. Later terms (layers and layer
 groups, nets and other objects, part groups, regions) are added as further
 optional fields, so a saved rule keeps its meaning when they arrive.
 
 ## Commands
 
-All four commands take the board UUID from inspection as `board`. Each edit
+The commands take no `board`; a board is named only in a scope. Each edit
 takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 - `rules.create` takes `definition`: an object with `name`, `kind`, `scope`,
@@ -48,12 +52,12 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
-- `rules.inspect` returns `revision`, `board` and `rules`, in ascending UUID
-  order. Read-only sessions can run it. Project inspection also lists each
-  board's `design_rules`.
+- `rules.inspect` takes no parameters and returns `revision` and `rules`, in
+  ascending UUID order. Read-only sessions can run it. Project inspection also
+  lists the project's `design_rules`.
 
 ```json
-{"command":"rules.create","params":{"board":"<board UUID>","expected_revision":4,
+{"command":"rules.create","params":{"expected_revision":4,
  "definition":{"name":"Power clearance","kind":"clearance_nm",
   "scope":{"net_classes":["<class UUID>"]},"value_nm":400000,"priority":0,
   "enabled":{"live":true,"full":true}}}}
@@ -69,8 +73,9 @@ A rebind never rewrites a rule's scope.
 
 ## Storage
 
-A board with rules is saved with board format `pcbcraft-board/42` and a
-`design_rules` record after the board defaults:
+A project with rules is saved with project format `pcbcraft-project/62`
+(the number is tentative until integration) and a `design_rules` record in
+`project.json` after the net classes:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -78,6 +83,7 @@ A board with rules is saved with board format `pcbcraft-board/42` and a
   ]},
 ```
 
-Each rule is on its own line, in ascending UUID order. A board without rules
+Each rule is on its own line, in ascending UUID order. A project without rules
 omits the record and keeps the format its other data needs, so its bytes are
-unchanged. See [project storage](native-project-storage.md#design-rules).
+unchanged. Board documents do not change. See
+[project storage](native-project-storage.md#design-rule-records).

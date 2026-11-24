@@ -549,7 +549,7 @@ impl Encoder {
             || !project.board.tracks.is_empty()
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
-            || !project.board.design_rules.is_empty()
+            || !project.design_rules.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -1092,6 +1092,7 @@ fn validate_with_hierarchy(
         circuit_use: None,
         net_registry: Arc::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         part_groups: Arc::default(),

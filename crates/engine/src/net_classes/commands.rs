@@ -51,7 +51,7 @@ impl Session {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
             // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
-            let rules = crate::board::design_rules::referencing(original, id);
+            let rules = crate::design_rules::referencing(original, id);
             if !rules.is_empty() {
                 let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();
                 return Err(CommandError::InvalidParams(format!(

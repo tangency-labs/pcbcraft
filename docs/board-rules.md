@@ -84,9 +84,9 @@ archive saves preserve authored rule IDs and exact values; undo/redo restores
 the same intent. The legacy diagnostic single-document encoder refuses to discard
 rules. This slice does not change the project, board-folder or archive layout.
 
-Scoped [design rules](design-rules.md), with a stable id, a kind, a board or
-net-class scope, a priority and live/full enabling, are saved per board beside
-these defaults.
+Scoped [design rules](design-rules.md), with a stable id, a kind, a project,
+board or net-class scope, a priority and live/full enabling, are saved in the
+project beside the net classes; they do not change these defaults.
 
 The [net-class catalog and explicit-set resolver](net-classes.md) are available
 through shared commands, along with [persistent assignments](net-class-assignments.md).
