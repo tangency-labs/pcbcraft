@@ -96,3 +96,19 @@ included (Linux). The full size runs on request in an optimised build:
 ```sh
 PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size
 ```
+
+## Objects the save loses
+
+A plain-text save keeps some objects incompletely. A TrueType text keeps its
+font name but no font data, and a board-shape region can keep its kind but none
+of its outline vertices. `known_loss` never takes such an object from the ASCII
+save. Loss rules recognise its record (a flag that is set, or a property that is
+missing, on a record kind), and each `ReplacementSource` is asked in turn for
+the object: the binary board, or the Gerber X2 or STEP export of it. The first
+source that holds the object supplies it as outlines in nanometres. When no
+source does, the object is reported as *source lossy* with its record kind,
+byte offset and line, and the report cannot be signed off. No replacement source
+is implemented yet, so today every such object is source lossy.
+
+All other records, multi-line texts included, are read from the ASCII save in
+full.

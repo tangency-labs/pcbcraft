@@ -7,6 +7,7 @@
 //! [`framing`] splits a file into records and their `NAME=VALUE` properties, keeping values as
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
 //! [`inventory`] counts every record kind and property and says whether the importer reads it.
+//! [`known_loss`] routes objects a save is known to lose to the source that still holds them.
 //!
 //! ```
 //! use pcbcraft_altium_ascii::framing::{Dialect, Limits, Records};
@@ -23,4 +24,5 @@
 
 pub mod framing;
 pub mod inventory;
+pub mod known_loss;
 pub mod values;
