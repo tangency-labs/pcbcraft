@@ -97,3 +97,19 @@ in [Continuous integration](../testing/continuous-integration.md#scheduled-fuzzi
 The ordinary tests run the same check on synthetic seeds, their cut and changed
 copies, and every input kept in `fuzz/regressions`. A focused test distinguishes
 raw decoding of duplicate and non-UTF-8-named properties from named lookup.
+
+## Size and speed
+
+`crates/altium-ascii/tests/ascii_board_size.rs` generates a synthetic board in
+memory (tracks, arcs, pads, vias, two-line texts, regions with vertices,
+components sharing a line with an unknown record, and records without a leading
+`|`), then frames it, decodes every read property, takes the inventory and
+serialises it as a report. By default it builds 2 MB and checks only the result.
+With `PCBCRAFT_ALTIUM_ASCII_BOARD_MB` set it also enforces the ceilings, and the
+run fails above any of them: a read rate of at least 20 MB/s, a read with report
+in at most 60 s and peak resident memory of at most 2 GB, the generated text
+included (Linux). The full size runs on request in an optimised build:
+
+```sh
+PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size
+```
