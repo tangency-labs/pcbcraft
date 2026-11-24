@@ -520,6 +520,13 @@ impl IslandContext<'_> {
                     if !chain.atomic {
                         continue;
                     }
+                    // Only a chain the new route alone duplicates is a candidate; a side of a
+                    // pre-existing ring is kept as a ring, never reported as narrower or locked.
+                    if !still_connected_without(verts.len(), &adj, chain.u, chain.v, &chain.edge_indices)
+                        || still_connected_without(verts.len(), &old_adj, chain.u, chain.v, &chain.edge_indices)
+                    {
+                        continue;
+                    }
                     if !chain.locked_ids.is_empty() {
                         blocked_locked.extend(chain.locked_ids.iter().copied());
                         continue;
@@ -532,11 +539,7 @@ impl IslandContext<'_> {
                         }
                         continue;
                     }
-                    if still_connected_without(verts.len(), &adj, chain.u, chain.v, &chain.edge_indices)
-                        && !still_connected_without(verts.len(), &old_adj, chain.u, chain.v, &chain.edge_indices)
-                    {
-                        eligible.push(chain);
-                    }
+                    eligible.push(chain);
                 }
             }
 

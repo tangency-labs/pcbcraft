@@ -241,6 +241,64 @@ fn copper_outside_the_cycle_is_untouched() {
     assert_eq!(pad_groups(&s), before_groups);
 }
 
+/// A route that joins two points on one side of a ring that already existed shares a
+/// biconnected block with that ring, yet removes neither of its sides.
+#[test]
+fn pre_existing_ring_sharing_the_new_loop_keeps_both_sides() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+
+    // Deliberate ring between a and b: one side above (y = +6mm), one below (y = -4mm).
+    let p1 = at(a.x_nm, 6 * MM);
+    let p2 = at(b.x_nm, 6 * MM);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[a, p1, p2, b]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM));
+    let ring = all_tracks(&s);
+    assert_eq!(ring.len(), 6);
+    let before_groups = pad_groups(&s);
+    let revision = s.revision();
+
+    // New route p1 -> y = 10mm -> p2 closes a loop in the same block as the whole ring.
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[p1, at(p1.x_nm, 10 * MM), at(p2.x_nm, 10 * MM), p2], false);
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["removed_vias"], json!([]));
+    assert_eq!(report["kept_narrower"], json!([]));
+    assert_eq!(report["kept_locked"], json!([]));
+    assert!(ring.iter().all(|id| all_tracks(&s).contains(id)), "both sides of the ring remain");
+    assert_eq!(all_tracks(&s).len(), 6 + 3);
+    assert_eq!(pad_groups(&s), before_groups);
+}
+
+/// Sides of a pre-existing ring are kept as a ring: a wider or locked side is not reported in
+/// `kept_narrower` or `kept_locked`, because it was never removable.
+#[test]
+fn pre_existing_ring_is_not_reported_as_narrower_or_locked() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+
+    // The upper side is 0.50 mm wide and its middle segment is locked.
+    let p1 = at(a.x_nm, 6 * MM);
+    let p2 = at(b.x_nm, 6 * MM);
+    add(&mut s, front, 500_000, &[a, p1, p2, b]);
+    let middle = tests::view(&s).tracks().iter().find(|t| (t.start == p1 && t.end == p2) || (t.start == p2 && t.end == p1)).unwrap().id;
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":[middle],"locked":true,"expected_revision":s.revision()})).unwrap();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM));
+    let ring = all_tracks(&s);
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[p1, at(p1.x_nm, 10 * MM), at(p2.x_nm, 10 * MM), p2], false);
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["removed_tracks"], json!([]));
+    assert_eq!(report["kept_narrower"], json!([]));
+    assert_eq!(report["kept_locked"], json!([]));
+    assert!(ring.iter().all(|id| all_tracks(&s).contains(id)));
+}
+
 /// Multi-layer old loops remove their now-redundant internal vias, while locked vias
 /// preserve the old chain and are reported in `kept_locked`.
 #[test]
