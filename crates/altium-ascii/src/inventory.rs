@@ -148,6 +148,10 @@ impl Inventory {
     }
 }
 
+/// Counts of properties not read, by folded kind and property name, each with its kind as
+/// first written.
+type PropertyCounts = BTreeMap<(Vec<u8>, Vec<u8>), (Vec<u8>, Named)>;
+
 /// A count under the name it was first written with.
 #[derive(Clone, Debug)]
 struct Named {
@@ -167,7 +171,7 @@ pub struct InventoryBuilder<'a> {
     unlisted_records: u64,
     unlisted_properties: u64,
     kinds: BTreeMap<Vec<u8>, Named>,
-    properties: BTreeMap<(Vec<u8>, Vec<u8>), (Vec<u8>, Named)>,
+    properties: PropertyCounts,
 }
 
 impl<'a> InventoryBuilder<'a> {
