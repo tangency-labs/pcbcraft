@@ -54,3 +54,18 @@ limited to the engine's 1 km either side of zero and angles to 360 degrees eithe
 side of zero. A malformed, too precise or out-of-range value is reported with the
 record's kind, byte offset and line, the property name and at most 64 bytes of
 the value.
+
+## Inventory
+
+`inventory` accounts for everything a save holds. A catalog lists the record
+kinds and properties the importer knows and whether it reads each one; names
+compare without regard to ASCII case. Each record is counted under its kind, and
+each property of a read kind under its kind and name, as read, known but not
+read, or unknown. An unknown kind or property is listed under its own name, so
+nothing is dropped silently. Records without a record-kind property are counted
+apart.
+
+Each name table lists at most 4,096 names; further names are still counted, in
+overflow totals, so memory stays bounded on a damaged file. The inventory
+serialises with serde for inclusion in an import report. A framing error ends
+the inventory with that error instead of a partial result.
