@@ -19,6 +19,30 @@ pub const MAX_ARCS: usize = 4096;
 /// Shared refusal text for consumers without a circular copper contour.
 pub const UNSUPPORTED: &str = "circular copper arcs are stored but unsupported by this geometry operation";
 
+/// The blocked outcome of an arc whose centerline radius is below half its copper width: its
+/// inner edge would fold across the center. Names both values and the smallest radius that fits.
+pub(crate) fn width_blocker(width_nm: i64, radius_nm: i64) -> Option<Value> {
+    let min_radius_nm = width_nm / 2 + width_nm % 2;
+    (radius_nm < min_radius_nm).then(|| {
+        json!({
+            "reason": "radius_below_half_width",
+            "width_nm": width_nm,
+            "radius_nm": radius_nm,
+            "min_radius_nm": min_radius_nm,
+            "message": format!("a {width_nm} nm wide arc needs a centerline radius of at least {min_radius_nm} nm, not {radius_nm} nm"),
+        })
+    })
+}
+
+/// A blocked routing answer: nothing is stored and the revision and undo history are unchanged.
+fn blocked(revision: u64, key: &str, board: Uuid, blocker: Value, dry_run: bool) -> Value {
+    let outcome = json!({"board": board, "status": "blocked", "blocker": blocker, "changed": false, "dry_run": dry_run});
+    let mut answer = serde_json::Map::new();
+    answer.insert("revision".to_owned(), json!(revision));
+    answer.insert(key.to_owned(), outcome);
+    Value::Object(answer)
+}
+
 /// Direction from start to end in board coordinates (X right, Y down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

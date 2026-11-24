@@ -425,6 +425,11 @@ impl Session {
         let guide = resolve_guide(view, guide_id)?;
         let plan = solve(Request { id, layer, width_nm, guide, side, offset_nm, start, end, direction })
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        if let Some(mut blocker) = super::width_blocker(width_nm, plan.target_radius_nm) {
+            blocker["guide"] = json!(plan.guide.id);
+            blocker["requested_offset_nm"] = json!(plan.requested_offset_nm);
+            return Ok(super::blocked(self.revision(), "offset_arc", target.board, blocker, dry_run));
+        }
         let before = project.board.arcs.clone();
         let mut arcs = before.clone();
         arcs.push(plan.arc.clone());
@@ -441,6 +446,7 @@ impl Session {
             "revision": self.revision(),
             "offset_arc": {
                 "board": target.board,
+                "status": "routed",
                 "guide": plan.guide.id,
                 "guide_kind": plan.guide.kind,
                 "guide_radius_nm": plan.guide.radius_nm,

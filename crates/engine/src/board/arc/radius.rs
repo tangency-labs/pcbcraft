@@ -222,6 +222,13 @@ impl Session {
             }
             None => rules.preferred_track_width_nm.max(rules.min_track_width_nm),
         };
+        if (1..=MAX_RADIUS_NM).contains(&radius_nm)
+            && (MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&width_nm)
+            && view.layers().iter().any(|record| record.id == layer && record.purpose == super::LayerPurpose::Copper)
+            && let Some(blocker) = super::width_blocker(width_nm, radius_nm)
+        {
+            return Ok(super::blocked(self.revision(), "radius_arc", target.board, blocker, dry_run));
+        }
         let plan = solve(Request { id, layer, width_nm, start, end, radius_nm, direction, major })
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let before = project.board.arcs.clone();
@@ -240,6 +247,7 @@ impl Session {
             "revision": self.revision(),
             "radius_arc": {
                 "board": target.board,
+                "status": "routed",
                 "arc": plan.arc,
                 "requested_radius_nm": plan.requested_radius_nm,
                 "stored_radius_nm": plan.stored_radius_nm(),

@@ -434,3 +434,46 @@ fn radius_arc_apply_and_execute_notify_observer_once_per_commit() {
         assert!(view(&s).arc_tracks().is_empty());
     }
 }
+
+/// A centerline radius below half the copper width is blocked, naming both values and the
+/// smallest radius that fits; apply, execute and dry run all leave revision, history and bytes.
+#[test]
+fn radius_too_small_for_width_is_blocked_naming_width_and_radius() {
+    let (mut s, front) = clean_board_fixture();
+    let board = view(&s).target.board;
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let mut params = json!({
+        "board": board, "expected_revision": revision, "id": Uuid::from_u128(0x7301), "layer": front,
+        "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 500_000, "y_nm": 0},
+        "radius_nm": 400_000, "direction": "clockwise", "width_nm": 1_000_000,
+    });
+    for dry_run in [false, true] {
+        params["dry_run"] = json!(dry_run);
+        let result = s.execute(ROUTE_RADIUS_ARC, &params).unwrap();
+        let outcome = &result["radius_arc"];
+        assert_eq!(outcome["status"], "blocked", "{result}");
+        assert_eq!(outcome["changed"], false);
+        assert_eq!(outcome["blocker"]["reason"], "radius_below_half_width");
+        assert_eq!(outcome["blocker"]["width_nm"], 1_000_000);
+        assert_eq!(outcome["blocker"]["radius_nm"], 400_000);
+        assert_eq!(outcome["blocker"]["min_radius_nm"], 500_000);
+        let message = outcome["blocker"]["message"].as_str().unwrap();
+        assert!(message.contains("1000000 nm wide") && message.contains("not 400000 nm"), "{message}");
+        assert_eq!(result["revision"], revision);
+        assert_eq!(s.apply(ROUTE_RADIUS_ARC, &params).unwrap(), revision);
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        assert!(view(&s).arc_tracks().is_empty());
+    }
+    // Exactly half an odd width rounds up; at the smallest fitting radius the arc is routed.
+    params["width_nm"] = json!(1_000_001);
+    params["radius_nm"] = json!(500_000);
+    params["dry_run"] = json!(true);
+    assert_eq!(s.execute(ROUTE_RADIUS_ARC, &params).unwrap()["radius_arc"]["blocker"]["min_radius_nm"], 500_001);
+    params["radius_nm"] = json!(500_001);
+    params["dry_run"] = json!(false);
+    let routed = s.execute(ROUTE_RADIUS_ARC, &params).unwrap();
+    assert_eq!(routed["radius_arc"]["status"], "routed", "{routed}");
+    assert_eq!(view(&s).arc_tracks().len(), 1);
+}

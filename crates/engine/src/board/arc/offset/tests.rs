@@ -440,3 +440,34 @@ fn omitted_width_defaults_to_board_preferred_width() {
         .unwrap();
     assert_eq!(result["offset_arc"]["arc"]["width_nm"], expected_width);
 }
+
+/// An inside offset that leaves less than half the copper width as centerline radius is blocked,
+/// naming the width, the radius it would get and the guide; nothing is stored.
+#[test]
+fn inside_offset_too_tight_for_width_is_blocked_naming_width_radius_and_guide() {
+    let (mut s, board, copper, outline) = setup_board();
+    let center = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer": outline, "points": circle_points(center, 2_000_000, 32), "closed": true, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let guide = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let params = json!({
+        "board": board, "expected_revision": revision, "id": Uuid::from_u128(0x7302), "layer": copper, "guide": guide,
+        "side": "inside", "offset_nm": 1_200_000, "width_nm": 1_000_000, "direction": "clockwise",
+        "start": {"x_nm": 21_000_000, "y_nm": 20_000_000}, "end": {"x_nm": 20_000_000, "y_nm": 21_000_000},
+    });
+    let result = s.execute(ROUTE_OFFSET_ARC, &params).unwrap();
+    let blocker = &result["offset_arc"]["blocker"];
+    assert_eq!(result["offset_arc"]["status"], "blocked", "{result}");
+    assert_eq!(blocker["reason"], "radius_below_half_width");
+    assert_eq!(blocker["width_nm"], 1_000_000);
+    assert!(blocker["radius_nm"].as_i64().unwrap() < 500_000, "{blocker}");
+    assert_eq!(blocker["guide"], json!(guide));
+    assert_eq!(blocker["requested_offset_nm"], 1_200_000);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}

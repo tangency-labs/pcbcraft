@@ -42,6 +42,16 @@ reports the full diff without changing revision or undo history; apply is one
 undo step. All three commands are shared by live and headless MCP; there is no
 interactive curved-route tool yet.
 
+Both routing commands report `status: "routed"` when they store an arc. A
+centerline radius below half the copper width would fold the arc's inner edge
+across its center, so either command instead answers `status: "blocked"` with
+`changed: false` and a `blocker` naming `width_nm`, `radius_nm` and the
+smallest radius that fits (`min_radius_nm`, half the width rounded up), with
+reason `radius_below_half_width`. For `pcb.route_offset_arc` the radius is the
+target radius the offset would give, and the blocker also names the `guide` and
+`requested_offset_nm`. A blocked answer, applied or dry run, stores nothing and
+leaves the revision and undo history unchanged.
+
 Each record has these fields:
 
 - `id`: non-nil UUID, unique across arcs, straight tracks and vias on this board.
