@@ -160,7 +160,8 @@ these headers rather than discard identity, lineage or unresolved decisions.
 When no other content requires a later project format, a nonempty class catalog
 selects project/20; saved [net-class bindings](net-class-assignments.md) select
 project/21. Parameters and generated numbers select project/22 and /23 unless
-other records require a later format. In precedence order, alternate pin
+other records require a later format. In precedence order, design rules select
+project/62 with any of the records below, then alternate pin
 functions with active designator locks select project/56, alternate pin functions
 /48, active designator locks /51, differential pairs /45, an assembly profile catalog /36,
 and part groups /39 with compact memberships or /24 otherwise. Board-owned
@@ -390,7 +391,8 @@ identities without invalidating adoptions; cleanup discards only unused
 superseded or retired payloads in that transaction. Watermarks prevent reuse of
 cleaned revisions. Undo/Redo preserve the greatest issued revision in this project
 history without retaining undone payloads or changing restored board adoptions.
-A retained catalog, even with only watermarks, uses project/56, /48 or /51 when
+A retained catalog, even with only watermarks, uses project/62 when design rules
+are present, otherwise project/56, /48 or /51 when
 alternate pin functions or an active designator lock select it, otherwise project/45 with differential pairs, otherwise
 project/36. The catalog takes precedence over the project/39 header for compact
 memberships but does not change their representation. All three formats apply
@@ -684,7 +686,8 @@ Project/51 stores optional `designator_locked: true` on each locked part-instanc
 record in the existing `components` array. The missing field means false;
 explicit false, null, other types and unknown fields are refused. Project/51
 requires at least one true flag, and earlier headers reject lock fields;
-project/56 applies the same rule alongside alternate pin functions. Older
+project/56 applies the same rule alongside alternate pin functions, and
+project/62 accepts the same flags as optional records beside design rules. Older
 readers reject project/51 rather than silently dropping intent. The diagnostic
 single-file codec refuses locks; folder and `.pc` codecs retain them.
 
@@ -789,7 +792,8 @@ are rejected. `N` is the part instance's number, as in `components` and
 `component-N`; see [part groups](part-groups.md).
 
 Compact memberships replace that list with `compact_part_group_memberships`.
-With compact memberships, the encoder selects project/56, /48 or /51 when
+With compact memberships, the encoder selects project/62 when design rules are
+present, otherwise project/56, /48 or /51 when
 alternate pin functions or an active designator lock select it, otherwise project/45 if pairs are present, otherwise project/36 if an
 assembly profile catalog is retained, otherwise project/39. Board-owned compact
 memberships use instances/8 with pairs and instances/7 without pairs.

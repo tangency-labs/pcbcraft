@@ -590,6 +590,7 @@ fn pair_envelope_keeps_existing_intent_and_invalid_candidates_are_atomic() {
 
 /// Pair headers coexist with current assembly profiles and both membership encodings. Removing
 /// the pairs restores the exact older bytes, and contradictory membership encodings are refused.
+/// Design rules ride along the assembly-profile project that remains.
 #[test]
 fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
     use crate::part_groups::{CREATE, SET_GROUPS};
@@ -658,6 +659,12 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
                 );
             }
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
+            if board {
+                // Rules move the assembly-profile project to project/62 and back.
+                let mut profiled = Session::default();
+                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                crate::design_rules::tests::rules_ride_along(&mut profiled, earlier_format);
+            }
         }
     }
 }

@@ -562,7 +562,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, design rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -862,10 +862,10 @@ fn validate_with_hierarchy(
     let mut components = BTreeMap::new();
     for record in records {
         if record.pin_functions.is_some() {
-            return Err("Alternate pin functions require native project format 48 or 56.".into());
+            return Err("Alternate pin functions require native project format 48, 56 or 62.".into());
         }
         if record.designator_locked.is_some() {
-            return Err("Designator locks require split project format 51 or 56.".into());
+            return Err("Designator locks require split project format 51, 56 or 62.".into());
         }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());

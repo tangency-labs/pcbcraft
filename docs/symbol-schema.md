@@ -68,7 +68,8 @@ Removing the last alternate does not switch either record back.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](native-project-storage.md#alternate-pin-function-records).
-A project with both a selected alternate and an active designator lock saves as project/56.
+A project with both a selected alternate and an active designator lock saves as project/56,
+or as project/62 when it also has design rules.
 
 ## Explicit category defaults
 
