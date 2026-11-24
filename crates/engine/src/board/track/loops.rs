@@ -50,6 +50,8 @@ impl LoopRemovalReport {
 
 /// Remove redundant old loop copper replaced by the newly added route on the affected
 /// island(s), mutating `tracks` and `vias` in place while keeping their UUID-sorted order.
+/// Only an old chain whose ends the new route alone now joins a second way is redundant; a
+/// ring that existed before the route keeps both of its paths.
 pub(crate) fn remove_redundant_loops(
     lands: &[Land],
     tracks: &mut Vec<Track>,
@@ -479,6 +481,18 @@ impl IslandContext<'_> {
 
         let mut outcome = IslandOutcome::default();
 
+        // Connectivity before this route: a chain that already had a parallel old path was a
+        // deliberate ring, not copper the new route replaced, so it is never removed.
+        let mut old_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
+        for (ei, edge) in edges.iter().enumerate().filter(|(_, edge)| !edge.is_added) {
+            if let Some(list) = old_adj.get_mut(edge.u) {
+                list.push((ei, edge.v));
+            }
+            if let Some(list) = old_adj.get_mut(edge.v) {
+                list.push((ei, edge.u));
+            }
+        }
+
         loop {
             let blocks = biconnected_blocks(verts.len(), &edges);
             let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
@@ -518,7 +532,9 @@ impl IslandContext<'_> {
                         }
                         continue;
                     }
-                    if still_connected_without(verts.len(), &adj, chain.u, chain.v, &chain.edge_indices) {
+                    if still_connected_without(verts.len(), &adj, chain.u, chain.v, &chain.edge_indices)
+                        && !still_connected_without(verts.len(), &old_adj, chain.u, chain.v, &chain.edge_indices)
+                    {
                         eligible.push(chain);
                     }
                 }

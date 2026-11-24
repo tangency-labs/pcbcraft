@@ -1155,7 +1155,8 @@ connections stay where they are; locked segments are left alone.
 When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old segments (and any now-redundant
 internal vias) of the cycle closed by the new route in the same undo step,
-leaving pad connectivity and copper outside the cycle unchanged. Old paths that
+leaving pad connectivity and copper outside the cycle unchanged; a ring that
+already had two old paths keeps both. Old paths that
 are wider than the new route, locked, or include a via with an explicit net
 assignment are kept and reported in the `loop_removal` diff; `dry_run: true`
 reports the same diff without changing the board.
