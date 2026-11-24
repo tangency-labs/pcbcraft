@@ -777,6 +777,28 @@ mod tests {
         assert!(with_removed_vertex(&triangle, 0).is_err());
     }
 
+    /// Vertex edits keep the outline's height band; a generated outline starts without one.
+    #[test]
+    fn vertex_edits_keep_the_height_band_and_generation_starts_without_one() {
+        let band = |primitive: &Primitive| match primitive {
+            Primitive::Artwork { artwork } => (artwork.height_min_nm, artwork.height_max_nm),
+            _ => panic!("expected courtyard artwork"),
+        };
+        let mut square =
+            make_courtyard_polygon(vec![pt(0, 0), pt(2_000_000, 0), pt(2_000_000, 2_000_000), pt(0, 2_000_000)], DEFAULT_STROKE_NM).unwrap();
+        let Primitive::Artwork { artwork } = &mut square else { panic!("expected courtyard artwork") };
+        artwork.height_min_nm = Some(500_000);
+        artwork.height_max_nm = Some(3_000_000);
+        let expected = (Some(500_000), Some(3_000_000));
+        assert_eq!(band(&with_moved_vertex(&square, 2, pt(2_500_000, 2_500_000)).unwrap()), expected);
+        assert_eq!(band(&with_inserted_vertex(&square, 1, pt(2_000_000, 1_000_000)).unwrap()), expected);
+        assert_eq!(band(&with_removed_vertex(&square, 3).unwrap()), expected);
+
+        let item = Item::new(Kind::Footprint).unwrap();
+        let generated = generate(&item, DEFAULT_CLEARANCE_NM, CourtyardSource::PadsOnly, DEFAULT_STROKE_NM).unwrap();
+        assert_eq!(band(&generated), (None, None));
+    }
+
     /// Raw insert and replace actions cannot commit a self-intersecting courtyard outline, and a
     /// refused edit leaves the draft and its revision unchanged.
     #[test]
