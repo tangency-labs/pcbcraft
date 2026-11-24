@@ -195,6 +195,10 @@ enum ParamKind {
     ClassSet,
     ClassId,
     ClassTarget,
+    /// The authored fields of a design rule.
+    DesignRuleDraft,
+    /// A design rule UUID from inspection.
+    DesignRuleId,
     ViaDiameter,
     ViaDrill,
     Closed,
@@ -331,6 +335,8 @@ impl ParamKind {
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DesignRuleDraft => board::design_rules::draft_schema(),
+            Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
@@ -690,6 +696,14 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DesignRuleDraft => {
+                board::design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition")
+            }
+            Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a design rule by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
@@ -2384,6 +2398,48 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::design_rules::CREATE,
+        title: "Create Design Rule",
+        summary: "Add a scoped design rule to the addressed board in one undo step, with a fresh stable UUID.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "definition",
+                kind: ParamKind::DesignRuleDraft,
+                required: true,
+                summary: "Name, kind, scope, integer-nanometre value, priority, and live/full enabling",
+            },
+        ],
+    },
+    Command {
+        id: board::design_rules::UPDATE,
+        title: "Update Design Rule",
+        summary: "Replace a rule's authored fields in one undo step, keeping its UUID and increasing its revision only on change.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+            Param { name: "definition", kind: ParamKind::DesignRuleDraft, required: true, summary: "Complete replacement fields" },
+        ],
+    },
+    Command {
+        id: board::design_rules::REMOVE,
+        title: "Remove Design Rule",
+        summary: "Remove one rule from the addressed board in one undo step.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+        ],
+    },
+    Command {
+        id: board::design_rules::INSPECT,
+        title: "Inspect Design Rules",
+        summary: "Read the addressed board's design rules without changing history.",
+        params: &[Param { required: true, ..BOARD }],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Choose the origin that fabrication and placement outputs are measured from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -2707,7 +2763,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or explicitly rebind every current/historical assignment atomically.",
+        summary: "Remove an unbound project class, or explicitly rebind every current/historical assignment atomically. A class named by a design rule scope is refused.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -3553,6 +3609,10 @@ impl Session {
             | SET_FOOTPRINT_REFERENCE_TEXT
             | DELETE_FOOTPRINTS
             | SET_RULES
+            | board::design_rules::CREATE
+            | board::design_rules::UPDATE
+            | board::design_rules::REMOVE
+            | board::design_rules::INSPECT
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
             | board::teardrop::EDIT_TEARDROPS
@@ -3646,7 +3706,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "design_rules":board.design_rules(), "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -3803,6 +3863,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return self.zone_fill_status(target);
+        }
+        if id == board::design_rules::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.design_rule_query(params);
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -3967,6 +4031,10 @@ impl Session {
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
                 | SET_RULES
+                | board::design_rules::CREATE
+                | board::design_rules::UPDATE
+                | board::design_rules::REMOVE
+                | board::design_rules::INSPECT
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -4071,6 +4139,10 @@ impl Session {
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
                 | SET_RULES
+                | board::design_rules::CREATE
+                | board::design_rules::UPDATE
+                | board::design_rules::REMOVE
+                | board::design_rules::INSPECT
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -4286,6 +4358,10 @@ impl Session {
             PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            board::design_rules::CREATE | board::design_rules::UPDATE | board::design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            board::design_rules::INSPECT => {
+                self.design_rule_query(params)?;
+            }
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,

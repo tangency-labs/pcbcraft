@@ -38,7 +38,7 @@ before treating an older plan as implemented behavior.
 | Explicit via nets | [Placement, Properties and storage](via-net-assignments.md) |
 | Remove one routed arm | [Unroute one connection](pcb-layout-workflow.md#unroute-one-connection) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](copper-zone-outlines.md) |
-| Board rules and materials | [Board rules](board-rules.md) · [Materials and dielectric construction](board-materials.md) |
+| Board rules and materials | [Board rules](board-rules.md) · [Scoped design rules](design-rules.md) · [Materials and dielectric construction](board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](native-library-sources.md) · [Parts Library workspace](library-workspace.md) · [Properties and library editors](properties-and-library-editors.md) |
 | Included and example definitions | [Bundled symbol libraries](builtin-symbol-libraries.md) · [Symbol libraries](symbol-library.md) · [Starter footprints](footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) |

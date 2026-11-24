@@ -104,7 +104,7 @@ only, not pair-specific exceptions or request-local weakening overrides.
 | --- | --- |
 | `net_classes.create` | `expected_revision`, `name`, sparse `rules`; allocates one stable ID at definition revision 1 |
 | `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses referenced definitions unless all references are atomically rebound to a different existing class |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses referenced definitions unless all references are atomically rebound to a different existing class; a class named by a [design rule](design-rules.md) scope is refused even with `rebind`, listing the rule ids |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 

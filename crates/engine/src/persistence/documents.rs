@@ -91,6 +91,9 @@ const LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/34";
 const ARC_LOCKED_FOOTPRINT_BOARD_FORMAT: &str = "pcbcraft-board/35";
 const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
+// FORMAT NUMBER PLACEHOLDER: the maintainer assigns the released number before merge.
+/// Requires a nonempty `design_rules` record and may carry every earlier board field.
+const DESIGN_RULE_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -358,6 +361,8 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
+    design_rules: Option<crate::board::design_rules::Record>,
+    #[serde(default, deserialize_with = "present")]
     placement_origin: Option<crate::board::origin::Origin>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
@@ -417,6 +422,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// locks default to false. Board format 22 requires a nonempty assembly profile adoption
 /// list. Board format 23 requires an authored stack field and allows adoptions alongside
 /// the earlier board fields.
+/// Board format 42 requires a nonempty `design_rules` record and, like format 41, may carry every
+/// earlier board field; older board headers reject the field.
 /// Project/17 requires a nonempty validated net registry in the sole instance home;
 /// older project/instance headers refuse that vocabulary instead of discarding it.
 /// Project/24 and project/39 require a nonempty part-group catalog. Expanded memberships use
@@ -957,7 +964,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let ownership = crate::board::identity::Ownership::decode(registrations.clone(), &metadata)?;
     let has_board = !matches!(ownership, crate::board::identity::Ownership::Explicit(None));
-    let board: BoardDocument = if has_board {
+    let mut board: BoardDocument = if has_board {
         let path = board_path.as_deref().ok_or("missing registered board document path")?;
         used.insert(path.to_owned());
         parse(documents, path)?
@@ -966,6 +973,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             format: BOARD_FORMAT.into(),
             zones: None,
             rules: None,
+            design_rules: None,
             placement_origin: None,
             assembly_profiles: None,
             setup: None,
@@ -985,7 +993,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 12 carries tracks only, as first released; format 13 adds vias, with tracks optional;
     // format 14 adds bottom-side footprints, and format 15 adds reference placement and print overrides. Each may carry every
     // earlier field. Empty arrays are never written, so they are refused.
-    let grouped = board.format == GROUP_BOARD_FORMAT;
+    // The design-rule format is a superset like format 41: it may carry every earlier field.
+    let designed = board.format == DESIGN_RULE_BOARD_FORMAT;
+    if designed != board.design_rules.is_some() {
+        return Err("board.json: design rules require board format 42, which requires a design_rules record.".into());
+    }
+    let design_rules = board.design_rules.take().map(crate::board::design_rules::decode).transpose()?.unwrap_or_default();
+    let grouped = board.format == GROUP_BOARD_FORMAT || designed;
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
         return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
@@ -1101,6 +1115,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 | LOCKED_FOOTPRINT_BOARD_FORMAT
                 | ARC_LOCKED_FOOTPRINT_BOARD_FORMAT
                 | GROUP_BOARD_FORMAT
+                | DESIGN_RULE_BOARD_FORMAT
         );
     if board.tracks.as_ref().is_some_and(|items| items.is_empty()) || board.vias.as_ref().is_some_and(|items| items.is_empty()) {
         return Err("board.json: empty tracks or vias arrays are not allowed".into());
@@ -1127,6 +1142,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                     | LOCKED_FOOTPRINT_BOARD_FORMAT
                     | ARC_LOCKED_FOOTPRINT_BOARD_FORMAT
                     | GROUP_BOARD_FORMAT
+                    | DESIGN_RULE_BOARD_FORMAT
             ))
     {
         return Err("board.json: vias require board format 13 or later, and format 13 requires at least one via".into());
@@ -1221,6 +1237,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | LOCKED_FOOTPRINT_BOARD_FORMAT
             | ARC_LOCKED_FOOTPRINT_BOARD_FORMAT
             | GROUP_BOARD_FORMAT
+            | DESIGN_RULE_BOARD_FORMAT
     ) && !with_teardrops
         && (board.format == SILKSCREEN_BOARD_FORMAT) != board.silkscreen.is_some()
     {
@@ -1252,6 +1269,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 | LOCKED_FOOTPRINT_BOARD_FORMAT
                 | ARC_LOCKED_FOOTPRINT_BOARD_FORMAT
                 | GROUP_BOARD_FORMAT
+                | DESIGN_RULE_BOARD_FORMAT
         ) && !with_teardrops
             && board.assignments.is_some())
         || board.assignments.as_ref().is_some_and(|a| a.is_empty() || a.len() > MAX_SYMBOLS)
@@ -1277,7 +1295,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
+        (GROUP_BOARD_FORMAT | DESIGN_RULE_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
+        (DESIGN_RULE_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1339,7 +1358,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
-    if grouped != has_groups {
+    if !designed && (board.format == GROUP_BOARD_FORMAT) != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
@@ -1565,6 +1584,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(catalog) = net_classes {
         project_data.net_classes = Arc::new(catalog);
     }
+    crate::board::design_rules::validate(project_data, &design_rules).map_err(|error| format!("board.json: {error}"))?;
+    Arc::make_mut(&mut project_data.board).design_rules = design_rules;
     if let Some(catalog) = part_groups {
         project_data.part_groups = Arc::new(catalog);
     }
@@ -2446,7 +2467,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
 /// bottom-side footprints version 14, and reference placement/print overrides version 15. Versions
 /// 12 to 15 are supersets: each may carry any earlier field, so routing or flipping never drops
 /// baseline or intent data. Version 12 stays tracks-only and 13 has no bottom-side parts, so their
-/// released readers keep working.
+/// released readers keep working. Design rules take format 42 first, which carries every field.
 fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     crate::board::zones::validate(project)?;
     crate::board::arc::validate(project, &project.board.arcs)?;
@@ -2477,7 +2498,9 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     };
     let arc_or_lock_format = if board.teardrops.is_empty() { arc_or_lock_format } else { Some(TEARDROP_BOARD_FORMAT) };
     if let Some(setup) = setup {
-        let format = if setup.requires_group_format() {
+        let format = if !board.design_rules.is_empty() {
+            DESIGN_RULE_BOARD_FORMAT
+        } else if setup.requires_group_format() {
             GROUP_BOARD_FORMAT
         } else if let Some(format) = arc_or_lock_format {
             format
@@ -2570,7 +2593,9 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
         }
         bytes.write_all(b"\n    }\n  },\n").map_err(|error| error.to_string())?;
     } else {
-        let format = if let Some(format) = arc_or_lock_format {
+        let format = if !board.design_rules.is_empty() {
+            DESIGN_RULE_BOARD_FORMAT
+        } else if let Some(format) = arc_or_lock_format {
             format
         } else if board.vias.iter().any(|via| via.net_assignment.is_some()) {
             ASSIGNED_VIA_BOARD_FORMAT
@@ -2631,6 +2656,10 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     if let Some(rules) = &board.rules {
         rules.validate()?;
         writeln!(bytes, "  \"rules\": {},", serde_json::to_string(rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if !board.design_rules.is_empty() {
+        crate::board::design_rules::validate(project, &board.design_rules)?;
+        writeln!(bytes, "  \"design_rules\": {},", crate::board::design_rules::encode(&board.design_rules)?).map_err(|e| e.to_string())?;
     }
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
