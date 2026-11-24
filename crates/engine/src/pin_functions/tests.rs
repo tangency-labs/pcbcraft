@@ -482,6 +482,7 @@ fn pin_function_storage_preserves_differential_pairs() {
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         session.apply(SET, &params(&session, Value::Null)).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        crate::design_rules::tests::rules_ride_along(&mut session, "pcbcraft-project/48");
     }
 }
 
@@ -508,6 +509,7 @@ fn pin_function_storage_with_designator_lock_writes_project_56() {
         assert!(reopened.components().next().unwrap().designator_locked());
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         assert_eq!(encode_documents(decode_packed(&encode_packed(saved).unwrap()).unwrap().project).unwrap(), docs);
+        crate::design_rules::tests::rules_ride_along(&mut session, "pcbcraft-project/56");
     }
 }
 

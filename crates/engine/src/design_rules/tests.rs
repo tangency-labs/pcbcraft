@@ -245,6 +245,69 @@ fn design_rule_format_round_trips_and_refuses_mismatched_headers() {
     }
 }
 
+/// The project format of saved documents.
+fn format_of(documents: &crate::persistence::Documents) -> String {
+    serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].as_str().unwrap().to_owned()
+}
+
+/// Add one rule to a session whose project saves as `earlier`, and check that project/62 keeps
+/// every other record: only the entry point changes, the bytes are stable on re-encode and in
+/// the packed archive, and removing the rule from the reopened /62 project, or from the session,
+/// saves the earlier bytes again. Other modules call this from their own record fixtures.
+pub(crate) fn rules_ride_along(session: &mut Session, earlier: &str) {
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&before), earlier);
+    let rule = create(session, definition("Ride along", "clearance_nm", json!({}), 100_000));
+    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&documents), "pcbcraft-project/62");
+    assert!(documents.iter().all(|(path, bytes)| path == ENTRY_POINT || before.get(path) == Some(bytes)));
+    assert_eq!(before.keys().collect::<Vec<_>>(), documents.keys().collect::<Vec<_>>());
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
+    let archive = encode_packed(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), documents);
+    let mut fresh = Session { libraries: session.libraries.clone(), ..Default::default() };
+    fresh.open_snapshot(reopened);
+    edit(&mut fresh, REMOVE, json!({"rule":rule})).unwrap();
+    assert_eq!(encode_documents(fresh.snapshot().unwrap()).unwrap(), before);
+    edit(session, REMOVE, json!({"rule":rule})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A project from before folder storage (the legacy board fixture of the designator-lock tests)
+/// adopts it on its first rule, so the project saves; Undo removes the rule and the project
+/// still saves and reopens.
+#[test]
+fn the_first_rule_adopts_storage_in_a_historical_project() {
+    let session = board_fixture();
+    let mut historical = Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
+    historical.layout = None;
+    historical.numeric_id_high_water = None;
+    Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
+    let historical_documents = encode_documents(Arc::new(historical)).unwrap();
+    assert_eq!(format_of(&historical_documents), "pcbcraft-project/6");
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&historical_documents).unwrap());
+    let before = session.snapshot().unwrap();
+    assert!(before.layout.is_none() && before.numeric_id_high_water.is_none() && !before.has_sheet_occurrences());
+    let revision = session.revision();
+    let rule = create(&mut session, definition("Clearance", "clearance_nm", json!({}), 150_000));
+    assert_eq!(session.revision(), revision + 1);
+    let adopted = session.snapshot().unwrap();
+    assert!(adopted.layout.is_some() && adopted.numeric_id_high_water.is_some() && adopted.has_sheet_occurrences());
+    let documents = encode_documents(adopted).unwrap();
+    assert_eq!(format_of(&documents), "pcbcraft-project/62");
+    assert_eq!(reopen(&session).iter().map(|rule| rule.id).collect::<Vec<_>>(), vec![rule]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let restored = session.snapshot().unwrap();
+    assert!(restored.design_rules().is_empty());
+    crate::assert_same_content(&before, &restored);
+    let saved = encode_documents(restored).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// A read-only session may inspect rules but not edit them.
 #[test]
 fn read_only_sessions_inspect_but_do_not_edit_rules() {

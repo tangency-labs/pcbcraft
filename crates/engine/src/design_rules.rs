@@ -322,8 +322,12 @@ impl Session {
             _ => return Err(CommandError::Unknown(command.to_owned())),
         }
         rules.sort_by_key(|rule| rule.id);
-        validate(project, &rules).map_err(CommandError::InvalidParams)?;
         let mut candidate = project.clone();
+        // Saved rules need adopted storage, so the edit adopts it as class and lock edits do.
+        if !rules.is_empty() {
+            candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
+        }
+        validate(&candidate, &rules).map_err(CommandError::InvalidParams)?;
         candidate.design_rules = Arc::new(rules);
         self.change(candidate)
     }
@@ -336,4 +340,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -606,8 +606,10 @@ order. Decoding refuses unknown fields, repeated or unsorted identities,
 out-of-range values, and scopes that name boards or classes missing from the
 project. Older project formats reject the record. Removing the last rule
 restores the format required by the remaining data, so an unchanged project
-without rules keeps its bytes. Rules need adopted storage; the legacy
-single-document encoder refuses to discard them. The version number is
+without rules keeps its bytes. Rules need adopted storage, so the first rule
+in an older project adopts board folders, sheet occurrences and the allocation
+watermark in the same undo step. The legacy single-document encoder refuses to
+discard rules. The version number is
 tentative until integration. See [design-rules.md](design-rules.md).
 
 ### Intentional no-connect records

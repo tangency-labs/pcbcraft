@@ -68,6 +68,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
             }
         };
         assert_eq!(incremental, after);
+        crate::design_rules::tests::rules_ride_along(&mut session, "pcbcraft-project/45");
     }
 }
 
@@ -104,6 +105,8 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
         session.open_snapshot(reopened);
+        // Rules move a locked pair project to project/62 and back without the lock rule.
+        crate::design_rules::tests::rules_ride_along(&mut session, "pcbcraft-project/51");
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     }

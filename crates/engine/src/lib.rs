@@ -3067,6 +3067,12 @@ impl Project {
     pub(crate) fn prepare_designator_metadata(&mut self) -> Result<(), String> {
         #[cfg(test)]
         DESIGNATOR_METADATA_PREPARATIONS.with(|calls| calls.set(calls.get() + 1));
+        self.prepare_storage_metadata()
+    }
+
+    /// Adopt board folders, sheet occurrences and the numeric watermark for records that need
+    /// current storage; each step runs only when it is missing.
+    pub(crate) fn prepare_storage_metadata(&mut self) -> Result<(), String> {
         if self.layout.is_none() {
             *self = self.with_board_folders(".")?;
         }

@@ -677,6 +677,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
             let marked = |project: &Project| project.part_instance_map().values().filter(|part| !part.no_connects.is_empty()).count();
             assert_eq!((marked(&reopened), marked(&project)), (1, 1));
             assert_eq!(encode_documents(reopened).unwrap(), docs);
+            crate::design_rules::tests::rules_ride_along(&mut s, if compact { "pcbcraft-project/39" } else { "pcbcraft-project/24" });
         }
     }
 }
