@@ -1,6 +1,6 @@
 //! The orthographic camera of the 3D board view and its named views.
 //!
-//! Everything is in the shared board/1 frame (`docs/geometry-kernel.md`): +X along board X, +Y
+//! Everything is in the shared board/1 frame (`docs/design/geometry-kernel.md`): +X along board X, +Y
 //! along board −Y, +Z away from the top side, and nanometres. A camera is view state only; it
 //! never belongs to the project, its history or a saved file.
 

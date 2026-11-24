@@ -29,7 +29,6 @@ struct Drawn {
 }
 
 /// Per-view 3D state: whether the card is open, the camera and the derived scene.
-#[derive(Default)]
 pub(super) struct View3d {
     pub(super) open: bool,
     collapsed: bool,
@@ -41,6 +40,13 @@ pub(super) struct View3d {
     pending: Option<NamedView>,
     built: Option<Built>,
     texture: Option<(Drawn, TextureHandle)>,
+}
+
+// `Rect` has no `Default`; a closed view starts with `Rect::NOTHING`, the value `ui` resets it to.
+impl Default for View3d {
+    fn default() -> Self {
+        Self { open: false, collapsed: false, rect: Rect::NOTHING, viewport: Rect::NOTHING, camera: None, pending: None, built: None, texture: None }
+    }
 }
 
 impl std::fmt::Debug for View3d {
