@@ -11,7 +11,11 @@
 //! and solder mask checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
-    geometry::{ArcEdge, Contour, arc_bounds, arc_horizontal_crossings, arcs_meet, point_on_arc, point_on_segment, segment_meets_arc},
+    drawing::Drawing,
+    geometry::{
+        ArcEdge, Contour, arc_bounds, arc_horizontal_crossings, arcs_meet, arcs_meet_except, point_on_arc, point_on_segment, segment_meets_arc,
+        segment_meets_arc_except,
+    },
     setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
@@ -709,6 +713,34 @@ impl OutlineContour {
     }
 }
 
+impl OutlineContour {
+    /// Build a contour from the same directed drawing edges DRC measures, keeping its bounds.
+    fn from_edges(edges: impl Iterator<Item = (Point, Point, Option<ArcEdge>)>, curved: bool) -> Self {
+        let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        let edges = edges
+            .map(|(start, end, arc)| {
+                let edge = arc.map_or(ContourEdge::Line(start, end), ContourEdge::Arc);
+                let eb = edge.bounds();
+                bounds = [bounds[0].min(eb[0]), bounds[1].min(eb[1]), bounds[2].max(eb[2]), bounds[3].max(eb[3])];
+                edge
+            })
+            .collect();
+        Self { edges, bounds, curved }
+    }
+}
+
+/// Resolve each authored edge, including the closing edge when present.
+fn drawing_edges(drawing: &Drawing) -> impl Iterator<Item = (Point, Point, Option<ArcEdge>)> + '_ {
+    let points = &drawing.points;
+    let count = if drawing.closed { points.len() } else { points.len().saturating_sub(1) };
+    (0..count).map(|i| {
+        let start = points[i];
+        let end = points[(i + 1) % points.len()];
+        let arc = drawing.arcs.iter().find(|arc| arc.edge == i).map(|arc| ArcEdge { center: arc.center, start, end, direction: arc.direction });
+        (start, end, arc)
+    })
+}
+
 /// The board's Board Outline drawings: closed contours that bound the board, and every
 /// edge, closed or open, that copper must keep its edge clearance from. Closed contours whose
 /// boundaries cross, touch or share an edge are grouped into one union component, while each
@@ -782,6 +814,73 @@ fn contours_meet(a: &OutlineContour, b: &OutlineContour) -> bool {
                 }
         })
     })
+}
+
+/// Check for extra contact between edges, allowing only their intended shared vertices.
+fn extra_contact(u: ContourEdge, v: ContourEdge, shared: &[Point]) -> bool {
+    if !bounds_meet(u.bounds(), v.bounds()) {
+        return false;
+    }
+    match (u, v) {
+        (ContourEdge::Line(a, b), ContourEdge::Line(c, d)) => {
+            if shared.is_empty() {
+                courtyard::segments_meet(a, b, c, d)
+            } else {
+                // Two straight segments meeting at their endpoints can only have extra
+                // contact if they overlap, in which case a non-shared endpoint lies on both.
+                [(a, c, d), (b, c, d), (c, a, b), (d, a, b)].into_iter().any(|(p, x, y)| !shared.contains(&p) && point_on_segment(p, x, y))
+            }
+        }
+        (ContourEdge::Line(a, b), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(a, b)) => {
+            segment_meets_arc_except(a, b, arc, shared)
+        }
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) if shared.is_empty() => arcs_meet(a, b),
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) => arcs_meet_except(a, b, shared),
+    }
+}
+
+/// Validate an explicit replacement without changing DRC's treatment of existing drawings.
+/// Input rings are already structurally validated. Require one simple outer contour;
+/// every other simple contour must be strictly inside it, and outside every other cut-out.
+/// With disjoint boundaries, testing any vertex suffices to decide containment.
+pub(super) fn validate_selected_outline(drawings: &[Drawing]) -> Result<(), String> {
+    // Use the same exact line/arc ray predicate even for all-line input. This does not
+    // change the legacy DRC convention on existing drawings.
+    let contours: Vec<_> = drawings.iter().map(|d| OutlineContour::from_edges(drawing_edges(d), true)).collect();
+    let mut depth = vec![0; contours.len()];
+    for (i, contour) in contours.iter().enumerate() {
+        let count = contour.edges.len();
+        for (j, &a) in contour.edges.iter().enumerate() {
+            for (k, &b) in contour.edges.iter().enumerate().skip(j + 1) {
+                let mut shared = [a.start(); 2];
+                let mut n = 0;
+                if j == 0 && k + 1 == count {
+                    n = 1;
+                }
+                if k == j + 1 {
+                    shared[n] = b.start();
+                    n += 1;
+                }
+                if extra_contact(a, b, &shared[..n]) {
+                    return Err(format!("outline loop {} crosses or overlaps itself at edges {} and {}", i + 1, j + 1, k + 1));
+                }
+            }
+        }
+        for (j, other) in contours.iter().enumerate().take(i) {
+            if contours_meet(contour, other) {
+                return Err(format!("outline loops {} and {} cross, touch or overlap", j + 1, i + 1));
+            }
+            depth[i] += usize::from(in_contour(drawings[i].points[0], other));
+            depth[j] += usize::from(in_contour(drawings[j].points[0], contour));
+        }
+    }
+    if depth.iter().filter(|&&level| level == 0).count() != 1 {
+        return Err("the selected graphics must form exactly one outer outline".into());
+    }
+    if depth.iter().any(|&level| level > 1) {
+        return Err("an outline cut-out cannot enclose another cut-out".into());
+    }
+    Ok(())
 }
 
 /// The copper's smallest distance to any outline edge, and whether an edge enters its interior.
@@ -900,29 +999,13 @@ impl BoardView<'_> {
         let mut drawings = Vec::new();
         let mut edges = Vec::new();
         for drawing in &outline {
-            let points = &drawing.points;
-            let count = if drawing.closed { points.len() } else { points.len().saturating_sub(1) };
-            let mut contour_edges = Vec::with_capacity(if drawing.closed { count } else { 0 });
-            let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
-            for i in 0..count {
-                let start = points[i];
-                let end = points[(i + 1) % points.len()];
-                let arc =
-                    drawing.arcs.iter().find(|arc| arc.edge == i).map(|arc| ArcEdge { center: arc.center, start, end, direction: arc.direction });
-                edges.push(OutlineEdge { drawing: drawing.id, closed: drawing.closed, start, end, arc });
-                if drawing.closed {
-                    let edge = match arc {
-                        Some(arc) => ContourEdge::Arc(arc),
-                        None => ContourEdge::Line(start, end),
-                    };
-                    let eb = edge.bounds();
-                    bounds = [bounds[0].min(eb[0]), bounds[1].min(eb[1]), bounds[2].max(eb[2]), bounds[3].max(eb[3])];
-                    contour_edges.push(edge);
-                }
-            }
+            let as_edge = |(start, end, arc)| OutlineEdge { drawing: drawing.id, closed: drawing.closed, start, end, arc };
             if drawing.closed {
-                polygons.push(OutlineContour { edges: contour_edges, bounds, curved: !drawing.arcs.is_empty() });
+                let path = drawing_edges(drawing).inspect(|&edge| edges.push(as_edge(edge)));
+                polygons.push(OutlineContour::from_edges(path, !drawing.arcs.is_empty()));
                 drawings.push(drawing.id);
+            } else {
+                edges.extend(drawing_edges(drawing).map(as_edge));
             }
         }
         let mut component = vec![usize::MAX; polygons.len()];

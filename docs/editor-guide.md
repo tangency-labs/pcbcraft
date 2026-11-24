@@ -842,6 +842,14 @@ components, and a point is on the board when it lies inside an odd number of com
 When closed outlines meet, DRC reports an `ambiguous_outline` finding naming those
 drawings so the ambiguity is visible, while disjoint cut-outs elsewhere on the board
 remain cut-outs.
+To make an outline from existing graphics, select them on a non-copper layer
+such as Mechanical and choose **Layout → Modify → Set Board Outline from
+Selection**. The action keeps the original graphics and their circular arcs,
+and replaces the outline in one undo step. Ends must join exactly, and the
+selection must form one simple outer boundary with any cut-outs fully inside
+it and clear of each other. If it cannot form a valid outline, the status bar
+explains why and the old outline stays in place.
+
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a

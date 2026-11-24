@@ -56,6 +56,18 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
+    /// Replace the focused board outline through the same revision-checked command as MCP.
+    /// The standard command runner keeps the selection on success and shows refusals in status.
+    fn set_outline_from_selection(&mut self) {
+        let Some(target) = self.views.active.board.target else { return };
+        let drawings = self.views.active.board.drawing.selection();
+        if drawings.is_empty() {
+            return;
+        }
+        let params = serde_json::json!({"board":target.board,"drawings":drawings,"expected_revision":self.session.revision()});
+        self.run(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params);
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -241,6 +253,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let set_outline = RibbonTool {
+            icon: ToolIcon::Zone,
+            label: "Set Board Outline from Selection",
+            description: "Replace the board outline with the selected graphics",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.drawing.selection().is_empty(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -254,14 +275,15 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
+        let menu: Vec<_> = [delete, merge, set_outline].into_iter().chain(aligns).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
+            Some(5) => self.set_outline_from_selection(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
             _ => {}
         }
     }
