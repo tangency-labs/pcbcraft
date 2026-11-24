@@ -366,14 +366,16 @@ body and a raised part above it.
 
 Design checking reports two same-side courtyards only when their outlines
 overlap in plan and their bands share a positive thickness. Bands that only
-touch, such as one ending at 1 mm and another starting at 1 mm, are allowed.
+touch, such as one ending at 1 mm and another starting at 1 mm, are allowed,
+and a band whose minimum equals its maximum has no thickness to share.
 A finding between banded courtyards names both bands in millimeters.
 
 `courtyard_required: true` asks the library check to report the footprint
 when it has pads and draws no courtyard. The field is written only when true.
 
 A definition carrying either addition uses `pcbcraft-footprint/8`, which also
-accepts plated slots and round non-plated holes. Earlier readers refuse format 8
+accepts plated slots and round non-plated holes. A format 8 definition without pads
+needs at least one non-plated hole. Earlier readers refuse format 8
 rather than silently dropping a height. Removing every band and the flag returns the definition to its
 earlier format and bytes. Editable drafts and clipboard envelopes keep their
 existing format numbers; the fields are optional there.

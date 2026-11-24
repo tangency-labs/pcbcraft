@@ -185,10 +185,15 @@ impl HeightBand {
     }
 
     /// Two bands conflict when they share a height interval of positive thickness. Bands
-    /// that only touch, such as a part ending where another begins, leave room for both.
+    /// that only touch, such as a part ending where another begins, leave room for both, and
+    /// a flat band (equal bounds) has no thickness to share.
     pub fn meets(self, other: Self) -> bool {
-        let below = |band: Self, height: i64| band.max_nm.is_none_or(|max| height < max);
-        below(self, other.min_nm) && below(other, self.min_nm)
+        let low = self.min_nm.max(other.min_nm);
+        let high = match (self.max_nm, other.max_nm) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        high.is_none_or(|high| low < high)
     }
 
     /// The smallest band containing both, used when several outlines are compared together.

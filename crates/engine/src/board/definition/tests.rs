@@ -185,6 +185,13 @@ fn missing_courtyard_reported() {
         footprint("required-bare", true, false),
         footprint("required-drawn", true, true),
         footprint("optional-bare", false, false),
+        {
+            let (_, text) = footprint("required-padless", true, false);
+            let mut value: Value = serde_json::from_str(&text).unwrap();
+            value["pads"] = json!([]);
+            value["non_plated_holes"] = json!([{"center":{"x_nm":0,"y_nm":0},"diameter_nm":1_000_000}]);
+            ("footprints/required-padless.json".to_owned(), serde_json::to_string_pretty(&value).unwrap())
+        },
     ]
     .into_iter()
     .map(|(path, text)| (path.into(), text))
@@ -194,6 +201,111 @@ fn missing_courtyard_reported() {
     let loaded = session.execute(crate::library::sources::LOAD, &json!({"source":"yards","documents":documents})).unwrap();
     let source = loaded.as_array().unwrap().iter().find(|source| source["source"] == "yards").unwrap();
     assert_eq!(source["problems"], json!(["footprints/required-bare.json: footprint required-bare requires a courtyard but has none"]));
+
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.courtyard_required = true;
+    definition.graphics.retain(|graphic| graphic.purpose != GraphicPurpose::Courtyard);
+    definition.artwork.retain(|artwork| artwork.purpose != GraphicPurpose::Courtyard);
+    assert!(definition.missing_courtyard().is_some());
+    definition.pads.clear();
+    assert_eq!(definition.missing_courtyard(), None, "a footprint without pads needs no courtyard");
+}
+
+/// Bands conflict only when they share a positive thickness: flat bands and bands that only
+/// touch never do, whichever side they are on.
+#[test]
+fn height_band_meets_needs_positive_thickness() {
+    let band = |min_nm: i64, max_nm: Option<i64>| HeightBand { min_nm, max_nm };
+    let mm = 1_000_000;
+    for (a, b, meets) in [
+        (band(mm, Some(mm)), band(0, Some(5 * mm)), false),
+        (band(0, Some(0)), HeightBand::default(), false),
+        (band(0, Some(mm)), band(mm, Some(5 * mm)), false),
+        (band(0, Some(2 * mm)), band(mm, Some(5 * mm)), true),
+        (HeightBand::default(), HeightBand::default(), true),
+        (band(2 * mm, None), band(0, Some(3 * mm)), true),
+        (band(3 * mm, None), band(0, Some(3 * mm)), false),
+    ] {
+        assert_eq!(a.meets(b), meets, "{a:?} and {b:?}");
+        assert_eq!(b.meets(a), meets, "{b:?} and {a:?}");
+    }
+}
+
+/// The editor sets, keeps and clears the courtyard requirement: setting it needs the newest
+/// format, reopening keeps it, clearing it restores the former bytes, and a symbol refuses it.
+#[test]
+fn courtyard_requirement_set_kept_and_cleared_by_the_editor() {
+    use crate::authoring::{Action, Item, Kind, Session as Editor};
+    let metadata = |item: &Item, courtyard_required| Action::Metadata {
+        name: item.name.clone(),
+        license: item.license.clone(),
+        source: item.source.clone(),
+        reference_prefix: item.reference_prefix.clone(),
+        default_value: item.default_value.clone(),
+        symbol_settings: None,
+        footprint_reference: None,
+        courtyard_required,
+    };
+    let original = basic_components("resistor-0402").unwrap();
+    let mut editor = Editor::new(Item::edit_footprint(&original).unwrap(), true).unwrap();
+    let legacy = write_saved(&editor.snapshot().footprint().unwrap()).unwrap();
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(true))).unwrap();
+    let required = editor.snapshot().footprint().unwrap();
+    assert!(required.courtyard_required);
+    assert_eq!(required.format, HEIGHT_FORMAT);
+    let bytes = write_saved(&required).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["courtyard_required"], true);
+    assert_eq!(*read_saved(&bytes).unwrap(), required);
+    let reopened = Item::edit_footprint(&required).unwrap();
+    assert!(reopened.courtyard_required);
+    assert_eq!(reopened.footprint().unwrap(), required);
+
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), None)).unwrap();
+    assert!(editor.snapshot().courtyard_required, "an absent setting leaves the requirement alone");
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(false))).unwrap();
+    let cleared = editor.snapshot().footprint().unwrap();
+    assert!(!cleared.courtyard_required);
+    assert_eq!(cleared.format, LEGACY_FORMAT);
+    assert_eq!(write_saved(&cleared).unwrap(), legacy);
+
+    let mut symbol = Editor::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let before = symbol.snapshot();
+    let refused = symbol.execute(symbol.revision(), metadata(&before, Some(true))).unwrap_err();
+    assert_eq!(refused, "A courtyard requirement needs a footprint document.");
+    assert_eq!(symbol.snapshot(), before);
+    let mut item = (*before).clone();
+    item.courtyard_required = true;
+    assert!(item.validate().is_err(), "a symbol document cannot carry the requirement");
+}
+
+/// The newest format also carries plated slots and round non-plated holes beside a band, and
+/// such a footprint still counts as slotted.
+#[test]
+fn courtyard_band_with_slot_and_npth_round_trips() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    let pad = &mut definition.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 });
+    reformat(&mut definition);
+    assert_eq!(definition.format, "pcbcraft-footprint/5");
+    definition.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
+    reformat(&mut definition);
+    assert_eq!(definition.format, HEIGHT_FORMAT);
+    let bytes = write_saved(&definition).unwrap();
+    let read = read_saved(&bytes).unwrap();
+    assert_eq!(*read, definition);
+    assert!(read.has_plated_slots());
+    assert_eq!(read.non_plated_holes.len(), 1);
+    let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+    downgraded["format"] = json!("pcbcraft-footprint/5");
+    assert!(read_saved(&serde_json::to_vec(&downgraded).unwrap()).is_err());
 }
 
 /// Load an authored fixture and place its mapped component. Route tests optionally connect

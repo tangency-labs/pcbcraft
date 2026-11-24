@@ -7,9 +7,19 @@
   "additionalProperties": false,
   "required": ["format", "library", "id", "revision", "name", "license", "source", "pads", "graphics"],
   "dependentRequired": { "reference_offset": ["reference"] },
-  "anyOf": [
-    { "required": ["courtyard_required"], "properties": { "courtyard_required": { "const": true } } },
-    { "required": ["artwork"], "properties": { "artwork": { "contains": { "$ref": "#/$defs/has_height" } } } }
+  "allOf": [
+    {
+      "anyOf": [
+        { "required": ["courtyard_required"], "properties": { "courtyard_required": { "const": true } } },
+        { "required": ["artwork"], "properties": { "artwork": { "contains": { "$ref": "#/$defs/has_height" } } } }
+      ]
+    },
+    {
+      "anyOf": [
+        { "properties": { "pads": { "minItems": 1 } } },
+        { "required": ["non_plated_holes"] }
+      ]
+    }
   ],
   "properties": {
     "format": { "const": "pcbcraft-footprint/8" },
@@ -32,7 +42,6 @@
     "courtyard_required": { "type": "boolean" },
     "pads": {
       "type": "array",
-      "minItems": 1,
       "maxItems": 1024,
       "items": {
         "oneOf": [

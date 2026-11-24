@@ -422,3 +422,51 @@ fn overlap_default_band_is_violation() {
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert_eq!(findings[0].message, "Footprint courtyards overlap in height: from 0 mm up and 2 to 5 mm");
 }
+
+/// Circles of radius 1 mm, compared by their bounds, each claiming the given band.
+fn banded_rings(id: &str, bands: &[(i64, i64)]) -> FootprintDefinition {
+    let artwork = bands
+        .iter()
+        .map(|&(min_nm, max_nm)| {
+            let mut artwork = courtyard_art(Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 });
+            artwork.height_min_nm = Some(min_nm);
+            artwork.height_max_nm = Some(max_nm);
+            artwork
+        })
+        .collect();
+    definition(id, Vec::new(), artwork)
+}
+
+/// Bounds-only outlines also respect height bands: apart they pass, and when they meet the
+/// conservative finding names both bands in the order of its items, whichever is placed first.
+#[test]
+fn conservative_overlap_respects_bands_in_item_order() {
+    let ring = || banded_rings("ring", &[(0, 1_000_000)]);
+    let s = overlapping_in_plan(ring(), banded("high", Some(2_000_000), Some(5_000_000)));
+    assert!(bounds_overlap_now(&s));
+    assert!(courtyard_findings(&s).is_empty());
+    let s = overlapping_in_plan(banded("high", Some(2_000_000), Some(5_000_000)), ring());
+    assert!(courtyard_findings(&s).is_empty());
+
+    for ring_first in [true, false] {
+        let tall = banded("tall", Some(500_000), Some(5_000_000));
+        let s = if ring_first { overlapping_in_plan(ring(), tall) } else { overlapping_in_plan(tall, ring()) };
+        let findings = courtyard_findings(&s);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let ids: Vec<_> = view(&s).footprints().map(|f| f.id).collect();
+        assert_eq!(findings[0].items, ids);
+        let bands = if ring_first { ("0 to 1 mm", "0.5 to 5 mm") } else { ("0.5 to 5 mm", "0 to 1 mm") };
+        assert_eq!(findings[0].message, format!("{CONSERVATIVE} in height: {} and {}", bands.0, bands.1));
+    }
+}
+
+/// Several bounds-only outlines are compared together by the smallest band containing them
+/// all, so a part between two of their bands is still reported.
+#[test]
+fn conservative_overlap_uses_the_union_of_unsupported_bands() {
+    let rings = banded_rings("rings", &[(0, 1_000_000), (3_000_000, 4_000_000)]);
+    let s = overlapping_in_plan(rings, banded("middle", Some(1_500_000), Some(2_000_000)));
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, format!("{CONSERVATIVE} in height: 0 to 4 mm and 1.5 to 2 mm"));
+}

@@ -55,6 +55,10 @@ class FootprintSchemaTests(unittest.TestCase):
         self.assertFalse(validator.is_valid(dict(self.definition, format="pcbcraft-footprint/8")))
         for invalid in (dict(banded, purpose="silkscreen"), dict(banded, height_min_nm=-1), dict(banded, height_max_nm=100000001)):
             self.assertFalse(validator.is_valid(dict(value, artwork=[invalid])))
+        hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
+        padless = dict(self.definition, format="pcbcraft-footprint/8", courtyard_required=True, pads=[])
+        validator.validate(dict(padless, non_plated_holes=[hole]))
+        self.assertFalse(validator.is_valid(padless))
 
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""

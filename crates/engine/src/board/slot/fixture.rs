@@ -195,6 +195,31 @@ fn a_slot_connects_copper_through_the_stack() {
     assert_ne!(copper.pads[&key], copper.pads[&(key.0.clone(), "SH2".into())]);
 }
 
+/// Slotted footprints saved in the courtyard-height format keep their slot handling: the
+/// board clipboard still uses its slot envelope and fabrication still refuses the slots.
+#[test]
+fn banded_slot_footprints_keep_slot_envelopes_and_the_fabrication_refusal() {
+    use crate::board::definition::{Artwork, GraphicPurpose};
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let mut editor = editor();
+    let geometry = Geometry::Rectangle { min: Point { x_nm: -6_000_000, y_nm: -5_000_000 }, max: Point { x_nm: 6_000_000, y_nm: 5_000_000 } };
+    let mut artwork = Artwork::new(GraphicPurpose::Courtyard, Graphic { geometry, stroke_nm: 50_000, fill: Fill::None });
+    artwork.height_min_nm = Some(0);
+    artwork.height_max_nm = Some(3_000_000);
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(item.footprint().unwrap().format, "pcbcraft-footprint/8");
+    let mut session = place(&item, "Synthetic banded slotted package");
+    check_placed(&session);
+    let id = view(&session).footprints().next().unwrap().id;
+    let selection = BoardSelection { footprints: [id].into(), ..Default::default() };
+    let copied = session.execute(COPY, &json!({"items":selection,"expected_revision":session.revision()})).unwrap();
+    let fragment: Value = serde_json::from_str(copied["clipboard"].as_str().unwrap()).unwrap();
+    assert_eq!(fragment["format"], "pcbcraft-clipboard/8");
+    let circuit: Value = serde_json::from_str(fragment["circuits"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(circuit["format"], "pcbcraft-clipboard/7");
+}
+
 /// The editable and published versions are selected lazily, and malformed slot edits
 /// refuse the complete replacement without adding undo history.
 #[test]
