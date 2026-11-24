@@ -67,12 +67,33 @@ This tolerance is an estimate and will be revised once CI has rendered on more
 machines. Run the tests with `UPDATE_SNAPSHOTS=1` to rewrite the goldens after
 an intended change to the drawing.
 
+## Measuring and sections
+
+`pcbcraft-board-3d` measures and sections the same scene the view draws. Both
+are read-only.
+
+- `Scene::holes` lists the board's round through holes: via drills, circular
+  pad drills and footprint non-plated holes. Each centre is the exact board
+  value on the finished top surface (Z = 0), before tessellation.
+- `measure::Distance` measures between two points in whole nanometres and
+  reports millimetres with six decimals. Two hole centres 20 mm apart read
+  `20.000000 mm`. `measure::Path` measures a chain of points leg by leg and
+  gives the total.
+- `section::Plane` is normal to X, Y or Z at an offset along that axis in the
+  board/1 frame. It may be tilted up to 89° either way about the next axis (X
+  about Y, Y about Z, Z about X), and it keeps the positive or the negative side.
+  A larger tilt is refused. `section::section` lists the bodies the plane cuts,
+  with the cut edges, from the drawn triangles. A Z plane at half the board
+  thickness cuts the board and none of the part bodies on its sides.
+
 ## Limits
 
 - Only the substrate is drawn. Part bodies, copper, silkscreen and the solder
-  mask are not.
-- There is no picking, measuring or sectioning in 3D, and no 3D command for live
-  MCP yet.
+  mask are not, though a scene accepts extra bodies for them.
+- Measuring and sections are library calls. The card has no controls for them,
+  the image is not clipped to the kept side, and live MCP has no 3D command yet.
+- There is no picking in 3D, and no closest-distance or clearance check between
+  bodies.
 - The display chord is 10 µm, coarser on boards over 10 m. Holes are exact in the
   solid; the chord limits only how round they look.
 - Every frame after a change is drawn in software on the interface thread. This

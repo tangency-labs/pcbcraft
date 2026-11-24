@@ -68,19 +68,26 @@ impl BoardSolid {
             .filter(|drawing| outline_layers.contains(&drawing.layer))
             .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
             .collect();
-        let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
-        let footprints = board.footprints().flat_map(|footprint| {
-            // Circular pad drills only; plated slot openings are not yet subtracted.
-            let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
-            let holes =
-                footprint.non_plated_holes.into_iter().map(|hole| RoundDrill { center: board1_point(hole.center), diameter_nm: hole.diameter_nm });
-            pads.chain(holes)
-        });
-        let drills: Vec<_> = vias.chain(footprints).collect();
+        let drills = round_drills(board);
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
         let body = substrate::build(&outline, &drills, thickness.nm())?.transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
+}
+
+/// The round through drills the substrate subtracts, at their exact centres in the board/1
+/// frame's XY plane: via drills, circular pad drills and footprint non-plated holes, in that
+/// order. Plated slot openings are not included.
+pub fn round_drills(board: BoardView<'_>) -> Vec<RoundDrill> {
+    let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
+    let footprints = board.footprints().flat_map(|footprint| {
+        // Circular pad drills only; plated slot openings are not yet subtracted.
+        let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
+        let holes =
+            footprint.non_plated_holes.into_iter().map(|hole| RoundDrill { center: board1_point(hole.center), diameter_nm: hole.diameter_nm });
+        pads.chain(holes)
+    });
+    vias.chain(footprints).collect()
 }
 
 /// A board point in the board/1 frame's XY plane: X unchanged, Y negated. Exact; a value out of

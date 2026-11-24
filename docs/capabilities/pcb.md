@@ -184,11 +184,13 @@
   pan, zoom and seven named views on keys 1–6 and 0.
 - The thickness is labelled nominal when undeclared.
 - `pcbcraft-cli snapshot` writes a deterministic PNG of a named view.
+- Library calls measure exact hole centres and list the bodies an X, Y or Z section plane cuts.
 
 ### Remaining scope
 
-- Part bodies, copper and mask in 3D, picking, measuring and sectioning, live MCP view commands and
-  STEP export ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+- Part bodies, copper and mask in 3D, picking, measuring and section controls in the card, clipped
+  section images, live MCP view commands and STEP export
+  ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
 
 ## Implementation notes
 
