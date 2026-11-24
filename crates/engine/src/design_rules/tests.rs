@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     board::track::tests::routed_fixture,
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
+    persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
 };
 
 /// A schematic project with one empty board, built only through shared commands.
@@ -208,10 +208,11 @@ fn class_rules_need_no_board() {
     assert!(Arc::ptr_eq(&saved, &session.snapshot().unwrap()));
 }
 
-/// Rules select the new project format; removing them restores the earlier bytes; older formats
-/// refuse the field and the new format refuses a missing, empty or unknown record.
+/// Rules are an optional record of the current project format: adding one changes only the
+/// entry point, removing it restores the earlier bytes, earlier headers refuse the record, and
+/// an empty or unknown record is refused.
 #[test]
-fn design_rule_format_round_trips_and_refuses_mismatched_headers() {
+fn design_rule_record_round_trips_and_refuses_earlier_headers() {
     for mut session in [board_fixture(), routed_fixture()] {
         let original = encode_documents(session.snapshot().unwrap()).unwrap();
         let original_text = String::from_utf8(original[ENTRY_POINT].clone()).unwrap();
@@ -220,21 +221,24 @@ fn design_rule_format_round_trips_and_refuses_mismatched_headers() {
         // Only the project document changes.
         assert!(documents.iter().all(|(path, bytes)| path == ENTRY_POINT || original.get(path) == Some(bytes)));
         let text = String::from_utf8(documents[ENTRY_POINT].clone()).unwrap();
-        assert!(text.contains("\"format\": \"pcbcraft-project/62\""), "{text}");
+        assert_eq!(format_of(&original), CURRENT_PROJECT_FORMAT);
+        assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
+        assert!(!original_text.contains("design_rules"), "{original_text}");
         assert!(text.contains("\"design_rules\": {\"format\":\"pcbcraft-design-rules/1\",\"rules\":[\n    {"), "{text}");
         assert_eq!(reopen(&session)[0].id, rule);
-        let old_format = original_text.lines().find(|line| line.contains("\"format\"")).unwrap().to_owned();
         let refuse = |text: String| {
             let mut changed = documents.clone();
             changed.insert(ENTRY_POINT.to_owned(), text.into_bytes());
             decode_documents(&changed).unwrap_err()
         };
-        // The earlier header with the new field, and the new header without the field.
-        assert!(refuse(text.replacen("\"format\": \"pcbcraft-project/62\"", old_format.trim().trim_end_matches(','), 1)).contains("design rules"));
+        // An earlier header with the record, and the current header without it (the record is optional).
+        let current = format!("\"format\": \"{CURRENT_PROJECT_FORMAT}\"");
+        assert!(refuse(text.replacen(&current, "\"format\": \"pcbcraft-project/56\"", 1)).contains("design_rules"));
         let record_start = text.find("  \"design_rules\"").unwrap();
         let record_end = record_start + text[record_start..].find("]},\n").unwrap() + 4;
-        let without = format!("{}{}", &text[..record_start], &text[record_end..]);
-        assert!(refuse(without).contains("design rules"));
+        let mut without = documents.clone();
+        without.insert(ENTRY_POINT.to_owned(), format!("{}{}", &text[..record_start], &text[record_end..]).into_bytes());
+        assert_eq!(encode_documents(decode_documents(&without).unwrap()).unwrap(), original);
         // An empty list, an unknown record format and an unknown field in a saved rule.
         let rule_line = text.lines().find(|line| line.contains(&rule.to_string()) && line.contains("\"kind\"")).unwrap();
         assert!(!refuse(text.replace(&format!("{rule_line}\n"), "")).is_empty());
@@ -250,16 +254,22 @@ fn format_of(documents: &crate::persistence::Documents) -> String {
     serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].as_str().unwrap().to_owned()
 }
 
-/// Add one rule to a session whose project saves as `earlier`, and check that project/62 keeps
-/// every other record: only the entry point changes, the bytes are stable on re-encode and in
-/// the packed archive, and removing the rule from the reopened /62 project, or from the session,
-/// saves the earlier bytes again. Other modules call this from their own record fixtures.
-pub(crate) fn rules_ride_along(session: &mut Session, earlier: &str) {
+/// Add one rule to a session with other optional records, and check that the current format
+/// keeps every one: only the entry point changes, the bytes are stable on re-encode and in the
+/// packed archive, an earlier header refuses the record, and removing the rule from the reopened
+/// project, or from the session, saves the earlier bytes again. Other modules call this from
+/// their own record fixtures.
+pub(crate) fn rules_ride_along(session: &mut Session) {
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(format_of(&before), earlier);
+    assert_eq!(format_of(&before), CURRENT_PROJECT_FORMAT);
     let rule = create(session, definition("Ride along", "clearance_nm", json!({}), 100_000));
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(format_of(&documents), "pcbcraft-project/62");
+    assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
+    let mut earlier = documents.clone();
+    let mut entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+    entry["format"] = json!("pcbcraft-project/56");
+    earlier.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
+    assert!(decode_documents(&earlier).unwrap_err().contains("design_rules"));
     assert!(documents.iter().all(|(path, bytes)| path == ENTRY_POINT || before.get(path) == Some(bytes)));
     assert_eq!(before.keys().collect::<Vec<_>>(), documents.keys().collect::<Vec<_>>());
     let reopened = decode_documents(&documents).unwrap();
@@ -284,7 +294,7 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     historical.layout = None;
     historical.numeric_id_high_water = None;
     Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
-    let historical_documents = encode_documents(Arc::new(historical)).unwrap();
+    let historical_documents = crate::persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
     assert_eq!(format_of(&historical_documents), "pcbcraft-project/6");
     let mut session = Session::default();
     session.open_snapshot(decode_documents(&historical_documents).unwrap());
@@ -296,7 +306,7 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     let adopted = session.snapshot().unwrap();
     assert!(adopted.layout.is_some() && adopted.numeric_id_high_water.is_some() && adopted.has_sheet_occurrences());
     let documents = encode_documents(adopted).unwrap();
-    assert_eq!(format_of(&documents), "pcbcraft-project/62");
+    assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
     assert_eq!(reopen(&session).iter().map(|rule| rule.id).collect::<Vec<_>>(), vec![rule]);
     session.apply("edit.undo", &Value::Null).unwrap();
     let restored = session.snapshot().unwrap();
