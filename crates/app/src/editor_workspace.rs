@@ -1193,6 +1193,15 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            // The 3D card floats on the right below the DRC card when that is open.
+            let mut view3d_area = drc_area;
+            let drc_rect = self.views.active.board.drc.rect;
+            if drc_rect.is_positive() {
+                view3d_area.min.y = view3d_area.min.y.max(drc_rect.bottom());
+            }
+            let target = self.views.active.board.target;
+            self.views.active.board.view3d.show(ui, view3d_area, &self.session, target, self.preferences.units);
+            covered.push(self.views.active.board.view3d.rect);
         }
         for (id, rect) in panes {
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();

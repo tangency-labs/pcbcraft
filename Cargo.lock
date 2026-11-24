@@ -2922,6 +2922,7 @@ dependencies = [
  "js-sys",
  "keyring",
  "log",
+ "pcbcraft-board-3d",
  "pcbcraft-chrome",
  "pcbcraft-engine",
  "pcbcraft-mcp",
@@ -2939,6 +2940,17 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "winit",
+]
+
+[[package]]
+name = "pcbcraft-board-3d"
+version = "0.1.0"
+dependencies = [
+ "pcbcraft-board-solid",
+ "pcbcraft-engine",
+ "pcbcraft-geometry",
+ "png 0.18.1",
+ "serde_json",
 ]
 
 [[package]]
@@ -2970,6 +2982,7 @@ dependencies = [
 name = "pcbcraft-cli"
 version = "0.1.0"
 dependencies = [
+ "pcbcraft-board-3d",
  "pcbcraft-engine",
  "pcbcraft-mcp",
  "pcbcraft-storage",

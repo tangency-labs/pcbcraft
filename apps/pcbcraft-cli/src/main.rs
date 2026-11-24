@@ -1,4 +1,5 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout;
+//! `pcbcraft-cli snapshot` writes a PNG of a named 3D view.
 
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
@@ -16,6 +17,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
+       pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
+                        Write a PNG of the board in a named 3D view: top, bottom, front, back,
+                        left, right or iso. The project is read without a lock and never changed.
+                        The default size is 800x600.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -35,6 +40,10 @@ fn main() -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
+        [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
+            Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
+            None => Err(format!("unrecognized snapshot view or options\n{USAGE}")),
+        },
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{USAGE}")),
@@ -130,6 +139,37 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>, wait: Optio
     })
 }
 
+/// The default snapshot size in pixels.
+const SNAPSHOT_SIZE: [u32; 2] = [800, 600];
+
+/// The named view and an optional `--size WIDTHxHEIGHT`; `None` for anything else.
+fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcbcraft_board_3d::NamedView, [u32; 2])> {
+    let view = pcbcraft_board_3d::NamedView::from_name(view.to_str()?)?;
+    match options {
+        [] => Some((view, SNAPSHOT_SIZE)),
+        [flag, size] if flag == "--size" => {
+            let (width, height) = size.to_str()?.split_once('x')?;
+            Some((view, [width.parse().ok()?, height.parse().ok()?]))
+        }
+        _ => None,
+    }
+}
+
+/// Render the project's board in a named view and write the PNG. The project is opened as a
+/// preview, so no lock is taken and no interrupted save is recovered.
+fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32; 2], output: &Path) -> Result<(), String> {
+    pcbcraft_board_3d::render::check_size(size).map_err(|error| error.to_string())?;
+    let opened = load_project(project, SessionScope::ReadOnly)?;
+    let target = opened.board_target().ok_or("the project has no addressed board")?;
+    let board = opened.board_view(target).ok_or("the project has no addressed board")?;
+    let scene = pcbcraft_board_3d::Scene::board(board).map_err(|error| error.to_string())?;
+    let png = pcbcraft_board_3d::snapshot(&scene, view, size).and_then(|image| image.to_png()).map_err(|error| error.to_string())?;
+    std::fs::write(output, png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    let nominal = if scene.thickness() == pcbcraft_board_3d::Thickness::NominalFallback { " (thickness nominal)" } else { "" };
+    println!("{} view written to {}{nominal}", view.name(), output.display());
+    Ok(())
+}
+
 /// Serve the selected backend on stdio.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
@@ -156,6 +196,19 @@ mod tests {
             assert_eq!(headless_options(&options(bad)), None, "{bad:?}");
         }
         assert_eq!(connect_options(&options(&["--read-only"])), None);
+    }
+
+    /// A snapshot takes a named view and an optional size, and refuses anything else.
+    #[test]
+    fn snapshot_takes_a_named_view_and_an_optional_size() {
+        use pcbcraft_board_3d::NamedView;
+        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((NamedView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((NamedView::Top, [320, 200])));
+        let bad: [(&str, &[&str]); 6] =
+            [("Top", &[]), ("section", &[]), ("top", &["--size"]), ("top", &["--size", "320"]), ("top", &["--size", "ax2"]), ("top", &["-s", "2x2"])];
+        for (view, flags) in bad {
+            assert_eq!(snapshot_options(view.as_ref(), &options(flags)), None, "{view} {flags:?}");
+        }
     }
 
     /// Connect takes a token file and a wait once each.

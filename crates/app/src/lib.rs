@@ -13,6 +13,7 @@ mod arrangements;
 mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
+mod board_3d;
 mod board_appearance;
 mod board_canvas;
 mod board_clipboard;
@@ -1263,6 +1264,15 @@ impl PcbApp {
                 active: self.views.active.camera.mirrored(),
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             });
+            navigate.push(RibbonTool {
+                icon: ToolIcon::View3d,
+                label: "3D view",
+                description: "Show the board in 3D: keys 1 to 6 and 0 pick the named views",
+                shortcut: "",
+                enabled: self.session.project().and_then(|project| project.board_target()).is_some(),
+                active: self.views.active.board.view3d.open,
+                menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
+            });
         }
         match workspace::ribbon_group(ui, "Navigate", &navigate) {
             Some(0) => self.fit_view(self.views.active.id()),
@@ -1270,6 +1280,7 @@ impl PcbApp {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
             }
+            Some(2) => self.views.active.board.view3d.toggle(),
             _ => {}
         }
         workspace::ribbon_separator(ui);

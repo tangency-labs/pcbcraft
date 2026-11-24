@@ -100,6 +100,8 @@ pub enum ToolIcon {
     Drc,
     Measure,
     FlipView,
+    /// An isometric board slab: open the 3D view.
+    View3d,
     Outputs,
     Factory,
     Refill,
@@ -1800,6 +1802,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             line(&[(38.0, 16.0), (56.0, 46.0), (38.0, 46.0), (38.0, 16.0)], stroke(4.0, accent));
         }
         ToolIcon::Factory => paint_factory(p, center, size, ink, accent),
+        ToolIcon::View3d => {
+            // A slab seen from above and to the side: the top face in the accent, then its outline.
+            let top = [(32.0, 14.0), (58.0, 27.0), (32.0, 40.0), (6.0, 27.0)];
+            p.add(Shape::convex_polygon(top.iter().map(|&(x, y)| at(x, y)).collect(), accent, Stroke::NONE));
+            line(&[(6.0, 27.0), (32.0, 14.0), (58.0, 27.0), (58.0, 37.0), (32.0, 50.0), (6.0, 37.0), (6.0, 27.0)], stroke(3.5, ink));
+            line(&[(6.0, 27.0), (32.0, 40.0), (58.0, 27.0)], stroke(3.0, ink));
+            line(&[(32.0, 40.0), (32.0, 50.0)], stroke(3.0, ink));
+        }
         ToolIcon::Outputs => {
             line(&[(14.0, 6.0), (40.0, 6.0), (50.0, 16.0), (50.0, 58.0), (14.0, 58.0), (14.0, 6.0)], stroke(4.0, ink));
             line(&[(32.0, 20.0), (32.0, 46.0)], stroke(4.0, accent));

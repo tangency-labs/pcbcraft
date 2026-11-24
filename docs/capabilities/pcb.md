@@ -176,6 +176,20 @@
   neighbors across layers.
 - Further propagation and zone integration remain in #248.
 
+## 3D board view
+
+### Available
+
+- [Read-only View → 3D view card](../pcb/board-3d-view.md) of the board substrate solid with orbit,
+  pan, zoom and seven named views on keys 1–6 and 0.
+- The thickness is labelled nominal when undeclared.
+- `pcbcraft-cli snapshot` writes a deterministic PNG of a named view.
+
+### Remaining scope
+
+- Part bodies, copper and mask in 3D, picking, measuring and sectioning, live MCP view commands and
+  STEP export ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+
 ## Implementation notes
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).

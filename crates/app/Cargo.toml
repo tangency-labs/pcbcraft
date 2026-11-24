@@ -31,6 +31,7 @@ name = "board_perf_window"
 required-features = ["performance-harness"]
 
 [dependencies]
+pcbcraft-board-3d = { path = "../board-3d" }
 pcbcraft-chrome = { workspace = true }
 pcbcraft-engine = { workspace = true }
 eframe = { workspace = true }
