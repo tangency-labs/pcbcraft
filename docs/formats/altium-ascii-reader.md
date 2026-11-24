@@ -32,3 +32,25 @@ A record cut off at the end of the file, a property without `=`, an empty
 property name and a record over a limit are reported as errors carrying the byte
 offset and line where the record or property starts. Reading stops at the first
 error; nothing after it is read.
+
+## Values
+
+`values` decodes a property's raw value on request, exactly and without
+floating-point arithmetic:
+
+| Written as | Example | Decoded to |
+| --- | --- | --- |
+| Length in mil, at most four decimals | `5940.942mil` | whole internal units of 1/10,000 mil (2.54 nm) |
+| Raw internal units, at most six decimals | `37548426.765643` | millionths of an internal unit |
+| Angle in degrees, plain or with exponent | `2.70000000000000E+0002` | whole microdegrees, rounded once |
+| Flag | `TRUE`, `FALSE` | `bool`, ignoring ASCII case |
+| Word from a fixed list | `Manual` | the paired value, ignoring ASCII case |
+| Whole number | `72` | `i64` |
+| Text, or a list of character codes | `65,66` | UTF-8 text |
+
+Conversion to nanometres rounds once to the nearest nanometre, halves away from
+zero; a length that is a multiple of 0.005 mil converts exactly. Lengths are
+limited to the engine's 1 km either side of zero and angles to 360 degrees either
+side of zero. A malformed, too precise or out-of-range value is reported with the
+record's kind, byte offset and line, the property name and at most 64 bytes of
+the value.
