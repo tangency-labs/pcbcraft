@@ -422,3 +422,32 @@ fn non_boolean_loop_flags_are_refused() {
         assert!(matches!(s.execute(ADD_TRACKS, &params), Err(CommandError::InvalidParams(_))), "{field}");
     }
 }
+
+/// Loop removal would treat displaced copper as old copper, so `remove_loops` and `dry_run`
+/// are refused with `replacements` or `via_moves`, and the board stays unchanged.
+#[test]
+fn loop_flags_with_displacements_are_refused() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let revision = s.revision();
+    for flag in ["remove_loops", "dry_run"] {
+        for displaced in ["replacements", "via_moves"] {
+            let params = json!({
+                "board": board(&s),
+                "layer": front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": detour(a, b, 6 * MM),
+                flag: true,
+                displaced: [],
+                "expected_revision": s.revision(),
+            });
+            let Err(CommandError::InvalidParams(message)) = s.execute(ADD_TRACKS, &params) else {
+                panic!("{flag} with {displaced} was not refused");
+            };
+            assert!(message.contains("via_moves"), "{message}");
+            assert_eq!(s.revision(), revision);
+        }
+    }
+}
