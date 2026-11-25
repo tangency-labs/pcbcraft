@@ -599,10 +599,16 @@ fn gerber_x3_round_trip_fixture_has_expected_fitted_placements() -> Result<(), B
         }
         let at = p(placement.position.x_nm - origin.x_nm, origin.y_nm - placement.position.y_nm);
         let pins = placement.pads.into_iter().map(|pad| pad.number).collect::<BTreeSet<_>>();
-        assert!(fitted.insert(placement.reference, (placement.bottom, at, pins)).is_none());
+        assert!(fitted.insert(placement.reference.into_owned(), (placement.bottom, at, pins)).is_none());
     }
     let pins = || BTreeSet::from([String::from("1"), String::from("2")]);
-    assert_eq!(fitted, BTreeMap::from([("R1", (true, p(22_999_999, 31_000_004), pins())), ("R2", (false, p(-999_999, 999_994), pins()))]));
+    assert_eq!(
+        fitted,
+        BTreeMap::from([
+            (String::from("R1"), (true, p(22_999_999, 31_000_004), pins())),
+            (String::from("R2"), (false, p(-999_999, 999_994), pins()))
+        ])
+    );
     Ok(())
 }
 
@@ -826,7 +832,7 @@ fn gerber_x3_read_back_matches_the_board_placement_list() -> Result<(), Box<dyn 
         let row = board_view.placement_row(&placement.id, None)?;
         assert_eq!(row.at, frame.to_output(placement.position));
         let pins: BTreeMap<_, _> = placement.pads.iter().map(|pad| (pad.number.clone(), frame.to_output(pad.center))).collect();
-        expected.insert(placement.reference.to_owned(), (placement.bottom, row.at, pins, placement.value.into_owned()));
+        expected.insert(placement.reference.into_owned(), (placement.bottom, row.at, pins, placement.value.into_owned()));
     }
     assert_eq!(expected.keys().map(String::as_str).collect::<Vec<_>>(), ["R1", "R2"]);
     let decoded: BTreeMap<_, _> = read
