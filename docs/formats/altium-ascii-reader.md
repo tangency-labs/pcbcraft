@@ -35,8 +35,9 @@ error; nothing after it is read.
 
 ## Values
 
-`values` decodes a property's raw value on request, exactly and without
-floating-point arithmetic:
+`values` decodes a property's raw value on request without floating-point
+arithmetic. Lengths retain the exact source value in native units; angles
+round once after checking the exact input range.
 
 | Written as | Example | Decoded to |
 | --- | --- | --- |
@@ -45,12 +46,15 @@ floating-point arithmetic:
 | Angle in degrees, plain or with exponent | `2.70000000000000E+0002` | whole microdegrees, rounded once |
 | Flag | `TRUE`, `FALSE` | `bool`, ignoring ASCII case |
 | Word from a fixed list | `Manual` | the paired value, ignoring ASCII case |
-| Whole number | `72` | `i64` |
+| Whole number, optional sign followed by digits | `72` | `i64` |
 | Text, or a list of character codes | `65,66` | UTF-8 text |
 
 Conversion to nanometres rounds once to the nearest nanometre, halves away from
-zero; a length that is a multiple of 0.005 mil converts exactly. Lengths are
-limited to the engine's 1 km either side of zero and angles to 360 degrees either
-side of zero. A malformed, too precise or out-of-range value is reported with the
-record's kind, byte offset and line, the property name and at most 64 bytes of
-the value.
+zero; a length that is a multiple of 0.005 mil converts exactly. The length
+limit is the largest representable native-unit value not beyond the engine's
+1 km limit on either side of zero. Angles must be within ±360° before rounding
+to the nearest microdegree, halves away from zero. Angle exponents may range
+from −64 to +64, including on zero. Whole numbers do not accept a decimal point
+or exponent. A malformed, too precise or out-of-range value is reported with
+the record's kind, byte offset and line, the property name and at most 64 bytes
+of the value.
