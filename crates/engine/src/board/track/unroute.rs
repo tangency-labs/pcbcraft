@@ -28,6 +28,7 @@ std::thread_local! {
     static CANDIDATE_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLAN_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DELTA_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_REPORT_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Own the immutable inputs while any native or browser work queue advances the planner.
@@ -87,17 +88,16 @@ pub(crate) fn pad_address(value: &Value) -> Option<super::super::Pad> {
     super::super::Pad::parse(value["footprint"].as_str()?, value["pad"].as_str()?)
 }
 
-#[derive(serde::Serialize)]
-struct KeptCopper {
-    id: Uuid,
-    reason: &'static str,
-}
-
-impl KeptCopper {
-    /// Identify a track or via left in place because it is locked.
-    fn locked(id: Uuid) -> Self {
-        Self { id, reason: "locked" }
+/// Render the ordered lock IDs one entry per unit, then move the array into the report.
+async fn kept_report(kept: BTreeSet<Uuid>) -> Value {
+    let mut entries = Vec::with_capacity(kept.len());
+    for id in kept {
+        yield_unit().await;
+        entries.push(json!({"id":id,"reason":"locked"}));
+        #[cfg(test)]
+        KEPT_REPORT_ITEMS.with(|items| items.set(items.get() + 1));
     }
+    Value::Array(entries)
 }
 
 /// Resolve a copper node to its ID only if it is locked; pads cannot be locked copper.
@@ -143,7 +143,7 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
     let mut report = Map::new();
     report.insert("dry_run".into(), Value::Bool(dry_run));
     report.insert("removed".into(), Value::Object(removed));
-    report.insert("kept".into(), json!(kept));
+    report.insert("kept".into(), kept_report(kept).await);
     report.insert("requested".into(), json!({"from":params["from"],"to":params["to"]}));
     report.insert("unrouted".into(), Value::Array(unrouted));
     Ok((candidate.filter(|_| !dry_run), Value::Object(report)))
@@ -295,7 +295,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
 struct Cut {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
-    kept: Vec<KeptCopper>,
+    kept: BTreeSet<Uuid>,
     unrouted: Vec<Value>,
 }
 
@@ -509,13 +509,15 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 continue;
             }
             // A surviving lock anchors a floating component, just as an explicit via does.
-            let mut locks = Vec::new();
+            let mut has_lock = false;
             for &n in &component {
                 yield_unit().await;
-                locks.extend(locked_id(lands.len(), tracks, vias, n));
+                if let Some(id) = locked_id(lands.len(), tracks, vias, n) {
+                    kept.insert(id);
+                    has_lock = true;
+                }
             }
-            if !locks.is_empty() {
-                kept.extend(locks);
+            if has_lock {
                 continue;
             }
             for n in component {
@@ -543,7 +545,6 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     }
     let unrouted =
         if separated { airwire_delta(view, &contacts, &lands, (from, to), &affected, &no_removals, &mut before).await } else { Vec::new() };
-    let kept = kept.into_iter().map(KeptCopper::locked).collect();
     Ok(Cut { tracks: track_ids, vias: via_ids, kept, unrouted })
 }
 

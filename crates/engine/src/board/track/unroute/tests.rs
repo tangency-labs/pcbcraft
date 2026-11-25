@@ -375,6 +375,69 @@ fn unroute_connection_cuts_unlocked_copper_and_reports_scoped_locks() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// With no candidate to build, report-only apply must still yield for every lock entry.
+#[test]
+fn kept_reports_yield_per_lock_for_both_unroute_commands() {
+    let Tee { mut session, mut args, front, tip, junction, arm, .. } = tee();
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    let board = Arc::make_mut(&mut project.board);
+    board.tracks.retain(|track| track.id != arm);
+    board.vias.clear();
+    // Long end segments avoid skipping an interior segment via a land or the trunk.
+    // IDs run opposite to the route so discovery order is not the report order.
+    const LOCKS: i64 = 16;
+    let point = |i| Point {
+        x_nm: tip.x_nm,
+        y_nm: match i {
+            0 => tip.y_nm,
+            LOCKS => junction.y_nm,
+            _ => tip.y_nm - 650_000 + (junction.y_nm - tip.y_nm + 1_300_000) * (i - 1) / (LOCKS - 2),
+        },
+    };
+    for i in 0..LOCKS {
+        board.tracks.push(Track {
+            id: Uuid::from_u128((LOCKS - i) as u128),
+            locked: true,
+            layer: front,
+            width_nm: 50_000,
+            start: point(i),
+            end: point(i + 1),
+        });
+    }
+    board.tracks.sort_by_key(|track| track.id);
+    session.open_snapshot(Arc::new(project));
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    args["expected_revision"] = json!(revision);
+    let part_args = json!({"board":args["board"],"footprint":args["from"]["footprint"],"expected_revision":revision});
+    let expected = Value::Array((1..=LOCKS).map(|i| json!({"id":Uuid::from_u128(i as u128),"reason":"locked"})).collect());
+
+    for (command, args) in [(UNROUTE_CONNECTION, &args), (part::UNROUTE_PART, &part_args)] {
+        KEPT_REPORT_ITEMS.with(|items| items.set(0));
+        let mut job = session.prepare_copper_edit(command, args).unwrap();
+        loop {
+            let before = KEPT_REPORT_ITEMS.with(Cell::get);
+            let done = job.step(1);
+            assert!(KEPT_REPORT_ITEMS.with(Cell::get) - before <= 1, "{command} rendered several locks in one step");
+            if done {
+                break;
+            }
+        }
+        assert_eq!(KEPT_REPORT_ITEMS.with(Cell::get), LOCKS as usize, "{command} did not budget each report entry");
+        let (after, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+        let report = report.unwrap();
+        assert_eq!(report["kept"], expected);
+        if command == UNROUTE_CONNECTION {
+            assert_eq!(report["removed"], json!({"tracks":[],"vias":[]}));
+            assert_eq!(report["unrouted"], json!([]));
+        } else {
+            assert_eq!(report["removed_by_net"], json!([]));
+        }
+        assert_eq!(after, revision);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// Malformed, stale, wrong-net and ambiguous requests must fail before publishing any cut.
 #[test]
 fn invalid_endpoints_and_nonexclusive_arms_do_not_edit() {

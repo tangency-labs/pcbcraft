@@ -16,7 +16,7 @@ struct NetRemoval {
 #[derive(Default)]
 struct PartRemoval {
     removed_by_net: Vec<NetRemoval>,
-    kept: Vec<KeptCopper>,
+    kept: BTreeSet<Uuid>,
 }
 
 impl Session {
@@ -49,7 +49,9 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
         let vias: Vec<_> = removed_by_net.iter().flat_map(|net| net.vias.iter().copied()).collect();
         delete_candidate(project, &tracks, &vias).await?
     };
-    Ok((candidate.filter(|_| !dry_run), json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":removed_by_net,"kept":kept})))
+    let mut report = json!({"dry_run":dry_run,"footprint":footprint,"removed_by_net":removed_by_net});
+    report["kept"] = kept_report(kept).await;
+    Ok((candidate.filter(|_| !dry_run), report))
 }
 
 /// Resolve by intrinsic membership, never by the display name, and only walk islands
@@ -143,7 +145,7 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, Comma
     let no_removals = vec![false; nodes];
     let mut protected = vec![false; nodes];
     let mut report = BTreeMap::new();
-    let mut kept = Vec::new();
+    let mut kept = BTreeSet::new();
     for root in (0..pads).filter(|&node| selected(node)) {
         yield_unit().await;
         if seen.get_mut(root).map(|seen| std::mem::replace(seen, true)) != Some(false) {
@@ -170,7 +172,9 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, Comma
         island.sort_unstable();
         for &node in &island {
             yield_unit().await;
-            kept.extend(locked_id(pads, tracks, vias, node).map(KeptCopper::locked));
+            if let Some(id) = locked_id(pads, tracks, vias, node) {
+                kept.insert(id);
+            }
         }
         if !reserve_paths(&contacts, &island, anchor, &no_removals, &mut parent, &mut protected).await {
             continue;
@@ -209,7 +213,6 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, Comma
             group
         })
         .collect();
-    kept.sort_unstable_by_key(|entry| entry.id);
     Ok(PartRemoval { removed_by_net, kept })
 }
 
