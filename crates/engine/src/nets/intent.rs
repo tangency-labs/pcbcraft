@@ -513,6 +513,7 @@ impl Session {
         }
         let candidate = request.target.replace(project, intent)?;
         if !request.dry_run {
+            candidate.carry_net_proof_after_intent_edit(project);
             self.publish_prepared_change(candidate, 0);
         }
         Ok(())

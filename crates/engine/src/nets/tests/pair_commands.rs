@@ -74,6 +74,43 @@ fn pair_commands_round_trip_and_one_step_undo() {
     }
 }
 
+/// A checked net or class voltage edit keeps pair previews and commits available immediately,
+/// without a save/reopen or full record/graph validation on either path.
+#[test]
+fn pair_edits_remain_available_after_authored_voltage_changes() {
+    for class_target in [false, true] {
+        let (mut session, [p, n, _]) = pair_fixture(false);
+        let target = if class_target {
+            apply(&mut session, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+            let project = session.project().unwrap();
+            json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[0].id})
+        } else {
+            let project = session.project().unwrap();
+            let address = NetAddress { project: project.id(), scope: project.net_scope(), net: p };
+            json!({"kind":"net","address":address})
+        };
+        let validations = || super::super::validation::RECORD_VALIDATIONS.with(std::cell::Cell::get);
+        let before = validations();
+        let revision = session.revision();
+        apply(
+            &mut session,
+            super::super::intent::SET,
+            json!({"version":1,"target":target,"intent":{"working_voltage":{"magnitude":{"value":"5","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}}}),
+        );
+        assert_eq!(session.revision(), revision + 1);
+        let voltage_revision = session.revision();
+        let pair = new_pair_id().unwrap();
+        let mut request = json!({"pair":pair,"name":"Differential","positive":p,"negative":n,"expected_revision":voltage_revision,"dry_run":true});
+        let preview = session.execute(CREATE_PAIR, &request).unwrap();
+        assert_eq!(preview["pair_change"]["changed"], json!(true));
+        assert_eq!(session.revision(), voltage_revision);
+        request["dry_run"] = json!(false);
+        session.apply(CREATE_PAIR, &request).unwrap();
+        assert_eq!(session.project().unwrap().differential_pairs()[0].id, pair);
+        assert_eq!(validations(), before);
+    }
+}
+
 /// Stale revisions, reused/nil IDs, duplicate/foreign members, and invalid names are atomic
 /// refusals. The same errors are reported for previews without consuming redo or changing bytes.
 #[test]

@@ -547,6 +547,18 @@ impl Registry {
 }
 
 impl Project {
+    /// Re-key an existing proof after a checked voltage-only replacement. The caller changes
+    /// only validated authored intent and, for a class, its revision; anchors, lineage, class
+    /// identities and bindings do not change. Never establish a proof for an unproven source.
+    pub(super) fn carry_net_proof_after_intent_edit(&self, before: &Self) {
+        let next = RecordsProof::new(&self.net_registry, self);
+        let source =
+            RecordsProof { records: Arc::downgrade(&before.net_registry.records), classes: Arc::downgrade(&before.net_classes), ..next.clone() };
+        if before.net_records_proof.contains(&source) {
+            self.net_records_proof.remember(next);
+        }
+    }
+
     /// Paper adoption changes only sheet page fields, never electrical inputs. Re-key an
     /// already validated registry after that specific transformation, not after geometry edits.
     pub(crate) fn carry_net_proof_after_paper_adoption(&self, before: &Self) {
