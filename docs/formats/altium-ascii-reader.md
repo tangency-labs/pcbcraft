@@ -61,15 +61,24 @@ of the value.
 
 ## Inventory
 
-`inventory` accounts for everything a save holds. A catalog lists the record
-kinds and properties the importer knows and whether it reads each one; names
-compare without regard to ASCII case. Each record is counted under its kind, and
-each property of a read kind under its kind and name, as read, known but not
-read, or unknown. An unknown kind or property is listed under its own name, so
-nothing is dropped silently. Records without a record-kind property are counted
-apart.
+`inventory` classifies every record with a kind as read, known but not read,
+or unknown. `records_by_class` includes all such records, even if their kinds
+aren't listed; records without a kind are counted separately. On read kinds,
+read properties contribute to `properties_read`, and unread properties are
+listed by kind and name as known but not read or unknown.
 
-Each name table lists at most 4,096 names; further names are still counted, in
-overflow totals, so memory stays bounded on a damaged file. The inventory
-serialises with serde for inclusion in an import report. A framing error ends
-the inventory with that error instead of a partial result.
+Names compare without regard to ASCII case. Kind rows keep the spelling from
+the first record of that kind; property rows keep both spellings from the first
+occurrence of the kind/property pair. In JSON, valid UTF-8 names are strings;
+other names are objects such as `{"bytes":[128]}` with the original bytes in
+order. This distinguishes invalid-UTF-8 names from each other and from all
+UTF-8 strings.
+
+Each name table lists at most 4,096 entries. Together the two tables retain at
+most 1 MiB of name bytes, including both folded keys and original spellings.
+If adding a name would exceed either limit, its occurrences contribute to
+`unlisted_records` or `unlisted_properties` instead of a named row. Existing
+rows continue to count normally. This budget is for retained names, not
+framing buffers or temporary lookup keys. The inventory serialises with serde
+for inclusion in an import report. A framing error returns that error instead
+of a partial inventory.
