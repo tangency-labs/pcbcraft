@@ -539,13 +539,30 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
 }
 
 /// Author the read-back fixture through shared commands: a rotated bottom part with its own
-/// lands, a fitted top 0402, and a placed 0402 marked do not populate. The authored origin
-/// is offset from every placement, so the Gerber Y-up frame is exercised on both axes.
+/// lands and circular courtyard, a fitted top 0402, and a placed 0402 marked do not populate.
+/// The authored origin is offset from every placement, exercising both axes of the Y-up frame.
 fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
-    use crate::schematic::fields::{Attributes, Metadata};
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
 
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let mut s = aperture_fixture_at(&[(PadShape::Circle, 800_000, 800_000, 0); 2], 90, true, p(123, 457), p(31_000_001, -21_000_003), None, None);
+    let mut s = decorated_aperture_fixture(
+        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        (90, true),
+        (p(123, 457), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            let graphic = Graphic { geometry: Geometry::Circle { center: p(-10, 20), radius_nm: 900_019 }, stroke_nm: 150_000, fill: Fill::None };
+            let artwork = Artwork { purpose: GraphicPurpose::Courtyard, graphic };
+            assert!(editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).is_ok());
+        },
+    );
     add_assembly_resistor(&mut s, 10_000_000, p(7_000_003, 9_000_007), 270);
     let omitted = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 0);
     let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
@@ -608,8 +625,8 @@ struct ReadPart {
 /// Read one X3 assembly layer of the writer's subset into `parts`, keyed by reference:
 /// the main flash with its attributes, its pins and its closed outlines (Ucamco Gerber rev.
 /// 2026.05 §§5.6.10, 5.6.14–16). Pins and outlines must follow their part on the same side,
-/// and each reference may occur once across all layers read. This is a test oracle for the
-/// written subset, not a general Gerber reader.
+/// and each reference may occur once across all layers read. A main flash must be followed
+/// by an explicit object-attribute clear. This is a test oracle, not a general Gerber reader.
 fn try_read_part_layer(text: &str, parts: &mut BTreeMap<String, ReadPart>) -> Result<(), &'static str> {
     if text.contains('\r') || !text.ends_with('\n') {
         return Err("invalid line endings");
@@ -716,10 +733,14 @@ fn try_read_part_layer(text: &str, parts: &mut BTreeMap<String, ReadPart>) -> Re
         } else if let Some(coordinates) = line.strip_prefix('X') {
             let (function, diamond) = selected.ok_or("undefined aperture")?;
             let (x, rest) = coordinates.split_once('Y').ok_or("invalid coordinate")?;
-            let (y, rest) = rest.split_once(['I', 'D']).ok_or("invalid coordinate")?;
+            let delimiter = rest.find(['I', 'D']).ok_or("invalid coordinate")?;
+            let (y, operation) = rest.split_at(delimiter);
             let point = Point { x_nm: read_coordinate(x)?, y_nm: read_coordinate(y)? };
-            match (function, rest) {
-                ("ComponentMain", "03*") => {
+            match (function, operation) {
+                ("ComponentMain", "D03*") => {
+                    if lines.next() != Some("%TD*%") {
+                        return Err("main flash attributes not cleared");
+                    }
                     let reference = object.remove(".C").ok_or("main flash without reference")?;
                     if object.contains_key(".P") {
                         return Err("pin attribute on main flash");
@@ -731,7 +752,7 @@ fn try_read_part_layer(text: &str, parts: &mut BTreeMap<String, ReadPart>) -> Re
                     }
                     side_references.push(reference);
                 }
-                ("ComponentPin", "03*") => {
+                ("ComponentPin", "D03*") => {
                     let field = object.get(".P").filter(|_| object.len() == 1).ok_or("pin flash without only .P")?;
                     let (reference, pin) = field.rsplit_once(',').ok_or("invalid pin field")?;
                     let (reference, pin) = (read_field(reference)?, pin.to_owned());
@@ -746,18 +767,19 @@ fn try_read_part_layer(text: &str, parts: &mut BTreeMap<String, ReadPart>) -> Re
                         return Err("duplicate pin");
                     }
                 }
-                (_, "02*") if function.starts_with("ComponentOutline") => {
+                (_, "D02*") if function.starts_with("ComponentOutline") => {
                     let reference = object.get(".C").filter(|_| object.len() == 1).ok_or("outline without only .C")?.clone();
                     if outline.is_some() || !side_references.contains(&reference) {
                         return Err("invalid outline start");
                     }
                     outline = Some((function, reference, vec![point]));
                 }
-                (_, "01*") if function.starts_with("ComponentOutline") && arc_mode == 0 => {
+                (_, "D01*") if function.starts_with("ComponentOutline") && arc_mode == 0 => {
                     outline.as_mut().ok_or("draw outside an outline")?.2.push(point);
                 }
                 (_, arc) if function.starts_with("ComponentOutline") && arc_mode == 2 => {
-                    let (i, j) = arc.strip_suffix("D01*").and_then(|arc| arc.split_once('J')).ok_or("invalid arc")?;
+                    let offsets = arc.strip_prefix('I').and_then(|arc| arc.strip_suffix("D01*")).ok_or("invalid arc")?;
+                    let (i, j) = offsets.split_once('J').ok_or("invalid arc")?;
                     let (start, points) = outline.as_mut().map(|(_, _, points)| (points[0], points)).ok_or("arc outside an outline")?;
                     let center = Point { x_nm: start.x_nm + read_coordinate(i)?, y_nm: start.y_nm + read_coordinate(j)? };
                     if point != start || center == start {
@@ -830,6 +852,35 @@ fn gerber_x3_read_back_matches_the_board_placement_list() -> Result<(), Box<dyn 
         assert!(!part.attributes.contains_key(".CRot"), "rotation needs an IPC-7351 zero the library does not record");
     }
     assert!(!read["R2"].outlines.is_empty(), "the built-in 0402 has assembly outlines");
+    // Bottom +90° maps the local center (-10, 20) to (+20, +10) in the Gerber frame.
+    let right = Point { x_nm: 23_900_038, y_nm: 31_000_014 };
+    assert_eq!(read["R1"].outlines, [("ComponentOutline,Courtyard", vec![right, right])]);
+    Ok(())
+}
+
+/// Remove only the first main flash's clear; the following pin must not inherit its fields.
+#[test]
+fn gerber_x3_read_back_rejects_missing_main_attribute_clear() -> Result<(), Box<dyn std::error::Error>> {
+    let s = round_trip_fixture()?;
+    let layers = view(&s).gerber_part_layers()?;
+    let bottom = layers.files.iter().find(|file| file.name.ends_with("-Assembly_Bottom.gbr")).ok_or("missing bottom assembly layer")?;
+    let boundary = "X22999999Y31000004D03*\n%TD*%\n";
+    assert!(bottom.contents.contains(boundary));
+    let missing_clear = bottom.contents.replacen(boundary, "X22999999Y31000004D03*\n", 1);
+    assert_eq!(try_read_part_layer(&missing_clear, &mut BTreeMap::new()), Err("main flash attributes not cleared"));
+    Ok(())
+}
+
+/// Replace the full circle's I delimiter with D; identical offset digits cannot make it valid.
+#[test]
+fn gerber_x3_read_back_rejects_malformed_arc_opener() -> Result<(), Box<dyn std::error::Error>> {
+    let s = round_trip_fixture()?;
+    let layers = view(&s).gerber_part_layers()?;
+    let bottom = layers.files.iter().find(|file| file.name.ends_with("-Assembly_Bottom.gbr")).ok_or("missing bottom assembly layer")?;
+    let arc = "G03*\nX23900038Y31000014I-900019J0D01*\n";
+    assert!(bottom.contents.contains(arc));
+    let malformed = bottom.contents.replacen(arc, "G03*\nX23900038Y31000014D-900019J0D01*\n", 1);
+    assert_eq!(try_read_part_layer(&malformed, &mut BTreeMap::new()), Err("invalid arc"));
     Ok(())
 }
 
