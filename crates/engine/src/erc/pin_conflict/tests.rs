@@ -211,9 +211,9 @@ fn hierarchical_interface_and_cross_sheet_conflicts_follow_sheet_orientation() {
     session.apply("project.new", &json!({})).unwrap();
     let parent = session.project().unwrap().sheet_target();
 
-    apply(&mut session, CREATE_CHILD, json!({"name": "ChildA", "x_nm": 50_800_000, "y_nm": 0}));
+    apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "ChildA", "x_nm": 50_800_000, "y_nm": 0}));
     let child_a = session.project().unwrap().sheets().nth(1).unwrap().target;
-    apply(&mut session, CREATE_CHILD, json!({"name": "ChildB", "x_nm": 101_600_000, "y_nm": 0}));
+    apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "ChildB", "x_nm": 101_600_000, "y_nm": 0}));
     let child_b = session.project().unwrap().sheets().nth(2).unwrap().target;
 
     // 1) Valid hierarchy: parent Output pin -> ChildA Input sheet pin -> ChildA Input label -> ChildA Input pin.
