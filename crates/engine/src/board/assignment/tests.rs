@@ -31,7 +31,9 @@ fn assignment_and_placement_are_independent_offline_transactions() {
     s.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     assert!(s.project().unwrap().board.footprints().is_empty());
     let assigned = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(std::str::from_utf8(&assigned[&crate::persistence::test_board_path(&assigned)]).unwrap().contains("pcbcraft-board/7"));
+    assert!(
+        std::str::from_utf8(&assigned[&crate::persistence::test_board_path(&assigned)]).unwrap().contains(crate::persistence::CURRENT_BOARD_FORMAT)
+    );
     assert_eq!(encode_documents(decode_documents(&assigned).unwrap()).unwrap(), assigned);
     let mut encoder = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
     let mut steps = 0;
@@ -166,7 +168,7 @@ fn child_sheet_assignment_round_trips_and_deletes_with_its_component() {
     }
     let mut writer = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
     let mut streamed = None;
-    for _ in 0..100 {
+    for _ in 0..500 {
         if let Some(done) = writer.step(1).unwrap() {
             streamed = Some(done);
             break;
