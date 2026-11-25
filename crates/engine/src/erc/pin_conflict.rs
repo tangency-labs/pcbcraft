@@ -8,10 +8,9 @@
 //!
 //! Whole-project nets evaluate all `pin x pin` cells across sheets (deduplicating logical
 //! terminals drawn across multiple units of one part). Hierarchical interface cells
-//! (`pin x interface` and `interface x interface`) are evaluated on each sheet's side of the
-//! boundary using [`ConnectionKind::from_sheet_pin`] on parent sheets and
-//! [`ConnectionKind::from_hierarchical_label`] on child sheets, so a valid parent-to-child
-//! connection never false-positives against its own inverted child-side label.
+//! (`pin x interface` and `interface x interface`) use sheet-local electrical membership and
+//! [`ConnectionKind::from_sheet_pin`] on parent sheets or [`ConnectionKind::from_hierarchical_label`]
+//! on child sheets. A connection made only through another sheet cannot join local groups.
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
 use crate::no_connect::Appearance;
@@ -93,7 +92,7 @@ pub struct Finding {
     pub second_count: usize,
     /// Exact total number of participating endpoints across the conflicting kind(s).
     pub total_members: usize,
-    /// Whether `members` is a bounded prefix of the participating endpoints.
+    /// Whether `members` is a bounded sample of the participating endpoints.
     pub members_truncated: bool,
     /// Participating pins/interfaces, ordered deterministically and capped at
     /// [`MAX_FINDING_MEMBERS`].
@@ -153,6 +152,11 @@ struct InterfaceOrder {
 }
 
 impl InterfaceOrder {
+    /// Recover the graph endpoint for this sheet-side interface.
+    fn endpoint(self) -> WireEndpoint {
+        if self.is_label { WireEndpoint::Label(self.label_id) } else { WireEndpoint::SheetPin(self.label_id) }
+    }
+
     fn key_token(self) -> String {
         if self.is_label { format!("label-{}", self.label_id) } else { format!("sheet-symbol-{}/label-{}", self.owner_id, self.label_id) }
     }
@@ -199,6 +203,7 @@ impl Project {
                 continue;
             };
             let has_hierarchy = !view.sheet_symbols().is_empty() || !view.hierarchical_labels().is_empty();
+            let local = has_hierarchy.then(|| view.sheet_local_named_connectivity());
 
             for symbol in view.symbols() {
                 let Some(part) = self.components.get(&symbol.component) else {
@@ -214,8 +219,8 @@ impl Project {
                     let appearance = Appearance { sheet: sheet_target, symbol: symbol.id(), at };
                     net_pins.entry(net_index).or_default().entry((symbol.component, pin_index)).or_default().push(appearance.clone());
 
-                    if has_hierarchy {
-                        let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                    if let Some(local_index) = local.as_ref().and_then(|graph| graph.net_index_for(terminal)) {
+                        let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                             target: sheet_target,
                             pins: BTreeMap::new(),
                             interfaces: BTreeMap::new(),
@@ -225,13 +230,17 @@ impl Project {
                 }
             }
 
-            if !has_hierarchy {
+            let Some(local) = local else {
                 continue;
-            }
+            };
+            let interface_nets: BTreeMap<_, _> = (0..local.nets.len())
+                .flat_map(|index| local.endpoints(index).map(move |endpoint| (endpoint, index)))
+                .filter(|(endpoint, _)| matches!(endpoint, WireEndpoint::SheetPin(_) | WireEndpoint::Label(_)))
+                .collect();
 
             for block in view.sheet_symbols() {
                 for pin in view.sheet_pins(block) {
-                    let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::SheetPin(pin.label.id)) else {
+                    let Some(&local_index) = interface_nets.get(&WireEndpoint::SheetPin(pin.label.id)) else {
                         continue;
                     };
                     let kind = ConnectionKind::from_sheet_pin(pin.label.direction);
@@ -246,7 +255,7 @@ impl Project {
                             at: pin.at,
                         },
                     };
-                    let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                    let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                         target: sheet_target,
                         pins: BTreeMap::new(),
                         interfaces: BTreeMap::new(),
@@ -256,7 +265,7 @@ impl Project {
             }
 
             for label in view.hierarchical_labels() {
-                let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::Label(label.id)) else {
+                let Some(&local_index) = interface_nets.get(&WireEndpoint::Label(label.id)) else {
                     continue;
                 };
                 let kind = ConnectionKind::from_hierarchical_label(label.direction);
@@ -270,7 +279,7 @@ impl Project {
                         at: label.at,
                     },
                 };
-                let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                     target: sheet_target,
                     pins: BTreeMap::new(),
                     interfaces: BTreeMap::new(),
@@ -330,19 +339,23 @@ impl Project {
         }
 
         // Pass 2: sheet-local pin x interface and interface x interface conflicts.
-        let mut ordered_sheet_nets: Vec<((Uuid, InterfaceOrder), usize, SheetNetData)> = sheet_nets
+        let mut ordered_sheet_nets: Vec<_> = sheet_nets
             .into_iter()
-            .filter_map(|((sheet_id, net_index), data)| {
+            .filter_map(|((sheet_id, _local_index), data)| {
                 let first_iface = *data.interfaces.keys().next()?;
-                Some(((sheet_id, first_iface), net_index, data))
+                Some(((sheet_id, first_iface), data))
             })
             .collect();
-        ordered_sheet_nets.sort_by_key(|(sort_key, _, _)| *sort_key);
+        ordered_sheet_nets.sort_by_key(|(sort_key, _)| *sort_key);
 
-        for ((sheet_id, first_iface), net_index, data) in ordered_sheet_nets {
+        for ((sheet_id, first_iface), data) in ordered_sheet_nets {
             if data.pins.len() + data.interfaces.len() < 2 {
                 continue;
             }
+            // Use the global identity for display and totals, not as the local bucket key.
+            let Some(net_index) = electrical.net_index_for_endpoint(first_iface.endpoint()) else {
+                continue;
+            };
             checked_nets.insert(net_index);
 
             let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
@@ -361,10 +374,8 @@ impl Project {
 
             let net_id = net_ids.get(net_index).copied().flatten();
             let net_name = electrical.net_name(net_index);
-            let scope_key = match net_id {
-                Some(id) => format!("sheet/{sheet_id}/net/{id}"),
-                None => format!("sheet/{sheet_id}/interface/{}", first_iface.key_token()),
-            };
+            // Distinct local groups can share the same global net ID.
+            let scope_key = format!("sheet/{sheet_id}/interface/{}", first_iface.key_token());
             let context = NetContext { net_id, net_name: &net_name, sheet: Some(data.target), scope_key: &scope_key };
             evaluate_buckets(&mut report, table, &buckets, 0..ConnectionKind::COUNT, PIN_KIND_COUNT..ConnectionKind::COUNT, &context);
         }

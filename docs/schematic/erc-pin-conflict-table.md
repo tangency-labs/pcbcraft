@@ -143,21 +143,21 @@ drive or constrain a net by themselves.
 The `pin_conflict` rule in `crates/engine/src/erc/pin_conflict.rs` runs as part
 of `schematic.run_erc` using the default table:
 
-- **Per-net type counts, never pin pairs:** each electrical net is aggregated
-  into 16 fixed-size connection-kind counts (`11` pin types and `5` interface
-  directions) and evaluated against at most `136` symmetric table cells per net.
+- **Type counts, never pin pairs:** at most `66` symmetric `pin x pin` cells
+  are evaluated per whole-project net and at most `70` interface-involving cells
+  per sheet-local electrical group (`11` pin types and `5` interface kinds).
   Large nets (for example, hundreds of `passive` pins with one `output` pin)
   never enumerate pin pairs.
 - **Whole-project pin pairs and sheet-side interfaces:** `pin x pin` cells are
   evaluated on whole-project electrical nets (deduplicating logical terminals
   drawn across multiple units of a part). `pin x interface` and
-  `interface x interface` cells are evaluated on each sheet's side of the
-  boundary (`from_sheet_pin` on parent sheets, `from_hierarchical_label` on
-  child sheets).
-- **Bounded findings with exact totals:** each non-`ok` cell on a net produces
-  one finding naming the table cell, severity, exact per-kind counts and a
-  deterministically ordered, bounded list of participating pins/interfaces with
-  navigable appearances.
+  `interface x interface` cells use only connectivity on their own sheet
+  (`from_sheet_pin` on parent sheets, `from_hierarchical_label` on child
+  sheets). A remote-only join does not combine separate local groups.
+- **Bounded findings with exact totals:** each non-`ok` cell in the corresponding
+  group produces one finding naming the table cell, severity, exact per-kind
+  counts and a deterministic bounded sample of participating pins/interfaces
+  with navigable appearances.
 
 ## What a pairwise table does not check
 

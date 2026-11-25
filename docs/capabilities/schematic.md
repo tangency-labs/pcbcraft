@@ -172,8 +172,9 @@ attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
 the no-connect check (`no_connect`) and per-net [pin-type and interface conflict check](../schematic/erc-pin-conflict-table.md)
-(`pin_conflict`, evaluated from per-net type counts against the documented default table);
-project-file table storage and editing, unspecified-pin library warnings, GUI grid editing, net-level
+(`pin_conflict`, evaluated from type counts against the documented default table).
+The commands return both rule results; the current GUI dialog lists only the no-connect findings.
+Project-file table storage and editing, unspecified-pin library warnings, GUI grid editing, net-level
 driver/power rules and incremental scheduling remain with #47/#245.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

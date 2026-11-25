@@ -270,6 +270,48 @@ fn hierarchical_interface_and_cross_sheet_conflicts_follow_sheet_orientation() {
     }));
 }
 
+/// A child-only join must not make separate parent-side sheet pins into contending drivers.
+/// An actual parent-side join of the very same endpoints must still check that table cell.
+#[test]
+fn child_only_join_does_not_create_parent_sheet_pin_conflict() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let parent = session.project().unwrap().sheet_target();
+    apply(&mut session, CREATE_CHILD, json!({"name": "Child", "x_nm": 50_800_000, "y_nm": 0}));
+    let child = session.project().unwrap().sheets().nth(1).unwrap().target;
+    for (name, y_nm) in [("OUT_A", 0), ("OUT_B", 10_160_000)] {
+        apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": name, "direction": "output", "x_nm": 0, "y_nm": y_nm}));
+    }
+    apply(&mut session, PLACE_SYMBOL, json!({"sheet": child.id(), "definition": "op-amp", "x_nm": 25_400_000, "y_nm": 0}));
+    let child_view = session.project().unwrap().for_sheet(child).unwrap();
+    let out_a = child_view.hierarchical_labels()[0].id;
+    let out_b = child_view.hierarchical_labels()[1].id;
+    let driver = WireEndpoint::Terminal(pin_of(&session, child, 0, "OUT"));
+    wire_endpoints(&mut session, child, driver, WireEndpoint::Label(out_a));
+    wire_endpoints(&mut session, child, driver, WireEndpoint::Label(out_b));
+
+    let parent_a = WireEndpoint::SheetPin(out_a);
+    let parent_b = WireEndpoint::SheetPin(out_b);
+    let project = session.project().unwrap();
+    assert!(project.for_sheet(parent).unwrap().wires().is_empty());
+    let flat = project.borrowed_electrical_connectivity();
+    let flattened_net = flat.net_index_for_endpoint(driver).unwrap();
+    assert_eq!(flat.net_index_for_endpoint(parent_a), Some(flattened_net));
+    assert_eq!(flat.net_index_for_endpoint(parent_b), Some(flattened_net));
+
+    let report = project.check_pin_conflicts(session.revision());
+    assert_eq!(report.total_findings, 0, "remote-only join must be clean: {:?}", report.findings);
+
+    wire_endpoints(&mut session, parent, parent_a, parent_b);
+    let report = session.project().unwrap().check_pin_conflicts(session.revision());
+    assert_eq!(report.total_findings, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.cell, "interface_output:interface_output");
+    assert_eq!(finding.severity, ConflictSeverity::Error);
+    assert_eq!(finding.sheet, Some(parent));
+    assert_eq!(finding.total_members, 2);
+}
+
 /// Custom tables change finding severities without modifying the project; warnings and errors
 /// are counted separately.
 #[test]
