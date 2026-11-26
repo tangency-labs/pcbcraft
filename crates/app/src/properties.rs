@@ -12,6 +12,7 @@ use pcbcraft_engine::{
 use serde_json::json;
 use std::sync::Arc;
 pub(crate) mod fields;
+pub(crate) mod supply_snapshot;
 
 #[derive(Debug)]
 pub(super) struct State {
@@ -541,6 +542,15 @@ impl PcbApp {
                     }
                 }
                 Tab::Library => {
+                    if self.views.active.accepts(edit.source, &self.session)
+                        && let Some(selection) = project
+                            .as_deref()
+                            .and_then(|project| project.component(project.symbol(&edit.symbol)?))
+                            .and_then(|component| component.part.as_ref())
+                    {
+                        let orderable = selection.manufacturer.as_ref().map(|part| part.reference());
+                        supply_snapshot::show(ui, &self.session, orderable.as_ref());
+                    }
                     chrome::group(ui, "Pinned symbol", |ui| {
                         chrome::field(ui, "Library", |ui| {
                             ui.label(&edit.definition.library);

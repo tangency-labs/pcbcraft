@@ -82,6 +82,96 @@ fn native_part_and_orderable_publication_reopen_and_stale_edits() {
     assert_eq!(source.items().len(), 2);
     assert!(source.problems().is_empty());
 }
+/// The shipped forms read one fixture without writing either native source or project state.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn published_and_placed_properties_display_dated_fixture_read_only() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{part_instances::PLACE_PART, supply_fixtures::Snapshot};
+
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let generic = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, generic.clone()).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic maker".into();
+    m.mpn = "FIXTURE-001".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let saved_doc = &app.library_editors.parts[&orderable].session;
+    assert!(!saved_doc.dirty());
+    let exact = saved_doc.record().reference();
+    let doc_revision = saved_doc.revision();
+    let files = ["parts", "manufacturer-parts"].map(|dir| {
+        let path = std::fs::read_dir(temp.path().join("workshop").join(dir)).unwrap().next().unwrap().unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let catalog = app.session.libraries();
+    let part_digest = pcbcraft_engine::library::sources::part_digest(catalog.resolve_part(&generic).unwrap());
+    let manufacturer_digest = pcbcraft_engine::library::sources::manufacturer_digest(&catalog.manufacturer_part(&exact).unwrap());
+    app.run(
+        PLACE_PART,
+        &json!({"library":generic.library,"definition":generic.id,"definition_revision":generic.revision,"definition_digest":part_digest,
+        "manufacturer":exact,"manufacturer_digest":manufacturer_digest,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let archive = temp.path().join("fixture.pc");
+    app.files.save_to(&app.session, crate::SaveFormat::Archive, archive.clone(), &ctx).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.files.busy() && Instant::now() < deadline {
+        app.project_file_tick(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.files.busy() && !app.files.dirty(&app.session), "{:?}", app.message);
+    let archive_bytes = std::fs::read(&archive).unwrap();
+    let project = app.session.snapshot().unwrap();
+    let symbol = project.symbols()[0].id();
+    let revision = app.session.revision();
+
+    app.session.set_supply_fixtures(Some(BTreeMap::new())).unwrap();
+    let observation = Snapshot::new("2026-11-12", "Illustrative stockroom", Some("USD 0.25"), Some(0), Some("Active")).unwrap();
+    let expected = ["USD 0.25", "0", "Active"].map(|row| format!("{row} · 2026-11-12 · Illustrative stockroom (synthetic fixture)"));
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    assert!(h.query_all_by_label("No supply data").next().is_none());
+    crate::tests::click(&mut h, "Supply snapshot");
+    h.get_by_label("No supply data");
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact, observation)]))).unwrap();
+    h.run();
+    for label in &expected {
+        h.get_by_label(label);
+    }
+    assert_eq!(h.state().library_editors.parts[&orderable].session.revision(), doc_revision);
+    assert!(!h.state().library_editors.parts[&orderable].dirty());
+
+    let mut app = std::mem::take(h.state_mut());
+    app.views.active.workspace = crate::Workspace::Schematic;
+    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbol));
+    app.edit_selected(crate::SymbolAction::EditFields);
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Library");
+    crate::tests::click(&mut h, "Supply snapshot");
+    for label in &expected {
+        h.get_by_label(label);
+    }
+    let result = &h.state().session.inspect()["project"]["components"][0]["supply_snapshot"];
+    assert_eq!(result, &json!({"date":"2026-11-12","source":"Illustrative stockroom","price":"USD 0.25","stock":0,"lifecycle":"Active"}));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+    assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
 /// Invalid mappings and unapplied input protect prior native bytes, history and close decisions.
 #[test]
 fn invalid_mapping_and_pending_input_never_replace_published_records() {
