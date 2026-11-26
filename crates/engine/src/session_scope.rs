@@ -76,6 +76,7 @@ fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::route::PLAN_ROUTE
             | CHECK_DESIGN
             | EXPORT_FABRICATION

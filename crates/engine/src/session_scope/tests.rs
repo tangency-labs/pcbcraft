@@ -138,6 +138,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
             | INSPECT_LAYER_GROUPS
+            | board::preroute::PREROUTE_CHECK
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | EXPORT_FABRICATION => json!({}),

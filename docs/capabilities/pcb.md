@@ -70,6 +70,10 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.preroute_check` and `pcbcraft-cli preroute-check` run a read-only pre-route check catalogue
+  (`pad.unreachable`, `board.no_outline`, and `pad.off_grid` when `grid_nm` is supplied) with
+  per-severity counts and exact nanometre measurements, without editing or blocking routing (CLI
+  exits 0 when clean, 1 when findings exist).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

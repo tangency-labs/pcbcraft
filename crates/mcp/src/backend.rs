@@ -217,6 +217,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::REFILL_ZONES
                         | pcbcraft_engine::UNFILL_ZONES
                         | pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                         | pcbcraft_engine::EXPORT_FABRICATION
                         | pcbcraft_engine::board::arc::SET_ARCS
                         | pcbcraft_engine::MERGE_TRACKS

@@ -2596,6 +2596,26 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::preroute::PREROUTE_CHECK,
+        title: "Pre-Route Check",
+        summary: "Report pre-route conditions (unreachable pads, missing board outline, off-grid pads when grid_nm is set) with severity counts, without editing or blocking routing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision guard verified against the current session",
+                kind: ParamKind::Revision,
+            },
+            Param {
+                name: "grid_nm",
+                required: false,
+                summary: "Optional positive routing grid in nanometers for pad.off_grid checks",
+                kind: ParamKind::RuleLength,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -3829,6 +3849,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4071,6 +4092,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::preroute::PREROUTE_CHECK {
+            self.validate_project_command(id, params)?;
+            return self.board_preroute_check(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4271,6 +4296,7 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::preroute::PREROUTE_CHECK
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -4622,6 +4648,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::preroute::PREROUTE_CHECK => {
+                self.board_preroute_check(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

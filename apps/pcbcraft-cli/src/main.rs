@@ -13,6 +13,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
+       pcbcraft-cli preroute-check --project FILE_OR_FOLDER [--board UUID] [--grid-nm NM]
+                        Run read-only pre-route checks on a saved project; exits 0 when clean
+                        and 1 when findings are reported.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -24,6 +27,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [command, options @ ..] if command == "preroute-check" => {
+            return run_preroute_check_cli(options);
+        }
         [command, source, destination] if command == "convert" => {
             let destination = Path::new(destination);
             let encoding = if destination.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc")) {
@@ -135,6 +141,73 @@ fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
+/// Parsed options for `pcbcraft-cli preroute-check`.
+struct PrerouteOptions<'a> {
+    project: &'a Path,
+    board: Option<&'a str>,
+    grid_nm: Option<i64>,
+}
+
+/// Parse `preroute-check` CLI flags (`--project` required, optional `--board` and `--grid-nm`).
+fn preroute_options(mut options: &[OsString]) -> Option<PrerouteOptions<'_>> {
+    let (mut project, mut board, mut grid_nm) = (None, None, None);
+    while let Some((flag, rest)) = options.split_first() {
+        match (flag, rest) {
+            (flag, [value, tail @ ..]) if flag == "--project" && project.is_none() => {
+                project = Some(Path::new(value));
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--board" && board.is_none() => {
+                board = Some(value.to_str()?);
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--grid-nm" && grid_nm.is_none() => {
+                let parsed: i64 = value.to_str()?.trim().parse().ok()?;
+                if parsed <= 0 {
+                    return None;
+                }
+                grid_nm = Some(parsed);
+                options = tail;
+            }
+            _ => return None,
+        }
+    }
+    Some(PrerouteOptions { project: project?, board, grid_nm })
+}
+
+/// Execute `pcbcraft-cli preroute-check` read-only and return exit code 0 (clean), 1 (findings)
+/// or 2 (usage/load error).
+fn execute_preroute_check(options: &[OsString]) -> (ExitCode, Result<String, String>) {
+    let Some(parsed) = preroute_options(options) else {
+        return (ExitCode::from(2), Err(USAGE.to_owned()));
+    };
+    let project = match load_project(parsed.project, SessionScope::ReadOnly) {
+        Ok(project) => project,
+        Err(error) => return (ExitCode::from(2), Err(error)),
+    };
+    let mut session = pcbcraft_engine::Session::with_scope(SessionScope::ReadOnly);
+    session.open_snapshot(project);
+    let report = match session.preroute_check(parsed.board, None, parsed.grid_nm) {
+        Ok(report) => report,
+        Err(error) => return (ExitCode::from(2), Err(error.to_string())),
+    };
+    let code = if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match report.to_json_pretty() {
+        Ok(text) => (code, Ok(text)),
+        Err(error) => (ExitCode::from(2), Err(error.to_string())),
+    }
+}
+
+/// Print the `preroute-check` JSON report or error and return its process exit code.
+fn run_preroute_check_cli(options: &[OsString]) -> ExitCode {
+    let (code, output) = execute_preroute_check(options);
+    match output {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("pcbcraft-cli: {error}"),
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +243,66 @@ mod tests {
         {
             assert_eq!(connect_options(&options(bad)), None, "{bad:?}");
         }
+    }
+
+    /// Clean boards exit 0 with zero findings through `pcbcraft-cli preroute-check`, while a
+    /// board missing an outline exits 1 with its error count reported.
+    #[test]
+    fn precheck_clean_board_zero_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_outline_path = dir.path().join("no-outline.pc");
+        let clean_path = dir.path().join("clean.pc");
+
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &r#"{"name":"CLI Precheck","create_board":true}"#.parse().unwrap()).unwrap();
+        let rev = session.revision();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &format!(r#"{{"copper_layers":2,"expected_revision":{rev}}}"#).parse().unwrap())
+            .unwrap();
+
+        // Save board without outline -> CLI must exit 1 with 1 error finding.
+        let bytes_no_outline = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&missing_outline_path, bytes_no_outline).unwrap();
+        let (fail_code, fail_out) = execute_preroute_check(&options(&["--project", missing_outline_path.to_str().unwrap()]));
+        assert_eq!(fail_code, ExitCode::FAILURE);
+        let fail_text = fail_out.unwrap();
+        assert!(fail_text.contains("\"error\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"warning\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"info\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"total\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"rule_id\": \"board.no_outline\""), "{fail_text}");
+
+        // Add closed board outline via shared command -> CLI must exit 0 with 0 findings.
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let outline = project
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let rev = session.revision();
+        let draw_params = format!(
+            concat!(
+                r#"{{"board":"{board}","layer":"{outline}","closed":true,"expected_revision":{rev},"#,
+                r#""points":[{{"x_nm":-10000000,"y_nm":-10000000}},{{"x_nm":10000000,"y_nm":-10000000}},"#,
+                r#"{{"x_nm":10000000,"y_nm":10000000}},{{"x_nm":-10000000,"y_nm":10000000}}]}}"#,
+            ),
+            board = target.board,
+            outline = outline,
+            rev = rev,
+        );
+        session.apply(pcbcraft_engine::ADD_DRAWING, &draw_params.parse().unwrap()).unwrap();
+        let bytes_clean = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&clean_path, bytes_clean).unwrap();
+        let (ok_code, ok_out) = execute_preroute_check(&options(&["--project", clean_path.to_str().unwrap()]));
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        let ok_text = ok_out.unwrap();
+        assert!(ok_text.contains("\"error\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"warning\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"info\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"total\": 0"), "{ok_text}");
     }
 }
