@@ -4,8 +4,9 @@
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
-//! Locked copper, vias with explicit net assignments, and old paths wider than the new
-//! route are preserved and reported in the result.
+//! Old paths wider than the new route, containing locked copper, or containing an
+//! internal via with an explicit net assignment or a test-point mark are kept and
+//! reported in the result.
 use super::*;
 use std::collections::VecDeque;
 

@@ -1156,10 +1156,10 @@ When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old segments (and any now-redundant
 internal vias) of the cycle closed by the new route in the same undo step,
 leaving pad connectivity and copper outside the cycle unchanged; a ring that
-already had two old paths keeps both. Old paths that
-are wider than the new route, locked, or include a via with an explicit net
-assignment are kept and reported in the `loop_removal` diff; `dry_run: true`
-reports the same diff without changing the board.
+already had two old paths keeps both. Loop removal keeps and reports old paths
+that are wider than the new route, contain locked copper, or contain an internal
+via with an explicit net assignment or a test-point mark. The `loop_removal`
+diff is also available with `dry_run: true`, without changing the board.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
