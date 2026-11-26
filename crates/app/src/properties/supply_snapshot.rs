@@ -2,6 +2,7 @@
 use pcbcraft_chrome::{controls, properties};
 use pcbcraft_engine::{Session, library::parts::Reference};
 
+/// Render the opt-in collapsed fixture section without offering any edits.
 pub(crate) fn show(ui: &mut egui::Ui, session: &Session, orderable: Option<&Reference>) {
     if !session.supply_fixtures_enabled() {
         return;

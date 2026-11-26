@@ -15,6 +15,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Require dated, attributed and bounded display data before a fixture can be installed.
     pub fn new(date: &str, source: &str, price: Option<&str>, stock: Option<u32>, lifecycle: Option<&str>) -> Result<Self, String> {
         if !valid_date(date) {
             return Err("Supply fixtures require a date in YYYY-MM-DD form.".into());
@@ -32,23 +33,29 @@ impl Snapshot {
         Ok(Self { date: date.into(), source: text(source)?, price: price.map(text).transpose()?, stock, lifecycle: lifecycle.map(text).transpose()? })
     }
 
+    /// Calendar date of all observations in this bundle.
     pub fn date(&self) -> &str {
         &self.date
     }
+    /// Source label displayed alongside every observed value.
     pub fn source(&self) -> &str {
         &self.source
     }
+    /// Display-only price, including the fixture's currency when supplied.
     pub fn price(&self) -> Option<&str> {
         self.price.as_deref()
     }
+    /// Observed count, with zero distinct from an absent observation.
     pub fn stock(&self) -> Option<u32> {
         self.stock
     }
+    /// Display-only lifecycle observation.
     pub fn lifecycle(&self) -> Option<&str> {
         self.lifecycle.as_deref()
     }
 }
 
+/// Accept only an ISO calendar date, including Gregorian leap-day validity.
 fn valid_date(date: &str) -> bool {
     let b = date.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !b[..4].iter().chain(&b[5..7]).chain(&b[8..]).all(u8::is_ascii_digit) {
@@ -75,6 +82,7 @@ impl Session {
         Ok(())
     }
 
+    /// Whether to display fixture-aware empty states as well as matching observations.
     pub fn supply_fixtures_enabled(&self) -> bool {
         self.supply_fixtures.is_some()
     }

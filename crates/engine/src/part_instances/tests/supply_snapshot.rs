@@ -2,6 +2,7 @@ use super::*;
 use crate::supply_fixtures::Snapshot;
 use std::collections::BTreeMap;
 
+/// Only the exact orderable revision gets an observation, separate from encoded bytes and history.
 #[test]
 fn fixture_observations_do_not_change_authored_bytes_or_history() {
     let mut session = fixture(false);
@@ -23,7 +24,10 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
     session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), data)]))).unwrap();
     let invalid = Reference { revision: 0, ..exact.clone() };
     let other = Snapshot::new("2026-11-13", "Other synthetic source", None, Some(5), None).unwrap();
-    assert!(session.set_supply_fixtures(Some(BTreeMap::from([(invalid, other)]))).is_err());
+    assert_eq!(
+        session.set_supply_fixtures(Some(BTreeMap::from([(invalid, other)]))).unwrap_err(),
+        "Definition references require a positive revision."
+    );
     let result = components(&session);
     assert_eq!(result[0]["supply_snapshot"], json!({"date":"2026-11-12","source":"Test supplier","price":"USD 0.25","stock":0,"lifecycle":"Active"}));
     assert!(result[1].get("supply_snapshot").unwrap().is_null());
@@ -39,12 +43,13 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
     assert!(components(&session)[0].get("supply_snapshot").is_none());
 }
 
+/// Missing provenance and impossible dates cannot reach either inspection or properties.
 #[test]
 fn undated_and_unattributed_observations_are_refused() {
     for date in ["", "2026-2-03", "2026-02-29", "2028-04-31", "0000-03-01", "２０-12-01"] {
-        assert!(Snapshot::new(date, "Fixture", None, Some(0), None).is_err(), "accepted {date}");
+        assert_eq!(Snapshot::new(date, "Fixture", None, Some(0), None).unwrap_err(), "Supply fixtures require a date in YYYY-MM-DD form.");
     }
     assert!(Snapshot::new("2028-02-29", "Fixture", None, Some(0), None).is_ok());
-    assert!(Snapshot::new("2028-02-29", "  ", None, Some(0), None).is_err());
-    assert!(Snapshot::new("2028-02-29", "Fixture", None, None, None).is_err());
+    assert_eq!(Snapshot::new("2028-02-29", "  ", None, Some(0), None).unwrap_err(), "Supply fixture text must contain 1–120 printable characters.");
+    assert_eq!(Snapshot::new("2028-02-29", "Fixture", None, None, None).unwrap_err(), "A supply fixture needs at least one observation.");
 }
