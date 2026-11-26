@@ -1,0 +1,94 @@
+//! MCP parity tests for read-only `pcb.calculate_impedance` (headless and live editor).
+
+use pcbcraft_engine::{
+    INITIALIZE_BOARD_SETUP, Session, SessionScope,
+    board::{
+        impedance::{CALCULATE_IMPEDANCE, UNVERIFIED_LABEL},
+        setup::Stratum,
+    },
+};
+use serde_json::{Value, json};
+
+use super::{body, call};
+use crate::{
+    Headless, Server,
+    live::{Editor, call_editor},
+};
+
+/// Minimal live-editor adapter backed by an in-memory session for MCP parity checks.
+struct OpenEditor(Session);
+impl Editor for OpenEditor {
+    fn session(&mut self) -> &mut Session {
+        &mut self.0
+    }
+    fn refusal(&self, _command: &str) -> Option<String> {
+        None
+    }
+    fn window_commands(&self) -> Vec<Value> {
+        vec![]
+    }
+    fn inspect(&self) -> Value {
+        json!({})
+    }
+    fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+        Err("not a window command".into())
+    }
+}
+
+/// Headless read-only MCP and live editor MCP return identical unresolved impedance provenance
+/// for a stack with missing Dk and leave revision and undo untouched.
+#[test]
+fn headless_and_live_mcp_expose_matching_impedance_query() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"MCP impedance","create_board":true})).unwrap();
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":editor.revision()})).unwrap();
+    let project = editor.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let setup = project.board_setup().unwrap();
+    let top = match &setup.stackup().strata[0] {
+        Stratum::Copper { layer, .. } => *layer,
+        _ => panic!("expected top copper stratum"),
+    };
+    let bottom = match &setup.stackup().strata[2] {
+        Stratum::Copper { layer, .. } => *layer,
+        _ => panic!("expected bottom copper stratum"),
+    };
+    let params = json!({
+        "board": board,
+        "signal_layer": top,
+        "reference_layers": [bottom],
+        "topology": "surface_microstrip",
+        "mode": "forward",
+        "width_nm": 300_000,
+    });
+
+    let snapshot = editor.snapshot().unwrap();
+    let mut direct = Session::with_scope(SessionScope::ReadOnly);
+    direct.open_snapshot(snapshot.clone());
+    let expected = direct.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+
+    let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let before = body(&call(&mut headless, "inspect_project", json!({})));
+    let result = call(&mut headless, "execute", json!({"command": CALCULATE_IMPEDANCE, "params": params, "inspect": false}));
+    assert_ne!(result["isError"], true, "{result}");
+    let headless_reply = body(&result);
+    assert_eq!(headless_reply, expected);
+    assert_eq!(headless_reply["impedance"]["status"], "unresolved");
+    assert_eq!(headless_reply["impedance"]["unverified"], true);
+    assert_eq!(headless_reply["impedance"]["label"], UNVERIFIED_LABEL);
+    assert!(headless_reply["impedance"].get("z0_ohm").is_none());
+    assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);
+
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot);
+    let mut live = OpenEditor(live_session);
+    let live_reply = call_editor(
+        &mut live,
+        &json!({
+            "method": "engine.execute",
+            "params": {"command": CALCULATE_IMPEDANCE, "params": params, "inspect": false}
+        }),
+    )
+    .unwrap();
+    assert_eq!(live_reply, expected);
+}

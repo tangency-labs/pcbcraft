@@ -5,6 +5,8 @@ use std::io::Cursor;
 
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
+mod impedance;
+#[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};

@@ -74,6 +74,10 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.calculate_impedance` inspects the board stackup and pinned dielectric reports without editing
+  the project. It returns `unresolved` with the missing or ambiguous inputs when Dk or thickness
+  cannot be determined. With complete inputs it currently returns `unsupported`: this interface
+  does not yet ship a solver. Both outcomes include input provenance and no impedance number.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

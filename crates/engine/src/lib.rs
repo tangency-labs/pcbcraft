@@ -238,6 +238,7 @@ enum ParamKind {
     BoardSide,
     RuleLength,
     BoardRules,
+    ImpedanceSelector,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -427,6 +428,18 @@ impl ParamKind {
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
+            Self::ImpedanceSelector => json!({
+                "type":"object",
+                "properties":{
+                    "frequency_hz":{"type":"integer","minimum":1},
+                    "value_kind":{"type":"string","enum":["test","design"]},
+                    "axis":{"type":"string","enum":["x","y","z"]},
+                    "method":{"type":"string"},
+                    "basis":{"type":"string","enum":["typical","minimum","maximum","measured"]},
+                    "report_index":{"type":"integer","minimum":0}
+                },
+                "additionalProperties":false
+            }),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -859,6 +872,9 @@ impl ParamKind {
                 .ok_or("must identify a class by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must be a dielectric report selector object"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -2367,6 +2383,39 @@ const CATALOG: &[Command] = &[
         title: "Inspect Layer Groups",
         summary: "Read computed physical/role groups and authored named groups in physical order without changing revision or history.",
         params: &[BOARD],
+    },
+    Command {
+        id: board::impedance::CALCULATE_IMPEDANCE,
+        title: "Calculate Trace Impedance",
+        summary: "Evaluate stackup impedance inputs with explicit status, provenance and unverified disclaimer, without editing.",
+        params: &[
+            BOARD,
+            Param { name: "signal_layer", required: true, summary: "Signal copper layer UUID from board setup", kind: ParamKind::DrawingId },
+            Param {
+                name: "reference_layers",
+                required: true,
+                summary: "One or two reference copper layer UUIDs from board setup",
+                kind: ParamKind::TrackIds,
+            },
+            Param { name: "topology", required: true, summary: "Transmission-line topology identifier", kind: ParamKind::Text },
+            Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::Text },
+            Param { name: "width_nm", required: false, summary: "Trace width in integer nanometers", kind: ParamKind::RuleLength },
+            Param { name: "gap_nm", required: false, summary: "Differential spacing in integer nanometers", kind: ParamKind::RuleLength },
+            Param { name: "target_z0_milliohm", required: false, summary: "Target single-ended impedance in milliohms", kind: ParamKind::RuleLength },
+            Param {
+                name: "target_zdiff_milliohm",
+                required: false,
+                summary: "Target differential impedance in milliohms",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "selector",
+                required: false,
+                summary: "Explicit dielectric report selector conditions",
+                kind: ParamKind::ImpedanceSelector,
+            },
+            Param { name: "model", required: false, summary: "Optional solver model name", kind: ParamKind::Text },
+        ],
     },
     Command {
         id: PREVIEW_BOARD_SETUP,
@@ -4162,6 +4211,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::impedance::CALCULATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4412,6 +4462,10 @@ impl Session {
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
         }
+        if id == board::impedance::CALCULATE_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            return self.board_calculate_impedance(params);
+        }
         if id == netlist::EXPORT_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.netlist_report(params)?}));
@@ -4620,17 +4674,25 @@ impl Session {
 
     /// Check catalog parameters, board identity and availability without generating query data
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
-    /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
-    /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// metadata, the assembly check does not interpret stored copper arcs or teardrops (it reads
+    /// package definitions with their orientation statements, the board's silkscreen settings,
+    /// and placements with their references and positions), and the impedance query uses only
+    /// stackup and material data. Fabrication checks its copper support in the writer because a
+    /// configured run can leave copper out. Design checking understands native arcs and still
+    /// refuses active teardrops. Zone refill, removal and status also support circular tracks.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | board::impedance::CALCULATE_IMPEDANCE
+            );
         if check_copper_geometry
             && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -4667,6 +4729,7 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
@@ -5042,6 +5105,9 @@ impl Session {
             SET_BOARD_SETUP => self.set_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
+            }
+            board::impedance::CALCULATE_IMPEDANCE => {
+                self.board_calculate_impedance(params)?;
             }
             PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,

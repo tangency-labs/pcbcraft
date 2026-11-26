@@ -3850,6 +3850,108 @@
         "type": "object"
       }
     },
+    "pcb.calculate_impedance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "gap_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "reference_layers": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "selector": {
+            "additionalProperties": false,
+            "properties": {
+              "axis": {
+                "enum": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "type": "string"
+              },
+              "basis": {
+                "enum": [
+                  "typical",
+                  "minimum",
+                  "maximum",
+                  "measured"
+                ],
+                "type": "string"
+              },
+              "frequency_hz": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "method": {
+                "type": "string"
+              },
+              "report_index": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value_kind": {
+                "enum": [
+                  "test",
+                  "design"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "signal_layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_z0_milliohm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_zdiff_milliohm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "width_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "signal_layer",
+          "reference_layers",
+          "topology",
+          "mode"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.cancel_board_setup_preview": {
       "params": {
         "additionalProperties": false,
