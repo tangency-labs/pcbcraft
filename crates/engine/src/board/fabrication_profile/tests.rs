@@ -1,0 +1,583 @@
+//! Portable fabrication profile schema, unit validation and round-trip tests.
+use super::*;
+use crate::{INITIALIZE_BOARD_SETUP, Session};
+use serde_json::{Value, json};
+
+/// Build a validated 4-layer board setup with one embedded pinned material for synthetic profiles.
+fn synthetic_four_layer_setup() -> BoardSetup {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+    let base = session.project().unwrap().board_setup().unwrap().clone();
+    let mut value = serde_json::to_value(&base).unwrap();
+    let material_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let material = json!({
+        "id": material_id,
+        "revision": 1,
+        "name": "Synthetic FR-4 Core",
+        "family": "FR-4",
+        "source": {
+            "document": "Synthetic Laminate Datasheet",
+            "revision": "Rev A",
+            "locator": "https://example.invalid/materials/synthetic-fr4"
+        }
+    });
+    match value["materials"].as_array_mut() {
+        Some(materials) => materials.push(material),
+        None => value["materials"] = json!([material]),
+    }
+    value["stackup"]["strata"][1]["construction"] = json!({
+        "kind": "core",
+        "material": {"id": material_id, "revision": 1},
+        "glass_construction": "2x7628"
+    });
+    value["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    serde_json::from_value(value).unwrap()
+}
+
+/// Build a full synthetic fabrication profile JSON fixture covering every supported group.
+fn full_synthetic_profile_json() -> Value {
+    let setup = synthetic_four_layer_setup();
+    json!({
+        "format": CURRENT_FORMAT,
+        "id": Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_0001),
+        "revision": 2,
+        "name": "Synthetic 4-Layer Standard Process",
+        "fabricator": "Synthetic Fab Co",
+        "process": "4-layer standard HDI",
+        "version_date": "2026-11-26",
+        "provenance": {
+            "document": "Synthetic Process Capability Table",
+            "revision": "2026.4",
+            "locator": "https://example.invalid/capabilities/4l-standard"
+        },
+        "units": {
+            "length": "nm",
+            "ratio": "1"
+        },
+        "constraints": {
+            "copper": {
+                "min_trace_width_nm": 100_000,
+                "min_copper_spacing_nm": 100_000,
+                "copper_to_edge_clearance_nm": 300_000
+            },
+            "holes": {
+                "min_finished_plated_hole_nm": 200_000,
+                "min_tool_drill_plated_nm": 250_000,
+                "min_finished_unplated_hole_nm": 500_000,
+                "min_tool_drill_unplated_nm": 500_000,
+                "min_via_land_diameter_nm": 450_000,
+                "min_annular_ring_nm": 100_000,
+                "min_hole_to_hole_clearance_nm": 250_000
+            },
+            "via_capabilities": {
+                "through": {
+                    "supported": true,
+                    "min_drill_nm": 250_000,
+                    "min_finished_hole_nm": 200_000,
+                    "min_land_diameter_nm": 450_000,
+                    "min_annular_ring_nm": 100_000,
+                    "max_aspect_ratio": "8"
+                },
+                "blind_buried": {
+                    "supported": true,
+                    "permitted_spans": [
+                        {"start_copper_index": 1, "end_copper_index": 2},
+                        {"start_copper_index": 2, "end_copper_index": 3}
+                    ],
+                    "min_drill_nm": 150_000,
+                    "min_finished_hole_nm": 120_000,
+                    "min_land_diameter_nm": 350_000,
+                    "min_annular_ring_nm": 75_000,
+                    "max_aspect_ratio": "6.5",
+                    "stacked": "restricted",
+                    "staggered": "allowed"
+                },
+                "microvia": {
+                    "supported": true,
+                    "permitted_spans": [
+                        {"start_copper_index": 1, "end_copper_index": 2},
+                        {"start_copper_index": 3, "end_copper_index": 4}
+                    ],
+                    "min_diameter_nm": 100_000,
+                    "max_diameter_nm": 150_000,
+                    "min_land_diameter_nm": 250_000,
+                    "min_annular_ring_nm": 50_000,
+                    "max_aspect_ratio": "0.75",
+                    "stacked": "prohibited",
+                    "staggered": "allowed",
+                    "max_stacked_levels": 1
+                }
+            },
+            "silkscreen": {
+                "min_text_height_nm": 800_000,
+                "min_stroke_width_nm": 150_000,
+                "min_pad_or_mask_clearance_nm": 150_000
+            }
+        },
+        "offered_stackups": [
+            {
+                "id": Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_0010),
+                "name": "4L 1.6 mm Standard FR-4",
+                "min_finished_thickness_nm": 1_440_000,
+                "max_finished_thickness_nm": 1_760_000,
+                "setup": setup
+            }
+        ]
+    })
+}
+
+/// Serialize a JSON fixture in canonical pretty format with a trailing newline.
+fn canonical_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec_pretty(value).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Assert that decoding `value` fails with a diagnostic containing `expected`.
+fn assert_decode_err_contains(value: &Value, expected: &str) {
+    let error = FabricationProfile::decode(&canonical_bytes(value)).unwrap_err();
+    assert!(error.contains(expected), "expected error containing {expected:?}, got {error:?}");
+}
+
+/// A synthetic profile JSON imports, validates canonical units and exports identically.
+#[test]
+fn synthetic_profile_imports_validates_units_and_exports_identically() {
+    let raw = full_synthetic_profile_json();
+    let input = canonical_bytes(&raw);
+    let profile = FabricationProfile::decode(&input).unwrap();
+    assert_eq!(profile.format(), CURRENT_FORMAT);
+    assert_eq!(profile.revision, 2);
+    assert_eq!(profile.units, CanonicalUnits::default());
+    assert_eq!(profile.constraints.copper.unwrap().min_trace_width_nm, Some(100_000));
+    assert_eq!(profile.constraints.holes.unwrap().min_finished_plated_hole_nm, Some(200_000));
+    assert_eq!(profile.constraints.via_capabilities.as_ref().unwrap().microvia.as_ref().unwrap().max_aspect_ratio.as_deref(), Some("0.75"));
+    assert_eq!(profile.offered_stackups.len(), 1);
+    let exported = profile.encode().unwrap();
+    let reimported = FabricationProfile::decode(&exported).unwrap();
+    assert_eq!(reimported, profile);
+    assert_eq!(reimported.encode().unwrap(), exported);
+
+    // A hand-authored canonical JSON document also imports and re-exports byte-for-byte identically.
+    let literal = concat!(
+        "{\n",
+        "  \"format\": \"pcbcraft-fabrication-profile/1\",\n",
+        "  \"id\": \"aaaabbbb-cccc-dddd-eeee-ffff00000002\",\n",
+        "  \"revision\": 1,\n",
+        "  \"name\": \"Synthetic Canonical Literal\",\n",
+        "  \"version_date\": \"2026-11-26\",\n",
+        "  \"provenance\": {\n",
+        "    \"document\": \"Synthetic Capability Spec\"\n",
+        "  },\n",
+        "  \"units\": {\n",
+        "    \"length\": \"nm\",\n",
+        "    \"ratio\": \"1\"\n",
+        "  },\n",
+        "  \"constraints\": {\n",
+        "    \"copper\": {\n",
+        "      \"min_trace_width_nm\": 127000,\n",
+        "      \"min_copper_spacing_nm\": 127000,\n",
+        "      \"copper_to_edge_clearance_nm\": 254000\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+    let decoded_literal = FabricationProfile::decode(literal.as_bytes()).unwrap();
+    assert_eq!(decoded_literal.encode().unwrap(), literal.as_bytes());
+}
+
+/// Programmatic construction keeps unset fields omitted while preserving explicit zero clearances.
+#[test]
+fn constructor_and_minimal_profile_preserve_zero_vs_unset_distinction() {
+    let constraints = ProfileConstraints {
+        copper: Some(CopperConstraints { min_trace_width_nm: None, min_copper_spacing_nm: None, copper_to_edge_clearance_nm: Some(0) }),
+        holes: Some(HoleConstraints { min_annular_ring_nm: Some(0), ..HoleConstraints::default() }),
+        via_capabilities: None,
+        silkscreen: Some(SilkscreenConstraints { min_text_height_nm: None, min_stroke_width_nm: None, min_pad_or_mask_clearance_nm: Some(0) }),
+    };
+    let profile = FabricationProfile::new(
+        "Minimal Zero-Clearance".into(),
+        "2026-11-26".into(),
+        Source { document: "Synthetic Spec".into(), revision: None, locator: None },
+        constraints,
+        Vec::new(),
+    )
+    .unwrap();
+    let bytes = profile.encode().unwrap();
+    let decoded = FabricationProfile::decode(&bytes).unwrap();
+    assert_eq!(decoded, profile);
+    let json_value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json_value["constraints"]["copper"]["copper_to_edge_clearance_nm"], json!(0));
+    assert!(json_value["constraints"]["copper"].get("min_trace_width_nm").is_none());
+    assert_eq!(json_value["constraints"]["holes"]["min_annular_ring_nm"], json!(0));
+    assert_eq!(json_value["constraints"]["silkscreen"]["min_pad_or_mask_clearance_nm"], json!(0));
+    assert!(json_value["constraints"].get("via_capabilities").is_none());
+    assert!(json_value.get("offered_stackups").is_none());
+}
+
+/// Non-canonical profile units are refused, and explicit-unit length parsing enforces exact conversions.
+#[test]
+fn unit_validation_rejects_noncanonical_units_and_parses_explicit_lengths() {
+    let base = full_synthetic_profile_json();
+    for bad_length in ["mm", "mil", "in", "um", "m", ""] {
+        let mut candidate = base.clone();
+        candidate["units"]["length"] = json!(bad_length);
+        assert_decode_err_contains(&candidate, "Unsupported length unit");
+    }
+    for bad_ratio in ["%", "ratio", "nm", "mm", ""] {
+        let mut candidate = base.clone();
+        candidate["units"]["ratio"] = json!(bad_ratio);
+        assert_decode_err_contains(&candidate, "Unsupported ratio unit");
+    }
+    assert_eq!(parse_profile_length("1 mil").unwrap(), 25_400);
+    assert_eq!(parse_profile_length("100 mil").unwrap(), 2_540_000);
+    assert_eq!(parse_profile_length("2.54 mm").unwrap(), 2_540_000);
+    assert_eq!(parse_profile_length("100 um").unwrap(), 100_000);
+    assert_eq!(parse_profile_length("100.0005 um").unwrap(), 100_001);
+    assert_eq!(parse_profile_length("100.0004 um").unwrap(), 100_000);
+    assert_eq!(parse_profile_length("100 µm").unwrap(), 100_000);
+    assert_eq!(parse_profile_length("100000 nm").unwrap(), 100_000);
+    assert_eq!(parse_profile_length("1000000000000 nm").unwrap(), MAX_LENGTH_NM);
+    assert_eq!(parse_profile_length("0.004 in").unwrap(), 101_600);
+    assert_eq!(parse_profile_length("0.004\"").unwrap(), 101_600);
+    assert_eq!(parse_profile_length("-0 nm").unwrap(), 0);
+    assert!(parse_profile_length("0.1").unwrap_err().contains("explicit unit"));
+    assert!(parse_profile_length("5 cm").unwrap_err().contains("Unknown length unit"));
+    assert!(parse_profile_length("   ").unwrap_err().contains("explicit unit"));
+    assert!(parse_profile_length("um").unwrap_err().contains("Enter a number"));
+    assert!(parse_profile_length("1.2.3 um").unwrap_err().contains("valid decimal number"));
+    assert!(parse_profile_length("1000000000001 nm").unwrap_err().contains("supported nanometre range"));
+}
+
+/// Format version, identity, calendar dates, payload bounds, strict types and duplicate keys are enforced.
+#[test]
+fn identity_format_dates_size_and_duplicate_keys_are_enforced() {
+    let base = full_synthetic_profile_json();
+    let mut bad_format = base.clone();
+    bad_format["format"] = json!("pcbcraft-fabrication-profile/2");
+    assert_decode_err_contains(&bad_format, "Unsupported or invalid fabrication profile identity or format version");
+
+    let mut nil_id = base.clone();
+    nil_id["id"] = json!(Uuid::nil());
+    assert_decode_err_contains(&nil_id, "Unsupported or invalid fabrication profile identity or format version");
+
+    let mut zero_rev = base.clone();
+    zero_rev["revision"] = json!(0);
+    assert_decode_err_contains(&zero_rev, "Unsupported or invalid fabrication profile identity or format version");
+
+    for bad_name in ["", " Leading", "Trailing ", "Line\nBreak", &"A".repeat(81)] {
+        let mut candidate = base.clone();
+        candidate["name"] = json!(bad_name);
+        assert_decode_err_contains(&candidate, "Profile name requires 1 to 80 characters");
+    }
+
+    for valid_date in ["1900-01-01", "2000-02-29", "2024-02-29", "2026-11-26", "9999-12-31"] {
+        let mut candidate = base.clone();
+        candidate["version_date"] = json!(valid_date);
+        assert!(FabricationProfile::decode(&canonical_bytes(&candidate)).is_ok(), "date={valid_date}");
+    }
+    for (bad_date, expected) in [
+        ("1899-12-31", "from 1900-01-01 onward"),
+        ("1900-02-29", "invalid calendar day"),
+        ("2025-02-29", "invalid calendar day"),
+        ("2026-00-10", "from 1900-01-01 onward"),
+        ("2026-13-01", "from 1900-01-01 onward"),
+        ("2026-04-31", "invalid calendar day"),
+        ("2026-11-00", "invalid calendar day"),
+        ("2026-1-5", "YYYY-MM-DD format"),
+        ("2026/11/26", "YYYY-MM-DD format"),
+    ] {
+        let mut candidate = base.clone();
+        candidate["version_date"] = json!(bad_date);
+        assert_decode_err_contains(&candidate, expected);
+    }
+
+    let mut unknown_field = base.clone();
+    unknown_field["executable_rule"] = json!("deny");
+    assert_decode_err_contains(&unknown_field, "unknown field `executable_rule`");
+
+    let mut explicit_null = base.clone();
+    explicit_null["fabricator"] = Value::Null;
+    assert_decode_err_contains(&explicit_null, "invalid type: null");
+
+    let oversized = FabricationProfile::decode(&vec![b' '; MAX_PROFILE_BYTES + 1]).unwrap_err();
+    assert!(oversized.contains("exceeds 1 MiB"), "{oversized}");
+
+    let canonical_text = String::from_utf8(FabricationProfile::decode(&canonical_bytes(&base)).unwrap().encode().unwrap()).unwrap();
+    let float_spelling = canonical_text.replacen("\"min_trace_width_nm\": 100000", "\"min_trace_width_nm\": 100000.0", 1);
+    assert_ne!(float_spelling, canonical_text);
+    let float_err = FabricationProfile::decode(float_spelling.as_bytes()).unwrap_err();
+    assert!(float_err.contains("invalid type: floating point"), "{float_err}");
+    let exp_spelling = canonical_text.replacen("\"min_trace_width_nm\": 100000", "\"min_trace_width_nm\": 1e5", 1);
+    assert_ne!(exp_spelling, canonical_text);
+    let exp_err = FabricationProfile::decode(exp_spelling.as_bytes()).unwrap_err();
+    assert!(exp_err.contains("invalid type: floating point"), "{exp_err}");
+
+    let dup_top = canonical_text.replacen("\"revision\": 2,", "\"revision\": 2,\n  \"revision\": 3,", 1);
+    assert_ne!(dup_top, canonical_text);
+    assert!(FabricationProfile::decode(dup_top.as_bytes()).unwrap_err().contains("Duplicate JSON key"));
+    let dup_nested = canonical_text.replacen(
+        "\"min_copper_spacing_nm\": 100000,",
+        "\"min_copper_spacing_nm\": 100000,\n      \"min_copper_spacing_nm\": 200000,",
+        1,
+    );
+    assert_ne!(dup_nested, canonical_text);
+    assert!(FabricationProfile::decode(dup_nested.as_bytes()).unwrap_err().contains("Duplicate JSON key"));
+}
+
+/// Offline provenance rejects machine-local paths and embedded credentials everywhere in the profile.
+#[test]
+fn provenance_rejects_local_paths_and_embedded_credentials() {
+    let base = full_synthetic_profile_json();
+    for (bad_locator, expected) in [
+        ("file:///etc/fab-profile.json", "machine-local file path"),
+        ("FILE://localhost/spec.pdf", "machine-local file path"),
+        ("/home/designer/specs/fab.pdf", "machine-local file path"),
+        ("~/specs/fab.pdf", "machine-local file path"),
+        ("C:\\specs\\fab.pdf", "machine-local file path"),
+        ("D:/specs/fab.pdf", "machine-local file path"),
+        ("\\\\server\\share\\fab.pdf", "machine-local file path"),
+        ("https://user:secret@example.invalid/fab.pdf", "embedded credentials"),
+        ("https://token@example.invalid/fab.pdf", "embedded credentials"),
+    ] {
+        let mut top = base.clone();
+        top["provenance"]["locator"] = json!(bad_locator);
+        assert_decode_err_contains(&top, expected);
+
+        let mut mat = base.clone();
+        mat["offered_stackups"][0]["setup"]["materials"][0]["source"]["locator"] = json!(bad_locator);
+        assert_decode_err_contains(&mat, expected);
+    }
+}
+
+/// Copper, hole and silkscreen constraints accept their exact boundaries and refuse the first invalid value.
+#[test]
+fn copper_hole_and_silkscreen_boundaries_are_enforced() {
+    let base = full_synthetic_profile_json();
+
+    // Copper last-good and first-bad values.
+    let mut copper_min = base.clone();
+    copper_min["constraints"]["copper"] = json!({
+        "min_trace_width_nm": 1,
+        "min_copper_spacing_nm": 1,
+        "copper_to_edge_clearance_nm": 0
+    });
+    assert!(FabricationProfile::decode(&canonical_bytes(&copper_min)).is_ok());
+
+    let mut copper_max = base.clone();
+    copper_max["constraints"]["copper"] = json!({
+        "min_trace_width_nm": MAX_DIMENSION_NM,
+        "min_copper_spacing_nm": MAX_DIMENSION_NM,
+        "copper_to_edge_clearance_nm": MAX_DIMENSION_NM
+    });
+    assert!(FabricationProfile::decode(&canonical_bytes(&copper_max)).is_ok());
+
+    for (field, bad, expected) in [
+        ("min_trace_width_nm", 0, "Minimum trace width must be from 1"),
+        ("min_trace_width_nm", MAX_DIMENSION_NM + 1, "Minimum trace width must be from 1"),
+        ("min_copper_spacing_nm", 0, "Minimum copper spacing must be from 1"),
+        ("min_copper_spacing_nm", MAX_DIMENSION_NM + 1, "Minimum copper spacing must be from 1"),
+        ("copper_to_edge_clearance_nm", -1, "Copper-to-edge clearance must be from 0"),
+        ("copper_to_edge_clearance_nm", MAX_DIMENSION_NM + 1, "Copper-to-edge clearance must be from 0"),
+    ] {
+        let mut candidate = base.clone();
+        candidate["constraints"]["copper"][field] = json!(bad);
+        assert_decode_err_contains(&candidate, expected);
+    }
+
+    // Hole land vs annular ring boundary: land = 2*ring + 1 passes, land = 2*ring fails.
+    let mut ring_ok = base.clone();
+    ring_ok["constraints"]["holes"]["min_annular_ring_nm"] = json!(100_000);
+    ring_ok["constraints"]["holes"]["min_via_land_diameter_nm"] = json!(200_001);
+    assert!(FabricationProfile::decode(&canonical_bytes(&ring_ok)).is_ok());
+    ring_ok["constraints"]["holes"]["min_via_land_diameter_nm"] = json!(200_000);
+    assert_decode_err_contains(&ring_ok, "must exceed twice the minimum annular ring");
+
+    let mut zero_hole = base.clone();
+    zero_hole["constraints"]["holes"]["min_hole_to_hole_clearance_nm"] = json!(0);
+    assert_decode_err_contains(&zero_hole, "Minimum hole-to-hole clearance must be from 1");
+
+    // Silkscreen stroke <= text_height / 2 boundary.
+    let mut silk = base.clone();
+    silk["constraints"]["silkscreen"] = json!({
+        "min_text_height_nm": 800_000,
+        "min_stroke_width_nm": 400_000,
+        "min_pad_or_mask_clearance_nm": 0
+    });
+    assert!(FabricationProfile::decode(&canonical_bytes(&silk)).is_ok());
+    silk["constraints"]["silkscreen"]["min_stroke_width_nm"] = json!(400_001);
+    assert_decode_err_contains(&silk, "at most half the minimum text height");
+    silk["constraints"]["silkscreen"]["min_stroke_width_nm"] = json!(100_000);
+    silk["constraints"]["silkscreen"]["min_text_height_nm"] = json!(MAX_SILKSCREEN_NM + 1);
+    assert_decode_err_contains(&silk, "Minimum silkscreen text height must be from 1");
+}
+
+/// Via capabilities cannot be unchecked booleans; unsupported, span, dimension, ratio and stacking conflicts fail.
+#[test]
+fn via_capabilities_require_coherent_spans_dimensions_and_policies() {
+    let base = full_synthetic_profile_json();
+
+    // Explicitly unsupported capabilities with no extra fields are accepted.
+    let mut unsupported_ok = base.clone();
+    unsupported_ok["constraints"]["via_capabilities"] = json!({
+        "through": {"supported": false},
+        "blind_buried": {"supported": false},
+        "microvia": {"supported": false}
+    });
+    assert!(FabricationProfile::decode(&canonical_bytes(&unsupported_ok)).is_ok());
+
+    // Unsupported capability declaring dimensions or spans is refused.
+    for (group, payload, expected) in [
+        ("through", json!({"supported": false, "min_drill_nm": 200_000}), "Unsupported through-via capability"),
+        (
+            "blind_buried",
+            json!({"supported": false, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}]}),
+            "Unsupported blind/buried via capability",
+        ),
+        ("microvia", json!({"supported": false, "stacked": "prohibited"}), "Unsupported microvia capability"),
+    ] {
+        let mut candidate = base.clone();
+        candidate["constraints"]["via_capabilities"][group] = payload;
+        assert_decode_err_contains(&candidate, expected);
+    }
+
+    // Supported microvia cannot be a bare boolean; spans, diameter, land and aspect ratio must agree.
+    for (bad_microvia, expected) in [
+        (json!({"supported": true}), "requires at least one permitted layer span"),
+        (
+            json!({"supported": true, "permitted_spans": [], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "requires at least one permitted layer span",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 0, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "requires 1 <= start_copper_index < end_copper_index",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 2, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "requires 1 <= start_copper_index < end_copper_index",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 65}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "requires 1 <= start_copper_index < end_copper_index",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}, {"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "Duplicate Microvia permitted span",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "requires min_diameter_nm",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "max_aspect_ratio": "0.75"}),
+            "requires min_land_diameter_nm",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000}),
+            "requires max_aspect_ratio",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 150_000, "max_diameter_nm": 149_999, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75"}),
+            "at least its minimum diameter",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 199_999, "min_annular_ring_nm": 50_000, "max_aspect_ratio": "0.75"}),
+            "must accommodate minimum diameter plus twice the annular ring",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0"}),
+            "must be greater than 0 and at most 100",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "-0.75"}),
+            "must be greater than 0 and at most 100",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.750"}),
+            "canonical decimal in unit",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "100.1"}),
+            "must be greater than 0 and at most 100",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "75%"}),
+            "canonical decimal in unit",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75", "stacked": "prohibited", "max_stacked_levels": 2}),
+            "conflicts with prohibited stacking",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75", "stacked": "allowed", "max_stacked_levels": 1}),
+            "requires max_stacked_levels of at least 2",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75", "max_stacked_levels": 0}),
+            "max_stacked_levels must be from 1 to 8",
+        ),
+        (
+            json!({"supported": true, "permitted_spans": [{"start_copper_index": 1, "end_copper_index": 2}], "min_diameter_nm": 100_000, "min_land_diameter_nm": 250_000, "max_aspect_ratio": "0.75", "stacked": {"allowed": null}}),
+            "invalid type: map",
+        ),
+    ] {
+        let mut candidate = base.clone();
+        candidate["constraints"]["via_capabilities"]["microvia"] = bad_microvia;
+        assert_decode_err_contains(&candidate, expected);
+    }
+
+    // Through-via finished hole cannot exceed tool drill, and aspect ratio accepts exact 100.
+    let mut through = base.clone();
+    through["constraints"]["via_capabilities"]["through"]["max_aspect_ratio"] = json!("100");
+    assert!(FabricationProfile::decode(&canonical_bytes(&through)).is_ok());
+    through["constraints"]["via_capabilities"]["through"]["min_finished_hole_nm"] = json!(250_001);
+    assert_decode_err_contains(&through, "must not exceed minimum tool drill");
+
+    // Blind/buried requires spans, hole and land when supported.
+    let mut blind_bare = base.clone();
+    blind_bare["constraints"]["via_capabilities"]["blind_buried"] = json!({"supported": true});
+    assert_decode_err_contains(&blind_bare, "requires at least one permitted layer span");
+}
+
+/// Offered stackups validate unique IDs/names, thickness range bounds and self-contained material pins.
+#[test]
+fn offered_stackups_validate_identities_thickness_bounds_and_material_pins() {
+    let base = full_synthetic_profile_json();
+
+    // Boundary equality on thickness bounds passes; 1 nm outside fails.
+    let mut at_bounds = base.clone();
+    at_bounds["offered_stackups"][0]["min_finished_thickness_nm"] = json!(1_600_000);
+    at_bounds["offered_stackups"][0]["max_finished_thickness_nm"] = json!(1_600_000);
+    assert!(FabricationProfile::decode(&canonical_bytes(&at_bounds)).is_ok());
+
+    let mut below_min = base.clone();
+    below_min["offered_stackups"][0]["min_finished_thickness_nm"] = json!(1_600_001);
+    assert_decode_err_contains(&below_min, "below its minimum thickness bound");
+
+    let mut above_max = base.clone();
+    above_max["offered_stackups"][0]["max_finished_thickness_nm"] = json!(1_599_999);
+    assert_decode_err_contains(&above_max, "exceeds its maximum thickness bound");
+
+    let mut inverted_bounds = base.clone();
+    inverted_bounds["offered_stackups"][0]["min_finished_thickness_nm"] = json!(1_800_000);
+    inverted_bounds["offered_stackups"][0]["max_finished_thickness_nm"] = json!(1_500_000);
+    assert_decode_err_contains(&inverted_bounds, "must not exceed maximum thickness");
+
+    // Duplicate offered stackup ID or name fails.
+    let mut dup_id = base.clone();
+    let mut second = dup_id["offered_stackups"][0].clone();
+    second["name"] = json!("Second Stackup");
+    dup_id["offered_stackups"].as_array_mut().unwrap().push(second);
+    assert_decode_err_contains(&dup_id, "Offered stackup IDs must be unique");
+
+    let mut dup_name = base.clone();
+    let mut second = dup_name["offered_stackups"][0].clone();
+    second["id"] = json!(Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_0011));
+    dup_name["offered_stackups"].as_array_mut().unwrap().push(second);
+    assert_decode_err_contains(&dup_name, "Offered stackup names must be unique");
+
+    // Dangling material reference inside an offered stackup is refused.
+    let mut missing_material = base.clone();
+    missing_material["offered_stackups"][0]["setup"]["materials"] = json!([]);
+    assert_decode_err_contains(&missing_material, "missing material revision");
+}
