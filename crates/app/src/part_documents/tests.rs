@@ -150,11 +150,15 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
     assert_eq!(h.state().library_editors.parts[&orderable].session.revision(), doc_revision);
     assert!(!h.state().library_editors.parts[&orderable].dirty());
 
-    let mut app = std::mem::take(h.state_mut());
-    app.views.active.workspace = crate::Workspace::Schematic;
-    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbol));
-    app.edit_selected(crate::SymbolAction::EditFields);
+    let app = std::mem::take(h.state_mut());
     let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "schematic", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert!(h.state().views.active.library.is_none());
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol));
+    h.state_mut().edit_selected(crate::SymbolAction::EditFields);
+    assert!(matches!(h.state().dialog, crate::Dialog::EditFields(_)));
     h.run();
     crate::tests::click(&mut h, "Library");
     crate::tests::click(&mut h, "Supply snapshot");
