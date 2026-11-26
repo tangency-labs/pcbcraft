@@ -101,7 +101,21 @@ pub fn help<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 
 /// Open a pointer context menu with the same surface and rows as the menu bar.
 pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
-    egui::Popup::context_menu(response).frame(frame()).show(|ui| {
+    context_with_click(response, None, add)
+}
+
+/// Draw the normal context menu, optionally opening it with an explicitly routed pointer click.
+pub fn context_with_click<R>(response: &Response, routed: Option<egui::Pos2>, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
+    let popup = egui::Popup::context_menu(response);
+    let anchor = response.id.with("routed_context_anchor");
+    if let Some(pos) = routed {
+        response.ctx.data_mut(|d| d.insert_temp(anchor, pos));
+    } else if response.secondary_clicked() || !response.context_menu_opened() {
+        response.ctx.data_mut(|d| d.remove::<egui::Pos2>(anchor));
+    }
+    let popup = if let Some(pos) = response.ctx.data(|d| d.get_temp::<egui::Pos2>(anchor)) { popup.at_position(pos) } else { popup };
+    let popup = if routed.is_some() { popup.open_memory(egui::SetOpenCommand::Bool(true)) } else { popup };
+    popup.frame(frame()).show(|ui| {
         ui.set_min_width(120.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
@@ -112,7 +126,17 @@ const AUTOMATION_SCOPE: &str = "pcbcraft_menu_automation_scope";
 
 /// Open a context menu whose actions can be addressed within its owning view and mode.
 pub fn named_context<R>(response: &Response, scope: String, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
-    context(response, |ui| with_automation_scope(ui, scope, add))
+    named_context_with_click(response, scope, None, add)
+}
+
+/// Open a named context menu, optionally with an explicitly routed pointer click.
+pub fn named_context_with_click<R>(
+    response: &Response,
+    scope: String,
+    routed: Option<egui::Pos2>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    context_with_click(response, routed, |ui| with_automation_scope(ui, scope, add))
 }
 
 fn automation_scope(ui: &Ui) -> Option<&String> {
