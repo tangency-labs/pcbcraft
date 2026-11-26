@@ -108,8 +108,13 @@ The seed corpus is synthetic. Failing inputs belong in
 `crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
 with the same property, together with the seeds and their cut and changed copies.
 Locally, from `crates/altium-ascii`:
-`cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds`
-(new inputs go to the first, ignored, directory).
+
+```sh
+mkdir -p fuzz/corpus/ascii_reader
+cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds
+```
+
+New inputs go to the first, ignored, directory.
 
 ## Evidence and scope
 
