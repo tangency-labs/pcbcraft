@@ -849,6 +849,74 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
+/// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
+/// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
+fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
+    let resources = objects[page - 1].split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
+    let words: Vec<_> = resources.split_whitespace().collect();
+    assert_eq!(words.len() % 4, 0);
+    words
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| {
+            assert_eq!(r[2..], ["0", "R"]);
+            let id: usize = r[1].parse().unwrap();
+            let font = objects[id - 1];
+            assert!(font.starts_with("<< /Type /Font /Subtype /Type3 "));
+            let last: usize = font.split_once("/LastChar ").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+            let programs = font.split_once("/CharProcs << ").unwrap().1.split_once(">>").unwrap().0;
+            let map = reference(font, "/ToUnicode ").unwrap();
+            let cmap = objects[map - 1];
+            assert!(cmap.contains("begincmap"));
+            for code in 1..=last {
+                let program = reference(programs, &format!("/g{code} ")).unwrap();
+                assert!(objects[program - 1].contains(" d1\n"));
+                assert!(cmap.contains(&format!("\n<{code:02X}> <")));
+            }
+            id
+        })
+        .collect()
+}
+
+/// Ordinary project output keeps all page text self-contained, including non-ASCII text
+/// resolved from the command-built fixture's frame parameters.
+#[test]
+fn ordinary_pdf_embeds_searchable_regular_text() {
+    let (session, target) = fixture();
+    let project = session.project().unwrap();
+    let bytes = export_project(project).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    for &page in &pages {
+        assert!(!embedded_fonts(&objects, page).is_empty());
+    }
+    let labels = extract(&objects, pages[1]);
+    assert!(labels.lines().any(|line| line == "Révision (B)"));
+    let bytes = export(project, target).unwrap();
+    assert!(!embedded_fonts(&self::objects(&bytes), 3).is_empty());
+}
+
+/// Identical glyph-code orders share an indirect font object; reversed code orders are
+/// not aliased, even though both subsets draw the same glyphs.
+#[test]
+fn identical_codebooks_share_embedded_objects() {
+    let mut document = pdf::Document::new();
+    for text in ["Aµ", "Aµ", "µA"] {
+        let mut page = pdf::Page::new([80., 60.]);
+        page.text([15., 15.], 4., 0., TextAlign::Start, text).unwrap();
+        document.add_page(page);
+    }
+    let bytes = document.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let fonts: Vec<_> = pages.iter().map(|&page| embedded_fonts(&objects, page)).collect();
+    assert_eq!(fonts[0], fonts[1]);
+    assert_ne!(fonts[1], fonts[2]);
+    for (page, text) in pages.into_iter().zip(["Aµ", "Aµ", "µA"]) {
+        assert_eq!(extract(&objects, page).trim_end(), text);
+    }
 }
 
 /// Lettering over a Solid rectangle is printed black, then again in white clipped to the
