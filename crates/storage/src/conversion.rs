@@ -85,22 +85,33 @@ fn refuse_existing(destination: &Path, message: &str) -> Result<(), String> {
     }
 }
 
+/// Resolve a new history destination; publication itself still refuses a racing destination.
+pub(super) fn new_destination(destination: &Path) -> Result<std::path::PathBuf, String> {
+    let destination = canonical_destination(destination)?;
+    refuse_existing(&destination, "Choose an unused destination; existing files and folders are never replaced.")?;
+    Ok(destination)
+}
+
 /// Publish only validated documents at an unused destination. Archive installation is atomic
 /// and refuses a racing destination; a newly created folder uses journaled publication.
 pub(super) fn publish(destination: &Path, documents: Documents, encoding: Encoding) -> Result<(), String> {
     if encoding == Encoding::Zip {
-        let bytes = encode_packed_documents(documents)?;
-        let parent = destination.parent().ok_or("Conversion destination has no parent")?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-        staged.write_all(&bytes).and_then(|()| staged.as_file().sync_all()).map_err(error)?;
-        staged.persist_noclobber(destination).map_err(error)?;
-        super::folder::sync_dir(parent)
+        publish_archive(destination, &encode_packed_documents(documents)?)
     } else {
         super::folder::preflight(&documents)?;
         fs::create_dir(destination).map_err(error)?;
         super::folder::sync_dir(destination.parent().ok_or("Conversion destination has no parent")?)?;
         super::folder::save(destination, None, &documents, &mut |_| Ok(()))
     }
+}
+
+/// Install an already validated archive without re-encoding or replacing an existing file.
+pub(super) fn publish_archive(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = destination.parent().ok_or("Archive destination has no parent")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    staged.write_all(bytes).and_then(|()| staged.as_file().sync_all()).map_err(error)?;
+    staged.persist_noclobber(destination).map_err(error)?;
+    super::folder::sync_dir(parent)
 }
 
 /// On Windows, refuse a destination whose name before its first dot is a reserved device, such

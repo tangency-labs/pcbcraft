@@ -178,16 +178,16 @@ fn load_folder(root: &Path) -> Result<Saved, String> {
 /// Unchanged documents retain their bytes; dismissing the picker returns `Outcome::Cancelled`.
 /// A first save suggests the project's name; one still named Untitled is saved under its chosen
 /// folder or archive name (see [`name_for`]); success carries the original captured snapshot.
-pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Target)>, format: Option<SaveFormat>) -> Result<Outcome, String> {
-    if let Some((old, target)) = previous.as_ref().filter(|_| format.is_none()) {
+pub(super) fn save(snapshot: Arc<Project>, previous: Option<&(Arc<Project>, Target)>, format: Option<SaveFormat>) -> Result<Outcome, String> {
+    if let Some((old, target)) = previous.filter(|_| format.is_none()) {
         return save_target(snapshot, Some(old), target.clone(), &mut |_| Ok(()));
     }
-    let suggestion = match previous.as_ref().and_then(|(_, target)| target.path.file_name()).and_then(|name| name.to_str()) {
+    let suggestion = match previous.and_then(|(_, target)| target.path.file_name()).and_then(|name| name.to_str()) {
         Some(file) => stem(file).to_owned(),
         None => file_name_for(&snapshot.name),
     };
     let mut dialog = rfd::FileDialog::new();
-    if let Some(parent) = previous.as_ref().and_then(|(_, target)| target.path.parent()) {
+    if let Some(parent) = previous.and_then(|(_, target)| target.path.parent()) {
         dialog = dialog.set_directory(parent);
     }
     let format = format.unwrap_or_default();
@@ -200,7 +200,7 @@ pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Targe
     let Some(path) = path else {
         return Ok(Outcome::Cancelled);
     };
-    save_new(snapshot, previous.as_ref(), format, path)
+    save_new(snapshot, previous, format, path)
 }
 
 /// Publish to a destination the person chose, which must not exist yet, adding `.pc` to an
@@ -450,6 +450,7 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], checkpoint: &mut 
     Ok(())
 }
 
+pub(super) mod history;
 #[cfg(test)]
 mod interruption_tests;
 #[cfg(test)]

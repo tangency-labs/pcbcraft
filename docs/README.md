@@ -66,7 +66,7 @@ supported versions and deferred work before extending a format or consumer.
 
 | Area | References |
 | --- | --- |
-| Native files and compatibility | [Project storage](formats/native-project-storage.md) · [Reading a saved project](formats/reading-native-projects.md) · [Optional single-board foundation](formats/single-board-storage.md) · [Single-use sheet occurrences](formats/sheet-occurrence-storage.md) |
+| Native files and compatibility | [Project storage](formats/native-project-storage.md) · [Saved-version history](formats/native-project-storage.md#local-history-of-saved-versions) · [Reading a saved project](formats/reading-native-projects.md) · [Optional single-board foundation](formats/single-board-storage.md) · [Single-use sheet occurrences](formats/sheet-occurrence-storage.md) |
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): record framing and limits for schematic saves |

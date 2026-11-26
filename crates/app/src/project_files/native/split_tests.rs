@@ -184,7 +184,8 @@ fn legacy_snapshot() -> Arc<Project> {
 
 /// A previous split folder opens through desktop/preview and upgrades on an unchanged Save.
 /// The saved layout is adopted without changing revision or board and library bytes; sheets
-/// from before paper are rewritten once with the paper adopted on open.
+/// from before paper are rewritten once with the paper adopted on open. Local history
+/// keeps the normalized pre-save documents, with the legacy entry emitted as project.json.
 #[test]
 fn previous_split_folder_opens_previews_and_saves_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -208,7 +209,21 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     let revision = s.revision();
     assert!(!files.dirty(&s), "opening a legacy project does not invent electrical edits");
     assert!(files.open_notice().contains("add paper to older sheets"), "{}", files.open_notice());
-    let result = save(s.snapshot().unwrap(), Some(previous), None);
+    let normalized = previous.1.documents.as_deref().unwrap().clone();
+    let result = save(s.snapshot().unwrap(), Some(&previous), None);
+    let recovery = dir.path().join("recovery");
+    history::record_for_test(previous, &result, &recovery).unwrap();
+    let store =
+        pcbcraft_storage::history::Store::new(&recovery, &original.id().to_string(), pcbcraft_storage::history::Retention::new(20, 30).unwrap())
+            .unwrap();
+    let version = store.list().unwrap().remove(0);
+    let restored = dir.path().join("restored");
+    store.restore(&version.id, &restored).unwrap();
+    assert!(!restored.join("project.pc").exists());
+    for (name, bytes) in normalized {
+        assert_eq!(fs::read(restored.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(pcbcraft_storage::open(&restored).unwrap().id(), original.id());
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert_eq!(s.revision(), revision);
     assert!(!files.dirty(&s));
@@ -1343,7 +1358,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     let revision = s.revision();
 
     let previous = files.previous(&captured);
-    let result = save(captured.clone(), previous, None);
+    let result = save(captured.clone(), previous.as_ref(), None);
     assert!(matches!(&result, Ok(Outcome::Saved(saved, _)) if Arc::ptr_eq(&saved.snapshot, &captured)));
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
@@ -1360,7 +1375,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     assert!(files.dirty(&s));
 
     let previous = files.previous(&unlocked);
-    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous, None)), Some(Update::Message(_))));
+    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous.as_ref(), None)), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
     assert!(!root.join("board.json").exists());
     assert_eq!(fs::read(root.join(&board_path)).unwrap(), board_bytes);

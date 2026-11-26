@@ -54,7 +54,7 @@ impl ProjectFiles {
             return;
         };
         let result = match previous {
-            Some(previous) if format.is_none() => native::save(snapshot, Some(previous), None),
+            Some(previous) if format.is_none() => native::save(snapshot, Some(&previous), None),
             previous => native::save_new(snapshot, previous.as_ref(), format.unwrap_or_default(), path),
         };
         let _ = send.send(result);
