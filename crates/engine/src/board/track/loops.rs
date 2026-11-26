@@ -22,7 +22,7 @@ pub struct LoopRemovalReport {
     pub removed_vias: Vec<Uuid>,
     /// Old loop track segments kept because the new route is narrower, in UUID order.
     pub kept_narrower: Vec<Uuid>,
-    /// Old loop tracks or vias kept because they are locked, in UUID order.
+    /// Old loop copper kept by locks or authored via assignments or test-point marks, in UUID order.
     pub kept_locked: Vec<Uuid>,
 }
 
@@ -659,7 +659,7 @@ impl IslandContext<'_> {
             }
             for &lv in &via_locals {
                 if let Some(via) = island_vias.get(lv).and_then(|&vi| vias.get(vi))
-                    && (via.locked || via.net_assignment.is_some())
+                    && (via.locked || via.net_assignment.is_some() || !via.test_points.is_empty())
                 {
                     locked_ids.push(via.id);
                 }

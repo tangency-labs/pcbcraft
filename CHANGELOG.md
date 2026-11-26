@@ -101,7 +101,7 @@ it on the selected tracks.
 copper on the same island removes the redundant old segments (and redundant
 internal vias) in the same undo step, leaving connectivity and copper outside
 the cycle unchanged. Old paths that are wider than the new route, locked, or
-contain a via with an explicit net assignment are kept and reported in the
+contain a via with an explicit net assignment or a test-point mark are kept and reported in the
 `loop_removal` diff.
 
 Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points

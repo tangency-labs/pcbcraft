@@ -399,6 +399,54 @@ fn unlocked_via_with_explicit_net_assignment_is_kept_and_reported() {
     assert_eq!(all_vias(&s), old_vias);
 }
 
+#[test]
+fn unlocked_test_point_via_blocks_loop_removal_in_preview_and_commit() {
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "board": board(&s), "layer": front, "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, 6 * MM),
+            "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+            "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM, "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let old_vias = all_vias(&s);
+    assert_eq!(old_vias.len(), 2);
+    let marked = old_vias[0];
+    s.apply(
+        crate::SET_TEST_POINT,
+        &json!({"board":board(&s), "target":{"kind":"via","via":marked},
+            "purpose":"assembly", "sides":"top", "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let before = s.revision();
+    let old_tracks = all_tracks(&s);
+    for dry_run in [true, false] {
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), dry_run);
+        assert_eq!(report["dry_run"], dry_run);
+        assert_eq!(report["changed"], false);
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["removed_vias"], json!([]));
+        assert_eq!(report["kept_locked"], json!([marked]));
+        assert_eq!(s.revision(), before + u64::from(!dry_run));
+        assert_eq!(all_vias(&s), old_vias);
+        let view = tests::view(&s);
+        let via = view.vias().iter().find(|via| via.id == marked).unwrap();
+        assert!(!via.locked && via.net_assignment.is_none());
+        assert_eq!(serde_json::to_value(via.test_points).unwrap(), json!({"assembly":"top"}));
+        let tracks = all_tracks(&s);
+        assert!(old_tracks.iter().all(|id| tracks.contains(id)));
+        assert_eq!(tracks.len(), old_tracks.len() + if dry_run { 0 } else { 3 });
+    }
+}
+
 /// Deferred copper preparation preserves `loop_removal` and `dry_run` without publishing on `dry_run`.
 #[test]
 fn prepared_dry_run_add_tracks_preserves_loop_removal_report_without_publishing() {
