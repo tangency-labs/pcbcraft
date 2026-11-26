@@ -70,6 +70,10 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- Reviewable routing proposals (`board::routing_proposal::RoutingProposal`) project added tracks
+  and vias onto the shared disposable clearance overlay, compare candidate DRC findings against the
+  captured snapshot without editing, refuse stale authority on apply and commit all added copper in
+  a single undo step.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

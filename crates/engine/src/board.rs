@@ -40,6 +40,7 @@ mod pair_index;
 pub mod ratsnest;
 pub mod reference;
 pub mod route;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
