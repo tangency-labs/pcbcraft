@@ -835,3 +835,60 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert_eq!(report["track_capacity"]["requested_current"]["provenance"], json!("request"));
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }
+
+/// A candidate preview returns authored matches on both adapters with project inspection off,
+/// publishes the same constrained pattern schema, respects modal guards, and refuses malformed
+/// patterns identically on live and headless adapters without mutating state.
+#[test]
+fn class_pattern_preview_keeps_live_and_headless_payload() {
+    use pcbcraft_engine::error_codes::ErrorCode;
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({}));
+    apply(&mut setup, pcbcraft_engine::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":0,"y_nm":0}));
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let command = nets::FIND_CLASS_CANDIDATES;
+    let catalogs = [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap()];
+    for catalog in catalogs {
+        let entry = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == command).unwrap();
+        let pattern_schema = &entry["params"]["properties"]["pattern"];
+        assert_eq!(pattern_schema["minLength"], 1);
+        assert_eq!(pattern_schema["maxLength"], 200);
+        assert_eq!(pattern_schema["pattern"], "^[^\\u0000-\\u001f\\u007f-\\u009f]+$");
+    }
+    let request = json!({"command":command,"inspect":false,"params":{"pattern":"G*"}});
+    editor.blocked = true;
+    let blocked = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+    assert_eq!(blocked.code(), ErrorCode::Unavailable.as_str());
+    assert!(blocked.message().contains("dialog"));
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
+    editor.blocked = false;
+
+    for bad_pattern in ["", "GND\n"] {
+        let bad = json!({"command":command,"inspect":false,"params":{"pattern":bad_pattern}});
+        let live_err = call_editor(&mut editor, &json!({"method":"engine.execute","params":bad})).unwrap_err();
+        let headless_err = headless.call("engine.execute", bad).unwrap_err();
+        assert_eq!(live_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(headless_err.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(live_err.message(), headless_err.message());
+        assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+        assert_eq!(editor.session.revision(), revision);
+    }
+
+    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(result, headless.call("engine.execute", request).unwrap());
+    assert_eq!(result["revision"], json!(revision));
+    assert_eq!(result["pattern"], "G*");
+    let candidates = result["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["names"], json!(["GND"]));
+    assert_eq!(result["unregistered"], json!([]));
+    assert!(result.get("project").is_none());
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    assert_eq!(editor.session.revision(), revision);
+}

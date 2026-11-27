@@ -15,6 +15,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod edits;
 pub mod error_codes;
+mod glob;
 pub mod hierarchy;
 #[cfg(test)]
 mod identity_tests;
@@ -3283,6 +3284,17 @@ const CATALOG: &[Command] = &[
         }],
     },
     Command {
+        id: nets::FIND_CLASS_CANDIDATES,
+        title: "Find Net Class Candidates",
+        summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties.",
+        params: &[Param {
+            name: "pattern",
+            kind: ParamKind::Text,
+            required: true,
+            summary: "Whole-name pattern of 1–200 characters; `*` matches any run and `?` one character",
+        }],
+    },
+    Command {
         id: nets::SET_APPEARANCE,
         title: "Set Net Appearance",
         summary: "Set one net's schematic wire color and drawn stroke width with stable identity, promotion, revision check and one undo step. Connectivity and PCB rules are unchanged.",
@@ -4151,6 +4163,7 @@ impl Session {
             | net_classes::RESOLVE
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
+            | nets::FIND_CLASS_CANDIDATES
             | nets::intent::SET
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
@@ -4485,6 +4498,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
         }
+        if id == nets::FIND_CLASS_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_net_class_candidates(params);
+        }
         if id == nets::INSPECT_CLASSES {
             self.validate_project_command(id, params)?;
             return self.inspect_net_class_target(params);
@@ -4811,6 +4828,7 @@ impl Session {
                 | net_classes::RESOLVE
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
+                | nets::FIND_CLASS_CANDIDATES
                 | nets::intent::SET
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
@@ -4956,6 +4974,9 @@ impl Session {
                 self.inspect_electrical_intent(params)?;
             }
             nets::SET_CLASSES => self.set_net_classes(params)?,
+            nets::FIND_CLASS_CANDIDATES => {
+                self.find_net_class_candidates(params)?;
+            }
             nets::INSPECT_CLASSES => {
                 self.inspect_net_class_target(params)?;
             }
