@@ -350,6 +350,92 @@ fn provenance_rejects_local_paths_and_embedded_credentials() {
     }
 }
 
+/// One synthetic report of every nested material report kind, each with its own portable source.
+fn synthetic_material_reports() -> Value {
+    let source = |document: &str| json!({"document": document, "revision": "A", "locator": "https://example.invalid/reports/synthetic"});
+    json!({
+        "tg": [{"temperature_milli_c": 150_000, "method": "dsc", "basis": "typical", "source": source("Synthetic Tg report")}],
+        "dielectric": [{"dk_millionths": 4_200_000, "frequency_hz": 1_000_000_000, "basis": "typical", "source": source("Synthetic dielectric report")}],
+        "thermal_conductivity": [{"conductivity_mw_per_m_k": 1000, "axis": "z", "basis": "typical", "source": source("Synthetic thermal report")}],
+        "cte": [{"cte_ppb_per_k": 50_000, "axis": "z", "basis": "typical", "source": source("Synthetic expansion report")}],
+        "dielectric_strength": [{
+            "breakdown_v": 40_000,
+            "specimen_thickness_nm": 1_000_000,
+            "basis": "minimum",
+            "source": source("Synthetic breakdown report")
+        }],
+        "cti": [{"material_group": "IIIa", "basis": "minimum", "source": source("Synthetic tracking report")}]
+    })
+}
+
+/// The portable provenance policy also covers the source of every nested material property
+/// report (Tg, dielectric, thermal conductivity, CTE, dielectric strength and CTI) embedded in an
+/// offered stackup. Locators are synthetic strings only; nothing is read or fetched.
+#[test]
+fn nested_material_report_sources_reject_local_paths_and_embedded_credentials() {
+    let mut base = full_synthetic_profile_json();
+    for (field, reports) in synthetic_material_reports().as_object().unwrap() {
+        base["offered_stackups"][0]["setup"]["materials"][0][field] = reports.clone();
+    }
+    let profile = FabricationProfile::decode(&canonical_bytes(&base)).unwrap();
+    let exported = profile.encode().unwrap();
+    assert_eq!(FabricationProfile::decode(&exported).unwrap(), profile);
+
+    for (field, label) in [
+        ("tg", "Material Tg report provenance"),
+        ("dielectric", "Material dielectric report provenance"),
+        ("thermal_conductivity", "Material thermal conductivity report provenance"),
+        ("cte", "Material CTE report provenance"),
+        ("dielectric_strength", "Material dielectric strength report provenance"),
+        ("cti", "Material CTI report provenance"),
+    ] {
+        for (bad_locator, expected) in [
+            ("file:///synthetic/report.pdf", "locator must not contain a machine-local file path"),
+            ("/synthetic/report.pdf", "locator must not contain a machine-local file path"),
+            ("~/synthetic/report.pdf", "locator must not contain a machine-local file path"),
+            ("C:\\synthetic\\report.pdf", "locator must not contain a machine-local file path"),
+            ("\\\\synthetic\\share\\report.pdf", "locator must not contain a machine-local file path"),
+            ("https://user:secret@example.invalid/report.pdf", "locator must not contain embedded credentials"),
+        ] {
+            let mut candidate = base.clone();
+            candidate["offered_stackups"][0]["setup"]["materials"][0][field][0]["source"]["locator"] = json!(bad_locator);
+            assert_decode_err_contains(&candidate, &format!("{label} {expected}"));
+        }
+    }
+}
+
+/// Plated and unplated minimum finished holes may equal but never exceed their minimum tool
+/// drills; each pair is checked only when both of its fields are present.
+#[test]
+fn hole_finished_diameters_must_not_exceed_tool_drills() {
+    let base = full_synthetic_profile_json();
+    for (finished, drill, expected) in [
+        ("min_finished_plated_hole_nm", "min_tool_drill_plated_nm", "Minimum finished plated hole must not exceed minimum tool drill plated hole"),
+        (
+            "min_finished_unplated_hole_nm",
+            "min_tool_drill_unplated_nm",
+            "Minimum finished unplated hole must not exceed minimum tool drill unplated hole",
+        ),
+    ] {
+        let mut equal = base.clone();
+        equal["constraints"]["holes"][finished] = json!(300_000);
+        equal["constraints"]["holes"][drill] = json!(300_000);
+        assert!(FabricationProfile::decode(&canonical_bytes(&equal)).is_ok());
+
+        let mut over = equal.clone();
+        over["constraints"]["holes"][finished] = json!(300_001);
+        assert_decode_err_contains(&over, expected);
+
+        let mut finished_only = over.clone();
+        finished_only["constraints"]["holes"].as_object_mut().unwrap().remove(drill);
+        assert!(FabricationProfile::decode(&canonical_bytes(&finished_only)).is_ok());
+
+        let mut drill_only = over.clone();
+        drill_only["constraints"]["holes"].as_object_mut().unwrap().remove(finished);
+        assert!(FabricationProfile::decode(&canonical_bytes(&drill_only)).is_ok());
+    }
+}
+
 /// Copper, hole and silkscreen constraints accept their exact boundaries and refuse the first invalid value.
 #[test]
 fn copper_hole_and_silkscreen_boundaries_are_enforced() {

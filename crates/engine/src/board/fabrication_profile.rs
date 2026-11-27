@@ -5,7 +5,10 @@
 //! implying zero or permission to use a capability. Profiles carry no machine-local paths,
 //! credentials, executable rules or required network lookups.
 
-use super::{materials::Source, setup::BoardSetup};
+use super::{
+    materials::{Material, Source},
+    setup::BoardSetup,
+};
 use pcbcraft_units::{MAX_LENGTH_NM, Unit, parse_length, quantity::validate_quantity};
 use serde::{Deserialize, Serialize, de::DeserializeSeed as _};
 use std::collections::BTreeSet;
@@ -119,7 +122,7 @@ pub struct HoleConstraints {
 }
 
 impl HoleConstraints {
-    /// Validate hole limits and geometric coherence between via land diameter and annular ring.
+    /// Validate hole limits, finished-hole vs tool-drill coherence and via land vs annular ring.
     fn validate(&self) -> Result<(), String> {
         validate_optional_range("Minimum finished plated hole", self.min_finished_plated_hole_nm, 1, MAX_DIMENSION_NM)?;
         validate_optional_range("Minimum tool drill plated hole", self.min_tool_drill_plated_nm, 1, MAX_DIMENSION_NM)?;
@@ -128,6 +131,16 @@ impl HoleConstraints {
         validate_optional_range("Minimum via land diameter", self.min_via_land_diameter_nm, 1, MAX_DIMENSION_NM)?;
         validate_optional_range("Minimum annular ring", self.min_annular_ring_nm, 0, MAX_DIMENSION_NM)?;
         validate_optional_range("Minimum hole-to-hole clearance", self.min_hole_to_hole_clearance_nm, 1, MAX_DIMENSION_NM)?;
+        if let (Some(finished), Some(drill)) = (self.min_finished_plated_hole_nm, self.min_tool_drill_plated_nm)
+            && finished > drill
+        {
+            return Err("Minimum finished plated hole must not exceed minimum tool drill plated hole.".into());
+        }
+        if let (Some(finished), Some(drill)) = (self.min_finished_unplated_hole_nm, self.min_tool_drill_unplated_nm)
+            && finished > drill
+        {
+            return Err("Minimum finished unplated hole must not exceed minimum tool drill unplated hole.".into());
+        }
         if let (Some(land), Some(ring)) = (self.min_via_land_diameter_nm, self.min_annular_ring_nm)
             && land <= 2 * ring
         {
@@ -527,9 +540,7 @@ impl OfferedStackup {
             }
         }
         for material in self.setup.materials() {
-            if let Some(source) = &material.source {
-                validate_source("Material provenance", source)?;
-            }
+            validate_material_sources(material)?;
         }
         Ok(())
     }
@@ -840,6 +851,42 @@ fn validate_iso_date(date: &str) -> Result<(), String> {
     };
     if !(1..=max_day).contains(&day) {
         return Err("Profile version_date has an invalid calendar day for that month.".into());
+    }
+    Ok(())
+}
+
+/// Apply the portable provenance policy to a material's own source and to the source of every
+/// nested property report. The exhaustive destructure makes a new material field a compile error
+/// here until its provenance handling is decided.
+fn validate_material_sources(material: &Material) -> Result<(), String> {
+    let Material {
+        id: _,
+        revision: _,
+        name: _,
+        family: _,
+        manufacturer: _,
+        product: _,
+        source,
+        tg,
+        dielectric,
+        thermal_conductivity,
+        cte,
+        dielectric_strength,
+        cti,
+    } = material;
+    if let Some(source) = source {
+        validate_source("Material provenance", source)?;
+    }
+    let reports = tg
+        .iter()
+        .map(|report| ("Material Tg report provenance", &report.source))
+        .chain(dielectric.iter().map(|report| ("Material dielectric report provenance", &report.source)))
+        .chain(thermal_conductivity.iter().map(|report| ("Material thermal conductivity report provenance", &report.source)))
+        .chain(cte.iter().map(|report| ("Material CTE report provenance", &report.source)))
+        .chain(dielectric_strength.iter().map(|report| ("Material dielectric strength report provenance", &report.source)))
+        .chain(cti.iter().map(|report| ("Material CTI report provenance", &report.source)));
+    for (label, source) in reports {
+        validate_source(label, source)?;
     }
     Ok(())
 }

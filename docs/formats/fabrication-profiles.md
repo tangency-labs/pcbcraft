@@ -60,7 +60,9 @@ adoption, rule-floor resolution and DRC checks belong to later slices; see the
 - `provenance` uses the offline material `Source` structure (`document`, optional `revision`,
   optional `locator`). Locators are descriptive citations only: machine-local paths (`file:`,
   leading `/`, `\`, `~/`, Windows drive paths) and URL userinfo credentials (`scheme://user@host`)
-  are refused both on the profile and on materials embedded in `offered_stackups`.
+  are refused on the profile, on materials embedded in `offered_stackups` and on the source of
+  every nested material report (`tg`, `dielectric`, `thermal_conductivity`, `cte`,
+  `dielectric_strength` and `cti`).
 
 ## Constraint groups
 
@@ -69,8 +71,10 @@ adoption, rule-floor resolution and DRC checks belong to later slices; see the
 - `constraints.holes`: explicit finished-hole vs tool-drill minimums
   (`min_finished_plated_hole_nm`, `min_tool_drill_plated_nm`, `min_finished_unplated_hole_nm`,
   `min_tool_drill_unplated_nm`), `min_via_land_diameter_nm`, `min_annular_ring_nm` (`>= 0`) and
-  `min_hole_to_hole_clearance_nm` (`>= 1`). When both land diameter and annular ring are specified,
-  land diameter must exceed twice the annular ring.
+  `min_hole_to_hole_clearance_nm` (`>= 1`). When both fields of a plated or unplated pair are
+  specified, the minimum finished hole must not exceed the minimum tool drill (equal is allowed).
+  When both land diameter and annular ring are specified, land diameter must exceed twice the
+  annular ring.
 - `constraints.via_capabilities`: separate optional entries for `through`, `blind_buried` and
   `microvia`. An omitted entry stays unspecified and never implies permission. An entry with
   `"supported": false` must not declare spans, dimensions, aspect ratios or stacking policies.
