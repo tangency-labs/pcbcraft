@@ -325,11 +325,10 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
             pins.extend(symbol.terminals());
         }
     }
-    let protected: BTreeSet<_> = reached
-        .iter()
-        .copied()
-        .filter(|&index| project.net_labels().iter().any(|label| on_route(label.at, &project.wire_path(&project.wires()[index]))))
-        .collect();
+    // Only contact labels name a boundary; a bus label over a stub neither keeps nor joins it.
+    let contacts = || project.net_labels().iter().filter(|label| label.style.contact());
+    let protected: BTreeSet<_> =
+        reached.iter().copied().filter(|&index| contacts().any(|label| on_route(label.at, &project.wire_path(&project.wires()[index])))).collect();
     let mut degree: BTreeMap<_, _> =
         nodes.iter().map(|node| (*node, adjacency.get(node).into_iter().flatten().filter(|index| reached.contains(index)).count())).collect();
     let keep = |node: WireEndpoint| matches!(node,WireEndpoint::Terminal(pin) if pins.contains(&pin)) || matches!(node, WireEndpoint::NetLabel(_));
@@ -353,9 +352,7 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
         }
     }
     selected.wires = reached.iter().map(|&index| project.wires()[index].id()).collect();
-    selected.net_labels = project
-        .net_labels()
-        .iter()
+    selected.net_labels = contacts()
         .filter(|label| {
             pins.iter().any(|pin| project.terminal_position(*pin) == Some(label.at))
                 || reached.iter().any(|&index| on_route(label.at, &project.wire_path(&project.wires()[index])))

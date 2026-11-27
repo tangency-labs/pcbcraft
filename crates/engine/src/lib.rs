@@ -4915,11 +4915,16 @@ impl Session {
     /// proposed document changes without publishing state or history. Newly allocated net and
     /// capture identities are provisional; a later Apply allocates its own identities.
     /// Ordinary validation precedes encoding; native size limits can still refuse the preview.
+    /// An edit that publishes nothing changes no document, so it skips both project encodes.
     fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
         let mut candidate = Self { project: self.project.clone(), revision: self.revision, ..Self::default() };
         let mut params = params.clone();
         params["dry_run"] = json!(false);
         candidate.apply(id, &params)?;
+        let unchanged = matches!((&candidate.project, &self.project), (Some(after), Some(before)) if Arc::ptr_eq(after, before));
+        if unchanged && candidate.revision == self.revision {
+            return Ok(json!({"revision":self.revision,"provisional":true,"changes":[]}));
+        }
         let before =
             persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;

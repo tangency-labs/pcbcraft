@@ -125,10 +125,11 @@ pub(super) fn bounds(ui: &Ui, camera: &Camera, rect: Rect, label: &Label) -> Rec
 }
 
 /// Resolve exact local physical contacts for painting, independently of matching remote net
-/// names. Prepare each route once and stop checking anchors after their first contact.
+/// names. Prepare each route once and stop checking anchors after their first contact. A bus
+/// label is no contact, so it neither attaches nor is attached by a label sharing its anchor.
 pub(super) fn attached(project: &Project) -> BTreeSet<u64> {
     let mut remaining = BTreeMap::<(i64, i64), Vec<u64>>::new();
-    for label in project.net_labels() {
+    for label in project.net_labels().iter().filter(|label| label.style.contact()) {
         remaining.entry((label.at.x_nm, label.at.y_nm)).or_default().push(label.id);
     }
     let mut attached = BTreeSet::new();

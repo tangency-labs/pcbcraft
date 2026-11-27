@@ -327,6 +327,19 @@ fn label_dry_runs_preview_without_editing() {
     );
 }
 
+/// A dry run of an edit that changes nothing reports no documents, without a new revision.
+#[test]
+fn unchanged_label_dry_run_reports_no_changes() {
+    let (mut s, main, bus) = bus_fixture();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let params = json!({"sheet":main.id(),"id":bus,"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":-20*G,"dry_run":true,"expected_revision":revision});
+    let preview = s.execute(SET, &params).unwrap();
+    assert_eq!(preview, json!({"revision":revision,"provisional":true,"changes":[]}));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+}
+
 /// Dragging a bus label previews its moved and rotated pose without failing on missing wire
 /// contact or carrying wires that pass through its anchor.
 #[test]

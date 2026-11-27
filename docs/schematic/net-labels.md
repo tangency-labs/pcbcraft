@@ -24,13 +24,13 @@ the preview. E opens an existing label's properties.
 M picks up the complete label, R rotates it and Delete removes it. A held drag
 moves the complete label; cancellation leaves the document unchanged.
 
-A text label or a definition-declared power terminal connects exact coincident
-pins and every wire segment through its anchor, so either contact at a crossing
-joins all routes there. Wire legs referencing the same electrical endpoint, such
+A local or global text label, or a definition-declared power terminal, connects
+exact coincident pins and every wire segment through its anchor, so either contact
+at a crossing joins all routes there. A [bus label](#buses) is not a contact. Wire legs referencing the same electrical endpoint, such
 as a junction or symbol terminal, also connect without a named contact; a geometric
 crossing alone creates no connection.
-Connected label movement retains touching wires, with fixed pins connected by
-a wire leg. Local names join only within their sheet, including hierarchical
+Connected movement of a local or global label retains touching wires, with fixed
+pins connected by a wire leg. Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching
 global names across sheets. Names are case-sensitive, so GND and gnd are distinct.
 A local label joins that connection when a matching global name exists on its sheet.
@@ -53,8 +53,9 @@ members. The label form explains a refused name before placement starts.
 Each member joins the net of the same name on the bus label's sheet: place
 ordinary local labels D0 … D7 on the pins, and the bus groups them. A bus label
 is drawn as its name over a short heavy stroke. It makes no contact of its own,
-touches no pin and cannot end a wire, and it creates no net named `D[0..7]`, so
-the netlist holds exactly the member nets. Renaming the bus to `D[0..3]` shrinks
+touches no pin and cannot end a wire, and it creates no net named `D[0..7]`:
+adding a bus adds no net to the export. A member with no matching name on the
+sheet creates no net either. Renaming the bus to `D[0..3]` shrinks
 its members; D4 … D7 keep their own nets. A local or global label whose text is
 `D[0..7]` stays one ordinary net with that literal name.
 An ordinary label touching a wire cannot become a bus: even inside a wire segment, the label's anchor makes an electrical connection.

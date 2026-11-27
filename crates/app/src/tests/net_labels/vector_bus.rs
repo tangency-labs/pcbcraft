@@ -153,3 +153,28 @@ fn bus_label_is_selectable_but_never_a_wire_end() {
     assert_eq!(h.get_by_label("Net name").value().as_deref(), Some("A[3..0]"));
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Scope");
 }
+
+/// A bus label makes no contact, so sharing an anchor with an ordinary label leaves that label
+/// open: its contact ring stays until a real wire reaches it. The bus is attached in neither case.
+#[test]
+fn coincident_bus_label_does_not_close_an_open_label() {
+    let mut h = editor(1400.);
+    for (name, style) in [("SIG", "local"), ("D[0..7]", "bus")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD, &json!({"name":name,"style":style,"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    }
+    let project = h.state().session.project().unwrap();
+    let [local, bus] = [0, 1].map(|index| project.net_labels()[index].id);
+    assert_eq!(project.net_labels()[1].style, Style::Bus);
+    assert!(crate::net_labels::attached(project).is_empty(), "a coincident bus is no contact");
+
+    let revision = h.state().session.revision();
+    let from = pcbcraft_engine::schematic::WireEndpoint::NetLabel(local).inspect();
+    let to = json!({"x_nm":10*pcbcraft_engine::schematic::GRID_NM,"y_nm":0});
+    h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":revision}));
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.wires().len(), 1);
+    let attached = crate::net_labels::attached(project);
+    assert!(attached.contains(&local), "the wire closes the ordinary label");
+    assert!(!attached.contains(&bus), "the bus stays unattached at the same point");
+}

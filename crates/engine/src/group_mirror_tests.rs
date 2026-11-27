@@ -215,3 +215,25 @@ fn group_mirror_refuses_to_detach_a_label_from_an_unselected_pin() {
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), history);
 }
+
+/// A bus label over an unselected pin touches nothing there, so the group mirror moves it
+/// instead of refusing; the pin's own net is unchanged.
+#[test]
+fn group_mirror_moves_a_bus_label_off_an_unselected_pin() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for at in [grid(0, 0), grid(20, 6)] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    let pin = session.project().unwrap().symbols()[0].pins()[0];
+    apply(&mut session, net_labels::ADD, json!({"name":"D[0..7]","style":"bus","x_nm":pin.x_nm,"y_nm":pin.y_nm}));
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let items = json!({"symbols":[before.symbols()[1].id()],"wires":[],"net_labels":[before.net_labels()[0].object_id()]});
+    apply(&mut session, MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    let after = session.project().unwrap();
+    assert!(session.revision() > revision, "the mirror is applied, not refused");
+    assert_ne!(after.net_labels()[0].at, pin, "the bus label moves with its group");
+    assert_eq!(after.symbols()[0].pins()[0], pin, "the unselected symbol stays");
+    assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"]);
+}

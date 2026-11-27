@@ -782,3 +782,29 @@ fn link_rectangles_are_clipped_to_paper() {
     let pages = kids(&objects);
     assert_eq!(annotations(&objects, pages[0]), [(pages[1], [0., 20., 30., 60.])]);
 }
+
+/// A bus label exports the canvas glyph: a heavy stub from its anchor and a width slash across
+/// it, with the name as searchable text. An ordinary local label draws neither stroke.
+#[test]
+fn bus_labels_export_their_stub_and_width_slash() {
+    let (mut session, target) = fixture();
+    let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":target.id(),"name":"D[0..7]","style":"bus","x_nm":x,"y_nm":y}));
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    assert!(runs(&objects, 3).iter().any(|(text, _)| text == "D[0..7]"));
+    let page = |dx: i64, dy: i64| ((x + dx) as f64 * PT_PER_NM, (210_000_000 - (y + dy)) as f64 * PT_PER_NM);
+    let stroke = |width: i64, a: (f64, f64), b: (f64, f64)| {
+        format!("{:.5} w\n{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", width as f64 * PT_PER_NM, a.0, a.1, b.0, b.1)
+    };
+    let unit = GRID_NM / 10;
+    let stub = stroke(3 * STROKE_NM, page(0, 0), page(20 * unit, 0));
+    let slash = stroke(STROKE_NM, page(7 * unit, 4 * unit), page(13 * unit, -4 * unit));
+    assert!(objects[3].contains(&stub), "the bus stub starts at the anchor");
+    assert!(objects[3].contains(&slash), "the width slash crosses the stub");
+
+    let (session, target) = fixture();
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let heavy = format!("{:.5} w\n", (3 * STROKE_NM) as f64 * PT_PER_NM);
+    assert!(!objects(&bytes)[3].contains(&heavy), "ordinary labels draw no bus stub");
+}
