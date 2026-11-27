@@ -196,6 +196,7 @@ enum ParamKind {
     FootprintMapping,
     FootprintId,
     FootprintIds,
+    BlockFootprintIds,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -510,6 +511,13 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BlockFootprintIds => json!({
+                "type":"array",
+                "minItems":1,
+                "maxItems":board::replication::MAX_SOURCE_PARTS,
+                "uniqueItems":true,
+                "items":Self::FootprintId.schema()
+            }),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
             Self::SymbolId => json!({"type": "string", "pattern": "^symbol-[1-9][0-9]*$"}),
             Self::FootprintDefinition => {
@@ -987,6 +995,16 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BlockFootprintIds
+                if value.as_array().is_some_and(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::replication::MAX_SOURCE_PARTS
+                        && ids.iter().all(|id| Self::FootprintId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -1038,6 +1056,7 @@ impl ParamKind {
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
+            Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
@@ -2833,6 +2852,20 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::replication::MATCH_BLOCK_TARGETS,
+        title: "Match Block Targets",
+        summary: "Find other copies of a source block of placed footprints by accepted parts and connectivity, without editing. Each target grows from one anchored group and lists its decided part pairs, any remaining source parts (unconnected or tied only by shared nets) as undecided, and pairs the connectivity could exchange.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "Unique placed footprint IDs of the source block, at most 256",
+                kind: ParamKind::BlockFootprintIds,
+            },
+        ],
+    },
+    Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
         summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact without editing.",
@@ -4161,6 +4194,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
@@ -4444,6 +4478,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::replication::MATCH_BLOCK_TARGETS {
+            self.validate_project_command(id, params)?;
+            return self.match_block_targets(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4684,6 +4722,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
@@ -5069,6 +5108,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::replication::MATCH_BLOCK_TARGETS => {
+                self.match_block_targets(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

@@ -6526,6 +6526,31 @@
         "type": "object"
       }
     },
+    "pcb.match_block_targets": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "footprints"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.merge_tracks": {
       "params": {
         "additionalProperties": false,

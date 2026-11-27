@@ -43,6 +43,7 @@ pub mod padstack;
 mod pair_index;
 pub mod ratsnest;
 pub mod reference;
+pub mod replication;
 pub mod route;
 pub mod rules;
 pub mod setup;

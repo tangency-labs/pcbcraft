@@ -2791,6 +2791,49 @@ fn netlist_comparison_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Block matching with inspect:false still returns its result and leaves the project unchanged.
+#[test]
+fn block_matching_survives_suppressed_project_inspection() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, board::replication::MATCH_BLOCK_TARGETS, board::update::INITIALIZE_BASELINE};
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    for index in 0..2 {
+        let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+        call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":revision}}));
+    }
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap().clone();
+    for index in 0..2 {
+        let component = before["project"]["components"][index]["id"].clone();
+        for (command, params) in [
+            (
+                ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}}),
+            ),
+            (PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index * 8_000_000,"y_nm":0})),
+        ] {
+            let mut params = params;
+            params["expected_revision"] = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+            let response = call(&mut s, "execute", json!({"command":command,"params":params}));
+            assert_ne!(response["isError"], true, "{response}");
+        }
+    }
+    let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+    let accepted = call(&mut s, "execute", json!({"command":INITIALIZE_BASELINE,"params":{"expected_revision":revision}}));
+    assert_ne!(accepted["isError"], true, "{accepted}");
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let footprints = before["project"]["board"]["footprints"].clone();
+    let response = call(&mut s, "execute", json!({"command":MATCH_BLOCK_TARGETS,"params":{"footprints":[footprints[0]["id"]]},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["block"]["source"][0]["footprint"], footprints[0]["id"]);
+    // Two unconnected resistors share no net that decides a pairing, so there is no copy.
+    assert_eq!(result["block"]["targets"], json!([]));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
 /// Board Copy/Cut return native payloads with inspect:false, and a same-project cut can relocate
 /// its existing logical component through the ordinary shared paste transaction.
 #[test]
