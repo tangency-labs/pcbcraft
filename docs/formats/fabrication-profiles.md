@@ -26,6 +26,9 @@ adoption, rule-floor resolution and DRC checks belong to later slices; see the
   `1 mil = 25,400 nm` and `100 mil = 2.54 mm` exactly, and refuses bare numbers without a unit.
 - Unknown fields (`deny_unknown_fields`), explicit `null` on optional fields and duplicate JSON
   object keys at any nesting depth are refused on decode.
+- The document and every record inside it (provenance, units, constraint groups, via capabilities,
+  permitted spans, offered stackups and their embedded setup) must be keyed JSON objects; positional
+  JSON arrays standing in for a record are refused on decode.
 - Omitted fields remain unspecified (`None`). Explicit `0` on clearances or annular ring is distinct
   from omission and is preserved on round-trip export.
 

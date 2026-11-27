@@ -667,3 +667,96 @@ fn offered_stackups_validate_identities_thickness_bounds_and_material_pins() {
     missing_material["offered_stackups"][0]["setup"]["materials"] = json!([]);
     assert_decode_err_contains(&missing_material, "missing material revision");
 }
+
+/// Replace the keyed object at `pointer` with the positional array a derived struct decoder accepts,
+/// listing its values in declaration order.
+fn positional_at(base: &Value, pointer: &str, fields: &[&str]) -> Value {
+    let mut candidate = base.clone();
+    let record = candidate.pointer_mut(pointer).unwrap();
+    let object = record.as_object().unwrap();
+    let values: Vec<Value> = fields.iter().map(|field| object[*field].clone()).collect();
+    *record = Value::Array(values);
+    candidate
+}
+
+/// The document and every nested record (provenance, units, constraint groups, via capabilities,
+/// spans, offered stackups and their setup) decode only from keyed objects, never positional arrays.
+#[test]
+fn positional_json_arrays_are_refused_for_the_document_and_every_nested_record() {
+    let base = full_synthetic_profile_json();
+    FabricationProfile::decode(&canonical_bytes(&base)).unwrap();
+
+    let span = &["start_copper_index", "end_copper_index"][..];
+    for (pointer, fields) in [
+        (
+            "",
+            &["format", "id", "revision", "name", "fabricator", "process", "version_date", "provenance", "units", "constraints", "offered_stackups"]
+                [..],
+        ),
+        ("/provenance", &["document", "revision", "locator"][..]),
+        ("/units", &["length", "ratio"][..]),
+        ("/constraints", &["copper", "holes", "via_capabilities", "silkscreen"][..]),
+        ("/constraints/copper", &["min_trace_width_nm", "min_copper_spacing_nm", "copper_to_edge_clearance_nm"][..]),
+        (
+            "/constraints/holes",
+            &[
+                "min_finished_plated_hole_nm",
+                "min_tool_drill_plated_nm",
+                "min_finished_unplated_hole_nm",
+                "min_tool_drill_unplated_nm",
+                "min_via_land_diameter_nm",
+                "min_annular_ring_nm",
+                "min_hole_to_hole_clearance_nm",
+            ][..],
+        ),
+        ("/constraints/via_capabilities", &["through", "blind_buried", "microvia"][..]),
+        (
+            "/constraints/via_capabilities/through",
+            &["supported", "min_drill_nm", "min_finished_hole_nm", "min_land_diameter_nm", "min_annular_ring_nm", "max_aspect_ratio"][..],
+        ),
+        (
+            "/constraints/via_capabilities/blind_buried",
+            &[
+                "supported",
+                "permitted_spans",
+                "min_drill_nm",
+                "min_finished_hole_nm",
+                "min_land_diameter_nm",
+                "min_annular_ring_nm",
+                "max_aspect_ratio",
+                "stacked",
+                "staggered",
+            ][..],
+        ),
+        ("/constraints/via_capabilities/blind_buried/permitted_spans/1", span),
+        (
+            "/constraints/via_capabilities/microvia",
+            &[
+                "supported",
+                "permitted_spans",
+                "min_diameter_nm",
+                "max_diameter_nm",
+                "min_land_diameter_nm",
+                "min_annular_ring_nm",
+                "max_aspect_ratio",
+                "stacked",
+                "staggered",
+                "max_stacked_levels",
+            ][..],
+        ),
+        ("/constraints/via_capabilities/microvia/permitted_spans/0", span),
+        ("/constraints/silkscreen", &["min_text_height_nm", "min_stroke_width_nm", "min_pad_or_mask_clearance_nm"][..]),
+        ("/offered_stackups/0", &["id", "name", "min_finished_thickness_nm", "max_finished_thickness_nm", "setup"][..]),
+        ("/offered_stackups/0/setup", &["materials", "layers", "stackup"][..]),
+    ] {
+        let candidate = positional_at(&base, pointer, fields);
+        let error = FabricationProfile::decode(&canonical_bytes(&candidate)).unwrap_err();
+        assert!(error.contains("a keyed JSON object"), "positional record at {pointer:?} must be refused, got {error:?}");
+    }
+
+    // Raw text roots: an empty or positional top-level array is never a profile document.
+    for raw in [&b"[]\n"[..], &br#"["pcbcraft-fabrication-profile/1"]"#[..]] {
+        let error = FabricationProfile::decode(raw).unwrap_err();
+        assert!(error.contains("a keyed JSON object"), "{error}");
+    }
+}

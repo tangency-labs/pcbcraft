@@ -249,7 +249,7 @@ pub struct BlindBuriedViaCapability {
     /// Whether this process supports blind or buried vias.
     pub supported: bool,
     /// Permitted copper layer spans; required and non-empty when supported.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
     pub permitted_spans: Vec<ViaLayerSpan>,
     /// Minimum mechanical tool drill diameter for blind or buried vias.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -317,7 +317,7 @@ pub struct MicroviaCapability {
     /// Whether this process supports microvias.
     pub supported: bool,
     /// Permitted copper layer spans; required and non-empty when supported.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
     pub permitted_spans: Vec<ViaLayerSpan>,
     /// Minimum microvia diameter; required when supported.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -410,11 +410,11 @@ impl MicroviaCapability {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViaCapabilities {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub through: Option<ThroughViaCapability>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub blind_buried: Option<BlindBuriedViaCapability>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub microvia: Option<MicroviaCapability>,
 }
 
@@ -468,13 +468,13 @@ impl SilkscreenConstraints {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConstraints {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub copper: Option<CopperConstraints>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub holes: Option<HoleConstraints>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub via_capabilities: Option<ViaCapabilities>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub silkscreen: Option<SilkscreenConstraints>,
 }
 
@@ -513,6 +513,7 @@ pub struct OfferedStackup {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub max_finished_thickness_nm: Option<i64>,
     /// Embedded layers, strata and pinned material catalog.
+    #[serde(deserialize_with = "keyed")]
     pub setup: BoardSetup,
 }
 
@@ -570,13 +571,16 @@ pub struct FabricationProfile {
     /// ISO calendar date (`YYYY-MM-DD`) when this profile revision was authored or published.
     pub version_date: String,
     /// Offline citation for the source capability specification.
+    #[serde(deserialize_with = "keyed")]
     pub provenance: Source,
     /// Explicit declaration of canonical storage units (`length: "nm"`, `ratio: "1"`).
+    #[serde(deserialize_with = "keyed")]
     pub units: CanonicalUnits,
     /// Typed fabrication process limits and via capabilities.
+    #[serde(deserialize_with = "keyed")]
     pub constraints: ProfileConstraints,
     /// Optional self-contained stackups referencing embedded pinned materials.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
     pub offered_stackups: Vec<OfferedStackup>,
 }
 
@@ -621,7 +625,7 @@ impl FabricationProfile {
             return Err("Fabrication profile exceeds 1 MiB.".into());
         }
         reject_duplicate_keys(bytes)?;
-        let profile: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Keyed(profile) = serde_json::from_slice::<Keyed<Self>>(bytes).map_err(|e| e.to_string())?;
         profile.validate()?;
         Ok(profile)
     }
@@ -952,6 +956,46 @@ fn validate_text(field: &str, value: &str, max: usize) -> Result<(), String> {
 /// Optional fields may be omitted, but explicit null is not an authored value.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// Portable records are keyed JSON objects; refuse the positional sequence a derived struct decoder
+/// also accepts. Decoding the key stream directly keeps Serde's missing and unknown field checks.
+fn keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    struct KeyedVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for KeyedVisitor<T> {
+        type Value = T;
+
+        /// Describe the only accepted record shape.
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a keyed JSON object")
+        }
+
+        /// Decode the typed record from its keyed map.
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(KeyedVisitor(std::marker::PhantomData))
+}
+
+/// An optional record may be omitted, but a present one must be a keyed object (never null or positional).
+fn present_keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    keyed(deserializer).map(Some)
+}
+
+/// Decode a list in which every record element must be a keyed object.
+fn keyed_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+    Vec::<Keyed<T>>::deserialize(deserializer).map(|items| items.into_iter().map(|Keyed(item)| item).collect())
+}
+
+/// A document root or list element that must be decoded through [`keyed`].
+struct Keyed<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
+    /// Refuse a positional encoding of the wrapped record.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        keyed(deserializer).map(Self)
+    }
 }
 
 /// Reject duplicate JSON object keys anywhere in the payload before typed decoding.
