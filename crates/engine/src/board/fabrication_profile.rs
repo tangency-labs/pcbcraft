@@ -1051,11 +1051,13 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
         Ok(())
     }
 
+    /// Walk every array element so objects nested inside arrays are checked too.
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         while seq.next_element_seed(UniqueKeys)?.is_some() {}
         Ok(())
     }
 
+    /// Refuse the first key repeated within this object, then check each value recursively.
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {

@@ -399,8 +399,9 @@ project settings may provide default fabrication/profile choices, while each
 board owns its adopted pinned process/profile, stackup, local refinements and
 output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
-resolution. The exact codec and validation cases for this ownership model belong
-to the corresponding implementation slice.
+resolution. The portable profile document, its codec and its validation cases are
+specified in [Fabrication profiles](../formats/fabrication-profiles.md); attaching,
+adopting and pinning a profile on a board belong to the corresponding implementation slice.
 
 An editable fabrication profile should cover these initial groups:
 

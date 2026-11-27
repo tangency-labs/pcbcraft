@@ -760,3 +760,82 @@ fn positional_json_arrays_are_refused_for_the_document_and_every_nested_record()
         assert!(error.contains("a keyed JSON object"), "{error}");
     }
 }
+
+/// Documented refusals for blind/buried presence, through and blind/buried land geometry, nil
+/// offered-stackup identities and the offered-stackup cap, each beside a passing boundary.
+#[test]
+fn via_land_geometry_and_offered_stackup_limits_are_enforced() {
+    let base = full_synthetic_profile_json();
+    FabricationProfile::decode(&canonical_bytes(&base)).unwrap();
+    let vias = "/constraints/via_capabilities";
+
+    // A supported blind/buried capability needs a hole size and a land diameter.
+    let mut no_hole = base.clone();
+    let blind = no_hole.pointer_mut(&format!("{vias}/blind_buried")).unwrap().as_object_mut().unwrap();
+    blind.remove("min_drill_nm");
+    blind.remove("min_finished_hole_nm");
+    assert_decode_err_contains(&no_hole, "requires min_drill_nm or min_finished_hole_nm");
+
+    let mut drill_only = base.clone();
+    drill_only.pointer_mut(&format!("{vias}/blind_buried")).unwrap().as_object_mut().unwrap().remove("min_finished_hole_nm");
+    FabricationProfile::decode(&canonical_bytes(&drill_only)).unwrap();
+
+    let mut no_land = base.clone();
+    no_land.pointer_mut(&format!("{vias}/blind_buried")).unwrap().as_object_mut().unwrap().remove("min_land_diameter_nm");
+    assert_decode_err_contains(&no_land, "Supported blind/buried via capability requires min_land_diameter_nm");
+
+    // Through (drill 250 um, ring 100 um) and blind/buried (drill 150 um, ring 75 um): the land must
+    // exceed every stated hole and hold the largest hole plus twice the ring; equality with the sum passes.
+    for (kind, label, drill, ring) in [("through", "Through-via", 250_000, 100_000), ("blind_buried", "Blind/buried via", 150_000, 75_000)] {
+        let pointer = format!("{vias}/{kind}");
+
+        let mut land_at_hole = base.clone();
+        let capability = land_at_hole.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
+        capability.remove("min_annular_ring_nm");
+        capability.insert("min_land_diameter_nm".into(), json!(drill));
+        assert_decode_err_contains(&land_at_hole, &format!("{label} minimum land diameter must exceed its minimum hole diameter"));
+
+        let mut land_above_hole = land_at_hole.clone();
+        land_above_hole.pointer_mut(&pointer).unwrap()["min_land_diameter_nm"] = json!(drill + 1);
+        FabricationProfile::decode(&canonical_bytes(&land_above_hole)).unwrap();
+
+        let mut land_short_of_ring = base.clone();
+        land_short_of_ring.pointer_mut(&pointer).unwrap()["min_land_diameter_nm"] = json!(drill + 2 * ring - 1);
+        assert_decode_err_contains(
+            &land_short_of_ring,
+            &format!("{label} minimum land diameter must accommodate hole diameter plus twice the annular ring"),
+        );
+
+        let mut land_at_ring = base.clone();
+        land_at_ring.pointer_mut(&pointer).unwrap()["min_land_diameter_nm"] = json!(drill + 2 * ring);
+        FabricationProfile::decode(&canonical_bytes(&land_at_ring)).unwrap();
+    }
+
+    // Offered stackups need a non-nil identity.
+    let mut nil_stackup = base.clone();
+    nil_stackup["offered_stackups"][0]["id"] = json!(Uuid::nil());
+    assert_decode_err_contains(&nil_stackup, "Offered stackup ID must be non-nil");
+
+    // Up to 32 distinct offered stackups are accepted; a 33rd is refused.
+    let template = base["offered_stackups"][0].clone();
+    let stackups = |count: u128| -> Value {
+        Value::Array(
+            (0..count)
+                .map(|index| {
+                    let mut stackup = template.clone();
+                    stackup["id"] = json!(Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0001_0000 + index));
+                    stackup["name"] = json!(format!("Synthetic offered stackup {index}"));
+                    stackup
+                })
+                .collect(),
+        )
+    };
+    let mut at_cap = base.clone();
+    at_cap["offered_stackups"] = stackups(MAX_OFFERED_STACKUPS as u128);
+    let decoded = FabricationProfile::decode(&canonical_bytes(&at_cap)).unwrap();
+    assert_eq!(decoded.offered_stackups.len(), MAX_OFFERED_STACKUPS);
+
+    let mut over_cap = base.clone();
+    over_cap["offered_stackups"] = stackups(MAX_OFFERED_STACKUPS as u128 + 1);
+    assert_decode_err_contains(&over_cap, "supports at most 32 offered stackups");
+}
