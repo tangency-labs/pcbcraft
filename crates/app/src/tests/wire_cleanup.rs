@@ -27,12 +27,17 @@ fn open(h: &mut Harness<'_, PcbApp>) {
 }
 
 /// The review shows the bend and crossing counts with both drawings and changes nothing;
-/// Clean Up redraws the wire as one undo step and keeps it selected.
+/// Clean Up redraws the wire as one undo step and keeps it selected, also when it was
+/// selected by clicking one of its legs.
 #[test]
 fn cleanup_review_shows_counts_and_applies_as_one_undo_step() {
     let mut h = wire_harness(&[(4, 0), (4, 2), (6, 2), (6, 0)]);
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
+    let wire = &before.wires()[0];
+    let leg = schematic_canvas::LegTarget { wire: wire.id(), route: before.wire_path(wire), leg: 0, split: None, breakable: false, revision };
+    h.state_mut().select_leg(leg);
+    h.run();
     open(&mut h);
     h.get_by_label("Redraws 1 wire of 1 selected wire. Endpoints, junctions and other wires stay as they are.");
     h.get_by_label("Bends: 4 → 0");
@@ -47,6 +52,22 @@ fn cleanup_review_shows_counts_and_applies_as_one_undo_step() {
     assert_eq!(h.state().views.active.schematic.selection.wires.len(), 1);
     click(&mut h, "Undo");
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// A project change behind the open review leaves the plan on screen with the reason and
+/// without Clean Up, so the plan shown is never replaced by one the action would not apply.
+#[test]
+fn cleanup_review_stops_offering_a_stale_plan() {
+    let mut h = wire_harness(&[(4, 0), (4, 2), (6, 2), (6, 0)]);
+    open(&mut h);
+    let revision = h.state().session.revision();
+    let far = json!({"from":{"x_nm":0,"y_nm":25_400_000},"to":{"x_nm":12_700_000,"y_nm":25_400_000},"bends":[],"expected_revision":revision});
+    h.state_mut().session.apply(DRAW_WIRE, &far).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::WireCleanup(_)));
+    h.get_by_label("View or project changed; choose Clean Up Wires again to continue.");
+    h.get_by_label("Bends: 4 → 0");
+    assert!(h.get_by_label("Clean Up").accesskit_node().is_disabled());
 }
 
 /// Cancel changes nothing, and a wire with no better route offers no Clean Up.

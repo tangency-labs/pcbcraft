@@ -207,7 +207,7 @@ impl Thumbnail {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use pcbcraft_engine::Session;
@@ -267,7 +267,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod native_power_tests {
     use super::*;
     use pcbcraft_engine::{

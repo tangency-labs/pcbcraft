@@ -1,7 +1,8 @@
 //! Reroute selected schematic wires between their unchanged endpoints.
 //!
 //! Cleanup only replaces the bends of selected wires. Endpoints, junctions, wire identities
-//! and every unselected wire stay as they are, so the netlist cannot change. The editor and
+//! and every unselected wire stay as they are, and a rerouted wire still runs through exactly
+//! the named-net anchors it ran through before, so the netlist cannot change. The editor and
 //! MCP share [`Project::wire_cleanup`], which is deterministic for a given project.
 
 use std::collections::BTreeSet;
@@ -35,7 +36,7 @@ const CROSSING_COST: i64 = 30;
 const BEND_COST: i64 = 10;
 /// Most candidate-to-neighbor route comparisons in one cleanup, so a dense selection is
 /// refused instead of stalling the caller.
-const WORK_BUDGET: usize = 16_000_000;
+const WORK_BUDGET: usize = 64_000_000;
 /// Rounds over the selection. Later rounds let a wire use room an earlier reroute freed.
 const PASSES: usize = 3;
 
@@ -181,8 +182,12 @@ impl Score {
 /// The fixed surroundings every candidate route of one cleanup is judged against.
 struct Scene {
     obstacles: Vec<Obstacle>,
-    /// Pins and hierarchy anchors: a route may end on one but never pass over it.
+    /// Pins and hierarchy anchors without a named-net contact: a route may end on one but
+    /// never pass over it.
     contacts: Vec<Point>,
+    /// Named-net label and power terminal anchors: each connects every wire leg through it,
+    /// so a wire must keep running through exactly the ones it ran through.
+    anchors: Vec<Point>,
 }
 
 impl Scene {
@@ -198,8 +203,22 @@ impl Scene {
             Obstacle::new(block.at, Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) })
         });
         let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().map(label_box)).collect();
-        let contacts = project.symbols.iter().flat_map(|symbol| symbol.pins()).chain(project.hierarchy_endpoints().map(|(_, at)| at)).collect();
-        Self { obstacles, contacts }
+        let anchors: Vec<Point> = project.net_labels.iter().map(|label| label.at).chain(project.power_terminals().map(|(_, _, at)| at)).collect();
+        // Named anchors are judged by `held` instead: a route through one may stay there.
+        let named: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
+        let contacts = project
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.pins())
+            .chain(project.hierarchy_endpoints().map(|(_, at)| at))
+            .filter(|at| !named.contains(&(at.x_nm, at.y_nm)))
+            .collect();
+        Self { obstacles, contacts, anchors }
+    }
+
+    /// The named anchors a route runs through, in scene order.
+    fn held(&self, path: &[Point]) -> Vec<Point> {
+        self.anchors.iter().copied().filter(|at| path_contains_point(path, *at)).collect()
     }
 
     /// Score one route of a wire between `a` and `b` against every other wire's route.
@@ -258,7 +277,9 @@ impl Project {
     /// wire keeps its endpoints and takes the best route among its current one, a straight
     /// run, the two elbows and one-channel detours on the grid: clear of symbols, sheet
     /// symbols, labels and other wires' contacts first, then the lowest weighted cost of
-    /// crossings, bends and length. A wire with no better route keeps its drawing. Unselected
+    /// crossings, bends and length. A route must run through exactly the named-net label and
+    /// power terminal anchors the wire already runs through, because those connect every leg
+    /// through them. A wire with no better route keeps its drawing. Unselected
     /// wires are fixed. The selection must name one to [`MAX_WIRES`] existing wires and
     /// nothing else; a selection in a region too dense to compare within the work bound is
     /// refused as a whole.
@@ -280,6 +301,7 @@ impl Project {
         let scene = Scene::new(self);
         let mut routes = original.clone();
         let mut budget = WORK_BUDGET;
+        let dense = || CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into());
         for _ in 0..PASSES {
             let mut changed = false;
             for &index in &chosen {
@@ -307,13 +329,16 @@ impl Project {
                     .map(|(_, route)| route.as_slice())
                     .collect();
                 let kept = scene.score(current, &others);
+                let held = scene.held(current);
                 let candidates = candidates(current[0], current[current.len() - 1], current);
-                budget = budget
-                    .checked_sub(candidates.len().saturating_mul(others.len()))
-                    .ok_or_else(|| CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into()))?;
+                // Charged per pair of legs compared; a candidate has at most three legs.
+                let legs = candidates.len().saturating_mul(3).saturating_add(current.len());
+                let around = others.iter().map(|other| other.len()).sum::<usize>().saturating_add(scene.anchors.len());
+                budget = budget.checked_sub(legs.saturating_mul(around)).ok_or_else(dense)?;
                 // The current route wins ties, then the earliest candidate.
                 let best = candidates
                     .into_iter()
+                    .filter(|path| scene.held(path) == held)
                     .map(|path| (scene.score(&path, &others), path))
                     .filter(|(score, _)| !score.blocked && *score < kept)
                     .min_by_key(|(score, _)| *score);
@@ -326,27 +351,33 @@ impl Project {
                 break;
             }
         }
-        let totals = |routes: &[Vec<Point>]| {
+        // Only routes whose boxes meet can cross; those comparisons share the work bound.
+        let mut totals = |routes: &[Vec<Point>]| -> Result<Totals, CommandError> {
+            let boxes: Vec<_> = routes.iter().map(|route| bounds(route.iter().copied())).collect();
             let mut totals = Totals::default();
             for &index in &chosen {
                 totals.bends += bends(&routes[index]);
-                totals.length_nm += length(&routes[index]);
-                // A crossing of two selected wires is counted once, from the later wire.
-                totals.crossings += routes
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index && (*other < index || !selected.contains(&self.wires[*other].ordinal)))
-                    .map(|(_, other)| crossings(&routes[index], other))
-                    .sum::<usize>();
+                totals.length_nm = totals.length_nm.saturating_add(length(&routes[index]));
+                let Some((low, high)) = boxes[index] else { continue };
+                for (other, route) in routes.iter().enumerate() {
+                    // A crossing of two selected wires is counted once, from the later wire.
+                    let counted = other != index && (other < index || !selected.contains(&self.wires[other].ordinal));
+                    let meets = boxes[other]
+                        .is_some_and(|(min, max)| min.x_nm <= high.x_nm && max.x_nm >= low.x_nm && min.y_nm <= high.y_nm && max.y_nm >= low.y_nm);
+                    if counted && meets {
+                        budget = budget.checked_sub(routes[index].len().saturating_mul(route.len())).ok_or_else(dense)?;
+                        totals.crossings += crossings(&routes[index], route);
+                    }
+                }
             }
-            totals
+            Ok(totals)
         };
         let wires = chosen
             .iter()
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        Ok(Cleanup { before: totals(&original), after: totals(&routes), wires })
+        Ok(Cleanup { before: totals(&original)?, after: totals(&routes)?, wires })
     }
 
     /// Apply a cleanup planned on this same project: each listed wire takes its new bends.

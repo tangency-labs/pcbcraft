@@ -16,6 +16,9 @@ use serde_json::json;
 /// Height of each of the two drawings.
 const DRAWING_HEIGHT: f32 = 200.0;
 
+/// Shown in place of Clean Up once the review no longer matches its view or revision.
+const STALE: &str = "View or project changed; choose Clean Up Wires again to continue.";
+
 /// The engine's plan with a drawing of the sheet before and after it.
 #[derive(Debug)]
 struct Review {
@@ -107,10 +110,14 @@ impl PcbApp {
         };
     }
 
-    /// Render the review. Cancel and closing are inert; a stale review does not apply;
-    /// engine refusals stay on screen.
+    /// Render the review. Cancel and closing are inert; engine refusals stay on screen. Once
+    /// the originating view or the project revision changes, the review keeps the plan it was
+    /// opened with, says so and offers only Cancel: the plan shown is the plan applied.
     pub(super) fn wire_cleanup_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
-        self.refresh_wire_cleanup(&mut edit);
+        let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
+        if current {
+            self.refresh_wire_cleanup(&mut edit);
+        }
         let paper = self.preferences.paper();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "wire_cleanup_dialog", "Clean Up Wires", 560.0, |ui| {
@@ -152,23 +159,27 @@ impl PcbApp {
                     });
                 }
             }
+            if !current {
+                ui.label(shell::error(STALE));
+            }
             if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit = ui.add_enabled_ui(edit.can_clean_up(), |ui| pcbcraft_chrome::controls::button(ui, "Clean Up")).inner.clicked();
+                submit = ui.add_enabled_ui(current && edit.can_clean_up(), |ui| pcbcraft_chrome::controls::button(ui, "Clean Up")).inner.clicked();
                 cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
             });
         });
-        if submit && edit.can_clean_up() {
-            if !self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source)) {
-                self.message = Some("View or project changed; choose Clean Up Wires again to continue.".into());
-                return;
-            }
+        if submit && current && edit.can_clean_up() {
             let params = json!({"items":edit.items,"sheet":edit.sheet.id(),"expected_revision":edit.source.revision});
             match self.session.apply(CLEAN_UP, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
+                    // A clicked wire is selected through a leg of the old revision, which the
+                    // sync drops together with the selection; the cleaned wires stay selected.
+                    if let Some(view) = self.views.view_mut(edit.source.view()) {
+                        view.schematic.selection = edit.items.clone();
+                    }
                     self.message = None;
                     self.file_notice = None;
                     self.repaint_editors(ctx);

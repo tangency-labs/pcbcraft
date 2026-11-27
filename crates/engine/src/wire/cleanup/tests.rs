@@ -98,6 +98,20 @@ fn routes_leave_symbols_and_labels() {
     assert_eq!(route(&s, &through_label), [p(2, 17), p(4, 17), p(4, 23), p(2, 23)]);
 }
 
+/// A label connects every wire leg through its anchor, so a jog that carries one is tidied
+/// only into a route that still runs through it; the shorter straight run is refused.
+#[test]
+fn a_route_keeps_the_named_anchors_it_runs_through() {
+    let mut s = session();
+    let jogged = draw(&mut s, p(0, 30), &[p(4, 30), p(4, 32), p(6, 32), p(6, 30)], p(10, 30));
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":p(5, 32).x_nm,"y_nm":p(5, 32).y_nm}));
+    let nets = s.project().unwrap().connectivity().nets.clone();
+
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&jogged])}));
+    assert_eq!(route(&s, &jogged), [p(0, 30), p(0, 32), p(10, 32), p(10, 30)]);
+    assert_eq!(s.project().unwrap().connectivity().nets, nets);
+}
+
 /// Refusals change nothing: a selection with anything but wires, an empty one, an unknown
 /// wire and a stale revision.
 #[test]

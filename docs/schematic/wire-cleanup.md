@@ -57,7 +57,9 @@ current route.
 
 A candidate is refused when it enters the box of a symbol and its pin leads, a
 sheet symbol or a named-net label, passes over another pin or label anchor, touches
-another wire's end or corner, or runs along another wire. A box that already holds
+another wire's end or corner, or runs along another wire. A label or power terminal
+connects every wire leg through its anchor, so a candidate must also run through
+exactly the anchors the wire already runs through. A box that already holds
 one of the wire's own ends is ignored for that wire.
 
 Among the remaining candidates the lowest cost wins, where one crossing counts as
