@@ -187,7 +187,133 @@ struct ProjectDocument {
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
     sheets: Vec<SheetReference>,
+    #[serde(rename = "components")]
+    identified_part_instances: Vec<Identified<ComponentRecord<'static>>>,
+    /// The saved components without their UUIDs, filled by [`ProjectDocument::take_uuids`].
+    #[serde(skip)]
     components: Vec<ComponentRecord<'static>>,
+}
+
+/// A saved record with the optional object UUID that the current project and its sheets carry. The record's
+/// own fields keep their exact meaning and validation; `uuid` is read separately so an unknown
+/// field is still refused.
+struct Identified<T> {
+    record: T,
+    uuid: Option<Uuid>,
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Identified<T> {
+    /// Read a record with an optional `uuid` in canonical lower-case hyphenated form; any other
+    /// value, `null` included, and a repeated `uuid` are refused. The other fields stream to the
+    /// record's own reader without an intermediate JSON copy of the whole record.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut uuid = None;
+        let record = T::deserialize(WithoutUuid { inner: deserializer, uuid: &mut uuid })?;
+        let uuid = match uuid {
+            None => None,
+            Some(serde_json::Value::String(text)) => match Uuid::parse_str(&text) {
+                Ok(id) if id.hyphenated().to_string() == text => Some(id),
+                _ => return Err(D::Error::custom("uuid must be a lower-case hyphenated UUID")),
+            },
+            Some(_) => return Err(D::Error::custom("uuid must be a lower-case hyphenated UUID")),
+        };
+        Ok(Self { record, uuid })
+    }
+}
+
+/// A record's reader that sets aside its `uuid` field and passes every other field on.
+struct WithoutUuid<'a, D> {
+    inner: D,
+    uuid: &'a mut Option<serde_json::Value>,
+}
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutUuid<'_, D> {
+    type Error = D::Error;
+
+    /// Records are objects, so whatever the record asks for is read as a map.
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.inner.deserialize_map(WithoutUuid { inner: visitor, uuid: self.uuid })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl<'de, V: serde::de::Visitor<'de>> serde::de::Visitor<'de> for WithoutUuid<'_, V> {
+    type Value = V::Value;
+
+    /// Describe what is expected as the record's own reader does.
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    /// Hand the record's reader its fields with `uuid` set aside.
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+        self.inner.visit_map(WithoutUuid { inner: map, uuid: self.uuid })
+    }
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for WithoutUuid<'_, A> {
+    type Error = A::Error;
+
+    /// The next field other than `uuid`; a `uuid` is kept aside on the way, and a second one
+    /// is refused as a duplicate field.
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
+        use serde::de::{Error, IntoDeserializer};
+        loop {
+            let Some(key) = self.inner.next_key::<String>()? else {
+                return Ok(None);
+            };
+            if key != "uuid" {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            if self.uuid.is_some() {
+                return Err(A::Error::duplicate_field("uuid"));
+            }
+            *self.uuid = Some(self.inner.next_value()?);
+        }
+    }
+
+    /// The value of the field the last key named.
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.inner.next_value_seed(seed)
+    }
+}
+
+/// Write a record with its UUID last, after the fields it has in every format.
+#[derive(Serialize)]
+struct WithUuid<'a, T: Serialize> {
+    #[serde(flatten)]
+    record: &'a T,
+    uuid: Uuid,
+}
+
+/// Saved object UUIDs by object, `None` where a record has none.
+type SavedUuids = Vec<(crate::identity::Key, Option<Uuid>)>;
+
+/// Unwrap records, keeping each one's UUID under its kind and counter.
+fn split_uuids<T>(items: Vec<Identified<T>>, kind: crate::identity::Kind, id: fn(&T) -> u64, uuids: &mut SavedUuids) -> Vec<T> {
+    items
+        .into_iter()
+        .map(|item| {
+            uuids.push(((kind, id(&item.record)), item.uuid));
+            item.record
+        })
+        .collect()
+}
+
+/// Whether every record has a UUID (true), none has (false), or they are mixed (an error).
+fn all_or_none(uuids: &[(crate::identity::Key, Option<Uuid>)], path: &str) -> Result<Option<bool>, String> {
+    let with = uuids.iter().filter(|(_, uuid)| uuid.is_some()).count();
+    match with {
+        0 if uuids.is_empty() => Ok(None),
+        0 => Ok(Some(false)),
+        n if n == uuids.len() => Ok(Some(true)),
+        _ => Err(format!("{path}: every record needs a uuid, or none may have one")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -222,6 +348,14 @@ struct FolderReference {
 }
 
 impl ProjectDocument {
+    /// Move the components out of their UUID wrappers, returning the saved UUIDs.
+    fn take_uuids(&mut self) -> SavedUuids {
+        let mut uuids = Vec::new();
+        let records = std::mem::take(&mut self.identified_part_instances);
+        self.components = split_uuids(records, crate::identity::Kind::PartInstance, |record| record.id, &mut uuids);
+        uuids
+    }
+
     /// Resolve the layout and shared record vocabulary. Envelope-specific restrictions are
     /// validated separately against the original format.
     fn layout_format(&self) -> &str {
@@ -355,15 +489,31 @@ pub fn project_instances_path(entry: &[u8]) -> Result<Option<String>, String> {
 struct SheetDocument {
     format: String,
     id: Uuid,
-    #[serde(default, deserialize_with = "present")]
-    labels: Option<Vec<crate::hierarchy::Label>>,
-    #[serde(default, deserialize_with = "present")]
-    net_labels: Option<Vec<crate::net_labels::Label>>,
-    #[serde(default, deserialize_with = "present")]
-    subsheets: Option<Vec<crate::hierarchy::SheetSymbol>>,
+    #[serde(rename = "labels", default, deserialize_with = "present")]
+    identified_labels: Option<Vec<Identified<crate::hierarchy::Label>>>,
+    #[serde(rename = "net_labels", default, deserialize_with = "present")]
+    identified_net_labels: Option<Vec<Identified<crate::net_labels::Label>>>,
+    #[serde(rename = "subsheets", default, deserialize_with = "present")]
+    identified_subsheets: Option<Vec<Identified<crate::hierarchy::SheetSymbol>>>,
+    #[serde(rename = "symbols")]
+    identified_symbols: Vec<Identified<Placement<'static>>>,
+    #[serde(rename = "junctions")]
+    identified_junctions: Vec<Identified<Junction>>,
+    #[serde(rename = "wires")]
+    identified_wires: Vec<Identified<Connection<'static>>>,
+    /// The records below are filled from the identified ones by [`SheetDocument::take_uuids`].
+    #[serde(skip)]
     symbols: Vec<Placement<'static>>,
+    #[serde(skip)]
     junctions: Vec<Junction>,
+    #[serde(skip)]
     wires: Vec<Connection<'static>>,
+    #[serde(skip)]
+    labels: Option<Vec<crate::hierarchy::Label>>,
+    #[serde(skip)]
+    net_labels: Option<Vec<crate::net_labels::Label>>,
+    #[serde(skip)]
+    subsheets: Option<Vec<crate::hierarchy::SheetSymbol>>,
     #[serde(default, deserialize_with = "present")]
     generated_legs: Option<Vec<GeneratedLegRecord<'static>>>,
     #[serde(default, deserialize_with = "present")]
@@ -374,6 +524,21 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+}
+
+impl SheetDocument {
+    /// Move every record out of its UUID wrapper, returning the saved UUIDs.
+    fn take_uuids(&mut self) -> SavedUuids {
+        use crate::identity::Kind;
+        let mut uuids = Vec::new();
+        self.symbols = split_uuids(std::mem::take(&mut self.identified_symbols), Kind::Symbol, |record| record.id, &mut uuids);
+        self.junctions = split_uuids(std::mem::take(&mut self.identified_junctions), Kind::Junction, |record| record.id, &mut uuids);
+        self.wires = split_uuids(std::mem::take(&mut self.identified_wires), Kind::Wire, |record| record.id, &mut uuids);
+        self.net_labels = self.identified_net_labels.take().map(|items| split_uuids(items, Kind::NetLabel, |label| label.id, &mut uuids));
+        self.labels = self.identified_labels.take().map(|items| split_uuids(items, Kind::Port, |label| label.id, &mut uuids));
+        self.subsheets = self.identified_subsheets.take().map(|items| split_uuids(items, Kind::SheetSymbol, |block| block.id, &mut uuids));
+        uuids
+    }
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -472,6 +637,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// the earlier board fields.
 /// Project/17 requires a nonempty validated net registry in the sole instance home;
 /// older project/instance headers refuse that vocabulary instead of discarding it.
+/// Project/68 and its sheets may carry a `uuid` on every schematic object record (all or
+/// none); earlier project headers refuse one.
 /// Project/24 and project/39 require a nonempty part-group catalog. Expanded memberships use
 /// board-owned instances/5, and compact memberships use instances/7 with a bounded UUID dictionary.
 /// Project/36 requires pinned assembly profiles and allows either group membership encoding.
@@ -495,6 +662,7 @@ pub fn is_document_path(path: &str) -> bool {
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
+    let mut saved_uuids = project.take_uuids();
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -527,6 +695,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    // Object UUIDs are optional records of the current envelope and its sheets: all or none.
+    let identified = all_or_none(&saved_uuids, ENTRY_POINT)?;
+    if identified.is_some_and(|with| with && !current_format) {
+        return Err(format!("{ENTRY_POINT}: component uuids require {CURRENT_PROJECT_FORMAT}"));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -881,6 +1054,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
         let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let sheet_uuids = sheet.take_uuids();
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
         if explicit_pins != has_pin_positions {
             return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
@@ -889,6 +1063,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
             return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
         }
+        let sheet_identified = all_or_none(&sheet_uuids, &reference.file)?;
+        if sheet_identified.is_some_and(|with| with && !current_format) {
+            return Err(format!("{}: object uuids require {CURRENT_PROJECT_FORMAT}", reference.file));
+        }
+        saved_uuids.extend(sheet_uuids);
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -1024,6 +1203,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_registry: Arc::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
+        object_ids: Arc::default(),
+        component_id_edits: Default::default(),
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
@@ -1804,6 +1985,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
+    if current_format && saved_uuids.iter().any(|(_, uuid)| uuid.is_some()) {
+        if saved_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
+            return Err(format!("{ENTRY_POINT}, sheets: every schematic object record needs a uuid, or none may have one"));
+        }
+        let records = saved_uuids.into_iter().map(|(key, uuid)| (key, uuid.unwrap_or_default()));
+        let table = crate::identity::ObjectIds::from_records(records).map_err(|error| format!("{ENTRY_POINT}, sheets: {error}"))?;
+        project_data.object_ids = Arc::new(table);
+        if project_data.object_keys().filter_map(|(kind, counter)| project_data.object_uuid(kind, counter)).any(|id| sheet_ids.contains(&id)) {
+            return Err(format!("{ENTRY_POINT}, sheets: an object uuid repeats a project or sheet id"));
+        }
+    } else if current_format && saved_uuids.is_empty() {
+        // A current project without schematic objects has nothing to identify: its table is
+        // already complete, so opening it is not an upgrade that holds back the timed Save.
+        project_data.object_ids = Arc::new(crate::identity::ObjectIds::initialized());
+    }
     if class_intent {
         for class in &project_data.net_classes.definitions {
             class
@@ -2030,7 +2226,12 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
 /// a mismatched feature/header combination still exercise the real reader's refusals.
 #[cfg(test)]
 pub(crate) fn historical_documents(project: Arc<Project>, format: &str) -> Documents {
-    let mut documents = encode_documents(project.clone()).unwrap();
+    // Object UUIDs are records of the current envelope only.
+    let mut source = Project::clone(&project);
+    if format != CURRENT_PROJECT_FORMAT {
+        source.object_ids = Arc::default();
+    }
+    let mut documents = encode_documents(Arc::new(source)).unwrap();
     let mut entry: serde_json::Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     entry["format"] = serde_json::json!(format);
     if !project.has_sheet_occurrences() {
@@ -2110,6 +2311,8 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    /// Whether this project saves its schematic UUID table; set when encoding the project header.
+    identified: bool,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2161,12 +2364,14 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            identified: false,
         }
     }
 
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
+    /// Schematic object records carry their optional `uuid` once the project holds its table.
     /// An expanded membership home that exceeds a byte limit restarts once using
     /// compact membership records. Only disposable encoding state changes; no project edit or Save refusal is
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
@@ -2308,6 +2513,7 @@ impl DocumentsEncoder {
                         self.project = Arc::new(self.project.with_sheet_occurrences()?);
                     }
                     let p = &self.project;
+                    self.identified = p.saves_object_ids();
                     if self.instance_records.is_none() {
                         let records = p.occurrence_instances();
                         Project::clone(p).install_sheet_instances(records.clone())?;
@@ -2455,9 +2661,11 @@ impl DocumentsEncoder {
                 1 => {
                     if let Some((&id, c)) = self.project.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next()
                     {
-                        record(
+                        let uuid = self.uuid(crate::identity::Kind::PartInstance, id)?;
+                        identified(
                             &mut self.bytes,
                             &mut self.first,
+                            uuid,
                             &ComponentRecord {
                                 id,
                                 library: c.definition.library.as_str().into(),
@@ -2623,7 +2831,8 @@ impl DocumentsEncoder {
                 }
                 12 => {
                     if let Some(label) = self.project.sheets[self.sheet_cursor].net_labels.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, label)?;
+                        let uuid = self.uuid(crate::identity::Kind::NetLabel, label.id)?;
+                        identified(&mut self.bytes, &mut self.first, uuid, label)?;
                         self.cursor += 1;
                     } else {
                         self.bytes.extend_from_slice(b"  ],\n  \"labels\": [\n");
@@ -2634,7 +2843,8 @@ impl DocumentsEncoder {
                 }
                 2 => {
                     if let Some(label) = self.project.sheets[self.sheet_cursor].labels.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, label)?;
+                        let uuid = self.uuid(crate::identity::Kind::Port, label.id)?;
+                        identified(&mut self.bytes, &mut self.first, uuid, label)?;
                         self.cursor += 1;
                     } else {
                         self.bytes.extend_from_slice(b"  ],\n  \"subsheets\": [\n");
@@ -2643,7 +2853,8 @@ impl DocumentsEncoder {
                 }
                 3 => {
                     if let Some(block) = self.project.sheets[self.sheet_cursor].subsheets.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, block)?;
+                        let uuid = self.uuid(crate::identity::Kind::SheetSymbol, block.id)?;
+                        identified(&mut self.bytes, &mut self.first, uuid, block)?;
                         self.cursor += 1;
                     } else {
                         self.bytes.extend_from_slice(b"  ],\n  \"symbols\": [\n");
@@ -2652,9 +2863,11 @@ impl DocumentsEncoder {
                 }
                 4 => {
                     if let Some(s) = self.project.sheets[self.sheet_cursor].symbols.get(self.cursor as usize) {
-                        record(
+                        let uuid = self.uuid(crate::identity::Kind::Symbol, s.ordinal)?;
+                        identified(
                             &mut self.bytes,
                             &mut self.first,
+                            uuid,
                             &Placement {
                                 id: s.ordinal,
                                 component: s.component,
@@ -2678,7 +2891,8 @@ impl DocumentsEncoder {
                         .range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded))
                         .next()
                     {
-                        record(&mut self.bytes, &mut self.first, &Junction { id, x_nm: p.x_nm, y_nm: p.y_nm })?;
+                        let uuid = self.uuid(crate::identity::Kind::Junction, id)?;
+                        identified(&mut self.bytes, &mut self.first, uuid, &Junction { id, x_nm: p.x_nm, y_nm: p.y_nm })?;
                         self.cursor = id;
                     } else {
                         self.bytes.extend_from_slice(b"  ],\n  \"wires\": [\n");
@@ -2688,9 +2902,11 @@ impl DocumentsEncoder {
                 6 => {
                     if let Some(w) = self.project.sheets[self.sheet_cursor].wires.get(self.cursor as usize) {
                         let [from, to] = w.endpoints();
-                        record(
+                        let uuid = self.uuid(crate::identity::Kind::Wire, w.ordinal)?;
+                        identified(
                             &mut self.bytes,
                             &mut self.first,
+                            uuid,
                             &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone() },
                         )?;
                         self.cursor += 1;
@@ -3023,6 +3239,14 @@ impl DocumentsEncoder {
         self.first = true;
         self.phase = SHEET_TEXTS;
         Ok(())
+    }
+
+    /// Check completeness as each object is encoded, without scanning the whole project first.
+    fn uuid(&self, kind: crate::identity::Kind, counter: u64) -> Result<Option<Uuid>, String> {
+        if !self.identified {
+            return Ok(None);
+        }
+        self.project.object_uuid(kind, counter).map(Some).ok_or_else(|| format!("{}{} has no uuid", kind.prefix(), counter))
     }
     /// Advance to the next list and reset its ordering cursor and separator state.
     fn next(&mut self) {
@@ -3476,6 +3700,14 @@ fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> R
     start_record(bytes, first)?;
     serde_json::to_writer(&mut *bytes, value).map_err(|e| e.to_string())?;
     bytes.write_all(RECORD_END).map_err(|error| error.to_string())
+}
+
+/// Write a record, adding its UUID when the project stores them.
+fn identified<T: Serialize>(bytes: &mut Vec<u8>, first: &mut bool, uuid: Option<Uuid>, value: &T) -> Result<(), String> {
+    match uuid {
+        Some(uuid) => record(bytes, first, &WithUuid { record: value, uuid }),
+        None => record(bytes, first, value),
+    }
 }
 
 /// Serialize a small header field without introducing unstable object ordering.

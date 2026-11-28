@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Session,
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
+    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed, encode_without_object_ids},
     selection::Selection,
 };
 use serde_json::{Value, json};
@@ -102,7 +102,8 @@ fn automatic_numbering_and_idempotent_promotion_are_read_only_on_inspection() {
     let typed = project.net_registry.record(id).unwrap().primary.clone();
     apply(&mut session, PROMOTE, json!({"anchor":typed}));
     assert_eq!(session.revision(), revision);
-    assert!(session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).is_err());
+    let error = session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).unwrap_err();
+    assert!(matches!(&error, crate::CommandError::StaleRevision { current } if *current == revision), "{error}");
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
     round_trip(&session);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
@@ -655,7 +656,8 @@ fn net_appearance_respects_board_instances_format() {
     let project = session.project().unwrap();
     let target = serde_json::to_value(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: id }).unwrap();
     apply(&mut session, SET_APPEARANCE, json!({"target":target,"appearance":{"color":[255,128,0]}}));
-    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    // This fixture substitutes historical headers, which cannot carry schematic UUIDs.
+    let saved = encode_without_object_ids(session.project().unwrap());
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     let instances_path = crate::persistence::test_board_path(&saved).replace("board.json", "instances.json");
@@ -682,7 +684,7 @@ fn net_appearance_respects_board_instances_format() {
     let board = session.project().unwrap().boards().next().unwrap();
     let content = json!({"board":board.target.board,"name":"Prototype","units":"mm","file_stem":"prototype","gerber_layers":[],"drill":true});
     apply(&mut session, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":Uuid::from_u128(1),"content":content}));
-    let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+    let combined = encode_without_object_ids(session.project().unwrap());
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.output_recipes().len(), 1);
     assert!(reopened.net_registry.has_appearance());

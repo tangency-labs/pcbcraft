@@ -637,7 +637,10 @@ mod tests {
             let (loaded, detected) = persistence::decode_diagnostic_file(&bytes).unwrap();
             assert_eq!(detected, encoding);
             assert_eq!(persistence::diagnostic_test_file(loaded.clone(), encoding).unwrap(), bytes);
-            assert_eq!(loaded.inspect_schematic(), state["project"]["schematic"]);
+            assert_eq!(
+                crate::identity::without_object_uuids(loaded.inspect_schematic()),
+                crate::identity::without_object_uuids(state["project"]["schematic"].clone())
+            );
             let mut reopened = Session::default();
             reopened.open_snapshot(loaded);
             assert!(reopened.revision() > 4);

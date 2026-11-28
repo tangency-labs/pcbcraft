@@ -82,7 +82,8 @@ fn marker_storage_roundtrips_and_rejects_incompatible_headers() {
         assert_eq!(original, persistence::encode_documents(reopened).unwrap());
         mark(&mut s, &target, true);
         let p = s.snapshot().unwrap();
-        assert!(persistence::encode(p.clone()).is_err());
+        let error = persistence::encode(p.clone()).unwrap_err();
+        assert!(error.contains("No-connect intent requires split documents or a packed archive"), "{error}");
         let docs = persistence::encode_documents(p.clone()).unwrap();
         let value: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
         assert_eq!(value["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
@@ -98,17 +99,21 @@ fn marker_storage_roundtrips_and_rejects_incompatible_headers() {
             bad.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
             assert!(persistence::decode_documents(&bad).is_err());
         }
-        for records in [
-            Value::Null,
-            json!([]),
-            json!([{"terminal":"1","electrical_type":"passive"},{"terminal":"1","electrical_type":"passive"}]),
-            json!([{"terminal":"1","electrical_type":"passive","extra":0}]),
+        for (records, reason) in [
+            (Value::Null, "invalid type: null"),
+            (json!([]), "No-connect intent must be a nonempty list"),
+            (
+                json!([{"terminal":"1","electrical_type":"passive"},{"terminal":"1","electrical_type":"passive"}]),
+                "Invalid or duplicate no-connect terminal.",
+            ),
+            (json!([{"terminal":"1","electrical_type":"passive","extra":0}]), "unknown field `extra`"),
         ] {
             let mut bad = docs.clone();
             let mut entry = value.clone();
             entry["components"][0]["no_connects"] = records;
             bad.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
-            assert!(persistence::decode_documents(&bad).is_err());
+            let error = persistence::decode_documents(&bad).unwrap_err();
+            assert!(error.contains(reason), "expected {reason:?}, got {error}");
         }
     }
 }

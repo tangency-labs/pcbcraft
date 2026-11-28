@@ -55,15 +55,16 @@ fn wire_no_connect_intent_controls_only_dangling_findings() {
     crate::assert_same_content(&marked, &s.snapshot().unwrap());
 }
 
-/// Sheet/8 carries stable wire-end IDs together with project/19, with exact native round trips,
-/// rejection of old headers/null/duplicates/foreign ends, and deterministic marker removal.
+/// Wire-end intent survives native folder/archive round trips with object UUIDs. Old sheet headers,
+/// null/duplicate/foreign-end records are rejected; removing a marker restores its sheet bytes.
 #[test]
 fn wire_no_connect_storage_roundtrips_and_rejects_invalid_records() {
     let (mut s, target) = stub();
     let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     mark(&mut s, &target, true);
     let p = s.snapshot().unwrap();
-    assert!(persistence::encode(p.clone()).is_err());
+    let error = persistence::encode(p.clone()).unwrap_err();
+    assert!(error.contains("No-connect intent requires split documents or a packed archive"), "{error}");
     let docs = persistence::encode_documents(p.clone()).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let sheet: Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
@@ -71,7 +72,7 @@ fn wire_no_connect_storage_roundtrips_and_rejects_invalid_records() {
     let entry: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     let folder = persistence::decode_documents(&docs).unwrap();
-    let archive = persistence::decode_packed(&persistence::encode_packed(p).unwrap()).unwrap().project;
+    let archive = persistence::decode_packed(&persistence::encode_packed(p.clone()).unwrap()).unwrap().project;
     for reopened in [folder, archive] {
         assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), docs);
         s.open_snapshot(reopened);
@@ -79,16 +80,22 @@ fn wire_no_connect_storage_roundtrips_and_rejects_invalid_records() {
         mark(&mut s, &target, false);
         assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap()[&sheet_path], before[&sheet_path]);
     }
-    for records in [Value::Null, json!([]), json!([target.ordinal().unwrap(), target.ordinal().unwrap()]), json!([999999])] {
+    for (records, reason) in [
+        (Value::Null, "invalid type: null"),
+        (json!([]), "Invalid or duplicate no-connect wire-end record."),
+        (json!([target.ordinal().unwrap(), target.ordinal().unwrap()]), "Invalid or duplicate no-connect wire-end record."),
+        (json!([999999]), "Invalid or duplicate no-connect wire-end record."),
+    ] {
         let mut bad = docs.clone();
         let mut value = sheet.clone();
         value["no_connect_ends"] = records;
         bad.insert(sheet_path.clone(), serde_json::to_vec(&value).unwrap());
-        assert!(persistence::decode_documents(&bad).is_err());
+        let error = persistence::decode_documents(&bad).unwrap_err();
+        assert!(error.contains(reason), "expected {reason:?}, got {error}");
     }
     // Sheet/6 needs neither paper nor generated legs, so the refusal must be the wire-end rule.
-    let mut old = docs.clone();
-    let mut value = sheet;
+    let mut old = persistence::encode_documents(p.without_held_ids()).unwrap();
+    let mut value: Value = serde_json::from_slice(&old[&sheet_path]).unwrap();
     value["format"] = json!("pcbcraft-sheet/6");
     value.as_object_mut().unwrap().remove("page").unwrap();
     old.insert(sheet_path.clone(), serde_json::to_vec(&value).unwrap());

@@ -193,7 +193,7 @@ impl Fragment {
         fragment.pin_functions = Arc::default();
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
-        Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));
+        fragment.retain_components(|id| components.contains(&id));
         Arc::make_mut(&mut fragment.units).retain(|_, id| symbols.contains(id));
         // Whole-part captures retain unresolved intent too. Partial-unit copies carry only
         // intent whose terminal appears in the captured units, excluding unrelated unit flags.
@@ -236,6 +236,11 @@ impl Fragment {
         fragment.schematic_packages = Arc::new(SchematicPackages { assignments, definitions });
         fragment.named_graph = Arc::default();
         fragment.numeric_id_high_water = Some(cursor.saturating_sub(1));
+        // Capture may replace absent terminals with new junctions. Keep IDs for retained
+        // records and give those junctions IDs before encoding an identified fragment.
+        if fragment.saves_object_ids() {
+            fragment.assign_object_ids(Some(project))?;
+        }
         let anchor = fragment
             .symbols()
             .first()
@@ -481,7 +486,7 @@ impl Fragment {
                 crate::schematic::check_value(&copy.value).map_err(invalid)?;
             }
             introduced_lock |= copy.designator_locked;
-            Arc::make_mut(&mut next.components).insert(id, copy);
+            next.insert_component(copy);
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
@@ -658,7 +663,7 @@ impl Session {
         next.prune_junctions();
         next.prune_part_group_memberships();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
-        let next = validate_candidate(next)?;
+        let next = validate_candidate(next, project)?;
         self.change(next)?;
         Ok(())
     }
@@ -675,21 +680,23 @@ impl Session {
             reuse_sheets: params["reuse_sheets"].as_bool().unwrap_or(false),
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(self.open_project()?, at, self.next_object_id()?, &options)?;
-        let next = validate_candidate(next)?;
+        let project = self.open_project()?;
+        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
+        let next = validate_candidate(next, project)?;
         self.change(next)?;
         Ok(())
     }
 }
 
-/// Adopt required marker metadata and validate disposable geometry/assets before publication.
-/// Placement prepares metadata for copied locks. Return the adopted candidate so the codec
-/// and transaction inspect the same occurrence IDs.
+/// Complete the disposable draft's metadata and UUID table before codec validation.
+/// Placement prepares metadata for copied locks. Validation and publication use the same
+/// allocated IDs; failed drafts never publish them.
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
+pub(crate) fn validate_candidate(mut project: Project, previous: &Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
+    project.assign_object_ids(Some(previous))?;
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();

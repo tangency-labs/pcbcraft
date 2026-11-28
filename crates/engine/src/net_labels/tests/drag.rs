@@ -56,7 +56,7 @@ fn connected_marker_moves_capture_contacts_and_match_the_preview() {
                 json!({"id":format!("net-label-{id}"),"name":"GND","style":"global","x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":90,"keep_connected":true,"auto_heal":auto_heal}),
             );
             let after = s.snapshot().unwrap();
-            crate::assert_same_content(&Arc::new(preview), &after);
+            crate::assert_same_preview(preview, &after);
             assert_eq!(after.endpoint_position(end), Some(to));
             let graph = after.electrical_connectivity();
             let old_net = old_graph.net_index_for_endpoint(end).unwrap();

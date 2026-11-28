@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
-    persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    persistence::{ENTRY_POINT, adopt_object_ids, decode_documents, encode_documents},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -132,15 +132,17 @@ fn native_versions_reject_downgraded_fields_and_null_extensions() {
     }
 }
 
-/// A legacy metadata edit adopts the allocation watermark, and retired IDs stay reserved
-/// through undo, redo and save/reopen without rewriting symbol or wire identities.
+/// Opening adopts UUIDs and the allocation watermark before a metadata edit. Retired
+/// ordinals stay reserved through undo, redo and save/reopen.
 #[test]
 fn legacy_metadata_upgrade_preserves_allocation_watermark_and_retired_ids() {
     let legacy = crate::persistence::decode(include_bytes!("../../../../app/tests/fixtures/two-resistors.pc")).unwrap();
     let mut s = Session::default();
-    s.open_snapshot(legacy.clone());
+    let opened = adopt_object_ids(legacy.clone()).unwrap();
+    s.open_snapshot(opened.clone());
     let highest = legacy.highest_id();
     assert_eq!(legacy.numeric_id_high_water, None);
+    assert_eq!(opened.numeric_id_high_water, Some(highest));
     let mut metadata = Metadata::default();
     metadata.fields.insert("manufacturer".into(), Field { name: "Manufacturer".into(), value: "Example".into() });
     s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,"expected_revision":s.revision()}))
@@ -150,7 +152,7 @@ fn legacy_metadata_upgrade_preserves_allocation_watermark_and_retired_ids() {
     assert_eq!(header["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(header["numeric_id_high_water"], highest);
     s.apply("edit.undo", &Value::Null).unwrap();
-    crate::assert_same_content(&legacy, &s.snapshot().unwrap());
+    crate::assert_same_content(&opened, &s.snapshot().unwrap());
     s.apply("edit.redo", &Value::Null).unwrap();
     s.apply(crate::DELETE_WIRE, &json!({"wire":format!("wire-{highest}"),"expected_revision":s.revision()})).unwrap();
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -165,7 +167,7 @@ fn legacy_metadata_upgrade_preserves_allocation_watermark_and_retired_ids() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 }
 
-/// Metadata format 11 requires valid allocation metadata; the legacy single-document
+/// Split metadata requires a valid allocation watermark; the legacy single-document
 /// reader must still reject component extensions instead of silently adopting them.
 #[test]
 fn metadata_format_requires_valid_watermark_and_refuses_legacy_smuggling() {

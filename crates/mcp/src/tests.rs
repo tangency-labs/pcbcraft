@@ -956,7 +956,27 @@ fn without_sheet_identity(mut state: Value) -> Value {
         sheet["id"] = Value::Null;
         sheet["file"] = Value::Null;
     }
+    // Independent command executions can allocate different schematic UUIDs.
+    clear_object_uuids(&mut state);
     state
+}
+
+/// Null every `uuid` field after checking its 36-byte string length.
+fn clear_object_uuids(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, field) in object.iter_mut() {
+                if key == "uuid" {
+                    assert_eq!(field.as_str().unwrap().len(), 36);
+                    *field = Value::Null;
+                } else {
+                    clear_object_uuids(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clear_object_uuids),
+        _ => {}
+    }
 }
 
 /// Check exact owner consistency before normalizing entropy-generated project identities in

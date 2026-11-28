@@ -268,6 +268,7 @@ mod migration_tests {
             let mut historical = session.snapshot().unwrap();
             Arc::make_mut(&mut historical).layout = None;
             Arc::make_mut(&mut historical).circuit_use = None;
+            Arc::make_mut(&mut historical).object_ids = Arc::default();
             for sheet in Arc::make_mut(&mut Arc::make_mut(&mut historical).sheets) {
                 sheet.occurrence_id = None;
             }

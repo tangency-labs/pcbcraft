@@ -186,6 +186,8 @@ fn graph_marker_fixture(project: &Project, target: crate::SheetTarget, at: crate
             .collect(),
     );
     sheet.connectivity = Arc::default();
+    // Hold UUIDs for the seeded labels, as the command path does for objects it creates.
+    next.assign_object_ids(Some(project)).unwrap();
     next.named_graph = Arc::default();
     next
 }
@@ -258,6 +260,8 @@ fn graph_route_fixture(project: &Project, target: crate::SheetTarget, count: i64
             bends: Some((1..=64).map(point).collect()),
         });
     }
+    // Hold UUIDs for the seeded routes, as the command path does for objects it creates.
+    snapshot.assign_object_ids(Some(project)).unwrap();
     snapshot
 }
 

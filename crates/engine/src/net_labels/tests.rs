@@ -138,7 +138,8 @@ fn storage_roundtrip_and_small_diffs_preserve_old_documents() {
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), docs);
     let packed = persistence::encode_packed(reopened.clone()).unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), docs);
-    assert!(persistence::encode(reopened).is_err());
+    let error = persistence::encode(reopened.without_held_ids()).unwrap_err();
+    assert!(error.contains("multiple or renamed sheets"), "{error}");
     let label = s.project().unwrap().net_labels()[0].clone();
     apply(&mut s, SET, json!({"sheet":main.id(),"id":label.object_id(),"name":"GND","style":"global","x_nm":G,"y_nm":0,"rotation":180}));
     let moved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
@@ -160,35 +161,56 @@ fn invalid_edits_and_documents_are_atomic() {
     let good = json!({"id":label.object_id(),"name":"GND","style":"global","x_nm":0,"y_nm":0,"expected_revision":revision});
     s.apply(SET, &good).unwrap();
     assert_eq!(s.revision(), revision);
-    for patch in [
-        json!({"name":""}),
-        json!({"name":" GND"}),
-        json!({"name":"GND\n"}),
-        json!({"rotation":45}),
-        json!({"style":"unknown"}),
-        json!({"id":"net-label-9999"}),
-        json!({"expected_revision":0}),
+    for (patch, reason) in [
+        (json!({"name":""}), "net name must contain"),
+        (json!({"name":" GND"}), "net name must contain"),
+        (json!({"name":"GND\n"}), "net name must contain"),
+        (json!({"rotation":45}), "`rotation` must be 0, 90, 180 or 270 degrees"),
+        (json!({"style":"unknown"}), "`style` must be local or global"),
+        (json!({"id":"net-label-9999"}), "unknown net label on this sheet"),
+        (json!({"expected_revision":0}), "project changed"),
     ] {
         let mut params = good.clone();
         params.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-        assert!(s.apply(SET, &params).is_err());
+        let error = s.apply(SET, &params).unwrap_err();
+        assert!(
+            match reason {
+                "project changed" => matches!(&error, CommandError::StaleRevision { current } if *current == s.revision()),
+                "unknown net label on this sheet" => matches!(&error, CommandError::NotFound(_)),
+                _ => matches!(&error, CommandError::InvalidParams(_)),
+            },
+            "{error}"
+        );
+        assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
     let docs = persistence::encode_documents(before).unwrap();
+    persistence::decode_documents(&docs).unwrap();
     let path = format!("sheets/{}.json", label_sheet(&s));
-    for (key, value) in [("name", json!("")), ("rotation", json!(45)), ("id", json!(0)), ("style", json!("unknown"))] {
+    for (key, value, reason) in [
+        ("name", json!(""), "net name must contain"),
+        ("rotation", json!(45), "invalid named-label position or quarter-turn rotation"),
+        ("id", json!(0), "invalid or duplicate object ID 0"),
+        ("style", json!("unknown"), "unknown variant `unknown`"),
+    ] {
         let mut bad = docs.clone();
         let mut sheet: Value = serde_json::from_slice(&bad[&path]).unwrap();
         sheet["net_labels"][0][key] = value;
         bad.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-        assert!(persistence::decode_documents(&bad).is_err());
+        let error = persistence::decode_documents(&bad).unwrap_err();
+        assert!(error.contains(reason), "expected {reason:?}, got {error}");
     }
+    let mut legacy = persistence::encode_documents(s.snapshot().unwrap().without_held_ids()).unwrap();
+    let mut sheet: Value = serde_json::from_slice(&legacy[&path]).unwrap();
+    sheet["format"] = json!("pcbcraft-sheet/3");
+    sheet.as_object_mut().unwrap().remove("page").unwrap();
+    legacy.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
+    persistence::decode_documents(&legacy).unwrap();
     for version in ["pcbcraft-sheet/1", "pcbcraft-sheet/2"] {
-        let mut bad = docs.clone();
-        let mut sheet: Value = serde_json::from_slice(&bad[&path]).unwrap();
+        let mut bad = legacy.clone();
         sheet["format"] = json!(version);
         bad.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-        assert!(persistence::decode_documents(&bad).is_err());
+        assert_eq!(persistence::decode_documents(&bad).unwrap_err(), format!("{path}: incompatible sheet format and hierarchy fields"));
     }
 }
 /// Read the explicitly inspected sheet identity for codec mutation tests.
@@ -231,23 +253,24 @@ fn label_text_appearance_is_persistent_atomic_and_separate_from_wiring() {
     let documents = persistence::encode_documents(after.clone()).unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
     let path = format!("sheets/{}.json", after.sheet_target().id());
-    let mut downgraded = documents.clone();
-    let mut sheet: Value = serde_json::from_slice(&downgraded[&path]).unwrap();
-    assert_eq!(sheet["format"], crate::persistence::CURRENT_SHEET_FORMAT);
-    sheet["format"] = json!("pcbcraft-sheet/3");
-    // Sheet/3 would also reject the page record; remove it so only the label text is tested.
+    let mut legacy = persistence::encode_documents(after.without_held_ids()).unwrap();
+    let mut sheet: Value = serde_json::from_slice(&legacy[&path]).unwrap();
+    sheet["format"] = json!("pcbcraft-sheet/5");
     sheet.as_object_mut().unwrap().remove("page").unwrap();
-    downgraded.insert(path, serde_json::to_vec(&sheet).unwrap());
-    assert!(persistence::decode_documents(&downgraded).is_err());
+    legacy.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
+    persistence::decode_documents(&legacy).unwrap();
+    for version in ["pcbcraft-sheet/3", "pcbcraft-sheet/4"] {
+        let mut downgraded = legacy.clone();
+        sheet["format"] = json!(version);
+        downgraded.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
+        assert_eq!(persistence::decode_documents(&downgraded).unwrap_err(), format!("{path}: net-name appearance requires sheet format 5"));
+    }
     for invalid in [json!(null), json!({"height_nm":-1}), json!(schematic::fields::Layout { height_nm: -1, ..Default::default() })] {
         let revision = s.revision();
-        assert!(
-            s.apply(
-                SET,
-                &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision})
-            )
-            .is_err()
-        );
+        let error = s
+            .apply(SET, &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision}))
+            .unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("`text` must contain a valid text appearance")), "{error}");
         assert!(Arc::ptr_eq(&after, &s.snapshot().unwrap()));
     }
     apply(&mut s, SET, json!({"id":label.object_id(),"name":"GND","style":"local","x_nm":0,"y_nm":0}));

@@ -38,7 +38,8 @@ pub fn load(root: &str, read: impl FnMut(&str, usize) -> Result<String, String>)
 }
 
 /// Build the native sheet tree and its interface anchors before placing symbols or routing
-/// wires. The returned project's sheet order matches the source occurrences.
+/// wires. The returned project's sheet order matches the source occurrences, and every
+/// interface object already has its persistent UUID.
 pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<Project, CommandError> {
     let Some((root, children)) = occurrences.split_first() else {
         return Err(CommandError::InvalidParams("The KiCad hierarchy has no root sheet.".into()));
@@ -49,7 +50,8 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
     let mut session = Session::default();
     let name = super::symbols::clip(name, 64).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &json!({"name":name}))?;
-    let mut project = session.project().ok_or_else(|| CommandError::InvalidParams("Missing import project.".into()))?.clone();
+    let initial = session.project().ok_or_else(|| CommandError::InvalidParams("Missing import project.".into()))?;
+    let mut project = initial.clone();
     let mut names = BTreeSet::from([project.sheet_name().to_lowercase()]);
     let mut ordinal = project.highest_id();
     let mut allocate = || {
@@ -158,6 +160,8 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
     project.numeric_id_high_water = Some(ordinal);
     project.validate_hierarchy().map_err(CommandError::InvalidParams)?;
     project.validate_net_labels().map_err(CommandError::InvalidParams)?;
+    // Enroll the interface objects built outside Session edits against the empty snapshot.
+    project.assign_object_ids(Some(initial))?;
     Ok(project)
 }
 

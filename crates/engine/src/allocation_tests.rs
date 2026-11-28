@@ -9,7 +9,8 @@ fn session() -> Session {
     session
 }
 
-/// Execute a revision-checked command with no hand-edited positive fixture records.
+/// Execute a revision-checked command with no hand-edited positive fixture records; its
+/// fixture-local object handles take the editor's UUID serialization.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
     session.apply(command, &params).unwrap();
@@ -96,7 +97,9 @@ fn edits_without_allocations_leave_the_watermark_unchanged() {
     assert_eq!(encode_documents(reopened).unwrap(), documents);
 }
 
-/// Legacy documents keep their canonical old encoding until allocation or retirement requires adoption.
+/// Legacy documents keep their canonical old encoding until opened for editing. Opening gives
+/// every object a permanent UUID, which adopts the allocation watermark once; nonallocating
+/// edits keep it, and retiring the highest object cannot lower it.
 #[test]
 fn legacy_noop_and_nonallocating_edits_preserve_old_format() {
     let legacy = decode(include_bytes!("../../app/tests/fixtures/two-resistors.pc")).unwrap();
@@ -104,11 +107,15 @@ fn legacy_noop_and_nonallocating_edits_preserve_old_format() {
     let before = encode_documents(legacy.clone()).unwrap();
     assert_eq!(encode_documents(decode_documents(&before).unwrap()).unwrap(), before);
     let mut s = Session::default();
-    s.open_snapshot(legacy);
-    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0}));
-    assert_eq!(s.project().unwrap().numeric_id_high_water, None);
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()["project.json"], before["project.json"]);
+    s.open_snapshot(persistence::adopt_object_ids(legacy.clone()).unwrap());
     let highest = s.project().unwrap().highest_id();
+    assert_eq!(highest, legacy.highest_id());
+    assert_eq!(s.project().unwrap().numeric_id_high_water, Some(highest));
+    let adopted = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&adopted["project.json"]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0}));
+    assert_eq!(s.project().unwrap().numeric_id_high_water, Some(highest));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()["project.json"], adopted["project.json"]);
     apply(&mut s, DELETE_WIRE, json!({"wire":format!("wire-{highest}")}));
     assert_eq!(s.project().unwrap().numeric_id_high_water, Some(highest));
 }

@@ -72,7 +72,7 @@ fn mixed_zone_selection_deletes_atomically_and_refuses_partial_copy() {
     let before = encode_documents(p.clone()).unwrap();
     let mut malformed = p.as_ref().clone();
     Arc::make_mut(&mut malformed.board).zones[0].points = vec![Point { x_nm: 0, y_nm: 0 }];
-    assert!(crate::clipboard::validate_candidate(malformed).is_err());
+    assert!(crate::clipboard::validate_candidate(malformed, &p).is_err());
     let revision = s.revision();
     let mut invalid = selection.clone();
     invalid.zones.insert(Uuid::nil());

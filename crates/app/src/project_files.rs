@@ -200,8 +200,13 @@ impl Saved {
     /// raw-byte comparison for unrelated documents and external-change detection.
     fn prepare_open(mut self) -> Result<Self, String> {
         let migrated = pcbcraft_engine::persistence::migrate_bundled_libraries(self.snapshot.clone())?;
-        let opened = pcbcraft_engine::persistence::adopt_paper(migrated.clone());
-        self.upgrades = Upgrades { libraries: !Arc::ptr_eq(&migrated, &self.snapshot), paper: !Arc::ptr_eq(&opened, &migrated) };
+        let with_paper = pcbcraft_engine::persistence::adopt_paper(migrated.clone());
+        let opened = pcbcraft_engine::persistence::adopt_object_ids(with_paper.clone())?;
+        self.upgrades = Upgrades {
+            libraries: !Arc::ptr_eq(&migrated, &self.snapshot),
+            paper: !Arc::ptr_eq(&with_paper, &migrated),
+            object_ids: !Arc::ptr_eq(&opened, &with_paper),
+        };
         self.opened = (!Arc::ptr_eq(&opened, &self.snapshot)).then_some(opened);
         Ok(self)
     }
@@ -214,19 +219,31 @@ struct Upgrades {
     libraries: bool,
     /// Sheets without paper got paper around their drawing.
     paper: bool,
+    /// Objects received persistent addresses for the next save.
+    object_ids: bool,
 }
 
 impl Upgrades {
     /// The open notice for these changes, or `None` when nothing changed.
     fn notice(self) -> Option<String> {
         let save = if crate::IN_BROWSER { "Download" } else { "Save" };
-        let what = match (self.libraries, self.paper) {
-            (false, false) => return None,
-            (true, false) => "migrate bundled library references",
-            (false, true) => "add paper to older sheets",
-            (true, true) => "migrate bundled library references and add paper to older sheets",
+        let mut changes = Vec::new();
+        if self.libraries {
+            changes.push("migrate bundled library references");
+        }
+        if self.paper {
+            changes.push("add paper to older sheets");
+        }
+        if self.object_ids {
+            changes.push("record permanent object IDs");
+        }
+        let summary = match changes.as_slice() {
+            [] => return None,
+            [one] => (*one).to_owned(),
+            [first, second] => format!("{first} and {second}"),
+            [head @ .., last] => format!("{} and {last}", head.join(", ")),
         };
-        Some(format!("Project opened · {save} will {what}"))
+        Some(format!("Project opened · {save} will {summary}"))
     }
 }
 

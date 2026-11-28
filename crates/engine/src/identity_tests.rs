@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     board::{setup::LayerPurpose, track::tests as tracks},
     nets::{Anchor, AnchorKind, ClassTarget},
-    persistence::{Documents, decode_documents, encode_documents},
+    persistence::{Documents, ENTRY_POINT, decode_documents, encode_documents},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 enum Form {
     /// A canonical UUID in its `id` field.
     Uuid,
+    /// A project counter whose object has a persistent UUID in its `uuid` field. When a legacy
+    /// project has none, opening it assigns random v4 UUIDs in memory before the first save.
+    Identified,
     /// A positive project counter, saved as a number or as `prefix-N` text.
     Counter,
     /// Authored text such as a library item key.
@@ -145,7 +148,7 @@ const RECORDS: &[(&str, &[Form], &str)] = &[
     ("project.json:", &[Form::Uuid], "project"),
     ("project.json:boards[]", &[Form::Uuid], "board registration"),
     ("project.json:sheets[]", &[Form::Uuid], "sheet reference"),
-    ("project.json:components[]", &[Form::Counter], "component"),
+    ("project.json:components[]", &[Form::Identified], "component"),
     ("project.json:components[].metadata", &[Form::Owned], "component metadata"),
     ("project.json:components[].metadata.attributes", &[Form::Owned], "component attributes"),
     ("project.json:components[].metadata.fields", &[Form::Owned], "component fields"),
@@ -160,22 +163,22 @@ const RECORDS: &[(&str, &[Form], &str)] = &[
     ("sheets/*:page.at_nm[]", &[Form::Value], "page origin coordinate"),
     ("sheets/*:page.template", &[Form::Owned], "sheet page template"),
     ("sheets/*:parameters", &[Form::Owned], "sheet parameters"),
-    ("sheets/*:symbols[]", &[Form::Counter], "placed symbol unit"),
+    ("sheets/*:symbols[]", &[Form::Identified], "placed symbol unit"),
     ("sheets/*:symbols[].field_layout", &[Form::Owned], "symbol field layout"),
     ("sheets/*:symbols[].field_layout.reference", &[Form::Owned], "reference field placement"),
     ("sheets/*:symbols[].field_layout.value", &[Form::Owned], "value field placement"),
     ("sheets/*:symbols[].field_layout.value.offset", &[Form::Owned], "value field offset"),
-    ("sheets/*:wires[]", &[Form::Counter], "wire"),
+    ("sheets/*:wires[]", &[Form::Identified], "wire"),
     ("sheets/*:wires[].from", &[Form::Owned], "wire start"),
     ("sheets/*:wires[].to", &[Form::Owned], "wire end"),
     ("sheets/*:wires[].bends[]", &[Form::Owned], "wire bend point"),
     ("sheets/*:no_connect_ends[]", &[Form::Value], "no-connect intent on a wire end"),
-    ("sheets/*:junctions[]", &[Form::Counter], "junction"),
-    ("sheets/*:net_labels[]", &[Form::Counter], "net label"),
+    ("sheets/*:junctions[]", &[Form::Identified], "junction"),
+    ("sheets/*:net_labels[]", &[Form::Identified], "net label"),
     ("sheets/*:net_labels[].at", &[Form::Owned], "net label position"),
-    ("sheets/*:labels[]", &[Form::Counter], "hierarchical label (port)"),
+    ("sheets/*:labels[]", &[Form::Identified], "hierarchical label (port)"),
     ("sheets/*:labels[].at", &[Form::Owned], "hierarchical label position"),
-    ("sheets/*:subsheets[]", &[Form::Counter], "sheet symbol"),
+    ("sheets/*:subsheets[]", &[Form::Identified], "sheet symbol"),
     ("sheets/*:subsheets[].at", &[Form::Owned], "sheet symbol position"),
     ("board.json:", &[Form::Owned], "board document; the board's id is its registration"),
     ("board.json:setup", &[Form::Owned], "board setup"),
@@ -235,24 +238,24 @@ const RECORDS: &[(&str, &[Form], &str)] = &[
 ];
 
 /// Kinds without a persistent UUID today. Shrink this list as each kind moves to UUIDs.
-const EXPECTED_GAPS: &[Kind] = &[
-    Kind::Component,
-    Kind::SymbolUnit,
-    Kind::Wire,
-    Kind::Junction,
-    Kind::NetLabel,
-    Kind::PowerPort,
-    Kind::SheetInstance,
-    Kind::Port,
-    Kind::FootprintInstance,
-    Kind::LibraryItem,
-    Kind::Pin,
-    Kind::Pad,
+const EXPECTED_GAPS: &[Kind] = &[Kind::FootprintInstance, Kind::LibraryItem, Kind::Pad];
+
+/// Saved records whose counter names an object of the schematic identity scheme.
+const IDENTIFIED: &[(&str, identity::Kind)] = &[
+    ("project.json:components[]", identity::Kind::PartInstance),
+    ("sheets/*:symbols[]", identity::Kind::Symbol),
+    ("sheets/*:wires[]", identity::Kind::Wire),
+    ("sheets/*:junctions[]", identity::Kind::Junction),
+    ("sheets/*:net_labels[]", identity::Kind::NetLabel),
+    ("sheets/*:labels[]", identity::Kind::Port),
+    ("sheets/*:subsheets[]", identity::Kind::SheetSymbol),
 ];
 
 /// Run one revision-checked catalog command, naming it if the fixture is refused.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
-    params["expected_revision"] = json!(session.revision());
+    if command != "project.new" {
+        params["expected_revision"] = json!(session.revision());
+    }
     if let Err(error) = session.apply(command, &params) {
         panic!("{command}: {error}");
     }
@@ -347,8 +350,15 @@ fn document_role(path: &str) -> String {
     }
 }
 
-/// Classify a record by its own `id` field.
-fn form(record: &Map<String, Value>) -> Form {
+/// Classify a record at a path by its own `id` and `uuid` fields.
+fn form(path: &str, record: &Map<String, Value>) -> Form {
+    let canonical = |value: Option<&Value>| {
+        value.and_then(Value::as_str).is_some_and(|text| uuid::Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text))
+    };
+    let identified = IDENTIFIED.iter().any(|(identified, _)| *identified == path);
+    if identified && record.get("id").is_some_and(Value::is_u64) && (canonical(record.get("uuid")) || !record.contains_key("uuid")) {
+        return Form::Identified;
+    }
     match record.get("id") {
         None => Form::Owned,
         Some(Value::Number(_)) => Form::Counter,
@@ -388,7 +398,7 @@ impl Seen {
     fn walk(&mut self, path: &str, value: &Value, element: bool, descend: bool) {
         match value {
             Value::Object(object) => {
-                self.forms.entry(path.into()).or_default().insert(form(object));
+                self.forms.entry(path.into()).or_default().insert(form(path, object));
                 if let Some(id) = object.get("id") {
                     let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
                     self.ids.entry(path.into()).or_default().insert(id);
@@ -427,7 +437,7 @@ fn gaps(forms: &BTreeMap<&str, &[Form]>) -> BTreeSet<Kind> {
     let mut gaps = BTreeSet::new();
     for kind in Kind::ALL {
         if let Address::Records(paths) = kind.address()
-            && paths.iter().any(|path| forms.get(path).is_none_or(|forms| *forms != [Form::Uuid]))
+            && paths.iter().any(|path| forms.get(path).is_none_or(|forms| *forms != [Form::Uuid] && *forms != [Form::Identified]))
         {
             gaps.insert(kind);
         }
@@ -568,4 +578,491 @@ fn audited_identities_survive_save_and_reopen() {
         let documents = encode_documents(project).unwrap();
         assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
     }
+}
+
+/// Every schematic object and its UUID.
+fn object_ids(project: &Project) -> BTreeMap<identity::Key, uuid::Uuid> {
+    project.object_keys().map(|(kind, counter)| ((kind, counter), project.object_uuid(kind, counter).unwrap())).collect()
+}
+
+/// The documents an older version saves for `project`: the same formats without the optional
+/// `uuid` records, so opening the file allocates each object's id.
+fn legacy(project: &Arc<Project>) -> Documents {
+    let mut old = Project::clone(project);
+    old.object_ids = Arc::default();
+    let documents = encode_documents(Arc::new(old)).unwrap();
+    let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+    assert!(entry["components"].as_array().into_iter().flatten().all(|part| part.get("uuid").is_none()));
+    documents
+}
+
+/// Add a `uuid` from `uuid_of` (by kind and counter) to every schematic object record, as a
+/// tool that assigns its own ids would save. No document changes its format.
+fn with_saved_uuids(documents: &Documents, uuid_of: impl Fn(identity::Key) -> uuid::Uuid) -> Documents {
+    let mut documents = documents.clone();
+    for (path, bytes) in documents.iter_mut() {
+        let role = document_role(path);
+        let lists: &[(&str, identity::Kind)] = match role.as_str() {
+            "project.json" => &[("components", identity::Kind::PartInstance)],
+            "sheets/*" => &[
+                ("symbols", identity::Kind::Symbol),
+                ("wires", identity::Kind::Wire),
+                ("junctions", identity::Kind::Junction),
+                ("net_labels", identity::Kind::NetLabel),
+                ("labels", identity::Kind::Port),
+                ("subsheets", identity::Kind::SheetSymbol),
+            ],
+            _ => continue,
+        };
+        let mut value: Value = serde_json::from_slice(bytes).unwrap();
+        for (list, kind) in lists {
+            for record in value.get_mut(*list).and_then(Value::as_array_mut).into_iter().flatten() {
+                let counter = record["id"].as_u64().unwrap();
+                record["uuid"] = json!(uuid_of((*kind, counter)));
+            }
+        }
+        *bytes = serde_json::to_vec_pretty(&value).unwrap();
+    }
+    documents
+}
+
+/// Every saved object keeps its UUID across native opens, archive conversion, display-handle
+/// edits, and undo/redo; inspection reports each UUID and `resolve_object_uuid` resolves it
+/// after reopen.
+#[test]
+fn schematic_object_ids_survive_save_reopen_and_conversion() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let before = object_ids(&project);
+    assert!(before.len() > 10, "the fixture has objects of every schematic kind");
+    for kind in identity::Kind::ALL {
+        assert!(before.keys().any(|key| key.0 == kind), "the fixture has no {kind:?}");
+    }
+    assert_eq!(before.values().collect::<BTreeSet<_>>().len(), before.len(), "ids are unique");
+
+    let documents = encode_documents(project.clone()).unwrap();
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(object_ids(&reopened), before, "save and reopen");
+    assert_eq!(object_ids(&decode_documents(&documents).unwrap()), before, "a second open of the same file");
+    let packed = persistence::decode_packed(&persistence::encode_packed(project.clone()).unwrap()).unwrap();
+    assert_eq!(object_ids(&packed.project), before, "conversion to and from the packed archive");
+    assert_eq!(object_ids(&decode_documents(&packed.documents).unwrap()), before, "conversion back to documents");
+    assert!(before.values().all(|id| id.get_version_num() == 4), "objects a command created hold random ids");
+
+    // Inspection reports each id, and each id resolves to its object after reopening.
+    let inspected = session.inspect().to_string();
+    for (&(kind, counter), id) in &before {
+        assert!(inspected.contains(&id.to_string()), "inspection omits {}", identity::handle((kind, counter)));
+        assert_eq!(reopened.resolve_object_uuid(*id), Some((kind, counter)));
+    }
+
+    // Editing the reopened project keeps every id.
+    session.open_snapshot(reopened.clone());
+    let root = reopened.sheets().next().unwrap().target.id();
+    let symbol = reopened.symbols()[0].ordinal;
+    apply(&mut session, MOVE_SYMBOL, json!({"sheet":root,"symbol":format!("symbol-{symbol}"),"x_nm":2_540_000,"y_nm":2_540_000}));
+    let moved = session.project().unwrap();
+    let position = moved.symbols().iter().find(|placed| placed.ordinal == symbol).unwrap().position;
+    assert_eq!((position.x_nm, position.y_nm), (2_540_000, 2_540_000));
+    let after_move = object_ids(moved);
+    assert!(after_move.contains_key(&(identity::Kind::Symbol, symbol)));
+    for (key, id) in &after_move {
+        // A move may split or add wires; every object that existed before keeps its id.
+        match before.get(key) {
+            Some(old) => assert_eq!(old, id, "move changed the id of {}", identity::handle(*key)),
+            None => assert!(!before.values().any(|old| old == id)),
+        }
+    }
+    let before = after_move;
+
+    // Undo and redo restore the same ids; a new object gets an id no other object had.
+    apply(&mut session, net_labels::ADD, json!({"sheet":root,"name":"EXTRA","style":"local","x_nm":50_800_000,"y_nm":50_800_000}));
+    let added = object_ids(session.project().unwrap());
+    let new: Vec<_> = added.iter().filter(|(key, _)| !before.contains_key(key)).collect();
+    assert_eq!(new.len(), 1);
+    assert!(!before.values().any(|id| id == new[0].1));
+    assert_eq!(new[0].1.get_version_num(), 4);
+    session.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(object_ids(session.project().unwrap()), before, "undo");
+    assert_eq!(session.project().unwrap().resolve_object_uuid(*new[0].1), None, "an undone object no longer resolves");
+    session.execute("edit.redo", &Value::Null).unwrap();
+    assert_eq!(object_ids(session.project().unwrap()), added, "redo");
+}
+
+/// Saved schematic UUIDs coexist with optional profiles and both membership encodings, in
+/// either instance home, without changing the project or instance format.
+#[test]
+fn schematic_uuids_preserve_profiles_and_membership_encodings() {
+    for board in [false, true] {
+        for groups in [None, Some(false), Some(true)] {
+            for profile in [false, true] {
+                if profile && !board {
+                    continue;
+                }
+                let mut session = Session::default();
+                apply(&mut session, "project.new", json!({"create_board":board}));
+                apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+                if groups.is_some() {
+                    apply(&mut session, part_groups::CREATE, json!({"name":"Combined"}));
+                    let project = session.project().unwrap();
+                    let group = project.part_groups().groups[0].id;
+                    let member = project.part_instance_addresses().next().unwrap();
+                    apply(&mut session, part_groups::SET_GROUPS, json!({"part_instance":member,"groups":[group]}));
+                }
+                if profile {
+                    apply(
+                        &mut session,
+                        board::assembly_profile::SET_ASSEMBLY_PROFILE,
+                        json!({"content":{"revision":1,"name":"Combined","provenance":{"kind":"authored"}}}),
+                    );
+                }
+                let project =
+                    Arc::new(Project { prefer_compact_part_groups: groups.unwrap_or(false), ..Project::clone(&session.snapshot().unwrap()) });
+                let before = object_ids(&project);
+                let documents = encode_documents(project.clone()).unwrap();
+                let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+                assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                let old = legacy(&project);
+                if let Some(path) = project.instances_document_path() {
+                    assert_eq!(documents[&path], old[&path], "instance documents carry no UUIDs");
+                }
+                let reopened = decode_documents(&documents).unwrap();
+                assert_eq!(object_ids(&reopened), before);
+                assert_eq!(reopened.part_groups, project.part_groups);
+                assert_eq!(reopened.part_group_memberships, project.part_group_memberships);
+                assert_eq!(reopened.assembly_profiles, project.assembly_profiles);
+                assert_eq!(encode_documents(reopened).unwrap(), documents);
+                let packed = persistence::decode_packed(&persistence::encode_packed(project.clone()).unwrap()).unwrap();
+                assert_eq!(packed.documents, documents);
+                assert_eq!(object_ids(&packed.project), before);
+                if groups == Some(true) {
+                    let path = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.to_owned());
+                    let mut invalid = documents.clone();
+                    let mut value: Value = serde_json::from_slice(&invalid[&path]).unwrap();
+                    let records = if board { &mut value } else { &mut value["schematic_instances"] };
+                    records["part_group_memberships"] = serde_json::to_value(project.part_group_memberships.to_records()).unwrap();
+                    invalid.insert(path, serde_json::to_vec(&value).unwrap());
+                    assert_eq!(
+                        decode_documents(&invalid).unwrap_err(),
+                        "part_group_memberships and compact_part_group_memberships cannot both be present."
+                    );
+                }
+
+                let entry: Value = serde_json::from_slice(&old[ENTRY_POINT]).unwrap();
+                assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                let opened = persistence::adopt_object_ids(decode_documents(&old).unwrap()).unwrap();
+                let allocated = object_ids(&opened);
+                let upgraded = encode_documents(opened).unwrap();
+                let entry: Value = serde_json::from_slice(&upgraded[ENTRY_POINT]).unwrap();
+                assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                let upgraded = decode_documents(&upgraded).unwrap();
+                assert_eq!(object_ids(&upgraded), allocated);
+                assert_eq!(upgraded.part_groups, project.part_groups);
+                assert_eq!(upgraded.part_group_memberships, project.part_group_memberships);
+                assert_eq!(upgraded.assembly_profiles, project.assembly_profiles);
+            }
+        }
+    }
+}
+
+/// Ids saved by a tool that assigned its own are kept, in the same project and sheet formats,
+/// and survive save, reopen and conversion.
+#[test]
+fn saved_object_ids_round_trip_in_their_own_format() {
+    let documents = legacy(&fixture().snapshot().unwrap());
+    let assigned = |(kind, counter): identity::Key| uuid::Uuid::from_u64_pair(0x0190_0000_0000_7000 | kind as u64, 0x8000_0000_0000_0000 | counter);
+    let saved = with_saved_uuids(&documents, assigned);
+    let project = decode_documents(&saved).unwrap();
+    let ids = object_ids(&project);
+    assert!(ids.iter().all(|(key, id)| *id == assigned(*key)));
+
+    let again = encode_documents(project.clone()).unwrap();
+    let entry: Value = serde_json::from_slice(&again[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    let format = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap()["format"].clone();
+    for (path, bytes) in again.iter().filter(|(path, _)| path.starts_with("sheets/")) {
+        assert_eq!(format(bytes), format(&documents[path]), "{path}: a uuid never changes the sheet format");
+    }
+    assert_eq!(object_ids(&decode_documents(&again).unwrap()), ids);
+    assert_eq!(encode_documents(decode_documents(&again).unwrap()).unwrap(), again, "saving is stable");
+    let packed = persistence::encode_packed(project).unwrap();
+    assert_eq!(object_ids(&persistence::decode_packed(&packed).unwrap().project), ids);
+}
+
+/// Separate opens of a raw no-ID project draw independently; the first save makes IDs permanent.
+#[test]
+fn a_project_without_saved_ids_gets_fresh_ids_on_each_open() {
+    let source = legacy(&fixture().snapshot().unwrap());
+    let open = || persistence::prepare_opened(decode_documents(&source).unwrap()).unwrap();
+    let first = open();
+    let first_ids = object_ids(&first);
+    let second_ids = object_ids(&open());
+    assert!(!first_ids.is_empty());
+    assert_eq!(first_ids.keys().collect::<Vec<_>>(), second_ids.keys().collect::<Vec<_>>());
+    assert!(first_ids.values().all(|id| id.get_version_num() == 4 && !second_ids.values().any(|other| other == id)));
+    let saved = encode_documents(first).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(object_ids(&decode_documents(&saved).unwrap()), first_ids);
+}
+
+/// Independently sampled additions differ from each other and from existing IDs.
+#[test]
+fn copies_of_a_project_give_new_objects_different_ids() {
+    let project = fixture().snapshot().unwrap();
+    for documents in [encode_documents(project.clone()).unwrap(), legacy(&project)] {
+        let add = || {
+            let mut session = Session::default();
+            session.open_snapshot(persistence::adopt_object_ids(decode_documents(&documents).unwrap()).unwrap());
+            let before = object_ids(session.project().unwrap());
+            let root = session.project().unwrap().sheets().next().unwrap().target.id();
+            apply(&mut session, net_labels::ADD, json!({"sheet":root,"name":"NEXT","style":"local","x_nm":50_800_000,"y_nm":50_800_000}));
+            let after = object_ids(session.project().unwrap());
+            let new: Vec<_> = after.iter().filter(|(key, _)| !before.contains_key(key)).map(|(key, id)| (*key, *id)).collect();
+            assert_eq!(new.len(), 1);
+            assert!(before.iter().all(|(key, id)| after[key] == *id));
+            (before, new[0])
+        };
+        let (before, (first_key, first)) = add();
+        let (_, (second_key, second)) = add();
+        assert_eq!(first_key, second_key, "both copies take the same counter");
+        assert_ne!(first, second);
+        assert!(!before.values().any(|id| *id == first || *id == second));
+    }
+}
+
+/// A redone add brings back the id the add gave, and so does reopening the project it saved.
+#[test]
+fn a_redone_add_keeps_its_id() {
+    let mut session = fixture();
+    let root = session.project().unwrap().sheets().next().unwrap().target.id();
+    let before = object_ids(session.project().unwrap());
+    apply(&mut session, net_labels::ADD, json!({"sheet":root,"name":"AGAIN","style":"local","x_nm":50_800_000,"y_nm":50_800_000}));
+    let added = object_ids(session.project().unwrap());
+    let (key, id) = added.iter().find(|(key, _)| !before.contains_key(key)).map(|(key, id)| (*key, *id)).unwrap();
+    for _ in 0..2 {
+        session.execute("edit.undo", &Value::Null).unwrap();
+        assert_eq!(session.project().unwrap().resolve_object_uuid(id), None);
+        session.execute("edit.redo", &Value::Null).unwrap();
+        assert_eq!(object_ids(session.project().unwrap()), added, "redo");
+    }
+    let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(reopened.resolve_object_uuid(id), Some(key));
+    assert_eq!(object_ids(&reopened), added);
+}
+
+/// A held id with hex letters in it, so its case matters.
+const LETTERED: uuid::Uuid = uuid::Uuid::from_u128(0x0190_0000_0000_7abc_8def_0000_0000_00ff);
+
+/// Saved ids are all or nothing across the project, unique, non-nil and only in the current
+/// project format.
+#[test]
+fn malformed_saved_object_ids_are_refused() {
+    let documents = legacy(&fixture().snapshot().unwrap());
+    let project = decode_documents(&documents).unwrap();
+    let valid = with_saved_uuids(&documents, |(kind, counter)| {
+        uuid::Uuid::from_u64_pair(0x0190_0000_0000_7000 | kind as u64, 0x8000_0000_0000_0000 | counter)
+    });
+    decode_documents(&valid).unwrap();
+    let sheet = valid
+        .iter()
+        .find(|(path, bytes)| {
+            let value: Value = serde_json::from_slice(bytes).unwrap();
+            path.starts_with("sheets/")
+                && value["symbols"].as_array().is_some_and(|items| !items.is_empty())
+                && value["wires"].as_array().is_some_and(|items| !items.is_empty())
+        })
+        .unwrap()
+        .0
+        .clone();
+    let edit = |path: &str, change: &dyn Fn(&mut Value)| {
+        let mut documents = valid.clone();
+        let mut value: Value = serde_json::from_slice(&documents[path]).unwrap();
+        change(&mut value);
+        documents.insert(path.to_owned(), serde_json::to_vec(&value).unwrap());
+        match decode_documents(&documents) {
+            Ok(_) => panic!("accepted: {}", serde_json::to_string(&value).unwrap().chars().take(400).collect::<String>()),
+            Err(error) => error,
+        }
+    };
+    const FORM: &str = "uuid must be a lower-case hyphenated UUID";
+    const ALL_OR_NONE: &str = "every record needs a uuid, or none may have one";
+    type Change = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(&str, &str, Change)> = vec![
+        ("missing", ALL_OR_NONE, Box::new(|value| _ = value["symbols"][0].as_object_mut().unwrap().remove("uuid"))),
+        ("null", FORM, Box::new(|value| value["symbols"][0]["uuid"] = Value::Null)),
+        ("nil", "has a nil uuid", Box::new(|value| value["symbols"][0]["uuid"] = json!(uuid::Uuid::nil()))),
+        ("braced", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(format!("{{{}}}", uuid::Uuid::from_u128(7))))),
+        ("duplicate", "is not unique", Box::new(|value| value["wires"][0]["uuid"] = value["symbols"][0]["uuid"].clone())),
+        ("sheet id", "an object uuid repeats a project or sheet id", Box::new(|value| value["symbols"][0]["uuid"] = value["id"].clone())),
+        ("upper case", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(LETTERED.to_string().to_uppercase()))),
+        ("number", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(7))),
+        ("empty", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(""))),
+        ("simple form", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(uuid::Uuid::from_u128(7).simple().to_string()))),
+        ("urn form", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(uuid::Uuid::from_u128(7).urn().to_string()))),
+        ("unknown field", "unknown field `colour`", Box::new(|value| value["symbols"][0]["colour"] = json!(1))),
+    ];
+    for (name, reason, change) in &cases {
+        let error = edit(&sheet, change.as_ref());
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+    // The same id in lower case is the last good form.
+    let mut lower = valid.clone();
+    let mut value: Value = serde_json::from_slice(&lower[&sheet]).unwrap();
+    value["symbols"][0]["uuid"] = json!(LETTERED.to_string());
+    lower.insert(sheet.clone(), serde_json::to_vec(&value).unwrap());
+    decode_documents(&lower).unwrap();
+    // A record may name its id once.
+    let text = serde_json::to_string(&serde_json::from_slice::<Value>(&valid[&sheet]).unwrap()).unwrap();
+    let at = text.find("\"uuid\":\"").unwrap();
+    let field = &text[at..at + 45];
+    let mut repeated = valid.clone();
+    repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
+    assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
+    // Component UUIDs require the current project format.
+    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/25"));
+    let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
+    assert!(error.contains(&component_requirement), "{error}");
+    let project_id = project.id.to_string();
+    assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = json!(project_id)).contains("an object uuid repeats a project or sheet id"));
+    let component = serde_json::from_slice::<Value>(&valid[ENTRY_POINT]).unwrap()["components"][0]["uuid"].clone();
+    assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
+    assert!(edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/23")).contains(&component_requirement));
+    assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(ALL_OR_NONE));
+
+    // Removing every component uuid leaves sheets that have them: all or none across the project.
+    let error = edit(ENTRY_POINT, &|value| {
+        for part in value["components"].as_array_mut().unwrap() {
+            part.as_object_mut().unwrap().remove("uuid");
+        }
+    });
+    assert!(error.contains("every schematic object record needs a uuid, or none may have one"), "{error}");
+
+    // An older project header refuses sheet uuids. Every record of the sheet carries one, so
+    // the all-or-none rule cannot be what refuses it; the project format is.
+    let mut session = Session::default();
+    apply(&mut session, "project.new", json!({}));
+    apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let mut old = persistence::historical_documents(session.snapshot().unwrap(), "pcbcraft-project/16");
+    assert!(!decode_documents(&old).unwrap().saves_object_ids());
+    let sheet = old.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut value: Value = serde_json::from_slice(&old[&sheet]).unwrap();
+    for record in ["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"] {
+        for item in value.get_mut(record).and_then(Value::as_array_mut).into_iter().flatten() {
+            item["uuid"] = json!(uuid::Uuid::from_u64_pair(0x0190_0000_0000_7abc, 0x8000_0000_0000_0000 | item["id"].as_u64().unwrap() << 3));
+        }
+    }
+    old.insert(sheet.clone(), serde_json::to_vec(&value).unwrap());
+    let error = decode_documents(&old).unwrap_err();
+    assert!(
+        error.contains(&format!("object uuids require {}", persistence::CURRENT_PROJECT_FORMAT)) && !error.contains("or none may have one"),
+        "{error}"
+    );
+}
+
+/// The current sheet format carries permanent UUIDs with or without paper, and both forms
+/// round-trip byte for byte through folders and the packed archive.
+#[test]
+fn object_uuids_round_trip_with_or_without_paper() {
+    let mut session = Session::default();
+    apply(&mut session, "project.new", json!({}));
+    apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut session, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":12_700_000},"to":{"x_nm":25_400_000,"y_nm":12_700_000},"bends":[]}));
+    let paper = session.snapshot().unwrap();
+    let mut flat = Project::clone(&paper);
+    for sheet in Arc::make_mut(&mut flat.sheets) {
+        sheet.page = None;
+        sheet.parameters = Arc::default();
+    }
+    for (project, has_paper) in [(Arc::new(flat), false), (paper, true)] {
+        let expected = persistence::CURRENT_SHEET_FORMAT;
+        assert!(project.saves_object_ids());
+        let ids = object_ids(&project);
+        assert!(ids.keys().any(|key| key.0 == identity::Kind::Symbol) && ids.keys().any(|key| key.0 == identity::Kind::Wire));
+        let documents = encode_documents(project.clone()).unwrap();
+        let without = encode_documents(project.without_held_ids()).unwrap();
+        let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        let sheets: Vec<_> = documents.keys().filter(|path| path.starts_with("sheets/")).cloned().collect();
+        assert!(!sheets.is_empty());
+        for path in &sheets {
+            let sheet: Value = serde_json::from_slice(&documents[path]).unwrap();
+            let plain: Value = serde_json::from_slice(&without[path]).unwrap();
+            assert_eq!(sheet["format"], expected, "{path}");
+            assert_eq!(plain["format"], expected, "{path}: the same content without uuids");
+            assert_eq!(sheet.get("page").is_some(), has_paper, "{path}");
+            for list in ["symbols", "wires"] {
+                assert!(sheet[list].as_array().is_some_and(|records| records.iter().all(|record| record["uuid"].is_string())), "{path}: {list}");
+            }
+        }
+        let reopened = decode_documents(&documents).unwrap();
+        assert_eq!(object_ids(&reopened), ids);
+        assert_eq!(encode_documents(reopened).unwrap(), documents, "folder round trip");
+        let packed = persistence::decode_packed(&persistence::encode_packed(project).unwrap()).unwrap();
+        assert_eq!(packed.documents, documents, "archive round trip");
+        assert_eq!(object_ids(&packed.project), ids);
+    }
+}
+
+/// Removing the last object leaves an empty table, not an older save format.
+#[test]
+fn deleting_the_last_object_keeps_the_current_format() {
+    let mut session = Session::default();
+    apply(&mut session, "project.new", json!({}));
+    let root = session.project().unwrap().sheet_target().id();
+    apply(&mut session, net_labels::ADD, json!({"sheet":root,"name":"LAST","style":"local","x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let label = project.sheets[0].net_labels[0].id;
+    let held = project.object_uuid(identity::Kind::NetLabel, label).unwrap();
+    apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":format!("net-label-{label}")}));
+    let after = session.project().unwrap();
+    assert!(after.saves_object_ids());
+    assert!(!after.object_ids().stored(), "the current snapshot retains no deleted ids");
+    assert_eq!(after.resolve_object_uuid(held), None);
+    let entry: Value = serde_json::from_slice(&encode_documents(session.snapshot().unwrap()).unwrap()[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert!(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap().saves_object_ids());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(session.project().unwrap().object_ids().holds(held));
+    assert_eq!(session.project().unwrap().resolve_object_uuid(held), Some((identity::Kind::NetLabel, label)));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert!(!session.project().unwrap().object_ids().stored());
+}
+
+/// Repeated label creation and deletion keeps only live ids in the current table after Undo
+/// reaches its limit; the retained history still restores the most recently deleted id.
+#[test]
+fn label_churn_does_not_retain_deleted_ids_in_the_current_snapshot() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let root = session.project().unwrap().sheet_target().id();
+    let mut last = uuid::Uuid::nil();
+    for _ in 0..crate::MAX_HISTORY + 1 {
+        apply(&mut session, net_labels::ADD, json!({"sheet":root,"name":"Signal","style":"local","x_nm":0,"y_nm":0}));
+        let project = session.project().unwrap();
+        let label = project.sheets[0].net_labels[0].id;
+        last = project.object_uuid(identity::Kind::NetLabel, label).unwrap();
+        assert_ne!(last, uuid::Uuid::nil());
+        apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":format!("net-label-{label}")}));
+        assert!(!session.project().unwrap().object_ids().stored());
+        assert_eq!(session.project().unwrap().resolve_object_uuid(last), None);
+    }
+    assert_eq!(session.undo.len(), crate::MAX_HISTORY);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(session.project().unwrap().object_ids().holds(last));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert!(!session.project().unwrap().object_ids().stored());
+}
+
+/// Moving an isolated symbol changes its geometry without allocating another identity table.
+#[test]
+fn a_geometry_only_edit_shares_the_identity_table() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let root = session.project().unwrap().sheet_target().id();
+    apply(&mut session, PLACE_RESISTOR, json!({"sheet":root,"x_nm":0,"y_nm":0}));
+    let before = session.snapshot().unwrap();
+    let symbol = format!("symbol-{}", before.symbols()[0].ordinal);
+    apply(&mut session, MOVE_SYMBOL, json!({"sheet":root,"symbol":symbol,"x_nm":2_540_000,"y_nm":0}));
+    assert!(Arc::ptr_eq(&before.object_ids, &session.project().unwrap().object_ids));
+    assert_eq!(session.project().unwrap().symbols()[0].position.x_nm, 2_540_000);
 }

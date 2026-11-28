@@ -12,8 +12,8 @@ fn wired_symbol() -> Session {
     s
 }
 
-/// Preview, command, undo and persistence agree for connected/disconnected moves and rotations
-/// in place. No intermediate rotated symbol or moved wires enter history.
+/// Preview and command agree on geometry for connected/disconnected moves and rotations in
+/// place. Save/reopen and Undo/Redo retain the committed state without intermediate poses.
 #[test]
 fn symbol_transform_preview_and_commit_are_one_atomic_edit() {
     for disconnect in [false, true] {
@@ -32,7 +32,7 @@ fn symbol_transform_preview_and_commit_are_one_atomic_edit() {
                     json!({"symbol":symbol.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":degrees,"disconnect":disconnect,"auto_heal":auto_heal}),
                 );
                 let after = s.snapshot().unwrap();
-                crate::assert_same_content(&Arc::new(preview), &after);
+                crate::assert_same_preview(preview, &after);
                 assert_eq!((after.symbols()[0].position, after.symbols()[0].rotation), (to, (degrees / 90) as u8));
                 if disconnect {
                     assert_eq!(after.wires().iter().map(|wire| after.wire_path(wire)).collect::<Vec<_>>(), paths);

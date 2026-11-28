@@ -1,4 +1,5 @@
 use super::*;
+use crate::identity::Kind;
 
 const ROOT: &str = "30000000-0000-4000-8000-000000000000";
 const A: &str = "30000000-0000-4000-8000-000000000001";
@@ -86,11 +87,20 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
         (hierarchical_label "TOP" (shape input) (at 50 45 0)))"#;
     let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
     let project = Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap());
+    // Check enrollment before encoding so a missing ID names the untracked object.
+    let ids: Vec<_> = project
+        .object_keys()
+        .map(|(kind, id)| (kind, id, project.object_uuid(kind, id).unwrap_or_else(|| panic!("Missing UUID for {kind:?} {id}"))))
+        .collect();
+    assert_eq!(ids.len(), 4); // one sheet symbol, two ports and one repeated-port alias
     let docs = crate::persistence::encode_documents(project.clone()).unwrap_or_else(|error| panic!("encode sheets: {error}"));
     let mut encoder = crate::persistence::DocumentsEncoder::new(project);
     let incremental = (0..10_000).find_map(|_| encoder.step(1).unwrap_or_else(|error| panic!("encode sheet: {error}")));
     assert_eq!(incremental.as_ref(), Some(&docs));
     let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    for (kind, id, uuid) in ids {
+        assert_eq!(reopened.object_uuid(kind, id), Some(uuid));
+    }
     let block = &reopened.sheet_symbols()[0];
     let mut pins = reopened.sheet_pins(block);
     let right = pins.next().unwrap();
@@ -102,8 +112,10 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     let target = reopened.child_sheet(block.id).unwrap();
     let child = reopened.for_sheet(target).unwrap();
     assert_eq!(child.hierarchical_labels().len(), 2);
-    assert_eq!(child.net_labels()[0].name, "OUT");
-    assert_eq!(child.net_labels()[0].at, Point { x_nm: 50_000_000, y_nm: 55_000_000 });
+    let [alias] = child.net_labels() else { panic!("one repeated-port alias expected") };
+    assert_eq!(alias.name, "OUT");
+    assert_eq!(alias.at, Point { x_nm: 50_000_000, y_nm: 55_000_000 });
+    assert!(child.object_uuid(Kind::NetLabel, alias.id).is_some());
 
     let resized = reopened
         .resized_sheet_symbol(

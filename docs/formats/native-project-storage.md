@@ -30,7 +30,8 @@ memberships and instances/7 added the compact UUID dictionary. Project/45 added
 [explicit differential pair records](net-registry-storage.md#differential-pair-records)
 to the registry alongside either membership representation. The
 [current instance format](#board-instance-records) accepts these records
-together and keeps the same header when optional records are removed.
+together and keeps the same header when optional records are removed. Current
+project/68 records may also carry optional [object UUIDs](#object-uuid-records).
 
 Project/23 adds persistent generated net numbers to the same instance registry,
 using instances/4 in its historical board-owned form. A stored record's positive `generated_number`
@@ -158,7 +159,8 @@ or headless storage opens a project. It adds no undo step and doesn't mark the
 project as changed; the open notice says the next Save (or Download) will add
 paper to sheets that lacked it. An ordinary save rewrites each older sheet
 document once as sheet/10, including sheet/9 documents that already had paper.
-`prepare_opened` runs both opening migrations. `adopt_paper` supplies missing paper.
+`prepare_opened` runs all three opening steps (`migrate_bundled_libraries`, `adopt_paper`, and
+`adopt_object_ids`). `adopt_paper` supplies missing paper.
 
 ## Board folders and first-save migration
 
@@ -997,6 +999,33 @@ without pairs. All these formats require adopted storage and occurrence metadata
 setting the first project value adopts them in the same undo step.
 Removing the last project value omits the parameters object. The diagnostic
 single-file encoding refuses parameters.
+
+### Object UUID records
+
+Components, placed symbols, wires, junctions, net labels, hierarchical labels and
+sheet symbols have persistent UUIDs (see [object identity](object-identity.md#schematic-object-uuids)).
+Opening a project without saved schematic UUIDs allocates new random IDs in
+memory. The first Save upgrades the file and persists them, even if no edit was made. New objects also get random UUIDs.
+The UUIDs are an optional `uuid` field in the current project format; no project,
+instance or sheet format number changes for them:
+
+```json
+{"id":2,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":1,"reference":"R1","value":"R","uuid":"3f6c1a2e-8b4d-4e5f-9a1b-2c3d4e5f6a7b"}
+```
+
+The `uuid` comes last in every component, symbol, junction, wire, net label,
+hierarchical label and sheet symbol record; the record's other fields keep their
+meanings. The writer uses sheet/11 for sheets with explicit parent pin positions
+and sheet/10 otherwise, with or without UUIDs. Board-owned instance documents
+are unchanged. Either every schematic object record of the project and
+all its sheets carries a non-nil `uuid` in lower-case hyphenated form or none
+does; `null`, other text forms and other types are refused. Saved schematic
+UUIDs are unique across these seven kinds in all the project's documents and
+differ from its project and sheet ids. A `uuid` under an older project format is
+refused. A build without UUID support refuses a file that carries them, because
+these documents deny unknown fields. Saving an empty project or deleting the last
+schematic object does not change its format. The diagnostic single-file encoding
+refuses projects with a schematic UUID table.
 
 ### Part-group records
 

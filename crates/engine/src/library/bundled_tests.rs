@@ -84,8 +84,9 @@ fn custom_native_roles_use_normal_instances_and_global_values() {
     assert_eq!(reopened.component(&reopened.symbols()[0]).unwrap().value(), "ANOTHER_RETURN");
 }
 
-/// Wire-first contacts survive the ordinary connected move and rotation; M leaves the wire
-/// behind. Preview and command agree in both cleanup modes, including a cached named graph.
+/// Connected moves and rotations carry the wire endpoint; disconnected moves leave it behind.
+/// Preview and command agree on geometry in both cleanup modes. The command adopts persistent
+/// identities, retains the terminal's net name and restores the prior authored content on Undo.
 #[test]
 fn native_power_contacts_follow_the_shared_move_command() {
     for auto_heal in [false, true] {
@@ -106,6 +107,8 @@ fn native_power_contacts_follow_the_shared_move_command() {
             let preview = p.transformed_symbol(&sym.id(), to, Some(1), None, disconnect, s.revision(), auto_heal).unwrap();
             s.apply(MOVE_SYMBOL,&json!({"symbol":sym.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":90,"disconnect":disconnect,"auto_heal":auto_heal,"expected_revision":s.revision()})).unwrap();
             let after = s.snapshot().unwrap();
+            let mut preview = preview;
+            preview.object_ids = after.object_ids.clone();
             assert_eq!(encode_documents(after.clone()).unwrap(), encode_documents(Arc::new(preview)).unwrap());
             let path = after.wire_path(&after.wires()[0]);
             assert_eq!(*path.last().unwrap(), if disconnect { Point { x_nm: 0, y_nm: 0 } } else { to });

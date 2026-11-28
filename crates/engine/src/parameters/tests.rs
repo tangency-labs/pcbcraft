@@ -167,14 +167,16 @@ fn page_numbers_follow_browser_order() {
 /// project values make the entry point project/22; a project without any keeps its old bytes.
 #[test]
 fn parameters_are_stored_one_per_line_and_round_trip() {
+    // Compare without the optional object UUIDs, which the first edit initializes.
+    let saved = |project: Arc<crate::Project>| encode_documents(project.without_held_ids()).unwrap();
     let mut s = schematic();
     let sheet = main_sheet(&s);
-    let untouched = encode_documents(s.snapshot().unwrap()).unwrap();
+    let untouched = saved(s.snapshot().unwrap());
     let entry: Value = serde_json::from_slice(&untouched[ENTRY_POINT]).unwrap();
     assert!(entry.get("parameters").is_none());
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     edit(&mut s, SET, json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Power supply"})).unwrap();
-    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let documents = saved(s.snapshot().unwrap());
     assert_eq!(documents[ENTRY_POINT], untouched[ENTRY_POINT]);
     let sheet_file = format!("sheets/{sheet}.json");
     let text = String::from_utf8(documents[&sheet_file].clone()).unwrap();
@@ -182,7 +184,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":"B"})).unwrap();
     edit(&mut s, SET, json!({"scope":"project","name":"Company","value":"Tangency"})).unwrap();
     let project = s.snapshot().unwrap();
-    let documents = encode_documents(project.clone()).unwrap();
+    let documents = saved(project.clone());
     let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(entry["parameters"], json!({"Company":"Tangency","Revision":"B"}));
@@ -194,14 +196,14 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     assert_eq!(archive, encode_packed(decode_packed(&archive).unwrap().project).unwrap());
     // Changing one value changes one line.
     edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":"C"})).unwrap();
-    let changed = encode_documents(s.snapshot().unwrap()).unwrap();
+    let changed = saved(s.snapshot().unwrap());
     let lines = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
     let (old, new) = (lines(&documents[ENTRY_POINT]), lines(&changed[ENTRY_POINT]));
     assert_eq!(old.iter().zip(&new).filter(|(a, b)| a != b).count(), 1);
     // Removing the last project value omits the optional record under the same format.
     edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":null})).unwrap();
     edit(&mut s, SET, json!({"scope":"project","name":"Company","value":null})).unwrap();
-    let entry: Value = serde_json::from_slice(&encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT]).unwrap();
+    let entry: Value = serde_json::from_slice(&saved(s.snapshot().unwrap())[ENTRY_POINT]).unwrap();
     assert!(entry.get("parameters").is_none());
 }
 
@@ -213,7 +215,8 @@ fn decoding_rejects_misplaced_or_invalid_lists() {
     let sheet = main_sheet(&s);
     edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":"B"})).unwrap();
     edit(&mut s, SET, json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"T"})).unwrap();
-    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    // Mutate the parameter records alone, without the optional object UUIDs.
+    let documents = encode_documents(s.snapshot().unwrap().without_held_ids()).unwrap();
     let sheet_file = format!("sheets/{sheet}.json");
     let mutate = |path: &str, change: &dyn Fn(&mut Value)| {
         let mut documents = documents.clone();
@@ -356,6 +359,6 @@ fn diagnostic_encoding_refuses_sheet_parameters() {
     for info in Arc::make_mut(&mut project.sheets) {
         info.page = None;
     }
-    let error = crate::persistence::encode(Arc::new(project)).unwrap_err();
+    let error = crate::persistence::encode(Arc::new(project).without_held_ids()).unwrap_err();
     assert!(error.contains("sheet parameters"), "{error}");
 }

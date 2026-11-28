@@ -1443,10 +1443,13 @@ fn the_wire_tool_runs_the_shared_command_and_is_undoable() {
 
     let inspected = harness.state().session().inspect();
     let schematic = &inspected["project"]["schematic"];
+    let project = harness.state().session().project().unwrap();
+    let wire = project.object_uuid(pcbcraft_engine::identity::Kind::Wire, 4).unwrap();
     assert_eq!(
         schematic["wires"],
         json!([{
             "id": "wire-4",
+            "uuid": wire.to_string(),
             "from": {"symbol": "symbol-2", "terminal": "2"},
             "to": {"symbol": "symbol-3", "terminal": "1"},
             "bends": [{"x_nm": 21_590_000, "y_nm": 0}],
@@ -2572,8 +2575,27 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
             sheet["id"] = Value::Null;
             sheet["file"] = Value::Null;
         }
+        // Independent command executions can allocate different schematic UUIDs.
+        clear_object_uuids(state);
     }
     assert_eq!(a, b);
+}
+
+/// Null every `uuid` field in an inspection.
+fn clear_object_uuids(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, field) in object.iter_mut() {
+                if key == "uuid" {
+                    *field = Value::Null;
+                } else {
+                    clear_object_uuids(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clear_object_uuids),
+        _ => {}
+    }
 }
 
 /// File and folder choices stay visible on narrow windows without opening an OS picker.

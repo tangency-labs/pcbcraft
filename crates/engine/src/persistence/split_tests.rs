@@ -14,6 +14,14 @@ fn session() -> Session {
     s
 }
 
+/// The same fixture after a version that holds object ids has edited it: every object holds
+/// one, in the storage layout that saves them, so diffs show the edit alone.
+fn identified_session() -> Session {
+    let mut s = Session::default();
+    s.open_snapshot(decode(FIXTURE).unwrap().holding_ids());
+    s
+}
+
 /// Run an ordinary editor command against the latest revision.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
@@ -158,7 +166,7 @@ fn edit_to_file_boundaries_and_one_record_diffs() {
         (SET_SYMBOL_FIELDS, json!({"symbol":"symbol-2","reference":"R7","value":"10k"}), ENTRY_POINT),
         (PLACE_FOOTPRINT, json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0}), "board.json"),
     ] {
-        let mut s = session();
+        let mut s = identified_session();
         let before = documents(&s);
         apply(&mut s, command, params);
         let after = documents(&s);
@@ -187,7 +195,7 @@ fn edit_to_file_boundaries_and_one_record_diffs() {
 /// after deletion, while unused pinned definitions are removed.
 #[test]
 fn wire_and_definition_changes_remain_local() {
-    let mut s = session();
+    let mut s = identified_session();
     let before = documents(&s);
     let path = sheet(&before);
     apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":1270000},"to":{"x_nm":2540000,"y_nm":1270000},"bends":[]}));
@@ -208,7 +216,7 @@ fn wire_and_definition_changes_remain_local() {
 /// Appending records keeps all earlier record lines intact, including their separators.
 #[test]
 fn appends_preserve_existing_record_lines() {
-    let mut s = session();
+    let mut s = identified_session();
     let before = documents(&s);
     apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
     let after = documents(&s);
@@ -255,7 +263,7 @@ fn reject_incomplete_or_inconsistent_document_sets() {
     let mut d = original.clone();
     d.insert("../project.json".to_owned(), b"{}".to_vec());
     assert!(decode_documents(&d).is_err());
-    let mut s = session();
+    let mut s = identified_session();
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0}));
     let mut d = documents(&s);
     let path = board_path(&d);

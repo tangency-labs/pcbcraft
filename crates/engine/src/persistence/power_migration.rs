@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 /// preserve authored wires and redirect only endpoints attached to a replaced marker.
 /// Repeated reads allocate the same identities and never touch the filesystem.
 /// Compatibility conversion defers net promotion; retired annotations cannot coexist with a
-/// modern persistent registry, and opening an old file never authors new net identities.
+/// modern persistent registry or saved schematic object IDs, and opening an old file never
+/// authors new net identities.
 pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, String> {
     documents::check_documents(&documents)?;
     let mut sanitized = documents.clone();
@@ -42,6 +43,9 @@ pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, Stri
     let original = decode_documents(&sanitized).map_err(|e| format!("Before power-marker migration: {e}"))?;
     if !original.net_registry.records.is_empty() {
         return Err("Retired power annotations cannot coexist with persistent net registry records.".into());
+    }
+    if original.saves_object_ids() {
+        return Err("Retired power annotations cannot coexist with persistent schematic object IDs.".into());
     }
     let mut session = crate::Session { defer_net_reconciliation: true, ..Default::default() };
     session.open_snapshot(original);
@@ -281,6 +285,42 @@ mod tests {
             sheet["net_labels"][0]["unknown"] = json!(true);
             old.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
             assert!(migrate_power_markers(old).is_err());
+        }
+    }
+
+    /// Retired power annotations predate schematic object UUIDs and must be rejected explicitly
+    /// rather than failing later during encoding.
+    #[test]
+    fn retired_markers_cannot_coexist_with_saved_object_ids() {
+        for style in ["power", "power_bar", "ground"] {
+            let mut session = crate::Session::default();
+            session.open_snapshot(decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap());
+            let at = session.project().unwrap().symbols()[0].pins()[0];
+            session
+                .apply(
+                    crate::net_labels::ADD,
+                    &json!({"name":"SUPPLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let marker = session.project().unwrap().net_labels()[0].id;
+            let mut snapshot = Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
+            snapshot.initialize_object_ids().unwrap();
+            assert!(snapshot.net_registry.records.is_empty());
+            assert!(snapshot.saves_object_ids());
+            let mut documents = encode_documents(Arc::new(snapshot)).unwrap();
+            let path = format!("sheets/{}.json", session.project().unwrap().sheet_target().sheet);
+            let mut sheet: Value = serde_json::from_slice(&documents[&path]).unwrap();
+            sheet["net_labels"][0]["style"] = json!(style);
+            sheet["wires"][0]["from"] = json!({"net_label":marker});
+            documents.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
+
+            let error = migrate_power_markers(documents.clone()).unwrap_err();
+            assert!(error.contains("persistent schematic object IDs"), "{error}");
+            assert!(!error.contains("has no uuid"), "{error}");
+
+            let packed = encode_packed_documents(documents).unwrap();
+            let packed_error = decode_packed(&packed).err().unwrap();
+            assert!(packed_error.contains("persistent schematic object IDs"), "{packed_error}");
         }
     }
 }

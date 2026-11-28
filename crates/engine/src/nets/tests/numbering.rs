@@ -93,6 +93,7 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
         record.generated_number = None;
     }
     legacy.named_graph = Arc::default();
+    legacy.object_ids = Arc::default();
     for sheet in Arc::make_mut(&mut legacy.sheets) {
         sheet.connectivity = Arc::default();
     }
@@ -103,6 +104,9 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
     let b = name_at(&session, &pins[4]);
     assert_ne!(a, b);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
+    // Give the legacy project its schematic UUIDs, as opening does.
+    let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(opened);
     apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":pins[0]["symbol"]}));
     assert_eq!(name_at(&session, &pins[1]), a);
     assert_eq!(name_at(&session, &pins[4]), b);

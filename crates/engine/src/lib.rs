@@ -16,6 +16,7 @@ pub mod command_api;
 pub mod edits;
 pub mod error_codes;
 pub mod hierarchy;
+pub mod identity;
 #[cfg(test)]
 mod identity_tests;
 pub mod instances;
@@ -64,7 +65,7 @@ pub use session_scope::{SessionScope, is_read_command};
 use board::{Board, FOOTPRINT_DEFINITION, Footprint, Pad};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
 
@@ -3554,6 +3555,10 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
+    /// Permanent schematic object UUIDs; see [`identity`].
+    object_ids: Arc<identity::ObjectIds>,
+    /// Candidate-only membership edits for identity finalization; empty in published snapshots.
+    component_id_edits: BTreeSet<u64>,
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
     /// Offline lifecycle assessments are authored independently of immutable definitions.
@@ -3650,6 +3655,9 @@ impl Project {
         board::transform::require_unlocked_placements(self, immediate)?;
         for id in ids {
             let component = Arc::make_mut(&mut self.components).remove(&id);
+            if component.is_some() {
+                self.component_id_edits.insert(id);
+            }
             if self.pin_functions.owner(id).is_some() {
                 Arc::make_mut(&mut self.pin_functions).remove(id);
             }
@@ -3746,29 +3754,36 @@ impl Project {
         self.connectivity.get_or_init(|| self.named_connectivity(false))
     }
 
-    /// Inspect the schematic in the shared command format, without including the board.
+    /// Inspect the schematic in the shared command format, without including the board. Each
+    /// object reports its persistent `uuid` beside its handle.
     pub fn inspect_schematic(&self) -> Value {
         json!({
             "symbols": self.symbols.iter().map(|symbol| {
                 let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
+                value["uuid"] = json!(self.object_uuid(identity::Kind::Symbol, symbol.ordinal));
                 value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
                 value
             }).collect::<Vec<_>>(),
             "wires": self.wires.iter().map(|wire| {
                 let mut inspected = wire.inspect();
                 inspected["path"] = json!(self.wire_path(wire));
+                inspected["uuid"] = json!(self.object_uuid(identity::Kind::Wire, wire.ordinal));
                 inspected
             }).collect::<Vec<_>>(),
             "junctions": self.junctions().map(|(id, point)| {
-                let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
+                let mut value = json!({"id": format!("junction-{id}"), "uuid": self.object_uuid(identity::Kind::Junction, id), "x_nm": point.x_nm, "y_nm": point.y_nm});
                 if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
                 value
             }).collect::<Vec<_>>(),
-            "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
+            "net_labels": self.net_labels.iter().map(|label| {
+                let mut value = label.inspect();
+                value["uuid"] = json!(self.object_uuid(identity::Kind::NetLabel, label.id));
+                value
+            }).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "netlist": self.connectivity().inspect(),
-            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
+            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "uuid":self.object_uuid(identity::Kind::SheetSymbol, block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"uuid":self.object_uuid(identity::Kind::Port, label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
         })
     }
 
@@ -4304,8 +4319,9 @@ impl Session {
                 "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
-                "components": p.components.values().map(|part| {
+                "components": p.components.iter().map(|(&id, part)| {
                     let mut value = part.inspect();
+                    value["uuid"] = json!(p.object_uuid(identity::Kind::PartInstance, id));
                     if let Some(choices) = p.pin_functions.owner(part.ordinal) { value["pin_functions"] = json!(choices); }
                     value
                 }).collect::<Vec<_>>(),
@@ -4922,6 +4938,8 @@ impl Session {
                     net_registry: Arc::default(),
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
+                    object_ids: Arc::new(identity::ObjectIds::initialized()),
+                    component_id_edits: BTreeSet::new(),
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
@@ -5265,7 +5283,7 @@ impl Session {
                 project = project.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }
         }
-        Arc::make_mut(&mut project.components).insert(component_id, component);
+        project.insert_component(component);
         Arc::make_mut(&mut project.units).insert((component_id, unit.clone()), ordinal);
         Arc::make_mut(&mut project.sheet_mut().symbols).push(SymbolPlacement {
             unit,
@@ -5502,7 +5520,7 @@ impl Session {
         } else {
             project.clone()
         };
-        Arc::make_mut(&mut next.components).insert(component.ordinal, component);
+        next.insert_component(component);
         let symbol = &mut Arc::make_mut(&mut next.sheet_mut().symbols)[index];
         symbol.field_layout = field_layout;
         if introduced_lock {
@@ -5767,6 +5785,9 @@ impl Session {
                 sheet.connectivity = Arc::default();
             }
         }
+        if !defer_net_reconciliation {
+            project.assign_object_ids(previous.map(Arc::as_ref))?;
+        }
         let highest = project.highest_id();
         let previous_highest = previous.filter(|old| old.same_document(&project)).map_or(0, |old| old.highest_id());
         if project.numeric_id_high_water.is_some()
@@ -5899,6 +5920,14 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
     let expected = Project::with_allocation_watermark(expected.clone(), actual.numeric_id_high_water);
     let expected = Project::with_assembly_profile_watermarks(expected, actual);
     assert_eq!(persistence::encode_documents(expected).unwrap(), persistence::encode_documents(actual.clone()).unwrap());
+}
+
+/// Compare a disposable preview with the committed edit. The commit alone gives new objects
+/// their ids, so the preview takes them from it; all authored content must match.
+#[cfg(test)]
+fn assert_same_preview(mut preview: Project, committed: &Arc<Project>) {
+    preview.object_ids = committed.object_ids.clone();
+    assert_same_content(&Arc::new(preview), committed);
 }
 
 /// Validate declared inputs, requiring mandatory parameters and rejecting unknown or invalid values.
@@ -6405,6 +6434,8 @@ mod wiring_tests {
         json!({"symbol": symbol, "terminal": number})
     }
 
+    /// Connections merge terminal membership and expose a wire UUID; Undo and Redo restore
+    /// the inspected schematic states.
     #[test]
     fn explicit_wires_form_a_net_and_undo_restores_the_previous_membership() {
         let mut session = three_resistors();
@@ -6419,7 +6450,12 @@ mod wiring_tests {
         let second = session.execute(CONNECT_PINS, &json!({"from": c, "to": b, "expected_revision": 5})).unwrap();
         let schematic = &second["project"]["schematic"];
         let path = json!([{"x_nm": -5_080_000, "y_nm": 0}, {"x_nm": 5_080_000, "y_nm": 0}]);
-        assert_eq!(schematic["wires"][0], json!({"id": "wire-5", "from": a, "to": b, "path": path}), "inspection reports the drawn route");
+        let uuid = session.project().unwrap().object_uuid(identity::Kind::Wire, 5).unwrap();
+        assert_eq!(
+            schematic["wires"][0],
+            json!({"id": "wire-5", "uuid": uuid, "from": a, "to": b, "path": path}),
+            "inspection reports the drawn route"
+        );
         assert_eq!(schematic["netlist"]["nets"], json!([{"name":"Net-0001","terminals": [a, b, c]}]));
         assert_eq!(schematic["netlist"]["unconnected"].as_array().unwrap().len(), 3);
 

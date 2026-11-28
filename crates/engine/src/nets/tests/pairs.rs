@@ -18,6 +18,10 @@ fn paired(board: bool) -> (Session, Pair, String) {
     let mut project = project.clone();
     Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
     session.change(project).unwrap();
+    // The landed pair fixtures model a project saved before schematic UUID storage.
+    let mut project = session.snapshot().unwrap();
+    Arc::make_mut(&mut project).object_ids = Arc::default();
+    session.open_snapshot(project);
     (session, pair, label)
 }
 
@@ -52,6 +56,11 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
         round_trip(&session);
         let packed = encode_packed(session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_packed(decode_packed(&packed).unwrap().project).unwrap(), packed);
+        // Give the landed fixture its schematic UUIDs, as opening does.
+        let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(opened);
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         apply(&mut session, crate::net_labels::SET, json!({"id":label,"name":"Renamed","style":"local","x_nm":0,"y_nm":0}));
         assert_eq!(session.project().unwrap().net_registry.pairs.as_ref(), &[Arc::new(pair.clone())]);
         let after = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -109,22 +118,64 @@ fn output_recipe_preserves_differential_pairs_and_instance_header() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Opening pair storage without UUIDs allocates schematic UUIDs and persists them with the
+/// original pair on the next save, in either instance home, without changing a format.
+#[test]
+fn pair_storage_gets_fresh_uuids_on_open() {
+    use crate::identity::Kind;
+
+    for board in [false, true] {
+        let (session, pair, _) = paired(board);
+        let project = crate::persistence::adopt_paper(session.project().unwrap().without_held_ids());
+        let old = encode_documents(project).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&old[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        let reopened = decode_documents(&old).unwrap();
+        let sheet_path = format!("sheets/{}.json", reopened.sheet_target().id());
+        assert_eq!(serde_json::from_slice::<Value>(&old[&sheet_path]).unwrap()["format"], crate::persistence::CURRENT_SHEET_FORMAT);
+        let instances = reopened.instances_document_path();
+        if let Some(path) = &instances {
+            assert_eq!(serde_json::from_slice::<Value>(&old[path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
+        }
+        let opened = crate::persistence::adopt_object_ids(reopened).unwrap();
+        let allocated: Vec<_> = opened.object_keys().map(|(kind, id)| (kind, id, opened.object_uuid(kind, id).unwrap())).collect();
+        assert_eq!(allocated.len(), 2);
+        assert!(allocated.iter().all(|(kind, _, uuid)| *kind == Kind::NetLabel && uuid.get_version_num() == 4));
+        let updated = encode_documents(opened).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&updated[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&updated[&sheet_path]).unwrap()["format"], crate::persistence::CURRENT_SHEET_FORMAT);
+        if let Some(path) = &instances {
+            assert_eq!(updated[path], old[path], "the instance document carries no UUIDs");
+        }
+        let migrated = decode_documents(&updated).unwrap();
+        for (kind, id, uuid) in allocated {
+            assert_eq!(migrated.object_uuid(kind, id), Some(uuid));
+        }
+        assert_eq!(migrated.net_registry.pairs.as_ref(), &[Arc::new(pair)]);
+        assert_eq!(encode_documents(migrated).unwrap(), updated);
+    }
+}
+
 /// A lock upgrades the existing pair project without changing its registry payload, and
-/// removing the last lock restores the previous envelope in both storage homes.
+/// removing the last lock restores the previous envelope in both storage homes. Like the
+/// landed pair fixtures, the compared bytes omit the optional schematic UUIDs.
 #[test]
 fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
+    let saved = |session: &Session| encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
+    let open = |session: &mut Session, project| session.open_snapshot(crate::persistence::adopt_object_ids(project).unwrap());
     for board in [false, true] {
         let (mut session, pair, _) = paired(board);
         apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":25_400_000}));
         let symbol = session.project().unwrap().symbols()[0].id();
-        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let before = saved(&session);
         let mut entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
         assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         let embedded_registry = entry["schematic_instances"]["net_registry"].clone();
         let instance_path = session.project().unwrap().instances_document_path();
-        session.open_snapshot(crate::persistence::decode_documents(&before).unwrap());
+        open(&mut session, crate::persistence::decode_documents(&before).unwrap());
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":true}));
-        let locked = encode_documents(session.snapshot().unwrap()).unwrap();
+        let identified = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&identified[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        let locked = saved(&session);
         entry = serde_json::from_slice(&locked[ENTRY_POINT]).unwrap();
         assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         if let Some(path) = instance_path {
@@ -141,9 +192,9 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         assert_eq!(encode_documents(reopened.clone()).unwrap(), locked);
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
-        session.open_snapshot(reopened);
+        open(&mut session, reopened);
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
-        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        assert_eq!(saved(&session), before);
     }
 }
 
@@ -343,6 +394,9 @@ fn pair_first_board_transfer_preserves_relationship_and_undo() {
 fn pair_keeps_retired_member_and_reuses_the_relationship_through_history() {
     for board in [false, true] {
         let (mut session, pair, label) = paired(board);
+        // Give the landed fixture its schematic UUIDs, as opening does.
+        let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(opened);
         let original = session.snapshot().unwrap();
         let before = encode_documents(original.clone()).unwrap();
         apply(&mut session, crate::net_labels::DELETE, json!({"id":label}));
@@ -536,7 +590,8 @@ fn pair_bytes_cross_the_registry_budget_without_publishing_edits() {
     );
     registry.validate_pairs().unwrap();
     assert!(serde_json::to_vec(registry).unwrap().len() > MAX_REGISTRY_BYTES);
-    let docs = encode_documents(before).unwrap();
+    // Project/45 refuses schematic UUIDs; save it as a project that holds none.
+    let docs = encode_documents(before.without_held_ids()).unwrap();
     let mut stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     stored["format"] = json!("pcbcraft-project/45");
     stored_registry(&mut stored)["pairs"] = json!(registry.pairs);
@@ -659,6 +714,23 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
         for compact in [false, true] {
             let mut candidate = (*project).clone();
             candidate.prefer_compact_part_groups = compact;
+            let identified = encode_documents(Arc::new(candidate.clone())).unwrap();
+            let identified_entry: Value = serde_json::from_slice(&identified[ENTRY_POINT]).unwrap();
+            assert_eq!(identified_entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            let identified_home: Value = serde_json::from_slice(&identified[&path]).unwrap();
+            if board {
+                assert_eq!(identified_home["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
+            }
+            let identified_home = if board { &identified_home } else { &identified_home["schematic_instances"] };
+            assert_eq!(identified_home.get("compact_part_group_memberships").is_some(), compact);
+            let identified_project = decode_documents(&identified).unwrap();
+            assert_eq!(identified_project.net_registry, candidate.net_registry);
+            assert_eq!(identified_project.part_group_memberships(), candidate.part_group_memberships());
+            assert_eq!(identified_project.assembly_profiles(), candidate.assembly_profiles());
+            assert_eq!(identified_project.no_connect_count(), 1);
+            assert_eq!(encode_documents(identified_project).unwrap(), identified);
+
+            candidate.object_ids = Arc::default();
             let docs = encode_documents(Arc::new(candidate.clone())).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
             let stored: Value = serde_json::from_slice(&docs[&path]).unwrap();

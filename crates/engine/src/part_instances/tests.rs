@@ -428,6 +428,11 @@ fn native_part_selection_survives_first_save_storage_migration() {
         session.open_snapshot(decode_documents(&old).unwrap());
         let params = placement(&session, true);
         apply(&mut session, PLACE_PART, params);
+        // Placing adopts the folder layout that holds object ids; save the selection flat again
+        // as an older version would, without them.
+        let mut flat = crate::Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
+        flat.layout = None;
+        session.open_snapshot(decode_documents(&crate::persistence::historical_documents(Arc::new(flat), "pcbcraft-project/15")).unwrap());
         let before = session.snapshot().unwrap();
         let docs = crate::persistence::historical_documents(before.clone(), "pcbcraft-project/15");
         let migrated = crate::persistence::migrate_board_layout(docs.clone(), "electronics").unwrap();

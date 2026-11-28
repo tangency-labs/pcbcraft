@@ -602,7 +602,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     }
     next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
     next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
-    crate::clipboard::validate_candidate(next)
+    crate::clipboard::validate_candidate(next, project)
 }
 
 impl Session {

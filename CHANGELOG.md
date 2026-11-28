@@ -51,6 +51,18 @@ symbols, wires, labels and no-connects carry over; the import refuses, with
 reasons, anything that would change which pins connect, such as KiCad 10 jumper
 pin groups, and lists what it left out. See [KiCad schematic import](docs/schematic/kicad-import.md) (#60).
 
+Schematic objects have persistent UUIDs. Part instances, symbols, wires,
+junctions, net labels, hierarchical labels and sheet symbols each keep one id
+through edits, undo, save, reopen and conversion between folders and packed
+archives. Opening a project without saved schematic UUIDs allocates fresh IDs,
+and the first Save upgrades the file to store them. New objects also get random
+UUIDs. Inspection reports each object's `uuid` beside its display ID such as
+`symbol-3`; commands keep addressing objects by display ID. The UUIDs are an
+optional `uuid` field on current project/68 component records and on sheet
+object records, present on every such record or on none. UUIDs do not require
+another project, instance or sheet format change.
+Builds without this change refuse files that carry UUIDs.
+
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
 its old slot. Splitting a pane itself opens another view. Separate Split window

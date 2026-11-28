@@ -36,7 +36,8 @@ fn fixture(board: bool) -> (Documents, String, Value) {
     let (mut session, pins) = circuit(2, board);
     connect(&mut session, &pins[0], &pins[1]);
     promote(&mut session, &pins[0]);
-    let project = session.snapshot().unwrap();
+    // Omit the optional schematic UUID records, so header edits reach the registry checks.
+    let project = session.project().unwrap().without_held_ids();
     let path = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
     let documents = encode_documents(project).unwrap();
     let value = serde_json::from_slice(&documents[&path]).unwrap();

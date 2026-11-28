@@ -19,6 +19,12 @@ fn edit(session: &mut Session, command: &str, mut params: Value) -> Result<u64, 
     session.apply(command, &params)
 }
 
+/// Apply a command whose fixture-local object handles take the editor's UUID serialization.
+fn fixture_edit(session: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params)
+}
+
 /// Capture a newly allocated identity by comparing catalogs, without relying on vector order/names.
 fn create(session: &mut Session, name: &str, rules: Value) -> Uuid {
     let before: BTreeSet<_> = session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
@@ -268,9 +274,10 @@ fn read_only_commands_require_explicit_valid_targets_and_preserve_bytes() {
 #[test]
 fn native_format_boundary_rejects_invalid_catalogs_and_preserves_other_documents() {
     let mut session = schematic();
-    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    // Compare without the optional schematic UUIDs, which the first edit initializes.
+    let original = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
     create(&mut session, "Power", json!({"clearance_nm":500_000}));
-    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    let documents = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
     assert_eq!(documents.len(), original.len());
     for (path, bytes) in &original {
         if path != ENTRY_POINT {
@@ -338,10 +345,10 @@ fn classes_round_trip_with_board_rules_net_registry_and_no_connects() {
     let mut session = crate::board::track::tests::routed_fixture();
     let board = session.project().unwrap().board_target().unwrap();
     edit(&mut session, crate::SET_RULES, json!({"board":board.board,"rules":crate::board::rules::Values::default()})).unwrap();
-    edit(&mut session, crate::nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}})).unwrap();
+    fixture_edit(&mut session, crate::nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}})).unwrap();
     create(&mut session, "Power", json!({"clearance_nm":500_000}));
     round_trip(&session);
-    edit(&mut session, crate::no_connect::SET, json!({"target":{"part":"component-2","terminal":"2"},"marked":true})).unwrap();
+    fixture_edit(&mut session, crate::no_connect::SET, json!({"target":{"part":"component-2","terminal":"2"},"marked":true})).unwrap();
     round_trip(&session);
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(String::from_utf8(documents[ENTRY_POINT].clone()).unwrap().contains(crate::persistence::CURRENT_PROJECT_FORMAT));

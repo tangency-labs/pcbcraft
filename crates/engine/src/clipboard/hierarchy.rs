@@ -331,7 +331,7 @@ impl Fragment {
         if introduced_lock {
             next.prepare_designator_metadata().map_err(invalid)?;
         }
-        let next = validate_candidate(next)?;
+        let next = validate_candidate(next, destination)?;
         Ok((next, selected))
     }
 }
@@ -426,7 +426,7 @@ impl Session {
         next.named_graph = Arc::default();
         next.prune_part_group_memberships();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
-        let next = validate_candidate(next)?;
+        let next = validate_candidate(next, project)?;
         self.change(next)?;
         Ok(())
     }

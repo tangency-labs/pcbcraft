@@ -15,6 +15,27 @@ fn legacy_documents() -> Documents {
     decode_packed(include_bytes!("../../../app/tests/fixtures/split/two-resistors.pc")).unwrap().documents
 }
 
+/// Drop the optional object UUIDs, as a version before them wrote this fixture, so the forged
+/// older project header below stays valid. A raw read never allocates IDs; normal open does.
+fn without_object_ids(documents: &mut Documents) {
+    for (path, bytes) in documents.iter_mut() {
+        let lists: &[&str] = if path == ENTRY_POINT {
+            &["components"]
+        } else if path.starts_with("sheets/") {
+            &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+        } else {
+            continue;
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for list in lists {
+            for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                record.as_object_mut().unwrap().remove("uuid");
+            }
+        }
+        *bytes = serde_json::to_vec_pretty(&value).unwrap();
+    }
+}
+
 /// Previous split folders open/preview without rewrites and migrate atomically on first Save.
 /// Every interrupted checkpoint recovers a complete old or new project; later saves are no-ops.
 #[test]
@@ -25,6 +46,7 @@ fn previous_entry_point_migrates_at_every_checkpoint() {
         .apply(pcbcraft_engine::net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
         .unwrap();
     let mut before = encode_documents(session.snapshot().unwrap()).unwrap();
+    without_object_ids(&mut before);
     // Forge the previous vocabulary together with the retired drawing. A modern registry
     // cannot legally accompany that annotation, so it must not mask this compatibility test.
     let mut entry: serde_json::Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
@@ -54,7 +76,10 @@ fn previous_entry_point_migrates_at_every_checkpoint() {
     install(&root);
     for path in [&root, &root.join("project.pc")] {
         assert_eq!(crate::preview(path).unwrap().id(), legacy().id());
-        assert_eq!(crate::open(path).unwrap().id(), legacy().id());
+        let opened = crate::open(path).unwrap();
+        assert_eq!(opened.id(), legacy().id());
+        assert!(opened.saves_object_ids());
+        assert!(opened.object_keys().all(|(kind, counter)| opened.object_uuid(kind, counter).is_some()));
     }
     assert_eq!(std::fs::read(root.join("project.pc")).unwrap(), before[ENTRY_POINT]);
     assert!(!root.join(ENTRY_POINT).exists());
@@ -71,14 +96,13 @@ fn previous_entry_point_migrates_at_every_checkpoint() {
         let root = trial.path().join("project");
         install(&root);
         let mut index = 0;
-        assert!(
-            crate::save(&root, Some(&readable), &after, &mut |_| {
-                let fail = index == failed_step;
-                index += 1;
-                if fail { Err("interrupted".into()) } else { Ok(()) }
-            })
-            .is_err()
-        );
+        let error = crate::save(&root, Some(&readable), &after, &mut |_| {
+            let fail = index == failed_step;
+            index += 1;
+            if fail { Err("interrupted".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted", "{step}");
         let committed = root.join(".pcbcraft-save").exists() || step == "completed";
         // Old recent-history entry paths also recover after the entry point has been deleted.
         assert_eq!(crate::open(&root.join("project.pc")).unwrap().id(), legacy().id());
@@ -210,6 +234,7 @@ fn new_zero_and_one_board_projects_use_folder_format() {
         assert_eq!(entry["format"], pcbcraft_engine::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(entry["layout_root"], ".");
         assert_eq!(entry["boards"].as_array().unwrap().len(), usize::from(create_board));
+        assert!(decode_documents(&docs).unwrap().saves_object_ids());
         assert!(!docs.contains_key("board.json"));
         assert_eq!(decode_documents(&docs).unwrap().board_target(), snapshot.board_target());
     }

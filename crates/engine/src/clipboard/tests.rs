@@ -98,7 +98,6 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
             }
             let mut envelope: Value = serde_json::from_str(text).unwrap();
             let mut native: Value = serde_json::from_str(envelope["documents"][persistence::ENTRY_POINT].as_str().unwrap()).unwrap();
-            native["format"] = json!("pcbcraft-project/24");
             native["part_groups"] = json!(before.part_groups());
             envelope["documents"][persistence::ENTRY_POINT] = json!(serde_json::to_string(&native).unwrap());
             let error = Fragment::from_text(&serde_json::to_string(&envelope).unwrap()).unwrap_err();
@@ -117,6 +116,7 @@ fn partial_copy_detaches_absent_endpoints_and_preserves_branches() {
     let items = Selection { wires: source.project().unwrap().wires().iter().map(|w| w.id()).collect(), ..Selection::default() };
     let fragment = Fragment::from_text(&Fragment::capture(source.project().unwrap(), &items).unwrap().to_text().unwrap()).unwrap();
     assert_eq!(fragment.project.symbols().len(), 0);
+    assert!(fragment.project.object_keys().all(|(kind, counter)| fragment.project.object_uuid(kind, counter).is_some()));
     assert_eq!(fragment.project.wires()[0].endpoints()[1], fragment.project.wires()[1].endpoints()[0]);
     for (a, b) in source.project().unwrap().wires().iter().zip(fragment.project.wires()) {
         assert_eq!(source.project().unwrap().wire_path(a), fragment.project.wire_path(b));

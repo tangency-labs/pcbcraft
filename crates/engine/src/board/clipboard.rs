@@ -816,6 +816,9 @@ impl BoardFragment {
                 }
                 // Pasted labels and wires may join or split nets; reconcile as publication does.
                 next.reconcile_nets(Some(destination))?;
+                // The source capture encodes the candidate, so its new schematic objects
+                // need their UUIDs first; publication keeps these same IDs.
+                next.assign_object_ids(Some(destination))?;
                 let source = super::update::capture_source(&next)?;
                 let proposed = super::update::Baseline::proposed(&next, &super::update::Baseline::current_choices(&next), source).map_err(invalid)?;
                 next = super::update::apply_candidate(&next, accepted, &proposed).map_err(invalid)?.0;
@@ -981,7 +984,7 @@ impl Session {
             )?;
         }
         let next = transaction.open_project()?.clone();
-        let next = crate::clipboard::validate_candidate(next)?;
+        let next = crate::clipboard::validate_candidate(next, self.open_project()?)?;
         self.change(next)?;
         Ok(())
     }
@@ -1010,7 +1013,7 @@ impl Session {
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
-        let next = crate::clipboard::validate_candidate(next)?;
+        let next = crate::clipboard::validate_candidate(next, project)?;
         self.change(next)?;
         Ok(())
     }

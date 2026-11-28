@@ -8,7 +8,8 @@ fn run(s: &mut Session, command: &str, mut params: Value) {
     s.apply(command, &params).unwrap();
 }
 
-/// Preview and command use the same candidate, with native roundtrip and one Undo/Redo step.
+/// Preview and command agree on geometry; native roundtrip and one Undo/Redo step retain
+/// the committed state, including its adopted identities.
 fn commit(s: &mut Session, items: &Selection, delta: Point, auto_heal: bool) -> Arc<Project> {
     let before = s.snapshot().unwrap();
     let revision = s.revision();
@@ -20,7 +21,7 @@ fn commit(s: &mut Session, items: &Selection, delta: Point, auto_heal: bool) -> 
     // transitions. Validate that authority separately before comparing the authored geometry.
     after.net_registry.validate(&after).unwrap();
     preview.net_registry = after.net_registry.clone();
-    crate::assert_same_content(&Arc::new(preview), &after);
+    crate::assert_same_preview(preview, &after);
     let docs = persistence::encode_documents(after.clone()).unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
     s.apply("edit.undo", &Value::Null).unwrap();

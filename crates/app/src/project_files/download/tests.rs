@@ -3,7 +3,7 @@ use pcbcraft_engine::{
     MOVE_SYMBOL, Session,
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, ENTRY_POINT, decode, decode_documents,
-        encode_documents, migrate_bundled_libraries,
+        encode_documents, migrate_bundled_libraries, prepare_opened,
     },
 };
 use serde_json::json;
@@ -49,7 +49,8 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
             bytes.extend_from_slice(b"\n \t");
         }
         let saved = decode_documents(&original).unwrap();
-        let current = migrate_bundled_libraries(saved.clone()).unwrap();
+        let current = prepare_opened(saved.clone()).unwrap();
+        assert!(!saved.saves_object_ids());
         assert!(!Arc::ptr_eq(&saved, &current));
         let baseline = Original::for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
@@ -65,7 +66,14 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         assert_eq!(downloaded[&new_board], original[&old_board]);
         assert_ne!(downloaded["project.json"], original["project.json"], "migrated component references must not be restored");
         for (path, bytes) in original.iter().filter(|(path, _)| path.starts_with("sheets/")) {
-            assert_eq!(&downloaded[path], bytes, "unaffected unit placements retain their exact formatting");
+            assert_ne!(&downloaded[path], bytes, "sheets must persist their adopted UUIDs");
+            let value: serde_json::Value = serde_json::from_slice(&downloaded[path]).unwrap();
+            assert!(value["symbols"].as_array().unwrap().iter().all(|symbol| symbol["uuid"].is_string()));
+        }
+        assert!(reopened.saves_object_ids());
+        for key in current.object_keys() {
+            let uuid = current.object_uuid(key.0, key.1).unwrap();
+            assert_eq!(reopened.resolve_object_uuid(uuid), Some(key));
         }
         let mut other = Session::default();
         other.apply("project.new", &json!({})).unwrap();
@@ -76,8 +84,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
 /// Edited downloads retain the same saved baseline but write changed geometry and remain offline-openable.
 #[test]
 fn edited_download_keeps_unaffected_bytes_and_new_geometry() {
-    let saved = migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
-    let saved = Arc::new(saved.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+    let saved = prepare_opened(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
     let mut original = encode_documents(saved).unwrap();
     for bytes in original.values_mut() {
         bytes.extend_from_slice(b"\n \t");

@@ -18,7 +18,9 @@ fn locked_clipboard(tree: bool) -> (Session, Value) {
     let envelope: Value = serde_json::from_str(response["clipboard"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["format"], "pcbcraft-clipboard/3");
     let entry: Value = serde_json::from_str(envelope["documents"][persistence::ENTRY_POINT].as_str().unwrap()).unwrap();
+    // Copied fragments keep the source's held schematic UUIDs in the current format.
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["components"][0]["designator_locked"], true);
     assert!(clipboard::Fragment::from_text(&envelope.to_string()).is_ok());
     (source, envelope)
 }
@@ -152,7 +154,7 @@ fn near_document_limit() -> (Session, String, usize) {
     }
     let last = symbols[31].clone();
     set_metadata(&mut session, &last, &metadata(0));
-    let base_length = documents(&session)[persistence::ENTRY_POINT].len();
+    let base_length = identified_documents(&session)[persistence::ENTRY_POINT].len();
     (session, last, base_length)
 }
 
@@ -165,7 +167,7 @@ fn bulk_field_edit_cannot_publish_an_unsaveable_project() {
     let field = &last_metadata.fields[&key];
     assert_eq!(field.value, "");
     set_metadata(&mut session, &last, &last_metadata);
-    assert_eq!(documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
+    assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
     let component = session.project().unwrap().symbols()[31].component_id();
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
@@ -181,28 +183,29 @@ fn bulk_field_edit_cannot_publish_an_unsaveable_project() {
     }
 }
 
-/// Native size is independent of model validity: preview refuses cap+1 without publication,
-/// ordinary Apply can publish it, and stale/invalid requests still get their ordinary causes.
+/// Native size, including persisted schematic UUIDs, is independent of model validity: preview
+/// refuses cap+1 without publication, ordinary Apply can publish it, and stale/invalid requests
+/// still get their ordinary causes.
 #[test]
 fn designator_lock_real_document_limit_and_authority_precedence() {
     let (mut session, last, base_length) = near_document_limit();
     let mut calibrated = Session { libraries: session.libraries.clone(), ..Session::default() };
     calibrated.open_snapshot(session.snapshot().unwrap());
     lock(&mut calibrated, true);
-    let lock_bytes = documents(&calibrated)[persistence::ENTRY_POINT].len() - base_length;
+    let lock_bytes = identified_documents(&calibrated)[persistence::ENTRY_POINT].len() - base_length;
     drop(calibrated);
     let payload = persistence::MAX_DOCUMENT_BYTES.checked_sub(base_length + lock_bytes).unwrap();
     set_metadata(&mut session, &last, &metadata(payload));
-    assert_eq!(documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes);
+    assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes);
     let params =
         |revision| json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":revision});
     let good = session.execute(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap();
     assert_eq!(good["changes"][0]["after"].as_str().unwrap().len(), persistence::MAX_DOCUMENT_BYTES);
     lock(&mut session, true);
-    assert_eq!(documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
+    assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
     edit(&mut session, "edit.undo", Value::Null);
     set_metadata(&mut session, &last, &metadata(payload + 1));
-    assert_eq!(documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes + 1);
+    assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes + 1);
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
     let error = session.execute(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap_err();
@@ -223,7 +226,8 @@ fn designator_lock_real_document_limit_and_authority_precedence() {
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
 }
 
-/// Previewing a lock compares the current save representations of both snapshots.
+/// Adopting a genuinely flat legacy board adds and removes native paths. Opening adopts it when
+/// it gives every object a permanent UUID, so a later lock preview reports exactly the lock.
 #[test]
 fn designator_lock_preview_compares_migrated_save_paths() {
     let mut session = fixture(true);
@@ -231,24 +235,43 @@ fn designator_lock_preview_compares_migrated_save_paths() {
     historical.layout = None;
     historical.numeric_id_high_water = None;
     Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
+    // The current encoder always writes the board folder; write the flat legacy format as main does.
     let native = persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
-    session.open_snapshot(persistence::decode_documents(&native).unwrap());
-    let before = documents(&session);
+    let opened = persistence::adopt_object_ids(persistence::decode_documents(&native).unwrap()).unwrap();
+    let adopted = persistence::encode_documents(opened.without_held_ids()).unwrap();
+    assert!(adopted.keys().any(|path| !native.contains_key(path)));
+    assert!(native.keys().any(|path| !adopted.contains_key(path)));
+    session.open_snapshot(opened);
+    let before = identified_documents(&session);
     let preview = session
         .execute(
             SET_SYMBOL_FIELDS,
             &json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":session.revision()}),
         )
         .unwrap();
-    assert_eq!(documents(&session), before);
+    assert_eq!(identified_documents(&session), before);
     lock(&mut session, true);
-    let after = documents(&session);
+    // Every object already holds its UUID, so compare the preview's paths and sides exactly
+    // and its proposed content as saved.
+    let after = identified_documents(&session);
     let changes = preview["changes"].as_array().unwrap();
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0]["path"], persistence::ENTRY_POINT);
     let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
-    let expected: Vec<_> = paths.into_iter().filter(|path| before.get(*path) != after.get(*path)).map(|path| {
-        json!({"path":path,"before":before.get(path).map(|bytes| std::str::from_utf8(bytes).unwrap()),"after":after.get(path).map(|bytes| std::str::from_utf8(bytes).unwrap())})
-    }).collect();
-    assert_eq!(preview["changes"], json!(expected));
+    let expected: Vec<_> = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .map(|path| json!({"path":path,"before":before.get(path).map(|bytes| std::str::from_utf8(bytes).unwrap()),"after":after.contains_key(path)}))
+        .collect();
+    let reported: Vec<_> =
+        changes.iter().map(|change| json!({"path":change["path"],"before":change["before"],"after":!change["after"].is_null()})).collect();
+    assert_eq!(reported, expected);
+    let mut proposed = before.clone();
+    for change in changes {
+        let path = change["path"].as_str().unwrap();
+        match change["after"].as_str() {
+            Some(text) => proposed.insert(path.into(), text.as_bytes().to_vec()),
+            None => proposed.remove(path),
+        };
+    }
+    let proposed = persistence::decode_documents(&proposed).unwrap();
+    assert_eq!(persistence::encode_documents(proposed.without_held_ids()).unwrap(), documents(&session));
 }

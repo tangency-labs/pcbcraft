@@ -222,13 +222,13 @@ fn mirrored_symbols_round_trip_and_clear_without_changing_format() {
     // The diagnostic single-document codec refuses mirrors instead of silently dropping them.
     let legacy = include_bytes!("../../app/tests/fixtures/two-resistors.pc");
     let mut plain = Session::default();
-    plain.open_snapshot(decode(legacy).unwrap());
+    plain.open_snapshot(crate::persistence::adopt_object_ids(decode(legacy).unwrap()).unwrap());
     let mut single: Value = serde_json::from_slice(legacy).unwrap();
     single["sheet"]["symbols"][0]["mirrored"] = json!(true);
     assert!(decode(&serde_json::to_vec(&single).unwrap()).unwrap_err().contains("mirrored"));
     let plain_symbol = plain.project().unwrap().symbols()[0].id();
     apply(&mut plain, MIRROR_SYMBOL, json!({"symbol":plain_symbol,"axis":"horizontal"}));
-    assert!(encode(plain.snapshot().unwrap()).unwrap_err().contains("mirrored"));
+    assert!(encode(plain.snapshot().unwrap().without_held_ids()).unwrap_err().contains("mirrored"));
 
     apply(&mut session, MIRROR_SYMBOL, json!({"symbol":symbol,"axis":"horizontal"}));
     let restored = encode_documents(session.snapshot().unwrap()).unwrap();

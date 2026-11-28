@@ -14,17 +14,18 @@ use std::{
 
 mod open_preservation;
 
-/// Save rewrites the old entry point even when opening it required no metadata migration.
+/// Save rewrites the old entry point even when opening it required no metadata migration,
+/// and writes the object UUIDs that opening assigned. A second unchanged Save is a no-op.
 /// The archive reuse fast path and the folder byte reuse path both retain unaffected files.
 #[test]
-fn unchanged_native_save_advances_only_the_project_header() {
+fn unchanged_native_save_advances_the_project_header_and_adds_object_ids() {
     for archive in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::default();
         session.apply("project.new", &json!({"name":"Migration test"})).unwrap();
         apply(&mut session, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
-        let expected = encode_documents(session.snapshot().unwrap()).unwrap();
-        let mut old = expected.clone();
+        let current = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut old = without_object_ids(&current);
         let entry = String::from_utf8(old[ENTRY_POINT].clone()).unwrap().replacen(CURRENT_PROJECT_FORMAT, "pcbcraft-project/16", 1);
         old.insert(ENTRY_POINT.into(), entry.into_bytes());
         let path = dir.path().join(if archive { "legacy.pc" } else { "legacy" });
@@ -39,8 +40,12 @@ fn unchanged_native_save_advances_only_the_project_header() {
         let opened = load(&path).unwrap();
         assert!(opened.target.needs_upgrade());
         assert_eq!(read(), old);
-        save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
-        assert_eq!(read(), expected);
+        // The editor holds the snapshot that opening adopted; the decoded one stays the baseline.
+        let adopted = opened.opened.clone().expect("opening assigns object UUIDs");
+        save_target(adopted, Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
+        let expected = read();
+        assert_eq!(without_object_ids(&expected), without_object_ids(&current));
+        assert_eq!(native_object_ids(&expected).len(), session.project().unwrap().object_keys().count());
 
         let reopened = load(&path).unwrap();
         assert!(!reopened.target.needs_upgrade());
@@ -118,7 +123,29 @@ fn unchanged_native_save_migrates_only_the_old_instances_document() {
     }
 }
 
-/// The previous production envelopes both migrate once, even with no electrical intent.
+/// The same documents without the optional object UUIDs, as a version before them wrote.
+fn without_object_ids(documents: &Documents) -> Documents {
+    let mut documents = documents.clone();
+    for (path, bytes) in documents.iter_mut() {
+        let lists: &[&str] = if path == ENTRY_POINT {
+            &["components"]
+        } else if path.starts_with("sheets/") {
+            &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+        } else {
+            continue;
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for list in lists {
+            for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                record.as_object_mut().unwrap().remove("uuid");
+            }
+        }
+        *bytes = serde_json::to_vec_pretty(&value).unwrap();
+    }
+    documents
+}
+
+/// Both pre-intent envelopes migrate once. Opening initializes object IDs even on an empty schematic.
 #[test]
 fn unchanged_native_save_migrates_pre_intent_envelopes() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,20 +172,24 @@ fn unchanged_native_save_migrates_pre_intent_envelopes() {
     for target in [&root, &archive] {
         let opened = load(target).unwrap();
         assert!(opened.target.needs_upgrade());
-        assert!(opened.opened.is_none());
+        assert!(!opened.snapshot.saves_object_ids());
         assert_eq!(opened.target.documents.as_deref(), Some(&original));
-        save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
+        let adopted = opened.opened.expect("opening initializes the object ID table");
+        assert!(adopted.saves_object_ids());
+        save_target(adopted, Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
 
         let reopened = load(target).unwrap();
         assert!(!reopened.target.needs_upgrade());
+        assert!(reopened.snapshot.saves_object_ids());
+        assert!(reopened.opened.is_none(), "the current envelope needs no further adoption");
         assert_eq!(reopened.target.documents.as_deref(), Some(&canonical));
         save_target(reopened.snapshot.clone(), Some(&reopened.snapshot), reopened.target, &mut |_| panic!("second save should be a no-op")).unwrap();
         assert_eq!(load(target).unwrap().target.documents.as_deref(), Some(&canonical));
     }
 }
 
-/// Start from the checked-in migration fixture so comparisons retain stable UUIDs. The
-/// snapshot is prepared as opening does, so it already has its paper.
+/// Start from the checked-in migration fixture, adopting both paper and permanent
+/// object UUIDs as opening does, so comparisons retain stable identifiers.
 fn session() -> Session {
     let mut s = Session::default();
     s.open_snapshot(pcbcraft_engine::persistence::prepare_opened(legacy_snapshot()).unwrap());
@@ -182,9 +213,20 @@ fn legacy_snapshot() -> Arc<Project> {
     )
 }
 
+/// Check the current envelopes and take the populated identity table from saved bytes.
+fn native_object_ids(documents: &Documents) -> Vec<(pcbcraft_engine::identity::Key, uuid::Uuid)> {
+    let value = |path: &str| serde_json::from_slice::<serde_json::Value>(&documents[path]).unwrap();
+    assert_eq!(value(ENTRY_POINT)["format"], CURRENT_PROJECT_FORMAT);
+    let project = decode_documents(documents).unwrap();
+    assert!(project.saves_object_ids());
+    for path in documents.keys().filter(|path| path.starts_with("sheets/")) {
+        assert!(value(path)["symbols"].as_array().unwrap().iter().all(|symbol| symbol["uuid"].is_string()));
+    }
+    project.object_keys().map(|key| (key, project.object_uuid(key.0, key.1).unwrap())).collect()
+}
+
 /// A previous split folder opens through desktop/preview and upgrades on an unchanged Save.
-/// The saved layout is adopted without changing revision or board and library bytes; sheets
-/// from before paper are rewritten once with the paper adopted on open.
+/// Save writes paper and permanent IDs without changing revision or unrelated payload bytes.
 #[test]
 fn previous_split_folder_opens_previews_and_saves_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -204,16 +246,23 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     let mut s = Session::default();
     let mut files = ProjectFiles::default();
     let previous = (opened.snapshot.clone(), opened.target.clone());
+    assert!(!previous.0.saves_object_ids(), "raw validation must not allocate IDs");
     complete(&mut files, &mut s, Ok(Outcome::Opened(opened)));
     let revision = s.revision();
+    let ids = native_object_ids(&encode_documents(s.snapshot().unwrap()).unwrap());
+    assert!(!ids.is_empty());
     assert!(!files.dirty(&s), "opening a legacy project does not invent electrical edits");
     assert!(files.open_notice().contains("add paper to older sheets"), "{}", files.open_notice());
+    assert!(files.open_notice().contains("record permanent object IDs"), "{}", files.open_notice());
     let result = save(s.snapshot().unwrap(), Some(previous), None);
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert_eq!(s.revision(), revision);
     assert!(!files.dirty(&s));
     assert!(!entry.exists());
-    assert_eq!(load(&entry).unwrap().snapshot.id(), original.id());
+    let reopened = load(&entry).unwrap();
+    assert_eq!(reopened.snapshot.id(), original.id());
+    assert!(reopened.opened.is_none());
+    assert_eq!(native_object_ids(reopened.target.documents.as_deref().unwrap()), ids);
     let board = s.project().unwrap().board_document_path().unwrap();
     assert_eq!(fs::read(root.join(&board)).unwrap(), encode_documents(s.snapshot().unwrap()).unwrap()[&board]);
     for (path, bytes) in &documents {
@@ -230,14 +279,15 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     }
 }
 
-/// Derive the expected layout migration, then use the current encodings for the board and sheets.
-fn expected_saved_layout(documents: Documents) -> Documents {
+/// Derive the expected registered layout, then use the current encodings for the board,
+/// entry point and sheets, including IDs allocated by this open.
+fn expected_saved_layout(documents: Documents, opened: &Arc<pcbcraft_engine::Project>) -> Documents {
     let mut migrated = pcbcraft_engine::persistence::migrate_board_layout(documents, ".").unwrap();
-    let snapshot = decode_documents(&migrated).unwrap();
+    let snapshot = Arc::new(opened.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     let path = snapshot.board_document_path().unwrap();
     let encoded = encode_documents(snapshot).unwrap();
     for (name, bytes) in encoded {
-        if name == path || name.starts_with("sheets/") {
+        if name == ENTRY_POINT || name == path || name.starts_with("sheets/") {
             migrated.insert(name, bytes);
         }
     }
@@ -311,9 +361,9 @@ fn schematic_package_choices_open_and_save_through_native_paths() {
     assert_eq!(fs::read(root.join("README.md")).unwrap(), b"User notes");
 }
 
-/// Both desktop and CLI readers recognize legacy metadata format 11 and explicit-owner
-/// format 12 through a folder, its entry
-/// point or a packed archive, preserving the allocation watermark and unchanged saved bytes.
+/// Folder, entry-point and packed-archive reads preserve instance metadata and the allocation
+/// watermark with implicit or explicit board ownership. Saving an unchanged archive keeps its
+/// exact bytes.
 #[test]
 fn component_metadata_opens_and_saves_through_every_native_entry_path() {
     for explicit in [None, Some(false), Some(true)] {
@@ -482,9 +532,13 @@ fn version_five_first_save_migrates_and_sheet_edits_preserve_unaffected_bytes() 
     folder::save(&root, None, &original, &mut |_| Ok(())).unwrap();
     let loaded = load(&root.join(ENTRY_POINT)).unwrap();
     assert_eq!(folder::load(&root).unwrap(), original);
-    save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
-    let migrated = expected_saved_layout(original);
-    assert_eq!(folder::load(&root).unwrap(), migrated);
+    let opened = loaded.opened.unwrap();
+    let ids = native_object_ids(&encode_documents(opened.clone()).unwrap());
+    let expected = expected_saved_layout(original, &opened);
+    save_target(opened, Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let migrated = folder::load(&root).unwrap();
+    assert_eq!(migrated, expected);
+    assert_eq!(native_object_ids(&migrated), ids);
     let loaded = load(&root).unwrap();
     let old = loaded.snapshot.clone();
     save_target(old.clone(), Some(&old), loaded.target.clone(), &mut |_| panic!("second save must not stage")).unwrap();
@@ -499,6 +553,7 @@ fn version_five_first_save_migrates_and_sheet_edits_preserve_unaffected_bytes() 
     let after = folder::load(&root).unwrap();
     let header: serde_json::Value = serde_json::from_slice(&after[ENTRY_POINT]).unwrap();
     assert_eq!(header["format"], CURRENT_PROJECT_FORMAT);
+    assert_eq!(native_object_ids(&after), ids);
     assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap().sheets().len(), 2);
     for (path, bytes) in
         migrated.iter().filter(|(path, _)| path.as_str() != ENTRY_POINT && !path.starts_with("sheets/") && !path.ends_with("/instances.json"))
@@ -575,7 +630,8 @@ fn concurrent_folder_writers_have_one_winner() {
     let mut a = session();
     let before = encode_documents(a.snapshot().unwrap()).unwrap();
     folder::save(&root, None, &before, &mut |_| Ok(())).unwrap();
-    let mut b = session();
+    let mut b = Session::default();
+    b.open_snapshot(a.snapshot().unwrap());
     apply(&mut a, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0}));
     apply(&mut b, MOVE_SYMBOL, json!({"symbol":"symbol-3","x_nm":1270000,"y_nm":0}));
     let a = encode_documents(a.snapshot().unwrap()).unwrap();
@@ -832,7 +888,8 @@ fn independent_edits_merge_in_a_split_sheet() {
     let mut a = session();
     let before = encode_documents(a.snapshot().unwrap()).unwrap();
     let path = before.keys().find(|p| p.starts_with("sheets/")).unwrap();
-    let mut b = session();
+    let mut b = Session::default();
+    b.open_snapshot(a.snapshot().unwrap());
     apply(&mut a, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0}));
     apply(&mut b, MOVE_SYMBOL, json!({"symbol":"symbol-3","x_nm":1270000,"y_nm":0}));
     for (name, bytes) in [
@@ -856,7 +913,7 @@ fn independent_edits_merge_in_a_split_sheet() {
     assert!(project.symbols().iter().all(|p| p.position.x_nm == 1270000));
 }
 
-/// A manifest-less archive gains a manifest on its first save, and the editor reports that change.
+/// A manifest-less archive gains a manifest and permanent IDs on its first Save, retaining unaffected bytes.
 #[test]
 fn manifest_less_archive_save_adds_manifest_and_preserves_document_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -866,13 +923,18 @@ fn manifest_less_archive_save_adds_manifest_and_preserves_document_bytes() {
     assert!(loaded.target.needs_manifest);
     assert!(loaded.target.open_notice().contains("upgrade the project package"));
     let documents = loaded.target.documents.clone().unwrap();
-    let outcome = save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let opened = loaded.opened.unwrap();
+    let ids = native_object_ids(&encode_documents(opened.clone()).unwrap());
+    let expected = expected_saved_layout((*documents).clone(), &opened);
+    let outcome = save_target(opened, Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
     let Outcome::Saved(saved, _) = outcome else { panic!("expected saved project") };
     assert!(saved.target.added_manifest());
     let reopened = load(&path).unwrap();
     assert!(!reopened.target.needs_manifest);
-    let migrated = expected_saved_layout((*documents).clone());
-    assert_eq!(reopened.target.documents.as_deref(), Some(&migrated));
+    assert!(reopened.opened.is_none());
+    let migrated = reopened.target.documents.as_deref().unwrap();
+    assert_eq!(migrated, &expected);
+    assert_eq!(native_object_ids(migrated), ids);
     let mut custom = migrated.clone();
     custom.get_mut(ENTRY_POINT).unwrap().extend_from_slice(b"\n  ");
     let root = dir.path().join("custom");
@@ -992,17 +1054,23 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
 #[test]
 fn headless_and_desktop_read_the_same_split_project() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/split");
-    let expected = encode_documents(session().snapshot().unwrap()).unwrap();
     for path in [
         fixture.join("two-resistors"),
         fixture.join("two-resistors/project.json"),
         fixture.join("two-resistors.pc"),
         fixture.join("two-resistors-no-manifest.pc"),
     ] {
-        assert_eq!(
-            pcbcraft_engine::persistence::migrate_board_layout(encode_documents(pcbcraft_storage::open(&path).unwrap()).unwrap(), ".").unwrap(),
-            expected
-        );
+        let desktop = load(&path).unwrap();
+        let headless = pcbcraft_storage::open(&path).unwrap();
+        let opened = desktop.opened.unwrap();
+        assert!(headless.same_document(&opened));
+        assert_eq!(headless.object_keys().collect::<Vec<_>>(), opened.object_keys().collect::<Vec<_>>());
+        assert!(headless.saves_object_ids());
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("adopted.pc");
+        save_new(opened.clone(), Some(&(desktop.snapshot, desktop.target)), SaveFormat::Archive, saved.clone()).unwrap();
+        let reopened = pcbcraft_storage::open(&saved).unwrap();
+        assert_eq!(encode_documents(reopened).unwrap(), encode_documents(opened).unwrap());
     }
 }
 
@@ -1263,8 +1331,9 @@ fn first_save_adopts_layout_only_on_success_and_keeps_it_through_history() {
     assert!(failed.is_err());
     complete(&mut files, &mut s, failed);
     assert!(Arc::ptr_eq(&current, &s.snapshot().unwrap()));
-    assert!(s.project().unwrap().layout_root().is_none());
-    assert!(!s.project().unwrap().has_sheet_occurrences());
+    assert_eq!(s.project().unwrap().layout_root(), Some("."), "the live storage layout remains provisional");
+    assert!(files.saved.as_ref().unwrap().snapshot.layout_root().is_none());
+    assert!(!files.saved.as_ref().unwrap().snapshot.has_sheet_occurrences());
     assert_eq!(folder::load(&root).unwrap(), before);
     let old = files.saved.as_ref().unwrap();
     let saved = save_target(current, Some(&old.snapshot), old.target.clone(), &mut |_| Ok(()));
@@ -1298,11 +1367,12 @@ fn migration_adoption_preserves_edits_made_while_the_worker_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     let mut s = Session::default();
-    s.open_snapshot(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap());
-    let captured = s.snapshot().unwrap();
-    folder::save(&root, None, &encode_documents(captured.clone()).unwrap(), &mut |_| Ok(())).unwrap();
+    let raw = decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap();
+    folder::save(&root, None, &encode_documents(raw).unwrap(), &mut |_| Ok(())).unwrap();
     let loaded = load(&root).unwrap();
-    let result = save_target(captured.clone(), Some(&captured), loaded.target, &mut |_| Ok(()));
+    let captured = loaded.opened.unwrap();
+    s.open_snapshot(captured.clone());
+    let result = save_target(captured, Some(&loaded.snapshot), loaded.target, &mut |_| Ok(()));
     apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0}));
     let mut files = ProjectFiles::default();
     complete(&mut files, &mut s, result);
@@ -1313,8 +1383,9 @@ fn migration_adoption_preserves_edits_made_while_the_worker_runs() {
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &files.saved.as_ref().unwrap().snapshot));
 }
 
-/// A lock prepares the folder and occurrence metadata before Save, so the worker returns the
-/// same snapshot. Save still adopts that metadata across Undo, without keeping the undone lock.
+/// Opening a legacy folder adopts the folder layout and occurrence metadata with permanent
+/// IDs, so a lock needs no further preparation and the worker returns the same snapshot.
+/// Save keeps that metadata across Undo, without keeping the undone lock.
 #[test]
 fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     let dir = tempfile::tempdir().unwrap();
@@ -1322,24 +1393,28 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     folder::save(&root, None, &flat_documents(), &mut |_| Ok(())).unwrap();
     let mut s = Session::default();
     let mut files = ProjectFiles::default();
-    assert!(matches!(complete(&mut files, &mut s, load(&root).map(Outcome::Opened)), Some(Update::Opened)));
-    let legacy = s.snapshot().unwrap();
-    assert_eq!(legacy.board_document_path().as_deref(), Some("board.json"));
-    assert!(!legacy.has_sheet_occurrences());
-    let symbol = &legacy.symbols()[0];
-    let part = legacy.component(symbol).unwrap();
+    let loaded = load(&root).unwrap();
+    assert_eq!(loaded.snapshot.board_document_path().as_deref(), Some("board.json"));
+    assert!(!loaded.snapshot.has_sheet_occurrences());
+    assert!(matches!(complete(&mut files, &mut s, Ok(Outcome::Opened(loaded))), Some(Update::Opened)));
+    let opened = s.snapshot().unwrap();
+    let board_path = opened.board_document_path().unwrap();
+    assert!(board_path.starts_with("boards/"), "opening adopts the folder with permanent IDs");
+    assert!(opened.has_sheet_occurrences());
+    let occurrences = opened.sheet_instances();
+    let symbol = &opened.symbols()[0];
+    let part = opened.component(symbol).unwrap();
     let lock = json!({"symbol":symbol.id(),"reference":part.reference(),"value":part.value(),"designator_locked":true});
     apply(&mut s, pcbcraft_engine::SET_SYMBOL_FIELDS, lock.clone());
     s.apply("edit.undo", &json!({})).unwrap();
     let before_save = s.project().unwrap();
-    assert_eq!(before_save.board_document_path().as_deref(), Some("board.json"), "Undo before Save must not adopt the folder");
-    assert!(!before_save.has_sheet_occurrences());
+    assert_eq!(before_save.board_document_path().as_deref(), Some(board_path.as_str()), "Undo before Save keeps the opened folder");
+    assert_eq!(before_save.sheet_instances(), occurrences);
     assert!(before_save.components().all(|part| !part.designator_locked()));
     apply(&mut s, pcbcraft_engine::SET_SYMBOL_FIELDS, lock);
     let captured = s.snapshot().unwrap();
-    let board_path = captured.board_document_path().unwrap();
-    assert!(board_path.starts_with("boards/"));
-    let occurrences = captured.sheet_instances();
+    assert_eq!(captured.board_document_path().as_deref(), Some(board_path.as_str()));
+    assert_eq!(captured.sheet_instances(), occurrences);
     let revision = s.revision();
 
     let previous = files.previous(&captured);
@@ -1369,18 +1444,15 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     assert!(reopened.components().all(|part| !part.designator_locked()));
 }
 
-/// A sheet created after capture retains its inspected identity when Save adopts metadata;
-/// undo reaches the saved snapshot and redo restores the same occurrence without a second use.
+/// A sheet created after capture retains its occurrence identity when Save adopts the chosen
+/// storage namespace; Undo reaches the saved snapshot and Redo restores the same occurrence.
 #[test]
 fn occurrence_adoption_preserves_sheets_created_after_save_capture() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     let mut s = Session::default();
-    let old = decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap();
-    s.open_snapshot(Arc::new(old.with_board_folders(".").unwrap()));
-    let captured = s.snapshot().unwrap();
-    let initial = captured.sheet_instances();
-    let mut documents = encode_documents(captured.clone()).unwrap();
+    let raw = decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap();
+    let mut documents = encode_documents(Arc::new(raw.with_board_folders(".").unwrap())).unwrap();
     let instance_path = pcbcraft_engine::persistence::project_instances_path(&documents[ENTRY_POINT]).unwrap().unwrap();
     documents.remove(&instance_path).unwrap();
     let mut entry: serde_json::Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
@@ -1389,7 +1461,10 @@ fn occurrence_adoption_preserves_sheets_created_after_save_capture() {
     folder::save(&root, None, &documents, &mut |_| Ok(())).unwrap();
     let loaded = load(&root).unwrap();
     assert!(!loaded.snapshot.has_sheet_occurrences());
-    let result = save_target(captured.clone(), Some(&captured), loaded.target, &mut |_| Ok(()));
+    let captured = loaded.opened.unwrap();
+    s.open_snapshot(captured.clone());
+    let initial = captured.sheet_instances();
+    let result = save_target(captured, Some(&loaded.snapshot), loaded.target, &mut |_| Ok(()));
     apply(&mut s, pcbcraft_engine::sheets::CREATE_SHEET, json!({"name":"Created during save"}));
     let edited = s.project().unwrap().sheet_instances();
     let mut files = ProjectFiles::default();
@@ -1449,8 +1524,8 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
     for encoding in [Encoding::Json, Encoding::Zip] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(if encoding == Encoding::Json { "project" } else { "project.pc" });
-        // Paper is already adopted, so the library migration is the only change on open.
-        let raw = pcbcraft_engine::persistence::adopt_paper(legacy_snapshot());
+        // Isolate the library migration; paper and object IDs are already stored.
+        let raw = pcbcraft_engine::persistence::adopt_object_ids(pcbcraft_engine::persistence::adopt_paper(legacy_snapshot())).unwrap();
         let mut documents = encode_documents(raw).unwrap();
         let sheet = documents.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
         documents.get_mut(&sheet).unwrap().extend_from_slice(b"\n \t");

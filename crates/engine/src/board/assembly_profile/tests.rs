@@ -12,8 +12,9 @@ use crate::{
 const MM: i64 = 1_000_000;
 const LIBRARY: &str = "basic-components";
 
-/// Two 0402 resistors and one 0402 capacitor on a two-layer board, placed through the shared
-/// assignment and placement commands. Returns the session and the footprint ids in that order.
+/// Three resistor-symbol instances with two resistor-0402 packages and one capacitor-0402
+/// package on a two-layer board, assigned and placed through shared commands. Returns the
+/// session and the footprint ids in that order.
 fn fixture() -> (Session, [String; 3]) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -581,7 +582,7 @@ fn profile_format_round_trips_and_undo_restores_authored_content() {
     )
     .unwrap();
     set(&mut s, Some(Uuid::from_u128(2)), json!({"name":"Plain"})).unwrap();
-    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let docs = encode_documents(s.project().unwrap().without_held_ids()).unwrap();
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     let path = test_board_path(&docs);
     let saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
@@ -814,7 +815,8 @@ fn assembly_profiles_preserve_expanded_and_compact_group_memberships() {
         let mut instances: Value = serde_json::from_slice(&original[&instance_path]).unwrap();
         instances["format"] = json!(instances_format);
         original.insert(instance_path.clone(), serde_json::to_vec(&instances).unwrap());
-        s.open_snapshot(decode_documents(&original).unwrap());
+        s.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&original).unwrap()).unwrap());
+        let baseline = s.snapshot().unwrap();
 
         pin(&mut s, Some(id), content(json!({"name":"Grouped project"}), 1)).unwrap();
         let pinned = s.snapshot().unwrap();
@@ -828,7 +830,7 @@ fn assembly_profiles_preserve_expanded_and_compact_group_memberships() {
         assert_eq!(reopened.part_group_memberships(), grouped.part_group_memberships());
         assert_eq!(reopened.assembly_profiles(), pinned.assembly_profiles());
         assert_eq!(encode_documents(reopened).unwrap(), docs);
-        assert_eq!(decode_packed(&encode_packed(pinned).unwrap()).unwrap().documents, docs);
+        assert_eq!(decode_packed(&encode_packed(pinned.clone()).unwrap()).unwrap().documents, docs);
 
         let mut invalid = docs.clone();
         let mut wrong_header = instances.clone();
@@ -846,9 +848,10 @@ fn assembly_profiles_preserve_expanded_and_compact_group_memberships() {
         }
 
         s.apply("edit.undo", &Value::Null).unwrap();
-        crate::assert_same_content(&grouped, &s.snapshot().unwrap());
+        crate::assert_same_content(&baseline, &s.snapshot().unwrap());
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&instance_path], docs[&instance_path]);
         s.apply("edit.redo", &Value::Null).unwrap();
+        crate::assert_same_content(&pinned, &s.snapshot().unwrap());
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
 
         let board = s.project().unwrap().board_target().unwrap().board;
@@ -947,10 +950,10 @@ fn removal_and_cleanup_preserve_adoptions_and_undo_redo() {
     assert_eq!(first.assembly_profiles.revisions[0].content.revision, 1, "cleanup cannot mutate history");
 }
 
-/// Pinning alone migrates supported legacy metadata; Undo restores choices while retaining issued revision metadata.
+/// An opened legacy project accepts profile pinning; Undo retains issued revision metadata.
 fn legacy_pin_round_trip(project: Arc<Project>) {
     let mut s = Session::default();
-    s.open_snapshot(project);
+    s.open_snapshot(crate::persistence::adopt_object_ids(project).unwrap());
     let before = s.snapshot().unwrap();
     let board = before.board_target().unwrap();
     let sheets: Vec<_> = before.sheets.iter().map(|sheet| sheet.sheet_id).collect();
@@ -1009,7 +1012,7 @@ fn legacy_pin_only_round_trips_flat_split_and_packed_projects() {
     assert_eq!(old_split.layout_root(), None);
     legacy_pin_round_trip(old_split.clone());
     let mut registered = Session::default();
-    registered.open_snapshot(old_split);
+    registered.open_snapshot(crate::persistence::adopt_object_ids(old_split).unwrap());
     registered
         .apply(
             crate::PLACE_FOOTPRINT,
@@ -1017,7 +1020,7 @@ fn legacy_pin_only_round_trips_flat_split_and_packed_projects() {
         "x_nm":0,"y_nm":0,"expected_revision":registered.revision()}),
         )
         .unwrap();
-    let flat = encode(registered.snapshot().unwrap()).unwrap();
+    let flat = encode(crate::persistence::diagnostic_snapshot(registered.snapshot().unwrap())).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&flat).unwrap()["format"], "pcbcraft-project/10");
     let flat = decode(&flat).unwrap();
     assert_eq!(flat.boards().next().unwrap().name(), "Board");
@@ -1267,9 +1270,11 @@ fn saved_catalog_and_adoption_edges_are_refused() {
     let (mut s, _) = fixture();
     set(&mut s, Some(Uuid::from_u128(1)), json!({"name":"One"})).unwrap();
     set(&mut s, Some(Uuid::from_u128(2)), json!({"name":"Two"})).unwrap();
-    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    // Compare without the optional object UUIDs, so each edit below meets the catalog rule.
+    let docs = encode_documents(s.project().unwrap().without_held_ids()).unwrap();
     let path = test_board_path(&docs);
     let project: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
+    assert_eq!(project["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     let board: Value = serde_json::from_slice(&docs[&path]).unwrap();
     let check = |key: &str, value: Value, reason: &str| {
         let mut altered = docs.clone();

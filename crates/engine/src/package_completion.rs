@@ -469,6 +469,6 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         let used: BTreeSet<_> = packages.assignments.values().map(crate::board::assignment::Assignment::key).collect();
         packages.definitions.retain(|key, _| used.contains(key));
     }
-    Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
+    next.retain_components(|id| !retired.contains(&id));
     (next, terminals)
 }

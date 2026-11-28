@@ -28,7 +28,8 @@ fn choices_roundtrip_without_a_board_and_follow_explicit_creation() {
     assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(entry["boards"], json!([]));
     assert_eq!(entry["footprint_choices"][0]["mapping"], params["mapping"]);
-    assert!(crate::persistence::encode(s.snapshot().unwrap()).is_err(), "Legacy export must not lose the choices");
+    let error = crate::persistence::encode(s.snapshot().unwrap()).unwrap_err();
+    assert!(error.contains("independent assignments"), "{error}");
     let mut incremental = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
     let mut steps = 0;
     loop {

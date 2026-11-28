@@ -1,5 +1,5 @@
 use super::{INSPECT, SET};
-use crate::persistence::{Documents, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed};
+use crate::persistence::{Documents, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed, encode_without_object_ids};
 use crate::{
     CommandError, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, net_classes, net_labels,
     nets::{AnchorKind, NetAddress, State},
@@ -218,9 +218,10 @@ const PRE_INTENT_INSTANCES: &str = "pcbcraft-instances/10";
 /// The reader's refusal of intent records under an older project header.
 const INTENT_REFUSAL: &str = "Authored electrical intent requires";
 
-/// Change both headers together so the older board layout reaches the intent check.
+/// Use a UUID-free snapshot and change both headers together so decoding reaches the intent check.
 fn older_headers(docs: &Documents, instances_path: Option<&str>, project_format: &str, instances_format: &str) -> Documents {
-    let older = altered(docs, ENTRY_POINT, |v| v["format"] = json!(project_format));
+    let without_ids = encode_without_object_ids(&decode_documents(docs).unwrap());
+    let older = altered(&without_ids, ENTRY_POINT, |v| v["format"] = json!(project_format));
     match instances_path {
         Some(path) => altered(&older, path, |v| v["format"] = json!(instances_format)),
         None => older,
@@ -266,11 +267,11 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         assert_eq!(document(&old, ENTRY_POINT)["format"], CURRENT);
         if board {
             assert_eq!(document(&old, &path)["format"], CURRENT_INSTANCES);
-            let mixed = altered(&old, ENTRY_POINT, |v| v["format"] = json!(PRE_INTENT_PROJECT));
+            let mixed = older_headers(&old, None, PRE_INTENT_PROJECT, PRE_INTENT_INSTANCES);
             refused(&mixed, "unsupported instances format");
         }
         let predecessor = older_headers(&old, board.then_some(path.as_str()), PRE_INTENT_PROJECT, PRE_INTENT_INSTANCES);
-        assert_eq!(encode_documents(decode_documents(&predecessor).unwrap()).unwrap(), old);
+        assert_eq!(encode_documents(decode_documents(&predecessor).unwrap()).unwrap(), encode_without_object_ids(session.project().unwrap()));
         let values = json!({"working_voltage":{
             "magnitude":{"value":"0","unit":"V"},"basis":"dc","reference":{"kind":"net","address":reference}
         }});
@@ -357,7 +358,7 @@ fn authored_electrical_intent_on_legacy_net_does_not_adopt_numbers() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
     let (net, _) = named_net(&mut session, "TEST_LEGACY", 0);
-    let modern = encode_documents(session.snapshot().unwrap()).unwrap();
+    let modern = encode_without_object_ids(session.project().unwrap());
     let legacy = altered(&modern, ENTRY_POINT, |v| {
         v["format"] = json!("pcbcraft-project/17");
         v["schematic_instances"]["net_registry"]["records"][0].as_object_mut().unwrap().remove("generated_number");

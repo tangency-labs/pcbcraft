@@ -3,11 +3,11 @@
 Checks, comparisons, waivers and change records need to name a design object in a
 way that survives edits, saves and reopening. This page records how each kind of
 object is identified in the current native format and which kinds still lack a
-persistent UUID. It describes the current engine; it does not change the format.
+persistent UUID.
 
 The inventory is enforced by `crates/engine/src/identity_tests.rs`. The test builds
 a project through the shared commands, encodes it with the production document
-encoder and classifies each record it saves by its `id` field. A record that the
+encoder and classifies each record it saves by its `id` and `uuid` fields. A record that the
 test cannot classify, a declared record that the fixture no longer saves, or a
 kind whose identity no longer matches the gap list below fails the test.
 When a kind moves to UUIDs, remove it from `EXPECTED_GAPS` in the same change.
@@ -39,11 +39,13 @@ reported.
 
 - **UUID**: a canonical lower-case UUID in the record's `id` field, allocated once
   and kept through edits, undo, save and reopen.
-- **Counter**: a positive project counter, saved as a number and shown in commands
+- **Counter**: a positive project counter, saved as a number and shown in commands and inspection
   as `symbol-N`, `wire-N`, `footprint-N` and similar. New counters are allocated
   above the saved [numeric watermark](../design/multiboard-storage.md#numeric-id-allocation),
   so a deleted counter is not reused within the project's own history. Counters
   from separately edited copies of a project can still collide.
+- **Counter with UUID**: a schematic object keeps its counter as its handle and
+  also has a persistent UUID; see [Schematic object UUIDs](#schematic-object-uuids).
 - **Owner token**: an owner's id plus a name, for objects that cannot exist without
   their owner, such as pins and pads.
 - **Name**: an authored text key, such as a library definition's library, id and
@@ -55,14 +57,14 @@ reported.
 | --- | --- | --- |
 | Board | `project.json` `boards[]` | UUID |
 | Sheet | `project.json` `sheets[]` and the sheet document | UUID |
-| Sheet instance | sheet `subsheets[]` (sheet symbol); `sheet_occurrences[]` | Counter for the sheet symbol; UUID for the occurrence |
-| Component | `project.json` `components[]` | Counter |
-| Symbol unit, power port | sheet `symbols[]` | Counter |
-| Wire | sheet `wires[]` | Counter |
-| Junction | sheet `junctions[]` | Counter |
-| Net label | sheet `net_labels[]` | Counter |
-| Port | sheet `labels[]` (hierarchical labels and their sheet pins) | Counter |
-| Pin | placed symbol plus pin number, `{"symbol":"symbol-N","terminal":"1"}` | Owner token on a counter |
+| Sheet instance | sheet `subsheets[]` (sheet symbol); `sheet_occurrences[]` | Counter with UUID for the sheet symbol; UUID for the occurrence |
+| Component | `project.json` `components[]` | Counter with UUID |
+| Symbol unit, power port | sheet `symbols[]` | Counter with UUID |
+| Wire | sheet `wires[]` | Counter with UUID |
+| Junction | sheet `junctions[]` | Counter with UUID |
+| Net label | sheet `net_labels[]` | Counter with UUID |
+| Port | sheet `labels[]` (hierarchical labels and their sheet pins) | Counter with UUID |
+| Pin | placed symbol plus pin number, `{"symbol":"symbol-N","terminal":"1"}` | Owner token on a counter with UUID |
 | Net | `net_registry.records[]` | UUID |
 | Net class | `project.json` `net_classes.definitions[]` | UUID |
 | Part group | `project.json` `part_groups.groups[]` | UUID |
@@ -97,14 +99,50 @@ name a pin by its placed symbol unit, while net anchors and the accepted board
 baseline name it by component and pin number. Pad numbers are distinct within a
 footprint definition, so a pad token names one pad.
 
+## Schematic object UUIDs
+
+Part instances, placed symbol units (power ports included), wires, junctions, net
+labels, hierarchical labels and sheet symbols each have a UUID that does not
+change while the object exists and is not given to another object of the
+project, within the limits listed under [Gaps and limits](#gaps-and-limits).
+Native records still use counters for internal references such as wire endpoints,
+net anchors and no-connect intent. Inspection reports each object's `uuid` beside
+its display `id`, such as `symbol-3` or `wire-12`. Commands keep addressing
+objects by display `id`; the UUID is not yet a command address.
+
+An object a command creates gets a random UUID (version 4) when the edit is
+committed. The project holds it, so undo, redo and saves keep it. Independent
+branches sample independently from 122 random bits; they do not coordinate and
+a collision across branches is not ruled out. The ids do not sort by creation
+time, and nothing may
+rely on their order. Allocation checks the preceding snapshot's schematic ids,
+the current project and sheet ids, and the other ids drawn by the same edit.
+The current table keeps only live objects; Undo
+owns the older snapshots that restore deleted objects. Each kind uses a
+counter radix tree, so changing one id copies at most sixteen branches and a
+leaf, not the whole table. Empty paths are pruned on deletion.
+
+Opening a project that saved no schematic UUIDs allocates a fresh UUID for
+each existing object without changing the source files. Opening that same
+unsaved source again allocates independently. The next Save persists the IDs
+even if no edit was made. Subsequent opens of that saved project retain them.
+The first Save upgrades the file: it writes the current project format and adds
+an optional `uuid` to every component and sheet object record. The UUIDs do not
+change the current project or sheet format numbers. A build
+without UUID support refuses a file that carries them, because the native
+documents deny unknown fields. See [native project storage](native-project-storage.md#object-uuid-records).
+
 ## Gaps and limits
 
-The kinds without a persistent UUID are component, symbol unit, power port,
-wire, junction, net label, sheet instance (the sheet symbol), port, footprint
-instance and library item, plus pin and pad, whose tokens rest on counter owners.
-Moving the schematic and footprint counters to UUIDs changes the saved format and
-every command that names those objects, so it needs a project format step with a
-migration that keeps older files loading.
+The kinds without a persistent UUID are footprint instance and library item, plus
+pad, whose token rests on the footprint counter. Footprint counters will follow the
+schematic scheme in a later change.
+
+Copies made by copy, paste and duplicate get new ids but do not record which
+object they were copied from yet. The current snapshot and saved file keep only
+the ids of live objects. Deleted ids are not permanently reserved, either in the
+session or after reopening; new objects draw independent random ids rather than
+reusing a deleted counter's UUID. A permanent no-reuse ledger is not implemented.
 
 Kinds that are not stored yet must be classified when their first record is
 added. The audit fails on such a record, unclassified, once the fixture saves

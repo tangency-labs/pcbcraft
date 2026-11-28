@@ -238,6 +238,9 @@ fn manual_heal_repairs_saved_returns_without_changing_ids() {
     let branch = wire.id();
     Arc::make_mut(&mut edit.project.sheet_mut().wires).push(wire);
     edit.project.sheet_mut().connectivity = Arc::default();
+    // The raw builder skips the command path, which holds UUIDs for the objects it creates.
+    let previous: &crate::Project = project;
+    edit.project.assign_object_ids(Some(previous)).unwrap();
     let saved = persistence::encode_documents(Arc::new(edit.project)).unwrap();
     for selected in [trunk, branch] {
         s.open_snapshot(persistence::decode_documents(&saved).unwrap());
