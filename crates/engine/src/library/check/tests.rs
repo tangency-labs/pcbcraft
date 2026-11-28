@@ -1671,15 +1671,25 @@ fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bound
     assert_eq!(rules_found, ["package.terminal.unmapped", "package.pad.unaccounted"]);
 
     // Amplification guard: 200 parts x 64 empty-mapping packages (= 12,800 packages) referencing
-    // the 1,024-pin symbol must stop immediately at MAX_REPORT_BYTES without cloning 13M strings.
+    // the 1,024-pin symbol must stop at MAX_REPORT_BYTES without cloning 13M strings. Copying the
+    // symbol's terminals into every package first would charge `copy_cost` work units (about 690M,
+    // still under MAX_WORK, so the refusal alone cannot tell the two orders apart); the work
+    // actually used must stay far below it.
     let mut flood = Documents::from([("library.json".into(), manifest), ("symbols/sym-bga.json".into(), sym), ("footprints/fp-bga.json".into(), fp)]);
     let empty_map = json!({});
-    for i in 0..200usize {
+    let parts = 200usize;
+    for i in 0..parts {
         let id = format!("flood-{i:03}");
         flood.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", MAX_PACKAGES, &empty_map));
     }
-    let error = Capture::from_documents(&flood, &Catalog::default()).unwrap_err();
+    let copy_cost: usize = parts * MAX_PACKAGES * labels.iter().map(|label| 32 + 6 * label.len()).sum::<usize>();
+    assert!(copy_cost < MAX_WORK);
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(MAX_REPORT_BYTES);
+    let error = Capture::new_bounded(&flood, None, None, &Catalog::default(), &mut work, &mut output).unwrap_err();
     assert_eq!(error, CheckError::TooLarge { what: "Library check report byte budget".into(), limit: MAX_REPORT_BYTES });
+    let used = MAX_WORK - work.remaining;
+    assert!(used < copy_cost / 8, "flood used {used} work units; copying terminals per package costs {copy_cost}");
 }
 
 /// Numeric terminal and pad labels `1..=1024`, the shortest distinct spelling of a full package.
@@ -1687,7 +1697,14 @@ fn numeric_1024_labels() -> Vec<String> {
     (1..=MAX_PADS).map(|number| number.to_string()).collect()
 }
 
-/// Peak and current resident memory of this test process, in KiB, from `/proc/self/status`.
+/// Reset this process's peak resident size (`VmHWM`) to its current resident size, so a later
+/// reading covers only what ran after the reset. Returns false where `/proc/self/clear_refs`
+/// cannot be written; the peak then also includes everything before the reset.
+fn reset_peak_resident() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// Current and peak resident memory of this test process, in KiB, from `/proc/self/status`.
 fn resident_kib() -> (u64, u64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let field = |name: &str| {
@@ -1701,15 +1718,16 @@ fn resident_kib() -> (u64, u64) {
 }
 
 /// Check a natively loadable library in one capture and print its measured cost: input bytes,
-/// work units charged, units per input byte, elapsed time and resident memory. Every measured
-/// case must stay inside `MAX_WORK`; the printed `BENCH` line is the filed measurement.
+/// work units charged, units per input byte, elapsed time and the resident memory the check
+/// itself added. The check runs before the native load so the load's freed pages do not hide
+/// its growth; the peak is reset just before the check, so `check_rss_growth_kib` excludes the
+/// fixture and source text already held by the caller. Every measured case must stay inside
+/// `MAX_WORK`; the printed `BENCH` line is the filed measurement.
 fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool) {
     use std::time::Instant;
     let bytes: usize = documents.values().map(String::len).sum();
     assert!(bytes <= crate::library::sources::MAX_SOURCE_BYTES && documents.len() <= MAX_FILES, "{case}: bytes={bytes}");
-    let load = Instant::now();
-    assert!(NativeSource::load(documents).unwrap().problems().is_empty(), "{case}: the library must load natively");
-    let load_ms = load.elapsed().as_secs_f64() * 1000.0;
+    let peak_reset = reset_peak_resident();
     let (rss_before, _) = resident_kib();
     let mut work = Budget::work(MAX_WORK);
     let mut output = Budget::report(MAX_REPORT_BYTES);
@@ -1718,6 +1736,10 @@ fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool)
     let report = check(&capture);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (_, peak) = resident_kib();
+    let growth = peak.saturating_sub(rss_before);
+    let load = Instant::now();
+    assert!(NativeSource::load(documents).unwrap().problems().is_empty(), "{case}: the library must load natively");
+    let load_ms = load.elapsed().as_secs_f64() * 1000.0;
     let units = MAX_WORK - work.remaining;
     assert_eq!(report.is_clean(), expect_clean, "{case}");
     let pads: usize = capture.footprints().iter().map(|footprint| footprint.pads.len()).sum();
@@ -1726,7 +1748,7 @@ fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool)
     eprintln!(
         "BENCH {case}: files={} bytes={bytes} footprints={} pads={pads} packages={} mappings={mappings} work_units={units} \
          max_work={MAX_WORK} units_per_byte={ratio:.2} load_ms={load_ms:.1} check_ms={elapsed_ms:.1} rss_before_kib={rss_before} \
-         peak_rss_kib={peak} findings={}",
+         peak_reset={peak_reset} check_peak_rss_kib={peak} check_rss_growth_kib={growth} findings={}",
         documents.len(),
         capture.footprints().len(),
         capture.packages().len(),
