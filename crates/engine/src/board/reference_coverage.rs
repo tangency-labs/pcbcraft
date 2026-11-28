@@ -12,6 +12,31 @@ use crate::{CommandError, Point, Session};
 pub const INSPECT: &str = "pcb.inspect_reference_coverage";
 const MAX_SCANNED_ISLANDS: usize = 4096;
 const MAX_CANDIDATES: usize = 32;
+const MAX_BOUNDARY_EDGES: usize = 16_384;
+
+#[derive(Debug, Serialize)]
+struct EdgeMarginFinding {
+    measured_nm: i64,
+    centerline_offset_nm: i64,
+    centerline_point: Point,
+}
+
+/// Retain only expected copper near a query envelope, failing rather than truncating the scan.
+fn nearby(fill: &Fill, layer: Uuid, net: Uuid, bounds: [f64; 4]) -> impl Iterator<Item = Result<&Regions, String>> {
+    fill.zones
+        .iter()
+        .filter(move |zone| zone.layer == layer && zone.net == net)
+        .flat_map(|zone| &zone.islands)
+        .take(MAX_SCANNED_ISLANDS + 1)
+        .enumerate()
+        .filter_map(move |(index, island)| {
+            if index >= MAX_SCANNED_ISLANDS {
+                return Some(Err("Reference coverage exceeds the supported island scan limit.".into()));
+            }
+            let b = island.region.bounds_nm()?;
+            (b[0] <= bounds[2] && b[2] >= bounds[0] && b[1] <= bounds[3] && b[3] >= bounds[1]).then_some(Ok(&island.region))
+        })
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Gap {
@@ -26,6 +51,7 @@ struct Shaft {
     end: [i64; 2],
     axis: [f64; 2],
     length: f64,
+    radius_nm: f64,
     material: Regions,
 }
 
@@ -37,8 +63,9 @@ impl Shaft {
         let end = [track.end.x_nm, track.end.y_nm];
         let delta = [(end[0] - origin[0]) as f64, (end[1] - origin[1]) as f64];
         let length = delta[0].hypot(delta[1]);
-        let material = Regions::rounded_core(&[origin, end], track.width_nm as f64 / 2.).map_err(|err| err.to_string())?;
-        Ok(Self { origin, end, axis: delta.map(|value| value / length), length, material })
+        let radius_nm = track.width_nm as f64 / 2.;
+        let material = Regions::rounded_core(&[origin, end], radius_nm).map_err(|err| err.to_string())?;
+        Ok(Self { origin, end, axis: delta.map(|value| value / length), length, radius_nm, material })
     }
 
     /// Convert a longitudinal distance to an integer-nanometre board point on the centerline.
@@ -85,28 +112,74 @@ impl Shaft {
     fn check(&self, fill: &Fill, layer: Uuid, net: Uuid) -> Result<Vec<Gap>, String> {
         let mut uncovered = self.material.clone();
         let bounds = self.material.bounds_nm().ok_or("Missing conductor geometry.")?;
-        let mut candidates = 0;
-        let islands = fill.zones.iter().filter(|zone| zone.layer == layer && zone.net == net).flat_map(|zone| &zone.islands);
-        for (index, island) in islands.enumerate() {
-            if index >= MAX_SCANNED_ISLANDS {
-                return Err("Reference coverage exceeds the supported island scan limit.".into());
-            }
-            if !island.region.bounds_nm().is_some_and(|b| b[0] <= bounds[2] && b[2] >= bounds[0] && b[1] <= bounds[3] && b[3] >= bounds[1]) {
-                continue;
-            }
-            candidates += 1;
-            if candidates > MAX_CANDIDATES {
+        for (index, region) in nearby(fill, layer, net, bounds).enumerate() {
+            let region = region?;
+            if index >= MAX_CANDIDATES {
                 return Err("Reference coverage exceeds the supported local clipping limit.".into());
             }
-            if island.region.covers_box(bounds).map_err(|err| err.to_string())? {
+            if region.covers_box(bounds).map_err(|err| err.to_string())? {
                 return Ok(Vec::new());
             }
-            uncovered = uncovered.boolean(&island.region, Operation::Difference).map_err(|err| err.to_string())?;
+            uncovered = uncovered.boolean(region, Operation::Difference).map_err(|err| err.to_string())?;
             if uncovered.is_empty() {
                 return Ok(Vec::new());
             }
         }
         self.gaps(&uncovered)
+    }
+
+    /// Measure the nearest actual outer/void contour from the conductor edge,
+    /// including round caps. A same-net seam inside the union is not an edge.
+    fn edge_margin(&self, fill: &Fill, layer: Uuid, net: Uuid, minimum_nm: i64) -> Result<Option<EdgeMarginFinding>, String> {
+        if minimum_nm == 0 {
+            return Ok(None);
+        }
+        let [x0, y0, x1, y1] = self.material.bounds_nm().ok_or("Missing conductor geometry.")?;
+        let margin = minimum_nm as f64;
+        let bounds = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
+        let mut regions = Vec::new();
+        for region in nearby(fill, layer, net, bounds) {
+            let region = region?;
+            if region.covers_box(bounds).map_err(|err| err.to_string())? {
+                return Ok(None);
+            }
+            if regions.len() == MAX_CANDIDATES {
+                return Err("Reference edge margin exceeds the supported local union limit.".into());
+            }
+            regions.push(region.clone());
+        }
+        let copper = Regions::union_all(&regions).map_err(|err| err.to_string())?;
+        let (distance_nm, offset_nm) = copper
+            .boundary_distance_to_segment_nm(self.origin, self.end, MAX_BOUNDARY_EDGES)
+            .map_err(|err| err.to_string())?
+            .ok_or("No reference boundary is available.")?;
+        let measured_nm = (distance_nm - self.radius_nm).max(0.).round() as i64;
+        Ok((measured_nm < minimum_nm).then(|| EdgeMarginFinding {
+            measured_nm,
+            centerline_offset_nm: offset_nm.round() as i64,
+            centerline_point: self.point_at(offset_nm),
+        }))
+    }
+
+    /// Keep validated gap results even when the optional, bounded edge query cannot finish.
+    fn measured(&self, fill: &Fill, layer: Uuid, net: Uuid, minimum_nm: Option<i64>) -> Value {
+        match self.check(fill, layer, net) {
+            Ok(gaps) => {
+                let mut result = json!({"state":"measured","gaps":gaps});
+                if let Some(minimum_nm) = minimum_nm {
+                    result["edge_margin"] = if !gaps.is_empty() {
+                        json!({"state":"coverage_gap","minimum_nm":minimum_nm})
+                    } else {
+                        match self.edge_margin(fill, layer, net, minimum_nm) {
+                            Ok(finding) => json!({"state":"measured","minimum_nm":minimum_nm,"finding":finding}),
+                            Err(message) => json!({"state":"unavailable","minimum_nm":minimum_nm,"message":message}),
+                        }
+                    };
+                }
+                result
+            }
+            Err(message) => json!({"state":"unavailable","message":message}),
+        }
     }
 }
 
@@ -129,6 +202,7 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
         let track_id = id(params, "track")?;
         let profile_id = id(params, "profile")?;
+        let minimum_nm = params.get("minimum_edge_margin_nm").and_then(Value::as_i64);
         let track = view
             .tracks()
             .binary_search_by_key(&track_id, |track| track.id)
@@ -174,10 +248,7 @@ impl Session {
                     Some(net) if project.zone_net_state(net) != "active" => {
                         json!({"state":"unavailable","message":"The expected reference net is not active."})
                     }
-                    Some(net) => match shaft.check(&fill, layer, net) {
-                        Ok(gaps) => json!({"state":"measured","gaps":gaps}),
-                        Err(message) => json!({"state":"unavailable","message":message}),
-                    },
+                    Some(net) => shaft.measured(&fill, layer, net, minimum_nm),
                 };
                 Some(json!({"side":side,"layer":layer,"expected_net":net,"result":result}))
             })

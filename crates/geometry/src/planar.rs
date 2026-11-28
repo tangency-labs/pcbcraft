@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
+mod boundary_distance;
 mod bounds;
 mod kernel;
 

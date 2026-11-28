@@ -2751,11 +2751,17 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_coverage::INSPECT,
         title: "Inspect Reference Coverage",
-        summary: "Measure geometric gaps in current reference copper under one straight track. This read-only query does not refill zones or verify electrical return paths.",
+        summary: "Measure geometric gaps and optionally check edge margin in current reference copper under one straight track. Does not refill zones or verify electrical return paths.",
         params: &[
             BOARD,
             Param { name: "profile", required: true, summary: "Impedance profile UUID from board inspection", kind: ParamKind::ReferenceCoverageId },
             Param { name: "track", required: true, summary: "Straight track UUID from board inspection", kind: ParamKind::ReferenceCoverageId },
+            Param {
+                name: "minimum_edge_margin_nm",
+                required: false,
+                summary: "Request-local minimum separation from the conductor edge to the expected copper boundary",
+                kind: ParamKind::RuleLength,
+            },
         ],
     },
     Command {

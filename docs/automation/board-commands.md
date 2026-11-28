@@ -134,14 +134,26 @@ gap. Measurements are projected along the centerline between the track endpoints
 (excluding length beyond them) and rounded to nanometres. Each gap has a start
 offset, length and start/end coordinates in board space.
 
+Optionally pass `minimum_edge_margin_nm` (a nonnegative, request-local rule).
+For a measured side without a coverage gap, `edge_margin` records the rule as
+`minimum_nm` and returns a finding if the rounded conductor-to-copper distance
+is strictly less than the rule. The distance is measured from the track edge,
+including its round ends, to the nearest outer or void edge in the union of
+expected copper. A shared same-net seam is not an edge. The finding includes
+`measured_nm`, `centerline_offset_nm` and `centerline_point` to locate the closest
+part of the track. At or above the minimum, `finding` is `null`. An existing gap
+instead gives `edge_margin.state: "coverage_gap"`; an unsupported margin query
+returns `"unavailable"` without discarding the gap result. Omitting the minimum
+leaves the gap-only response unchanged. The rule is not stored on the board.
+
 The reply includes the board revision and an `evaluated` result with the per-side
 reports, or an `unavailable` result if there is no current fill or usable mapping.
 A declared side with no bound active reference net or an over-budget geometry
 query is individually `unavailable`, not a pass. A `measured` side with no gaps
 has geometric coverage only: even copper on the expected net may be a disconnected
 island. This command does not qualify connectivity to a return network, numerical
-impedance, edge margin, or layer transitions. It does not start a refill, edit
-native files, or change undo history.
+impedance, or layer transitions. It does not start a refill, edit native files,
+or change undo history.
 
 ## Saved board defaults
 

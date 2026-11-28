@@ -21,7 +21,12 @@ fn named_net(s: &mut Session, name: &str, x_nm: i64) -> Uuid {
 
 /// Draw a layer/net rectangle through the normal zone command, not a fabricated fill cache.
 fn zone(s: &mut Session, net: Uuid, layer: Uuid, from_mm: i64, to_mm: i64) {
-    let points = [(from_mm, 8), (to_mm, 8), (to_mm, 12), (from_mm, 12)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    zone_rect(s, net, layer, [from_mm * 1_000_000, 8_000_000, to_mm * 1_000_000, 12_000_000]);
+}
+
+/// Author a rectangle in exact nanometres for margins that are fractions of a millimetre.
+fn zone_rect(s: &mut Session, net: Uuid, layer: Uuid, [x0, y0, x1, y1]: [i64; 4]) {
+    let points = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
     s.apply(ADD_ZONE, &json!({"net":net,"layer":layer,"points":points,"expected_revision":s.revision()})).unwrap();
 }
 
@@ -94,6 +99,54 @@ fn coverage_refuses_pending_and_removed_fill_and_excludes_a_wrong_net() {
     zone(&mut s, gnd, layer, 22, 23);
     assert_eq!(inspect(&mut s, &params)["state"], "unavailable");
     assert!(view(&s).filled_zones().is_none());
+}
+
+/// A 0.1 mm measured conductor-to-plane edge fails a 0.2 mm rule but passes
+/// exactly 0.1 mm. The threshold is request-local and leaves authored bytes intact.
+#[test]
+fn edge_margin_reports_100_um_below_200_um_without_an_edit() {
+    let (mut s, mut params, layer, gnd, _) = fixture();
+    let track = &view(&s).tracks()[0];
+    let edge_y = track.start.y_nm + track.width_nm / 2 + 100_000;
+    zone_rect(&mut s, gnd, layer, [2_000_000, 8_000_000, 22_000_000, edge_y]);
+    params["minimum_edge_margin_nm"] = json!(200_000);
+    assert_eq!(inspect(&mut s, &params)["state"], "unavailable");
+    s.execute(REFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+    let state = s.inspect();
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let report = inspect(&mut s, &params);
+    let result = &report["references"][0]["result"];
+    assert_eq!(result["gaps"], json!([]));
+    assert_eq!(result["edge_margin"]["minimum_nm"], 200_000);
+    assert_eq!(result["edge_margin"]["finding"]["measured_nm"], 100_000);
+    assert_eq!(result["edge_margin"]["finding"]["centerline_point"]["y_nm"], 10_000_000);
+    params["minimum_edge_margin_nm"] = json!(100_000);
+    assert_eq!(inspect(&mut s, &params)["references"][0]["result"]["edge_margin"], json!({"state":"measured","minimum_nm":100_000,"finding":null}));
+    params["minimum_edge_margin_nm"] = json!(-1);
+    assert!(matches!(s.execute(INSPECT, &params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.inspect(), state);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+/// Joining same-net material removes its internal seam. A true coverage gap is
+/// still returned and explicitly prevents a misleading clean margin verdict.
+#[test]
+fn edge_margin_ignores_same_net_seams_and_does_not_mask_gaps() {
+    let (mut s, mut params, layer, gnd, _) = fixture();
+    zone(&mut s, gnd, layer, 2, 10);
+    zone(&mut s, gnd, layer, 10, 22);
+    s.execute(REFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+    params["minimum_edge_margin_nm"] = json!(200_000);
+    assert_eq!(inspect(&mut s, &params)["references"][0]["result"]["edge_margin"], json!({"state":"measured","minimum_nm":200_000,"finding":null}));
+    let zones: Vec<_> = view(&s).zones().iter().map(|zone| zone.id).collect();
+    s.apply(DELETE_ZONES, &json!({"zones":zones,"expected_revision":s.revision()})).unwrap();
+    zone(&mut s, gnd, layer, 2, 9);
+    zone(&mut s, gnd, layer, 11, 22);
+    s.execute(REFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+    let result = inspect(&mut s, &params);
+    let reference = &result["references"][0]["result"];
+    assert_eq!(reference["gaps"][0]["length_nm"], 2_000_000);
+    assert_eq!(reference["edge_margin"], json!({"state":"coverage_gap","minimum_nm":200_000}));
 }
 
 /// An off-center opening on a diagonal still removes some width. Its longitudinal span is
