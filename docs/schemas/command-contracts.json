@@ -1056,22 +1056,46 @@
             "type": "boolean"
           },
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
           "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
             "type": "string"
           },
           "negative": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
           "pair": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
           "positive": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           }
         },
@@ -1498,11 +1522,18 @@
             "type": "boolean"
           },
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
           "pair": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           }
         },
@@ -2301,22 +2332,46 @@
             "type": "boolean"
           },
           "expected_revision": {
+            "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
           "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
             "type": "string"
           },
           "negative": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
           "pair": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
           "positive": {
             "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
           },
           "reviewed": {

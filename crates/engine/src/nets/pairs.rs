@@ -125,6 +125,14 @@ fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.trim() == text && text.chars().count() <= MAX_PAIR_NAME_CHARS && !text.chars().any(char::is_control)
 }
 
+/// JSON Schema counts Unicode code points like `chars()`. List Unicode White_Space
+/// explicitly because a validator's `\s` need not agree with Rust's `trim`.
+pub(crate) fn name_schema() -> serde_json::Value {
+    const EDGE: &str = "\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+    serde_json::json!({"type":"string","minLength":1,"maxLength":MAX_PAIR_NAME_CHARS,
+        "not":{"pattern":format!("[\\u0000-\\u001f\\u007f-\\u009f]|^[{EDGE}]|[{EDGE}]$")}})
+}
+
 /// Validate one stored pair at a time, keeping the canonical order and member claims
 /// across batches. The caller supplies the identities of the unmodified net rows.
 #[derive(Default)]

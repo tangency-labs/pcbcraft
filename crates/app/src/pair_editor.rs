@@ -4,22 +4,22 @@ use crate::{Dialog, PcbApp, board_drc::jobs, editor_view::ViewInput};
 use pcbcraft_chrome::{catalog, controls, properties, rule_form as form, shell};
 use pcbcraft_engine::{Project, nets};
 use serde_json::json;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
+
+mod choices;
 
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
 pub(super) struct Edit {
     source: ViewInput,
     project: Arc<Project>,
-    members: BTreeMap<Uuid, String>,
-    active_members: BTreeSet<Uuid>,
-    member_order: Vec<Uuid>,
-    pairs: Vec<(Uuid, String)>,
+    index: Option<Arc<choices::Index>>,
+    pages: Option<choices::Pages>,
+    query_key: Option<(Option<Uuid>, String)>,
+    choice_generation: u64,
+    choices: jobs::Queue<choices::Job>,
+    choice_failed: bool,
     selected: Option<Uuid>,
     positive: Option<Uuid>,
     negative: Option<Uuid>,
@@ -35,32 +35,19 @@ impl Edit {
         self.source
     }
 
-    /// Capture current display names once. Retained members with no live name remain visible
-    /// and can be preserved on edit, without guessing their successor or changing review intent.
-    fn capture(source: ViewInput, project: Arc<Project>) -> Result<Self, String> {
-        let registry = project.inspect_net_registry()?;
-        let mut members: BTreeMap<_, _> =
-            crate::board_net_choice::net_choices(&registry).into_iter().filter_map(|choice| choice.id.map(|id| (id, choice.label))).collect();
-        let active_members: BTreeSet<_> = members.keys().copied().collect();
-        for pair in project.differential_pairs() {
-            for id in [pair.positive, pair.negative] {
-                members.entry(id).or_insert_with(|| "Retained net".into());
-            }
-        }
-        for (id, name) in &mut members {
-            *name = choice_label(name, *id);
-        }
-        let mut member_order: Vec<_> = members.keys().copied().collect();
-        member_order.sort_by(|a, b| members[a].cmp(&members[b]));
-        let mut pairs: Vec<_> = project.differential_pairs().iter().map(|pair| (pair.id, choice_label(&pair.name, pair.id))).collect();
-        pairs.sort_by(|a, b| a.1.cmp(&b.1));
-        Ok(Self {
+    /// Keep opening independent of graph size: enqueue only an immutable snapshot handle.
+    fn capture(source: ViewInput, project: Arc<Project>) -> Self {
+        let mut choices = jobs::Queue::default();
+        choices.submit(jobs::Request { id: 0, job: choices::Job::capture(project.clone()) });
+        Self {
             source,
             project,
-            members,
-            active_members,
-            member_order,
-            pairs,
+            index: None,
+            pages: None,
+            query_key: None,
+            choice_generation: 0,
+            choices,
+            choice_failed: false,
             selected: None,
             positive: None,
             negative: None,
@@ -68,7 +55,46 @@ impl Edit {
             search: String::new(),
             error: None,
             preparation: jobs::Queue::default(),
-        })
+        }
+    }
+
+    /// Poll one slice and start a replacement query only when text or selection changes.
+    /// Invalidate the previous page before displaying any rows for the new query.
+    fn poll_choices(&mut self, current: bool) {
+        if !current {
+            if self.choices.busy() {
+                self.choices.cancel();
+                let _ = self.choices.poll();
+            }
+            return;
+        }
+        if let Some(index) = &self.index
+            && self.query_key.as_ref().is_none_or(|(selected, query)| *selected != self.selected || query != &self.search)
+        {
+            let pair = self.current();
+            let retained = [pair.map(|p| p.positive), pair.map(|p| p.negative)];
+            self.pages = None;
+            self.query_key = Some((self.selected, self.search.clone()));
+            self.choice_generation += 1;
+            self.choices.submit(jobs::Request {
+                id: self.choice_generation,
+                job: choices::Job::filter(index.clone(), &self.search, self.selected, retained),
+            });
+            self.choice_failed = false;
+        }
+        if let Some(done) = self.choices.poll()
+            && done.id == self.choice_generation
+        {
+            match done.report {
+                Ok(Some(choices::Output::Index(index))) => self.index = Some(index),
+                Ok(Some(choices::Output::Pages(pages))) => self.pages = Some(pages),
+                Ok(None) => {}
+                Err(error) => {
+                    self.choice_failed = true;
+                    self.error = Some(error);
+                }
+            }
+        }
     }
 
     /// Load the unchanged state of the selected record, or clear fields for a new relationship.
@@ -110,18 +136,16 @@ fn choice_label(name: &str, id: Uuid) -> String {
     format!("{name} · {id}")
 }
 
-/// Filter captured choices only while the popup is open and bound the number of rendered rows.
-fn chooser<'a>(ui: &mut egui::Ui, title: &str, label: &str, search: &str, rows: impl Iterator<Item = (Uuid, &'a str)>, selected: &mut Option<Uuid>) {
+/// Render only the bounded page prepared outside the editor's popup code.
+fn chooser(ui: &mut egui::Ui, title: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
     controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            let search = search.trim().to_lowercase();
-            let mut matches = rows.filter(|(_, label)| search.is_empty() || label.to_lowercase().contains(&search));
-            for (id, label) in matches.by_ref().take(50) {
-                ui.selectable_value(selected, Some(id), label);
+            for (id, label) in rows.iter().take(50) {
+                ui.selectable_value(selected, Some(*id), label.as_ref());
             }
-            if matches.next().is_some() {
+            if rows.len() > 50 {
                 ui.label("Use Filter choices to narrow this list.");
             }
         })
@@ -136,7 +160,7 @@ impl PcbApp {
             return Err("The originating view changed.".into());
         }
         let project = self.session.snapshot().ok_or("No project open.")?;
-        self.dialog = Dialog::Pairs(Box::new(Edit::capture(source, project)?));
+        self.dialog = Dialog::Pairs(Box::new(Edit::capture(source, project)));
         Ok(())
     }
 
@@ -146,20 +170,15 @@ impl PcbApp {
         let Some(view) = self.views.view(edit.source.view()) else { return };
         let current =
             view.accepts(edit.source, &self.session) && self.session.project().is_some_and(|project| std::ptr::eq(project, edit.project.as_ref()));
+        edit.poll_choices(current);
         let preparing = edit.preparation.busy();
         let dirty = edit.changed();
         let mut selected = edit.selected;
         let mut remove = false;
         let mut mark_reviewed = false;
         let mut discard = false;
-        let other_paired: BTreeSet<Uuid> = edit
-            .project
-            .differential_pairs()
-            .iter()
-            .filter(|pair| Some(pair.id) != edit.selected)
-            .flat_map(|pair| [pair.positive, pair.negative])
-            .collect();
         let current_pair = edit.current().cloned();
+        let index = edit.index.clone();
         let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -172,12 +191,15 @@ impl PcbApp {
                 ui.label("Pairs record intent only; they do not change copper or routing rules.");
                 if preparing && current {
                     ui.label("Checking native document capacity…");
+                } else if current && edit.pages.is_none() && !edit.choice_failed {
+                    ui.label("Preparing pair choices…");
                 }
                 ui.add_enabled_ui(current && !preparing, |ui| {
                     controls::search(ui, ui.scope_id().with("pair_filter"), &mut edit.search, "Filter pairs or nets by name or ID", "Filter choices");
+                    let pages = edit.pages.as_ref().filter(|_| edit.query_key.as_ref().is_some_and(|(_, query)| query == &edit.search));
                     ui.add_enabled_ui(!dirty, |ui| {
-                        let label = edit.current().map_or_else(|| "Choose pair".into(), |pair| choice_label(&pair.name, pair.id));
-                        chooser(ui, "Existing pair", &label, &edit.search, edit.pairs.iter().map(|(id, label)| (*id, label.as_str())), &mut selected);
+                        let label = current_pair.as_ref().map_or_else(|| "Choose pair".into(), |pair| choice_label(&pair.name, pair.id));
+                        chooser(ui, "Existing pair", &label, pages.map_or(&[], |page| page.pairs.as_slice()), &mut selected);
                         if edit.selected.is_some() && controls::button(ui, "New pair").clicked() {
                             selected = None;
                         }
@@ -187,8 +209,7 @@ impl PcbApp {
                                 .clicked();
                         }
                     });
-                    let active_unpaired = edit.active_members.iter().filter(|id| !other_paired.contains(id)).count();
-                    if edit.selected.is_none() && active_unpaired < 2 {
+                    if edit.selected.is_none() && index.as_ref().is_some_and(|index| index.active_unpaired < 2) {
                         ui.label("At least two active unpaired nets are needed to create a new pair.");
                     }
                     if let Some(pair) = current_pair.as_ref()
@@ -196,7 +217,7 @@ impl PcbApp {
                     {
                         form::conflict(ui, |ui| {
                             ui.label(format!("Needs review: {reason}"));
-                            let both_active = edit.active_members.contains(&pair.positive) && edit.active_members.contains(&pair.negative);
+                            let both_active = index.as_ref().is_some_and(|index| index.active(pair.positive) && index.active(pair.negative));
                             mark_reviewed = ui
                                 .add_enabled_ui(!dirty && both_active, |ui| controls::button(ui, "Mark reviewed"))
                                 .inner
@@ -205,24 +226,22 @@ impl PcbApp {
                         });
                     }
                     properties::text(ui, "Pair name", &mut edit.name);
-                    for (title, field, retained) in [
-                        ("Positive net", &mut edit.positive, current_pair.as_ref().map(|pair| pair.positive)),
-                        ("Negative net", &mut edit.negative, current_pair.as_ref().map(|pair| pair.negative)),
+                    for (title, field, rows) in [
+                        ("Positive net", &mut edit.positive, pages.map_or(&[][..], |page| page.positive.as_slice())),
+                        ("Negative net", &mut edit.negative, pages.map_or(&[][..], |page| page.negative.as_slice())),
                     ] {
                         ui.label(title);
-                        let label = field.and_then(|id| edit.members.get(&id)).map_or("Choose net", String::as_str);
-                        let rows = edit
-                            .member_order
-                            .iter()
-                            .filter(|id| (edit.active_members.contains(id) && !other_paired.contains(id)) || retained == Some(**id))
-                            .map(|id| (*id, edit.members[id].as_str()));
-                        chooser(ui, title, label, &edit.search, rows, field);
+                        let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
+                        chooser(ui, title, label, rows, field);
                     }
                     discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner.clicked();
                 });
             });
         });
         if action.close {
+            if edit.choices.busy() {
+                edit.choices.cancel();
+            }
             return;
         }
         if preparing {
@@ -259,8 +278,13 @@ impl PcbApp {
                 Err(error) => edit.error = Some(error),
             }
         }
-        if edit.preparation.busy() {
+        if edit.preparation.busy() || edit.choices.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
+        } else if current
+            && !edit.choice_failed
+            && (edit.query_key.as_ref().is_none_or(|(selected, query)| *selected != edit.selected || query != &edit.search))
+        {
+            ctx.request_repaint();
         }
         self.dialog = Dialog::Pairs(edit);
     }

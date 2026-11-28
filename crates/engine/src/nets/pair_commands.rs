@@ -66,6 +66,13 @@ pub struct PreparedPairEdit {
     budget: Option<PairDocumentBudget>,
 }
 
+impl PreparedPairEdit {
+    /// Only an actual publication needs a live request commit grant; previews and no-ops do not.
+    pub fn is_effectful(&self) -> bool {
+        self.params["dry_run"].as_bool() != Some(true) && self.edit.replacement.is_some()
+    }
+}
+
 /// Disposable draft and preview records shared by both clients.
 struct Edit {
     replacement: Option<Arc<Project>>,
@@ -395,7 +402,8 @@ impl Session {
     }
 
     /// Recheck one prepared edit and either return its read-only preview or publish one change.
-    /// A live host must also recheck its request lease and UI policy before calling this method.
+    /// A live host must also recheck its request lease and UI policy, and obtain its commit
+    /// grant immediately before calling this method for an effectful edit.
     ///
     /// # Errors
     /// A read-only scope returns `OutOfScope`; a prepared edit from a different session or obsolete snapshot returns `StaleRevision`.

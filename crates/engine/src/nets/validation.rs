@@ -573,6 +573,32 @@ impl Project {
         }
     }
 
+    /// Number of identity rows available to a bounded, read-only pair chooser job.
+    pub fn pair_chooser_identity_count(&self) -> usize {
+        self.net_registry.records.len()
+    }
+
+    /// Read one persisted identity for the pair chooser without building a graph. Use the
+    /// existing display name when connectivity has been prepared; the stable ID and assigned
+    /// presentation number remain usable on snapshots whose disposable name cache is cold.
+    pub fn pair_chooser_identity(&self, index: usize) -> Option<(uuid::Uuid, bool, String)> {
+        let record = self.net_registry.records.get(index)?;
+        let active = matches!(record.state, State::Active {});
+        let name = if active {
+            self.named_graph
+                .get()
+                .and_then(|graph| {
+                    let endpoint = self.anchor_endpoint(&record.primary)?;
+                    let index = graph.net_index_for_endpoint(endpoint)?;
+                    graph.borrowed_net_name(index)
+                })
+                .map_or_else(|| record.generated_number.map_or_else(|| "Active net".into(), |n| format!("Net-{n:04}")), str::to_owned)
+        } else {
+            "Retained net".into()
+        };
+        Some((record.id, active, name))
+    }
+
     /// Inspect persistent and revision-derived addresses without promotion, allocation or edits.
     /// Derived membership remains in the ordinary netlist; each row here supplies a typed key.
     /// Explicit differential relationships appear only when stored.

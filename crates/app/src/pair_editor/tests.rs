@@ -52,6 +52,20 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     click_tab(h, "Analyze");
     click(h, "Edit net classes, assignments and board defaults.");
     click(h, "Differential pairs…");
+    wait_for_choices(h);
+}
+
+/// Small fixtures finish their bounded capture and filter work before chooser interaction.
+fn wait_for_choices(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..64 {
+        if matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.pages.is_some() && !edit.choices.busy()
+            && edit.query_key.as_ref().is_some_and(|(selected, query)| *selected == edit.selected && query == &edit.search))
+        {
+            return;
+        }
+        h.step();
+    }
+    panic!("pair chooser did not prepare: {:?}", h.state().dialog);
 }
 
 /// Choose exact UI rows, including polarity and record selection, through shared combo controls.
@@ -59,6 +73,7 @@ fn select(h: &mut Harness<'_, PcbApp>, field: &str, row: &str) {
     h.get_by_role_and_label(egui::Role::ComboBox, field).click();
     h.run();
     click(h, row);
+    wait_for_choices(h);
 }
 
 /// Drive the ordinary text field with focused input rather than modifying the draft directly.
@@ -231,6 +246,144 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
     assert_eq!(session.revision(), revision + 1);
     let final_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(decode_documents(&final_docs).unwrap().differential_pairs()[0].id, pair);
+}
+
+/// Build a legal native snapshot with 1,000 active identities and 250 existing pairs, without
+/// timing setup/decoding or executing thousands of individual topology transactions.
+fn large_chooser_project() -> Arc<Project> {
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents};
+    let (mut h, choices) = fixture().unwrap();
+    mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":nets::new_pair_id().unwrap(),"name":"Seed","positive":choices[0].0,"negative":choices[1].0}))
+        .unwrap();
+    let mut docs = bytes(h.state()).unwrap();
+    let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
+    let component = root["components"][0].clone();
+    let symbol = sheet["symbols"][0].clone();
+    let wire = sheet["wires"][0].clone();
+    let record = root["net_registry"]["records"][0].clone();
+    for i in 0_u64..997 {
+        let base = 10_000 + i * 5;
+        let grid_index = i64::try_from(i).unwrap();
+        let x = -965_200_000 + (grid_index % 35) * 50_800_000;
+        let y = -952_500_000 + (grid_index / 35) * 50_800_000;
+        for j in 0..2 {
+            let mut part = component.clone();
+            let reference = 100 + i * 2 + j;
+            part["id"] = json!(base + j);
+            part["reference_number"] = json!(reference);
+            part["reference"] = json!(format!("R{reference}"));
+            root["components"].as_array_mut().unwrap().push(part);
+            let mut placed = symbol.clone();
+            placed["id"] = json!(base + 2 + j);
+            placed["component"] = json!(base + j);
+            placed["x_nm"] = json!(x + i64::try_from(j).unwrap() * 25_400_000);
+            placed["y_nm"] = json!(y);
+            sheet["symbols"].as_array_mut().unwrap().push(placed);
+        }
+        let mut route = wire.clone();
+        route["id"] = json!(base + 4);
+        route["from"] = json!({"symbol":base+2,"pin":"1"});
+        route["to"] = json!({"symbol":base+3,"pin":"1"});
+        route.as_object_mut().unwrap().remove("bends");
+        sheet["wires"].as_array_mut().unwrap().push(route);
+        let mut identity = record.clone();
+        identity["id"] = json!(Uuid::from_u128(u128::from(i) + 1));
+        identity["generated_number"] = json!(i + 100);
+        identity["primary"]["object"] = json!(base);
+        identity["fallbacks"] = json!([]);
+        root["net_registry"]["records"].as_array_mut().unwrap().push(identity);
+    }
+    for i in 0_u128..249 {
+        root["net_registry"]["pairs"].as_array_mut().unwrap().push(json!({
+            "id":Uuid::from_u128(10_000+i),"positive":Uuid::from_u128(2*i+1),"negative":Uuid::from_u128(2*i+2),"name":format!("Pair {i:03}")
+        }));
+    }
+    for field in ["records", "pairs"] {
+        root["net_registry"][field].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    }
+    root["numeric_id_high_water"] = json!(10_000 + 5 * 997);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&root).unwrap());
+    docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+    decode_documents(&docs).unwrap()
+}
+
+/// Exercise the real modal from a current editor view, including unchanged frames and a
+/// worst-case no-match search. Verify bounded visits and record elapsed times without thresholds.
+#[test]
+fn large_pair_chooser_reuses_capture_and_bounds_filter_frames() {
+    use crate::board_drc::jobs::Work;
+    use std::time::Instant;
+    let project = large_chooser_project();
+    assert_eq!((project.pair_chooser_identity_count(), project.differential_pairs().len()), (1000, 250));
+    let (mut h, _) = fixture().unwrap();
+    let app = h.state_mut();
+    app.session.open_snapshot(project);
+    app.views.active.bind_opened_project(&app.session);
+    h.run();
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    let opening = Instant::now();
+    h.state_mut().begin_pairs_from(source).unwrap();
+    let Dialog::Pairs(edit) = &mut h.state_mut().dialog else { panic!("expected editor modal") };
+    let admission = opening.elapsed();
+    assert_eq!(edit.choices.progress().unwrap().completed, 0);
+    assert!(edit.index.is_none());
+    let batch = <choices::Job as Work>::BROWSER_BATCH;
+    let mut progress = 0;
+    let mut capture_frames = 0;
+    while edit.index.is_none() && capture_frames < 64 {
+        edit.poll_choices(true);
+        if let Some(work) = edit.choices.progress() {
+            assert!(work.completed - progress <= batch);
+            progress = work.completed;
+        }
+        capture_frames += 1;
+    }
+    assert_eq!(progress, 1_250 / batch * batch);
+    assert_eq!(capture_frames, 1_250 / batch + 1);
+    let index = edit.index.clone().unwrap();
+    assert_eq!(index.active_unpaired, 500);
+    for _ in 0..64 {
+        edit.poll_choices(true);
+        if edit.pages.is_some() {
+            break;
+        }
+    }
+    assert_eq!(edit.pages.as_ref().unwrap().positive.len(), 51);
+    let initial_pages = opening.elapsed();
+    let stored = edit.choices.completed;
+    let unchanged = Instant::now();
+    for _ in 0..120 {
+        edit.poll_choices(true);
+        assert!(!edit.choices.busy());
+    }
+    assert_eq!(edit.choices.completed, stored);
+    let unchanged = unchanged.elapsed();
+
+    let filtering = Instant::now();
+    edit.search = "no matching choice".into();
+    progress = 0;
+    let mut filter_frames = 0;
+    while filter_frames < 64 {
+        edit.poll_choices(true);
+        filter_frames += 1;
+        if let Some(work) = edit.choices.progress() {
+            assert!(work.completed - progress <= batch);
+            progress = work.completed;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(progress, 1_250 / batch * batch);
+    assert_eq!(filter_frames, 1_250 / batch + 1);
+    assert!(Arc::ptr_eq(&index, edit.index.as_ref().unwrap()));
+    let pages = edit.pages.as_ref().unwrap();
+    assert!(pages.pairs.is_empty() && pages.positive.is_empty() && pages.negative.is_empty());
+    eprintln!(
+        "1,000 identities/250 pairs: admission {admission:?}; initial pages {initial_pages:?}; 120 unchanged picker frames {unchanged:?}; no-match query {filter_frames} slices {:?}",
+        filtering.elapsed()
+    );
 }
 
 /// An existing pair adds controls at the top; a short host can still scroll to edit the
@@ -422,6 +575,7 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
 
     // Switching to New pair filters out both the already-paired positive net and the retired negative net.
     click(&mut h, "New pair");
+    wait_for_choices(&mut h);
     h.get_by_role_and_label(egui::Role::ComboBox, "Positive net").click();
     h.run();
     assert!(h.query_by_label(&choices[2].1).is_some(), "expected active unpaired net {spare}");

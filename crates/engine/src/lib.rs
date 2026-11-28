@@ -213,6 +213,8 @@ enum ParamKind {
     ClassSet,
     ClassId,
     PairId,
+    PairName,
+    PairRevision,
     ClassTarget,
     IntentVersion,
     IntentTarget,
@@ -383,7 +385,11 @@ impl ParamKind {
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
-            Self::ClassId | Self::PairId => json!({"type":"string","format":"uuid"}),
+            Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
+                "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
+            Self::PairName => nets::pair_name_schema(),
+            Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
@@ -758,9 +764,18 @@ impl ParamKind {
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
-            Self::PairId => {
-                value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|_| ()).ok_or("must identify a differential pair by UUID")
-            }
+            Self::PairId => value
+                .as_str()
+                .filter(|text| text.len() == 36)
+                .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a record by a non-nil hyphenated UUID"),
+            // PairValidation checks authored text in the shared preparation job.
+            Self::PairName if value.is_string() => Ok(()),
+            Self::PairName => Err("must be a pair name string"),
+            Self::PairRevision if value.as_u64().is_some() => Ok(()),
+            Self::PairRevision => Err("must be an unsigned 64-bit JSON integer token without a fraction or exponent"),
             Self::NetAppearance => nets::validate_appearance_patch(value),
             Self::NetPropertyTargets => nets::validate_property_targets(value),
             Self::NetPropertyChanges => nets::validate_property_changes(value),
@@ -1114,13 +1129,19 @@ const BOARD: Param = Param {
 };
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const PAIR_REVISION: Param = Param {
+    name: "expected_revision",
+    kind: ParamKind::PairRevision,
+    required: true,
+    summary: "Revision from inspect_project; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
+};
 const PAIR_ID: Param = Param { name: "pair", kind: ParamKind::PairId, required: true, summary: "Pair UUID; use a fresh UUID for creation" };
 const PAIR_NAME: Param =
-    Param { name: "name", kind: ParamKind::Text, required: true, summary: "Trimmed nonempty display name, up to 200 characters" };
+    Param { name: "name", kind: ParamKind::PairName, required: true, summary: "Trimmed nonempty display name, up to 200 characters" };
 const PAIR_POSITIVE: Param =
-    Param { name: "positive", kind: ParamKind::NetId, required: true, summary: "Persistent positive net UUID in this registry" };
+    Param { name: "positive", kind: ParamKind::PairId, required: true, summary: "Persistent positive net UUID in this registry" };
 const PAIR_NEGATIVE: Param =
-    Param { name: "negative", kind: ParamKind::NetId, required: true, summary: "Persistent negative net UUID in this registry" };
+    Param { name: "negative", kind: ParamKind::PairId, required: true, summary: "Persistent negative net UUID in this registry" };
 const PAIR_DRY_RUN: Param = Param {
     name: "dry_run",
     kind: ParamKind::Flag,
@@ -2976,19 +2997,19 @@ const CATALOG: &[Command] = &[
         id: nets::CREATE_PAIR,
         title: "Create Differential Pair",
         summary: "Record two distinct persistent nets as an explicitly ordered pair in one undo step.",
-        params: &[EXPECTED_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN],
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN],
     },
     Command {
         id: nets::UPDATE_PAIR,
         title: "Edit Differential Pair",
         summary: "Replace a pair's display name and members, preserving its UUID and clearing review state on live endpoint repair or explicit review.",
-        params: &[EXPECTED_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN, PAIR_REVIEWED],
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN, PAIR_REVIEWED],
     },
     Command {
         id: nets::REMOVE_PAIR,
         title: "Remove Differential Pair",
         summary: "Remove one relationship without changing either of its member nets.",
-        params: &[EXPECTED_REVISION, PAIR_ID, PAIR_DRY_RUN],
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
     },
     Command {
         id: nets::intent::SET,

@@ -151,10 +151,15 @@ preserved and remain reportable.
 ## Differential pairs
 
 `nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
-`expected_revision` and a `pair` UUID. Use a fresh, non-nil UUID to create a
-pair, or read its saved UUID from `project.inspect` (`project.net_registry.pairs`)
-for updates and removal. Create and update also take `name`, `positive` and
-`negative`. The two members must be distinct persistent net UUIDs in the open
+`expected_revision` and a `pair` UUID. Encode the revision as an unsigned
+64-bit JSON integer token without a fraction or exponent: for instance, `1`,
+not `1.0` or `1e0`. JSON Schema's `integer` type checks the numeric value, not
+its original token. Use a fresh UUID to create a pair, or read its saved UUID
+from `project.inspect` (`project.net_registry.pairs`) for updates and removal.
+Create and update also take `name`, `positive` and `negative`. A name must be
+trimmed, control-free, and contain 1–200 Unicode code points. UUIDs are non-nil
+hyphenated strings; the engine compares parsed identities regardless of letter
+case. The two members must be distinct persistent net UUIDs in the open
 project's registry and cannot belong to another pair; new pairs and changed
 endpoints require active (live) net members. Display names do not
 identify pairs or nets. Remove takes only the pair UUID and revision and leaves
@@ -172,6 +177,9 @@ Set `dry_run: true` on any of the three commands to validate it and return a
 A missing record on either side is `null`. Dry runs do not publish state or add
 history. To apply the proposed edit, send the same parameters without `dry_run`.
 These commands honor the caller's command API version pin, including dry runs.
+For live MCP and Assistant requests, cancellation before the commit grant
+leaves the document and history unchanged. Previews and identical updates do
+not consume the grant.
 A stale revision returns `stale_revision`; a missing pair on update or removal
 returns `not_found`; exceeding the pair count, registry byte limit, or native
 per-file or project byte budget returns `cap_exceeded`. Each applied change has

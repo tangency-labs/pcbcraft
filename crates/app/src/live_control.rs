@@ -678,8 +678,14 @@ impl PcbApp {
         }
     }
 
-    /// Retire obsolete work before polling and recheck the live lease at the publication boundary.
+    /// Retire obsolete work before polling and arbitrate any publication against the live peer.
     pub(super) fn poll_remote_pair(&mut self, ctx: &egui::Context) {
+        self.poll_remote_pair_with_boundary(ctx, |_| {});
+    }
+
+    /// The boundary hook lets tests deterministically schedule transport cancellation after the
+    /// final lease read. The grant itself still decides which side wins.
+    fn poll_remote_pair_with_boundary(&mut self, ctx: &egui::Context, before_commit: impl FnOnce(&RequestAuthority)) {
         const OBSOLETE: &str = "Pair preparation canceled, disconnected or project changed";
         let valid = self.remote_pair.request.as_ref().is_some_and(|(request, owner)| self.pair_lease_current(request, owner));
         if !valid || !self.remote_pair.queue.source().is_some_and(|source| source.is_current(&self.session)) {
@@ -703,6 +709,12 @@ impl PcbApp {
                     let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
                     if !self.pair_lease_current(&request, &owner) {
                         return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                    }
+                    if edit.is_effectful() {
+                        before_commit(&request.authority);
+                        if !request.authority.grant_commit(request.deadline) {
+                            return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                        }
                     }
                     self.session.complete_pair_edit(edit, inspect).map_err(Failure::from)
                 })
@@ -2155,6 +2167,97 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
         assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Exercise real live pair dispatch on both sides of the commit boundary. A transport
+    /// cancellation after the lease read leaves the current snapshot and history untouched.
+    #[test]
+    fn remote_pair_publication_arbitrates_cancellation_at_commit_boundary() {
+        let (mut app, ctx, _) = fixture();
+        let pins: Vec<_> = (0..4)
+            .map(|i| {
+                app.session
+                    .apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":i * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}))
+                    .unwrap();
+                json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"})
+            })
+            .collect();
+        for [a, b] in pins.as_chunks::<2>().0 {
+            app.session.apply(pcbcraft_engine::CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":app.session.revision()})).unwrap();
+            app.session.apply(nets::PROMOTE, &json!({"anchor":a,"expected_revision":app.session.revision()})).unwrap();
+        }
+        let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+        let ids: Vec<_> = registry["nets"].as_array().unwrap().iter().map(|net| net["id"].clone()).collect();
+        let [positive, negative] = ids.as_slice() else { panic!("two independently promoted nets") };
+        let id = nets::new_pair_id().unwrap();
+        let name = "Link";
+        let make_body = |command, revision, dry_run| {
+            json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":{
+                "pair":id,"positive":positive,"negative":negative,"name":name,"dry_run":dry_run,"expected_revision":revision}}})
+        };
+        app.session.apply("project.rename", &json!({"name":"Redo witness"})).unwrap();
+        let redo = app.session.snapshot().unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let (preview, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, true));
+        app.start_remote_pair(&ctx, preview, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("preview does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["pair_change"]["changed"], true);
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+
+        let (cancelled, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, false));
+        app.start_remote_pair(&ctx, cancelled, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |authority| authority.cancel());
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["code"], "cancelled");
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Cancelled);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&redo, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        let revision = app.session.revision();
+        let (live, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, false));
+        app.start_remote_pair(&ctx, live, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["revision"], revision + 1);
+        authority.cancel();
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Committing);
+        let after = app.session.snapshot().unwrap();
+        assert_eq!(after.differential_pairs()[0].id, id);
+
+        let (noop, reply, authority) = request(&app, make_body(nets::UPDATE_PAIR, revision + 1, false));
+        app.start_remote_pair(&ctx, noop, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("no-op does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["revision"], revision + 1);
+        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
     }
 
     /// An effectful deferred `pcb.merge_tracks` apply must acquire `RequestAuthority::grant_commit`

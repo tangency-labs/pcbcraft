@@ -104,8 +104,11 @@ For a new pair, enter a name and choose the positive and negative nets explicitl
 The net pickers list active nets that are not already in another pair; an existing
 pair's own endpoints stay selectable even when retired. If a derived net has no
 persistent ID yet, promote it before pairing. To edit or remove an existing pair,
-select it from the pair picker. A retained member without a current name is shown
-by UUID. A pair that needs review shows its reason. Renaming keeps it. Saving
+select it from the pair picker. Wait for the chooser list to finish preparing,
+then use **Filter choices** to search by name or UUID. A retained member without
+a current name is shown by UUID. On a snapshot without cached net names, an
+active choice shows its assigned net number when available and always shows its
+UUID. A pair that needs review shows its reason. Renaming keeps it. Saving
 with a changed member clears it when both members are then live, and so does
 **Mark reviewed** (enabled only when both members are live). **New pair**
 explains when fewer than two active unpaired nets are available.
