@@ -59,6 +59,9 @@ pub struct Options {
     pub spoke_width_nm: i64,
     pub connection: Connection,
     pub min_island_area_nm2: u64,
+    /// Remove filled islands that touch no pad, via or track of the zone's net.
+    #[serde(default)]
+    pub remove_unconnected_islands: bool,
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -73,6 +76,7 @@ impl Default for Options {
             spoke_width_nm: 300_000,
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
+            remove_unconnected_islands: false,
         }
     }
 }
@@ -157,6 +161,60 @@ pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Validate all authored records against this physical board; inactive net identities remain inspectable.
+pub(crate) fn validate(project: &Project) -> Result<(), String> {
+    let mut check = ZoneValidation::default();
+    check.check_count(project)?;
+    for zone in &project.board.zones {
+        check.row(project, zone)?;
+    }
+    Ok(())
+}
+
+/// Retain cross-row zone resource and identity checks between native writer batches.
+#[derive(Default)]
+pub(crate) struct ZoneValidation {
+    points: usize,
+    ids: BTreeSet<Uuid>,
+}
+
+impl ZoneValidation {
+    /// Reject excessive zone counts before visiting any polygon.
+    pub(crate) fn check_count(&self, project: &Project) -> Result<(), String> {
+        if project.board.zones.len() > MAX_ZONES {
+            return Err("Zone resource limit exceeded.".into());
+        }
+        Ok(())
+    }
+
+    /// Check one zone's electrical owner, shape and cumulative point contribution.
+    pub(crate) fn row(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
+        self.owner(project, z)?;
+        validate_outline(&z.points)
+    }
+
+    /// Check one zone's cumulative point contribution, identity, net, copper layer and options,
+    /// leaving its outline to [`validate_outline`] or the batched [`ZoneValidationSteps`].
+    fn owner(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
+        self.points += z.points.len();
+        if self.points > MAX_TOTAL_POINTS {
+            return Err("Zone resource limit exceeded.".into());
+        }
+        if z.id.is_nil() || !self.ids.insert(z.id) || !project.net_registry.has_canonical_record(z.net) {
+            return Err("Zone has a duplicate/nil identity or unregistered net.".into());
+        }
+        if !project
+            .board
+            .setup
+            .as_ref()
+            .is_some_and(|s| s.layers().iter().any(|l| l.id == z.layer && l.purpose == super::setup::LayerPurpose::Copper))
+        {
+            return Err("Zone needs a copper layer on its board.".into());
+        }
+        z.options.validate()
+    }
+}
+
 /// Work units required to validate one zone: at least one unit, plus one per
 /// [`ZONE_VALIDATION_EDGES_PER_UNIT`] outline edges.
 fn zone_validation_units(zone: &Zone) -> usize {
@@ -164,8 +222,8 @@ fn zone_validation_units(zone: &Zone) -> usize {
 }
 /// Resumable validator for a board's authored copper zones.
 ///
-/// Enforces the board-wide zone and total-vertex limits once at startup, then validates each
-/// zone's identity, net registration, copper layer, options and outline in bounded batches of at
+/// Enforces the board-wide zone and total-vertex limits once at startup, then applies the
+/// [`ZoneValidation`] row checks to each zone and validates its outline in bounded batches of at
 /// most [`ZONE_VALIDATION_EDGES_PER_UNIT`] polygon edges per work unit. Dropping the validator
 /// mid-run cancels cleanly with no side effects.
 pub(crate) struct ZoneValidationSteps {
@@ -173,12 +231,12 @@ pub(crate) struct ZoneValidationSteps {
     zone_cursor: usize,
     edge_cursor: usize,
     area: i128,
-    ids: BTreeSet<Uuid>,
+    rows: ZoneValidation,
 }
 impl ZoneValidationSteps {
     /// Start before checking board-wide limits and the first zone.
     pub(crate) fn new() -> Self {
-        Self { checked_limits: false, zone_cursor: 0, edge_cursor: 0, area: 0, ids: BTreeSet::new() }
+        Self { checked_limits: false, zone_cursor: 0, edge_cursor: 0, area: 0, rows: ZoneValidation::default() }
     }
     /// Work units required to validate every zone on the board (zero when no zones exist).
     pub(crate) fn total(project: &Project) -> usize {
@@ -195,7 +253,8 @@ impl ZoneValidationSteps {
             if *budget == 0 {
                 return Ok(false);
             }
-            if zones.len() > MAX_ZONES || zones.iter().fold(0usize, |acc, z| acc.saturating_add(z.points.len())) > MAX_TOTAL_POINTS {
+            self.rows.check_count(project)?;
+            if zones.iter().fold(0usize, |acc, z| acc.saturating_add(z.points.len())) > MAX_TOTAL_POINTS {
                 return Err("Zone resource limit exceeded.".into());
             }
             self.checked_limits = true;
@@ -206,18 +265,7 @@ impl ZoneValidationSteps {
             }
             let z = &zones[self.zone_cursor];
             if self.edge_cursor == 0 {
-                if z.id.is_nil() || !self.ids.insert(z.id) || project.net_registry.record(z.net).is_none() {
-                    return Err("Zone has a duplicate/nil identity or unregistered net.".into());
-                }
-                if !project
-                    .board
-                    .setup
-                    .as_ref()
-                    .is_some_and(|s| s.layers().iter().any(|l| l.id == z.layer && l.purpose == super::setup::LayerPurpose::Copper))
-                {
-                    return Err("Zone needs a copper layer on its board.".into());
-                }
-                z.options.validate()?;
+                self.rows.owner(project, z)?;
                 validate_outline_vertices(&z.points)?;
                 self.area = 0;
             }
@@ -238,11 +286,6 @@ impl ZoneValidationSteps {
         }
         Ok(true)
     }
-}
-/// Validate all authored records against this physical board; inactive net identities remain inspectable.
-pub(crate) fn validate(project: &Project) -> Result<(), String> {
-    let mut budget = usize::MAX;
-    if ZoneValidationSteps::new().step(project, &mut budget)? { Ok(()) } else { Err("zone validation did not complete".into()) }
 }
 impl Project {
     /// Report historical net state instead of silently redirecting a zone after a merge or split.
@@ -360,7 +403,7 @@ impl Session {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
 }
 
 #[cfg(test)]

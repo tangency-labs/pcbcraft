@@ -735,10 +735,11 @@ mod regeneration {
         assert_eq!(session.undo.len(), history.0);
     }
 
-    /// A board header with hundreds of graphics and zones is size-checked in bounded units: every
-    /// step serializes at most its budget of header records, dropping a job mid-header leaves
-    /// project, revision and Undo unchanged, and budget-1 stepping, one large step and a check
-    /// resumed after stopping mid-header all count exactly the saved board document's bytes.
+    /// A board with hundreds of graphics and zones is size-checked in bounded units: every step
+    /// serializes at most its budget of board records (the metadata header steps one setup record
+    /// at a time), dropping a job partway leaves project, revision and Undo unchanged, and budget-1
+    /// stepping, one large step and a check resumed after stopping partway all count exactly the
+    /// saved board document's bytes.
     #[test]
     fn board_size_check_header_is_bounded_resumable_and_byte_exact() {
         use crate::board::track::{
@@ -841,6 +842,9 @@ mod regeneration {
         assert_eq!(view(&session).teardrops().len(), COUNT);
 
         let before = session.snapshot().unwrap();
+        // A lower bound on the size check's units: one per setup record, graphics layer and item,
+        // zone and arc, the metadata header's opening and closing units (the "2"), and at least
+        // one per baseline entry.
         let header_units = {
             let setup = before.board.setup.as_ref().unwrap();
             let baseline = before.board.baseline.as_ref().map_or(0, |b| 1 + b.components.len() + b.nets.len());
@@ -862,7 +866,8 @@ mod regeneration {
         let first = first_record.unwrap().on(view(&session).target);
         let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
-        // Stop a job partway through the header (inside graphics and zones) and drop it.
+        // Stop a job partway through the size check (inside zone validation, the header and the
+        // graphics) and drop it.
         let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
         for _ in 0..50_000 {
             if canceled.progress().stage == "Checking board size" {
@@ -934,11 +939,16 @@ mod regeneration {
 
         let mut single = BoardSizeCheck::new(true);
         let mut steps = 0usize;
+        let mut previous_total = 0usize;
         let _ = take_board_record_writes();
         while !single.step(&committed, 1).unwrap() {
             assert!(take_board_record_writes() <= 1);
             steps += 1;
-            assert_eq!(single.progress(&committed), (steps, total));
+            let (completed, running_total) = single.progress(&committed);
+            assert_eq!(completed, steps);
+            assert!(completed <= running_total && running_total <= total);
+            assert!(running_total >= previous_total);
+            previous_total = running_total;
         }
         assert!(take_board_record_writes() <= 1);
         assert!(steps >= header_units);
@@ -949,7 +959,9 @@ mod regeneration {
         for _ in 0..header_units / 2 {
             assert!(!resumed.step(&committed, 1).unwrap());
         }
-        assert_eq!(resumed.progress(&committed), (header_units / 2, total));
+        let (completed, running_total) = resumed.progress(&committed);
+        assert_eq!(completed, header_units / 2);
+        assert!(completed <= running_total && running_total <= total);
         assert!(resumed.step(&committed, usize::MAX).unwrap());
         assert_eq!(resumed.progress(&committed), (total, total));
         assert_eq!(resumed.byte_count(), saved_board);
@@ -957,7 +969,7 @@ mod regeneration {
 
     /// A board with a large accepted baseline validates and encodes the baseline in bounded,
     /// cancellable units: every step respects its per-call budget, dropping a job mid-baseline
-    /// (in components or nets) leaves project, revision and Undo unchanged, resumable encoding
+    /// leaves project, revision and Undo unchanged, resumable encoding
     /// matches single-shot `Baseline::encode` and the saved board document byte-for-byte, and
     /// resumable validation still rejects non-canonical baselines.
     #[test]
@@ -966,7 +978,7 @@ mod regeneration {
             Track, Via,
             tests::{copper_layers, routed_fixture},
         };
-        use crate::board::update::{BaselineSteps, DISPLAY_FORMAT, NET_ORIGIN_FORMAT, NetState, TerminalKey};
+        use crate::board::update::{BaselineEncoding, DISPLAY_FORMAT, NET_ORIGIN_FORMAT, NetState, TerminalKey};
         use crate::persistence::{BoardSizeCheck, ENTRY_POINT, decode_documents, project_board_path, take_board_record_writes};
         use std::sync::Arc;
 
@@ -1063,10 +1075,18 @@ mod regeneration {
             let setup = before.board.setup.as_ref().unwrap();
             1 + setup.materials().len() + setup.layers().len() + setup.stackup().strata.len()
         };
-        let baseline_units = BaselineSteps::total(baseline);
-        assert_eq!(baseline_units, 1 + baseline.components.len() + baseline.nets.len());
-        let mid_components = setup_units + 1 + EXTRA_COMPONENTS / 2;
-        let mid_nets = setup_units + 1 + baseline.components.len() + EXTRA_NETS / 2;
+        // A lower bound on the baseline's encoding steps: validation and emission each visit
+        // every component and net at least once.
+        let baseline_units = 2 * (1 + baseline.components.len() + baseline.nets.len());
+        // Pause points inside the size check, where the large baseline dominates the step count.
+        let before_units = {
+            let mut check = BoardSizeCheck::new(true);
+            assert!(check.step(&before, usize::MAX).unwrap());
+            check.progress(&before).1
+        };
+        assert!(before_units > setup_units + baseline_units);
+        let mid_components = before_units / 3;
+        let mid_nets = 2 * before_units / 3;
 
         let before_bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
@@ -1075,7 +1095,8 @@ mod regeneration {
         let first = first_record.unwrap().on(view(&session).target);
         let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
-        // Cancel mid-baseline (first inside components, then inside nets) and confirm nothing changed.
+        // Cancel a third and two thirds of the way through the size check (inside the large
+        // baseline) and confirm nothing changed.
         for stop_at in [mid_components, mid_nets] {
             let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
             for _ in 0..50_000 {
@@ -1135,7 +1156,7 @@ mod regeneration {
         session.commit_copper_edit(prepared).unwrap();
         assert_eq!(session.revision(), revision + 1);
 
-        // Resumable baseline encoding at budget 1 matches single-shot `Baseline::encode` byte-for-byte.
+        // Stepped embedded baseline encoding matches single-shot `Baseline::encode` byte-for-byte.
         let committed = session.snapshot().unwrap();
         let committed_baseline = committed.board.baseline.as_ref().unwrap();
         let single_shot = committed_baseline.encode().unwrap();
@@ -1147,20 +1168,18 @@ mod regeneration {
             expected_indented.extend_from_slice(line);
         }
         let mut stepped_bytes = Vec::with_capacity(expected_indented.len());
-        let mut baseline_steps = BaselineSteps::new();
+        let mut encoding = BaselineEncoding::default();
         let mut baseline_step_count = 0usize;
         loop {
-            let mut budget = 1usize;
             let _ = take_board_record_writes();
-            let done = baseline_steps.step_indented(&mut stepped_bytes, committed_baseline, &mut budget).unwrap();
-            assert!(take_board_record_writes() <= 1);
-            assert_eq!(budget, 0);
+            let done = encoding.step(committed_baseline, &mut stepped_bytes, true).unwrap();
+            assert_eq!(take_board_record_writes(), 0);
             baseline_step_count += 1;
             if done {
                 break;
             }
         }
-        assert_eq!(baseline_step_count, baseline_units);
+        assert!(baseline_step_count >= baseline_units);
         assert_eq!(stepped_bytes, expected_indented);
 
         // Whole-step, budget-1, and mid-baseline-resumed board size checks all match the saved board.
@@ -1184,7 +1203,9 @@ mod regeneration {
         while !single.step(&committed, 1).unwrap() {
             assert!(take_board_record_writes() <= 1);
             steps += 1;
-            assert_eq!(single.progress(&committed), (steps, total));
+            let (completed, running_total) = single.progress(&committed);
+            assert_eq!(completed, steps);
+            assert!(completed <= running_total && running_total <= total);
         }
         assert!(take_board_record_writes() <= 1);
         assert!(steps >= setup_units + baseline_units);
@@ -1196,7 +1217,9 @@ mod regeneration {
             for _ in 0..pause_at {
                 assert!(!resumed.step(&committed, 1).unwrap());
             }
-            assert_eq!(resumed.progress(&committed), (pause_at, total));
+            let (completed, running_total) = resumed.progress(&committed);
+            assert_eq!(completed, pause_at);
+            assert!(completed <= running_total && running_total <= total);
             assert!(resumed.step(&committed, usize::MAX).unwrap());
             assert_eq!(resumed.progress(&committed), (total, total));
             assert_eq!(resumed.byte_count(), saved_board);
@@ -1220,8 +1243,8 @@ mod regeneration {
         assert!(error.unwrap().contains("canonical"));
     }
 
-    /// A single baseline net with 8,192 terminals validates and writes at most
-    /// `BASELINE_NET_TERMINALS_PER_UNIT` terminals per budget unit, cancels cleanly mid-net
+    /// A single baseline net with 8,192 terminals validates and writes one baseline encoding step
+    /// (at most one terminal) per budget unit, cancels cleanly mid-net
     /// without mutating project state, and emits bytes identical to `serde_json`, single-shot
     /// `Baseline::encode`, and the saved `board.json` document.
     #[test]
@@ -1230,10 +1253,7 @@ mod regeneration {
             Track, Via,
             tests::{copper_layers, routed_fixture},
         };
-        use crate::board::update::{
-            BASELINE_NET_TERMINALS_PER_UNIT, BaselineSteps, DISPLAY_FORMAT, NET_ORIGIN_FORMAT, NetState, Package, PartInstanceState, TerminalKey,
-            take_baseline_terminals_stepped,
-        };
+        use crate::board::update::{BaselineEncoding, DISPLAY_FORMAT, NET_ORIGIN_FORMAT, NetState, Package, PartInstanceState, TerminalKey};
         use crate::library::{MAX_TERMINALS, parts::PadIds};
         use crate::persistence::{BoardSizeCheck, ENTRY_POINT, decode_documents, project_board_path, take_board_record_writes};
         use std::sync::Arc;
@@ -1241,8 +1261,6 @@ mod regeneration {
         const WIDE_PARTS: usize = 8;
         const WIDE_TERMINALS: usize = WIDE_PARTS * MAX_TERMINALS;
         assert_eq!(WIDE_TERMINALS, 8_192);
-        let wide_net_units = WIDE_TERMINALS.div_ceil(BASELINE_NET_TERMINALS_PER_UNIT);
-        assert_eq!(wide_net_units, 32);
 
         let mut session = routed_fixture();
         let board = view(&session).target.board;
@@ -1353,18 +1371,16 @@ mod regeneration {
         let before = session.snapshot().unwrap();
         let baseline = before.board.baseline.as_ref().unwrap();
         let wide_index = baseline.nets.iter().position(|net| net.terminals.len() == WIDE_TERMINALS).unwrap();
-        let units_before_wide: usize =
-            baseline.nets[..wide_index].iter().map(|net| net.terminals.len().div_ceil(BASELINE_NET_TERMINALS_PER_UNIT).max(1)).sum();
-        let expected_baseline_units: usize = 1
-            + baseline.components.len()
-            + baseline.nets.iter().map(|net| net.terminals.len().div_ceil(BASELINE_NET_TERMINALS_PER_UNIT).max(1)).sum::<usize>();
-        assert_eq!(BaselineSteps::total(baseline), expected_baseline_units);
-
-        let setup_units = {
-            let setup = before.board.setup.as_ref().unwrap();
-            1 + setup.materials().len() + setup.layers().len() + setup.stackup().strata.len()
+        let expected_total_terminals: usize = baseline.nets.iter().map(|net| net.terminals.len()).sum();
+        // The wide net's per-terminal validation and emission steps dominate the size check, so
+        // its midpoint lies inside that net.
+        let before_units = {
+            let mut check = BoardSizeCheck::new(true);
+            assert!(check.step(&before, usize::MAX).unwrap());
+            check.progress(&before).1
         };
-        let mid_wide_net = setup_units + 1 + baseline.components.len() + units_before_wide + (wide_net_units / 2);
+        assert!(before_units > 4 * WIDE_TERMINALS);
+        let mid_wide_net = before_units / 2;
 
         let before_bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
@@ -1372,8 +1388,8 @@ mod regeneration {
         let first = first_record.on(view(&session).target);
         let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
 
-        // Cancel in the middle of the 8,192-terminal net: each step(1) bounds terminals to <= K,
-        // and dropping leaves snapshot, saved bytes, revision, and Undo/Redo unchanged.
+        // Cancel in the middle of the 8,192-terminal net: each step(1) writes at most one board
+        // record, and dropping leaves snapshot, saved bytes, revision, and Undo/Redo unchanged.
         let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
         for _ in 0..50_000 {
             if canceled.progress().stage == "Checking board size" {
@@ -1382,22 +1398,13 @@ mod regeneration {
             assert!(!canceled.step(256));
         }
         assert_eq!(canceled.progress().stage, "Checking board size");
-        let mut terminals_seen_before_cancel = 0usize;
         for expected in 1..=mid_wide_net {
-            let _ = (take_derive_calls(), take_board_record_writes(), take_baseline_terminals_stepped());
+            let _ = (take_derive_calls(), take_board_record_writes());
             assert!(!canceled.step(1));
             assert_eq!(take_derive_calls(), 0);
             assert!(take_board_record_writes() <= 1);
-            let stepped = take_baseline_terminals_stepped();
-            assert!(stepped <= BASELINE_NET_TERMINALS_PER_UNIT);
-            terminals_seen_before_cancel += stepped;
             assert_eq!(canceled.progress().completed, expected);
         }
-        assert!(terminals_seen_before_cancel >= (wide_net_units / 2) * BASELINE_NET_TERMINALS_PER_UNIT);
-        assert!(
-            terminals_seen_before_cancel
-                < WIDE_TERMINALS + baseline.nets.iter().filter(|n| n.terminals.len() != WIDE_TERMINALS).map(|n| n.terminals.len()).sum::<usize>()
-        );
         assert!(canceled.take_result().unwrap().is_none());
         drop(canceled);
 
@@ -1406,8 +1413,9 @@ mod regeneration {
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), history);
 
-        // Resumable budget-1 encoding bounds every step to <= K terminals, counts every terminal,
-        // matches single-shot `Baseline::encode()`, matches `serde_json::to_vec` for the wide net,
+        // Stepped embedded encoding takes at least four steps per terminal (two validation passes,
+        // the membership release and emission), matches single-shot `Baseline::encode()`, matches
+        // `serde_json::to_vec` for the wide net,
         // and appears verbatim inside the saved `board.json`.
         let single_shot = baseline.encode().unwrap();
         let serde_wide = serde_json::to_vec(&baseline.nets[wide_index]).unwrap();
@@ -1426,26 +1434,18 @@ mod regeneration {
         }
 
         let mut stepped_bytes = Vec::with_capacity(expected_indented.len());
-        let mut baseline_steps = BaselineSteps::new();
+        let mut encoding = BaselineEncoding::default();
         let mut step_count = 0usize;
-        let mut total_terminals_stepped = 0usize;
-        let expected_total_terminals: usize = baseline.nets.iter().map(|net| net.terminals.len()).sum();
         loop {
-            let mut budget = 1usize;
-            let _ = (take_board_record_writes(), take_baseline_terminals_stepped());
-            let done = baseline_steps.step_indented(&mut stepped_bytes, baseline, &mut budget).unwrap();
-            assert!(take_board_record_writes() <= 1);
-            let stepped = take_baseline_terminals_stepped();
-            assert!(stepped <= BASELINE_NET_TERMINALS_PER_UNIT);
-            total_terminals_stepped += stepped;
-            assert_eq!(budget, 0);
+            let _ = take_board_record_writes();
+            let done = encoding.step(baseline, &mut stepped_bytes, true).unwrap();
+            assert_eq!(take_board_record_writes(), 0);
             step_count += 1;
             if done {
                 break;
             }
         }
-        assert_eq!(step_count, expected_baseline_units);
-        assert_eq!(total_terminals_stepped, expected_total_terminals);
+        assert!(step_count >= 4 * expected_total_terminals);
         assert_eq!(stepped_bytes, expected_indented);
 
         let saved_board_bytes = &before_bytes[&project_board_path(&before_bytes[ENTRY_POINT]).unwrap().unwrap()];
@@ -1456,13 +1456,169 @@ mod regeneration {
         assert!(saved_board_bytes.windows(expected_embedded.len()).any(|window| window == expected_embedded.as_slice()));
 
         let mut single = BoardSizeCheck::new(true);
-        let _ = (take_board_record_writes(), take_baseline_terminals_stepped());
+        let _ = take_board_record_writes();
         while !single.step(&before, 1).unwrap() {
             assert!(take_board_record_writes() <= 1);
-            assert!(take_baseline_terminals_stepped() <= BASELINE_NET_TERMINALS_PER_UNIT);
         }
         assert!(take_board_record_writes() <= 1);
-        assert!(take_baseline_terminals_stepped() <= BASELINE_NET_TERMINALS_PER_UNIT);
         assert_eq!(single.byte_count(), saved_board_bytes.len());
+    }
+
+    /// A copper job dropped while its board size check is inside several named layer groups
+    /// publishes nothing: each `step(1)` writes at most one board record and advances progress by
+    /// one, and project, saved bytes, revision and Undo/Redo stay unchanged. A fresh job then
+    /// publishes the move with every group kept. The stepped header itself is
+    /// `persistence::documents::tests::board_size_check_steps_layer_groups_one_record_per_unit`.
+    #[test]
+    fn board_size_check_layer_groups_cancel_without_publishing() {
+        use crate::persistence::take_board_record_writes;
+        use std::sync::Arc;
+
+        const GROUPS: usize = 6;
+        let (mut session, intent) = checked_site();
+        let setup = session.project().unwrap().board_setup().unwrap().clone();
+        let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+        let mut grouped = json!(setup);
+        grouped["stackup"]["layer_groups"] = Value::Array(
+            (0..GROUPS).map(|index| json!({"id":crate::fresh_id().unwrap(),"name":format!("Probe group {index}"),"layers":copper})).collect(),
+        );
+        session.apply(crate::SET_BOARD_SETUP, &json!({"setup":grouped,"expected_revision":session.revision()})).unwrap();
+
+        let before = session.snapshot().unwrap();
+        let setup = before.board.setup.as_ref().unwrap();
+        assert_eq!(setup.stackup().layer_groups.len(), GROUPS);
+        assert!(before.board.zones.is_empty() && before.board.arcs.is_empty());
+        // Units before the first group record: three board checks (the zone count, the skipped
+        // zone rows and the identity release; regeneration already validated the teardrops), the
+        // header opening, and one per setup material, layer and stratum. Stop halfway through the
+        // group records.
+        let stop_at = 3 + 1 + setup.materials().len() + setup.layers().len() + setup.stackup().strata.len() + GROUPS / 2;
+        let before_bytes = encode_documents(before.clone()).unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        assert!(history.0 > 0);
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+
+        let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        for _ in 0..50_000 {
+            if canceled.progress().stage == "Checking board size" {
+                break;
+            }
+            assert!(!canceled.step(256));
+        }
+        assert_eq!(canceled.progress().stage, "Checking board size");
+        assert_eq!(canceled.progress().completed, 0);
+        for expected in 1..=stop_at {
+            let _ = (take_derive_calls(), take_board_record_writes());
+            assert!(!canceled.step(1));
+            assert_eq!(take_derive_calls(), 0);
+            assert!(take_board_record_writes() <= 1);
+            assert_eq!(canceled.progress().completed, expected);
+        }
+        assert!(canceled.progress().total > stop_at);
+        assert!(canceled.take_result().unwrap().is_none());
+        drop(canceled);
+
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        let mut finished = false;
+        for _ in 0..50_000 {
+            let _ = take_board_record_writes();
+            if job.step(1) {
+                finished = true;
+                break;
+            }
+            assert!(take_board_record_writes() <= 1);
+        }
+        assert!(finished);
+        let prepared = job.take_result().unwrap().unwrap();
+        session.commit_copper_edit(prepared).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.snapshot().unwrap().board.setup.as_ref().unwrap().stackup().layer_groups.len(), GROUPS);
+    }
+
+    /// In the copper job's size check, a saved baseline net with many names and many distinct
+    /// terminals is stepped one budget unit at a time: no step writes more than one board record,
+    /// progress advances by one per step, and a job dropped in the middle of that baseline leaves
+    /// project, saved bytes, revision and Undo/Redo unchanged. One large size-check step matches
+    /// the saved board bytes. The per-unit name and seen-terminal release bound is
+    /// `persistence::documents::tests::board_size_check_releases_baseline_names_and_seen_terminals_one_per_unit`.
+    #[test]
+    fn board_size_check_baseline_names_cancel_without_publishing() {
+        use crate::board::update::{DISPLAY_FORMAT, NET_ORIGIN_FORMAT, NetState, TerminalKey};
+        use crate::persistence::{BoardSizeCheck, ENTRY_POINT, decode_documents, project_board_path, take_board_record_writes};
+        use std::sync::Arc;
+
+        const PARTS: u64 = 256;
+        const NAMES: usize = 512;
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        {
+            let board_data = Arc::make_mut(&mut project.board);
+            let baseline = Arc::make_mut(board_data.baseline.as_mut().unwrap());
+            let template = baseline.components.values().next().unwrap().clone();
+            let stores_display = matches!(baseline.format.as_str(), DISPLAY_FORMAT | NET_ORIGIN_FORMAT);
+            for index in 0..PARTS {
+                let id = 20_000 + index;
+                let mut copy = template.clone();
+                copy.reference = format!("R{id}");
+                baseline.components.insert(id, copy);
+            }
+            baseline.nets.push(NetState {
+                display_name: stores_display.then(|| "MANY_NAMES".to_string()),
+                terminals: (0..PARTS).map(|index| TerminalKey { component: 20_000 + index, terminal: template.terminals[0].clone() }).collect(),
+                names: (0..NAMES).map(|index| format!("ALIAS_{index:04}")).collect(),
+                origin: None,
+            });
+            baseline.nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
+        }
+        project.numeric_id_high_water = Some(project.allocation_high_water());
+        let saved = encode_documents(Arc::new(project)).unwrap();
+        session.open_snapshot(decode_documents(&saved).unwrap());
+        session.apply("project.rename", &json!({"name":"Many baseline names"})).unwrap();
+
+        let before = session.snapshot().unwrap();
+        let before_bytes = encode_documents(before.clone()).unwrap();
+        let saved_board = before_bytes[&project_board_path(&before_bytes[ENTRY_POINT]).unwrap().unwrap()].len();
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&before, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved_board);
+        let (before_units, _) = whole.progress(&before);
+        // The many-names net's per-name and per-terminal steps dominate, so the midpoint lies in
+        // the baseline.
+        assert!(before_units > 3 * NAMES + 4 * PARTS as usize);
+        let midway = before_units / 2;
+
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        for _ in 0..50_000 {
+            if canceled.progress().stage == "Checking board size" {
+                break;
+            }
+            assert!(!canceled.step(256));
+        }
+        assert_eq!(canceled.progress().stage, "Checking board size");
+        for expected in 1..=midway {
+            let _ = (take_derive_calls(), take_board_record_writes());
+            assert!(!canceled.step(1));
+            assert_eq!(take_derive_calls(), 0);
+            assert!(take_board_record_writes() <= 1);
+            let progress = canceled.progress();
+            assert_eq!(progress.completed, expected);
+            assert!(progress.completed <= progress.total);
+        }
+        assert!(canceled.take_result().unwrap().is_none());
+        drop(canceled);
+
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
     }
 }

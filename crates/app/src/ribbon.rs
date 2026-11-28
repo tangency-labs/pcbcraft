@@ -61,6 +61,7 @@ enum Action {
     HierarchicalLabel,
     Text,
     NewSheet,
+    MoveToNewSheet,
     Subsheet,
     Wire,
     NoConnect,
@@ -199,7 +200,9 @@ const LIBRARIES: &[Group] = &[
         extras: &[],
     },
 ];
-const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: &[] }];
+const SHEET_EXTRAS: &[ToolSpec] =
+    &[tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", "")];
+const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
 
 impl Action {
     /// Keep future controls visible on wide ribbons but out of compact promoted rows.
@@ -219,6 +222,7 @@ impl Action {
                 | Self::EditDefinitionCopy
                 | Self::HierarchicalLabel
                 | Self::NewSheet
+                | Self::MoveToNewSheet
                 | Self::Subsheet
                 | Self::Wire
                 | Self::Move
@@ -247,9 +251,7 @@ impl Action {
         let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
         match self {
             Self::Copy | Self::Cut | Self::Duplicate => {
-                project
-                    && schematic
-                    && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_sheet_symbol.is_some())
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,
@@ -276,19 +278,27 @@ impl Action {
                     }
             }
             Self::NewSheet => app.session.available(pcbcraft_engine::sheets::CREATE_SHEET),
+            Self::MoveToNewSheet => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (!app.views.active.schematic.selection.symbols.is_empty() || !app.views.active.schematic.selection.net_labels.is_empty())
+            }
             Self::Move | Self::Rotate => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
-                        || app.views.active.schematic.selection.single_net_label().is_some())
+                        || app.views.active.schematic.selection.single_net_label().is_some()
+                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
-                schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && (app.views.active.schematic.selection.single_symbol().is_some() || app.views.active.schematic.selection.len() > 1)
             }
             Self::Delete => {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
-                        || app.views.active.schematic.selected_sheet_symbol.is_some()
+                        || app.views.active.schematic.selected_hierarchy.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
@@ -382,6 +392,7 @@ impl PcbApp {
             Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
+            Action::MoveToNewSheet => self.begin_split_sheet(),
             Action::NewSheet => {
                 self.begin_sheet_edit(self.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
                 if matches!(self.dialog, Dialog::Sheet(_)) {
@@ -392,7 +403,13 @@ impl PcbApp {
             Action::NoConnect => self.begin_no_connect(),
             Action::NoConnectCheck => self.inspect_no_connects(),
             Action::Move | Action::Rotate => {
-                if let Some(label) = self
+                if action == Action::Move
+                    && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                    }
+                } else if let Some(label) = self
                     .views
                     .active
                     .snapshot(&self.session)
@@ -409,12 +426,8 @@ impl PcbApp {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
                 }
             }
-            Action::MirrorHorizontal => {
-                self.edit_selected(SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal));
-            }
-            Action::MirrorVertical => {
-                self.edit_selected(SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical));
-            }
+            Action::MirrorHorizontal => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
+            Action::MirrorVertical => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical),
             Action::Delete => {
                 if let Some(label) = self
                     .views
@@ -425,9 +438,9 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.net_label_action(source, label, crate::net_labels::Action::Delete);
                     }
-                } else if let Some(id) = self.views.active.schematic.selected_sheet_symbol {
+                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy {
                     if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, crate::hierarchy::Kind::Sheet, id, crate::hierarchy::Action::Delete);
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
                 } else {
                     self.delete_selection();

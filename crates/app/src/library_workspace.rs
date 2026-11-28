@@ -90,7 +90,7 @@ impl PcbApp {
         self.dialog = Dialog::None;
         self.message = self.enter_workspace(ctx, "library", Placement::Here).err();
     }
-    /// The ribbon's Updates opens the same pane review as its Review library updates button.
+    /// Schematic's Libraries › Updates opens the same pane review as Parts Library's Project › Updates.
     pub(super) fn open_library_updates(&mut self, ctx: &egui::Context) {
         self.open_library_workspace(ctx);
         if self.message.is_some() {
@@ -139,7 +139,8 @@ impl PcbApp {
         self.repaint_editors(ctx);
         Ok(())
     }
-    /// A service workspace shares the application shell but does not consume project edit keys.
+    /// Share the project File menu and title while the catalog retains its own canvas input.
+    /// Opening Home or a dialog in another window asks that window to take focus.
     pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
         ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
         let ctx = ui.ctx().clone();
@@ -149,36 +150,38 @@ impl PcbApp {
         if main {
             self.assistant_shortcuts(&ctx);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = main;
-        let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
-        let home = std::cell::Cell::new(false);
+        let had_dialog = !matches!(self.dialog, Dialog::None);
+        let enabled = !had_dialog && !self.files.busy() && !self.project_action_pending();
+        let project = self.project_title();
+        let title = project.as_ref().map_or(("Parts Library", false), |(name, dirty)| (name.as_str(), *dirty));
+        let mut home = false;
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         shell::app_bar(
             ui,
-            Some(("Parts Library", false)),
+            Some(title),
             integrated,
             enabled,
+            |ui| home = menu::quick_action(ui, menu::MenuIcon::Home, "Home", "", true).clicked(),
             |ui| {
-                home.set(menu::quick_action(ui, menu::MenuIcon::Home, "Home", "", true).clicked());
-            },
-            |ui| {
-                menu::file(ui, |ui| {
-                    if pcbcraft_chrome::MenuItem::new("Home").show(ui) {
-                        home.set(true);
-                    }
-                });
+                menu::file(ui, |ui| self.file_menu(ui));
             },
             |_| {},
             |ui, width| picked = crate::utilities(ui, width, assistant),
         );
-        if home.get() {
+        if home {
             self.show_home();
+            if !main {
+                ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
+            }
         }
         self.apply_utilities(&ctx, picked);
-        if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
-            self.open_preferences();
+        if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
+                self.open_preferences();
+            } else {
+                self.project_file_shortcuts(&ctx);
+            }
         }
         ui.add_enabled_ui(enabled, |ui| {
             self.library_workspace_ribbon(ui);
@@ -211,6 +214,8 @@ impl PcbApp {
         let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
+        } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(dialog_host), egui::ViewportCommand::Focus);
         }
     }
     /// Shared ribbon metrics and source-qualified availability match the existing workspaces.
@@ -281,6 +286,15 @@ impl PcbApp {
                 && (self.views.active.library.as_ref().is_some_and(|state| state.project.is_some()) || !self.session.libraries().conflicting(key))
         });
         let editable = selected && idle && source.is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source));
+        // Updates reviews the open project's placed parts. A folder operation names its refusal
+        // in the tool's tooltip and accessible name instead of loose text in the pane.
+        let updates_refusal = self.library_sources.command_refusal(pcbcraft_engine::library::sources::AVAILABLE_REVISIONS);
+        let updates = (
+            "Updates",
+            ToolIcon::Sync,
+            updates_refusal.unwrap_or("Review library updates"),
+            self.session.project().is_some() && updates_refusal.is_none(),
+        );
         let response = workspace::ribbon(
             ui,
             "Parts Library",
@@ -366,6 +380,7 @@ impl PcbApp {
                                 idle && project.is_none() && source.is_some(),
                             )],
                         ),
+                        (3, "Project", vec![updates]),
                     ] {
                         workspace::ribbon_separator(ui);
                         let entries: Vec<_> = labels
@@ -415,6 +430,15 @@ impl PcbApp {
                         self.message = self.begin_library_item_delete(ui.ctx(), &source, &key).err();
                     }
                 }
+                12 => match adoption::discover(self) {
+                    Ok(review) => {
+                        if let Some(state) = self.views.active.library.as_mut() {
+                            state.adoption = Some(review);
+                        }
+                        self.message = None;
+                    }
+                    Err(error) => self.message = Some(error),
+                },
                 _ => {}
             }
         }

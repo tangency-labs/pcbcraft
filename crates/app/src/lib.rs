@@ -21,6 +21,7 @@ mod board_drc;
 mod board_fills;
 mod board_measure;
 mod board_move;
+mod board_nudge;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
@@ -78,6 +79,7 @@ mod schematic_canvas;
 mod selection_filters;
 mod sheet_editing;
 mod sheet_parameters;
+mod sheet_split;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
 mod unsaved;
@@ -124,6 +126,7 @@ const ASSISTANT_SETTINGS_KEY: &str = "pcbcraft.assistant.settings";
 
 const COMMAND_Z: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const COMMAND_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+const COMMAND_SHIFT_Z: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const COMMAND_O: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const COMMAND_S: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -258,6 +261,7 @@ enum Dialog {
     /// Revision-bound create/rename/delete forms for an explicitly addressed flat sheet.
     Sheet(sheet_editing::Edit),
     Hierarchy(hierarchy::Edit),
+    SplitSheet(Box<sheet_split::Edit>),
     NetLabel(Box<net_labels::Edit>),
     /// Chooses and pins a package independently of board placement.
     Footprint(Box<footprint_assignment::Edit>),
@@ -284,6 +288,7 @@ enum Dialog {
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
+    LibraryPinTable(Box<library_editors::pin_table::Draft>),
     LibraryPublish(library_editors::publishing::Draft),
     PartReference(Box<part_documents::picker::State>),
     NewLibrary(library_editors::publishing::NewLibrary),
@@ -525,8 +530,13 @@ impl PcbApp {
 
     /// Enable window controls in the app bar when the desktop launcher removes OS decorations.
     pub fn with_integrated_titlebar(mut self, enabled: bool) -> Self {
-        self.integrated_titlebar = enabled;
+        self.set_integrated_titlebar(enabled);
         self
+    }
+
+    /// Configure window controls in place, avoiding a whole-app move during desktop startup.
+    pub fn set_integrated_titlebar(&mut self, enabled: bool) {
+        self.integrated_titlebar = enabled;
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -537,8 +547,15 @@ impl PcbApp {
     /// way. Desktop only: the browser has no command line.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_startup_project(mut self, path: std::path::PathBuf) -> Self {
-        self.startup_open = Some(path);
+        self.set_startup_project(path);
         self
+    }
+
+    /// Queue a project for the first frame without moving the application state.
+    /// The normal file worker opens it with the same error handling as `with_startup_project`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_startup_project(&mut self, path: std::path::PathBuf) {
+        self.startup_open = Some(path);
     }
 
     pub fn session(&self) -> &Session {
@@ -556,6 +573,11 @@ impl PcbApp {
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
     fn run(&mut self, id: &str, params: &Value) {
+        self.run_project_command(id, params, None);
+    }
+
+    /// Share command errors, recovery and view synchronization with immediate canvas nudges.
+    fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
         self.file_notice = None;
         let mut params = params.clone();
         if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
@@ -572,7 +594,12 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
-        self.message = self.session.apply(id, &params).err().map(|e| e.to_string());
+        let result = if let Some(state) = nudge {
+            pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
+        } else {
+            self.session.apply(id, &params)
+        };
+        self.message = result.err().map(|e| e.to_string());
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -790,6 +817,9 @@ impl PcbApp {
         }
 
         menu::separator(ui);
+        if MenuItem::new("Close Project").enabled(self.can_close_document()).show(ui) {
+            self.message = self.request_close_document(ui.ctx()).err();
+        }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
             self.ask_name("project.rename");
         }
@@ -952,6 +982,22 @@ impl PcbApp {
         }
     }
 
+    /// Mirror a multi-item selection as one group edit about its center; a lone selected symbol
+    /// keeps the single-symbol command. Both are revision-checked and failures show in status.
+    fn mirror_selected(&mut self, axis: pcbcraft_engine::schematic::MirrorAxis) {
+        if self.views.active.workspace != Workspace::Schematic {
+            return;
+        }
+        if self.views.active.schematic.selection.len() > 1 {
+            self.run(
+                pcbcraft_engine::MIRROR_ITEMS,
+                &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
+            );
+        } else {
+            self.edit_selected(SymbolAction::Mirror(axis));
+        }
+    }
+
     /// Delete the selected segment, or the complete item selection when there is no segment.
     /// Both paths use revision-checked shared commands; failures retain the valid selection.
     fn delete_selection(&mut self) {
@@ -999,12 +1045,17 @@ impl PcbApp {
         }
     }
 
+    /// Report the open project's name and save state for the shared app bar.
+    fn project_title(&self) -> Option<(String, bool)> {
+        self.session.project().map(|project| (project.name.clone(), self.files.dirty(&self.session)))
+    }
+
     /// Show the project's title and unsaved state beside the Home, file and history actions.
     /// Undo and Redo dispatch through the same engine commands as their keyboard shortcuts.
     /// The version and bug report are shown when the app bar has space, and About from 380 points.
     /// Disabling application actions leaves the integrated native window controls available.
     fn app_bar(&mut self, ui: &mut Ui, actions_enabled: bool) {
-        let project = self.session.project().map(|project| (project.name.clone(), self.files.dirty(&self.session)));
+        let project = self.project_title();
         let title = project.as_ref().map(|(name, dirty)| (name.as_str(), *dirty));
         let mut picked = Utilities::default();
         let mut home = false;
@@ -1393,7 +1444,7 @@ impl PcbApp {
             return;
         };
         let valid = match &action {
-            Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
             Action::OpenDocument(_) => true,
             Action::Inspection { source, .. } => match source {
                 pcbcraft_engine::board::correspondence::Source::Terminal(target) => {
@@ -1422,7 +1473,12 @@ impl PcbApp {
         };
         self.views.bind(view);
         match action {
-            Action::OpenDocument(_) | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => {}
+            Action::OpenDocument(_)
+            | Action::CloseProject
+            | Action::ManageSheet { .. }
+            | Action::SetPage { .. }
+            | Action::SetTemplate { .. }
+            | Action::UpdatePcb => {}
             Action::Schematic { pick, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -1726,6 +1782,16 @@ impl PcbApp {
                             self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
                         }
                     }
+                    // X/Y on a group mirror it about its center; a lone symbol keeps the hover path.
+                    let mirroring = match mirroring {
+                        Some(axis)
+                            if input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1 =>
+                        {
+                            self.mirror_selected(axis);
+                            None
+                        }
+                        other => other,
+                    };
                     if (moving || rotating || mirroring.is_some())
                         && input_enabled
                         && self.views.active.schematic.tool.is_none()
@@ -1770,7 +1836,7 @@ impl PcbApp {
                         if self.schematic_clipboard_canvas(ui, project, &label, input_enabled) {
                             return None;
                         }
-                        let highlight = self.views.highlight_for(self.views.active.id(), &self.session);
+                        let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
                         let click = schematic_canvas::show(
                             ui,
@@ -1782,7 +1848,7 @@ impl PcbApp {
                             &self.views.active.schematic.selection,
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
-                            self.views.active.schematic.selected_sheet_symbol,
+                            self.views.active.schematic.selected_hierarchy,
                             &highlight,
                             &self.views.active.inspection,
                             self.views.active.filters,
@@ -1851,6 +1917,7 @@ impl PcbApp {
                 self.message = Some("No-connect marks attach to a pin lead or an open wire end.".into())
             }
             (_, Click::ToolAction(action, ctx)) => self.canvas_tool_action(&ctx, action),
+            (None, Click::SplitNetLabel(id)) => self.begin_split_sheet_with_items(Selection::one_net_label(id)),
             (None, Click::GrabField(drag)) => {
                 self.select(Selection::one_symbol(drag.symbol.clone()));
                 self.views.active.schematic.tool = Some(Tool::Field { drag, revision: source.revision });
@@ -1882,13 +1949,13 @@ impl PcbApp {
                     Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
-            (None, Click::SelectSheetSymbol(id)) => {
+            (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_sheet_symbol = Some(id);
+                self.views.active.schematic.selected_hierarchy = Some((kind, id));
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_sheet_symbol = Some(drag.block.id);
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
@@ -2061,6 +2128,7 @@ impl PcbApp {
             ToolAction::Copy | ToolAction::Cut => self.copy_schematic_clipboard(ctx, matches!(action, ToolAction::Cut)),
             ToolAction::Paste | ToolAction::PasteOptions => self.request_clipboard(ctx, matches!(action, ToolAction::PasteOptions)),
             ToolAction::Duplicate => self.duplicate_schematic_clipboard(),
+            ToolAction::MoveToNewSheet => self.begin_split_sheet(),
             ToolAction::Symbols => self.parts.focus_search(),
             ToolAction::Wire => self.begin_wire(),
             ToolAction::Ground => self.begin_ground(ctx),
@@ -2307,12 +2375,14 @@ impl PcbApp {
             }
             self.consume_inspection_edit_keys(ctx);
             let selected_net_label = self.views.active.schematic.selection.single_net_label().is_some();
+            let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
             let hierarchy_hovered = self.views.active.schematic.selection.len() <= 1
                 && ctx.input(|i| [Key::E, Key::Delete, Key::Backspace, Key::R, Key::M, Key::X, Key::Y].into_iter().any(|key| i.key_pressed(key)))
                 && self.views.active.snapshot(&self.session).is_some_and(|project| {
                     selected_net_label
+                        || selected_hierarchy
                         || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
-                            hierarchy::hovered(&project, &self.views.active.camera, pointer, self.views.active.filters)
+                            hierarchy::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                                 || net_labels::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                         })
                 });
@@ -2391,11 +2461,13 @@ impl PcbApp {
                 self.begin_wire();
             }
         }
+        // Ctrl+Shift+Z also redoes. Read it before Undo: an unshifted pattern also matches a shifted key.
+        let redo = pressed(&COMMAND_SHIFT_Z);
         if pressed(&COMMAND_Z) && self.session.available("edit.undo") {
             self.run("edit.undo", &Value::Null);
             self.repaint_editors(ctx);
         }
-        if pressed(&COMMAND_Y) && self.session.available("edit.redo") {
+        if (redo || pressed(&COMMAND_Y)) && self.session.available("edit.redo") {
             self.run("edit.redo", &Value::Null);
             self.repaint_editors(ctx);
         }
@@ -2405,6 +2477,13 @@ impl PcbApp {
         if pressed(&SWITCH_UNITS) {
             self.preferences.units = self.preferences.units.toggled();
         }
+        self.project_file_shortcuts(ctx);
+    }
+
+    /// Handle desktop File menu shortcuts without granting project canvas or history shortcuts.
+    /// Callers check focus and modal input ownership before dispatching.
+    fn project_file_shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         if !IN_BROWSER {
             if !self.files.busy() {
                 if pressed(&COMMAND_O) {
@@ -2488,6 +2567,7 @@ impl PcbApp {
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
+            Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
@@ -2499,6 +2579,7 @@ impl PcbApp {
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
+            Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
             Dialog::OpenLocation => {
@@ -2991,6 +3072,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     }
     list.push(("Edit", "Undo", key(&COMMAND_Z)));
     list.push(("Edit", "Redo", key(&COMMAND_Y)));
+    list.push(("Edit", "Redo", key(&COMMAND_SHIFT_Z)));
     list.push(("Edit", "Select all", key(&SELECT_ALL)));
     list.push(("Schematic", "Add symbol", key(&ADD_SYMBOL)));
     list.push(("Schematic", "Place hierarchical sheet", key(&ADD_SHEET)));
@@ -3025,6 +3107,9 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Drag a track segment, keeping it attached", "D".to_owned()));
     list.push(("PCB Layout", "Highlight the net under the pointer", "`".to_owned()));
     list.push(("PCB Layout", "Move selected PCB group", "M".to_owned()));
+    list.push(("PCB Layout", "Nudge selection one grid step", "Arrows or Ctrl+Arrows".to_owned()));
+    list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
+    list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));

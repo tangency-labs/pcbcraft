@@ -91,6 +91,18 @@ document lists every component with its logical terminals and every net across a
 sheets with its persistent UUID and joined terminals; see the
 [netlist format](../formats/netlist-format.md). Exporting an unchanged project gives the same bytes.
 
+`nets.sheet_overview` lists every net that reaches more than one sheet, without
+editing anything or changing the revision. Each entry in `sheet_overview.nets` has
+the persistent `id` (null before the net has one), a typed `anchor` that
+`nets.inspect_classes` and `nets.set_classes` accept as a derived target, the readable `name`, all authored
+`names`, and `sheets` in page order. Each sheet gives its `sheet` UUID, sheet
+`occurrence`, `name`, `page`, `terminals` (part pins on that sheet, not counting
+power symbols) and `via`: only the connection kinds that actually carry the net
+across sheets (`global_label`, `power_symbol`, `hierarchical_label`, `sheet_pin`,
+`shared_terminal`). An optional `sheet` keeps
+the nets that reach that sheet; an unknown sheet is `not_found`. Results are kept
+with `inspect: false`. See [hierarchical sheets](../schematic/hierarchical-sheets.md).
+
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
 one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
 components, packages, terminal pads and nets the board accepted at its last
@@ -206,10 +218,13 @@ at `pcbcraft-cli mcp`. Pass
 `--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot. The
 headless session is separate from the app window. Send `inspect: false` with
 `execute` to omit inspection and return the revision for ordinary edits.
-Commands that return their own data, such as exports, clipboard queries and
-[schematic annotation preview](../schematic/annotation.md), retain that data. In particular,
-`schematic.set_symbol_fields` with `dry_run: true` still returns the full preview,
-including the changed native documents. Use `inspect_project` to read
+Commands that return their own data, such as exports, clipboard queries, library
+search and source lists, template and parameter queries and
+[schematic annotation preview](../schematic/annotation.md), retain that data.
+`schematic.set_symbol_fields` with `dry_run: true` still returns the full
+preview, including the changed native documents. Use `annotate.preview` as the
+read-only dry run, then `annotate.apply` with its separate session-local token
+(not the numeric revision) to commit the reviewed renames. Use `inspect_project` to read
 the project, or `cross_probe` to look up a linked terminal or pad. The additive
 read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
@@ -239,7 +254,10 @@ filesystem permissions. It does not grant read-only access to a live editor:
 
 An MCP client can use `schematic.connect_pins` to join two terminals from
 `inspect_project`. Describe the command for its input shape, and send the current
-project revision with the two endpoints. Project inspection returns the wires,
+project revision with the two endpoints. The wire never touches a pin, label or
+wire of another net: when the direct route would, it takes the shortest clear
+route with one or two bends on the grid, and when none exists the command is
+refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,
 connected terminal groups and unconnected pins. `schematic.draw_wire` accepts
 terminal references, `{"junction":"junction-N"}` references from inspection, or
 new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and

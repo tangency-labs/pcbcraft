@@ -189,7 +189,7 @@ pub(super) struct SchematicState {
     pub(super) clipboard: crate::clipboard::State,
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
-    pub(super) selected_sheet_symbol: Option<u64>,
+    pub(super) selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
     pub(super) selected_leg: Option<LegTarget>,
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
@@ -211,6 +211,7 @@ pub(super) struct BoardState {
     pub(super) footprints: crate::board_canvas::FootprintCache,
     pub(super) clipboard: crate::board_clipboard::State,
     pub(super) movement: crate::board_move::State,
+    pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
@@ -778,6 +779,7 @@ impl EditorView {
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
+        self.board.nudge = Default::default();
         self.board.drawing.cancel();
         self.board.zones.cancel();
         self.board.tracks.cancel();
@@ -934,11 +936,10 @@ impl EditorView {
         if let Some(project) = session.project() {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
-                self.schematic.selected_sheet_symbol =
-                    self.schematic.selected_sheet_symbol.filter(|id| sheet.sheet_symbols().iter().any(|s| s.id == *id));
+                self.schematic.selected_hierarchy = self.schematic.selected_hierarchy.filter(|(kind, id)| kind.exists(sheet, *id));
             } else {
                 self.schematic.selection = Selection::default();
-                self.schematic.selected_sheet_symbol = None;
+                self.schematic.selected_hierarchy = None;
             }
             let placed: std::collections::BTreeSet<_> =
                 self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
