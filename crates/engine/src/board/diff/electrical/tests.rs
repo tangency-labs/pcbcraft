@@ -229,6 +229,37 @@ fn detached_route_stays_physical_until_it_contacts_explicit_intent() {
     );
 }
 
+/// Length follows the stored segments: splitting one segment into collinear pieces is no
+/// change, while a stacked duplicate of the same centreline adds its full length again.
+#[test]
+fn collinear_split_is_unchanged_and_a_stacked_duplicate_counts_in_full() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let a = Point { x_nm: 0, y_nm: -30_000_000 };
+    let m = Point { x_nm: 2_500_000, ..a };
+    let b = Point { x_nm: 5_000_000, ..a };
+    route(&mut session, layer, &[a, b]).unwrap();
+    let whole = view(&session).tracks()[0].id;
+    let board = view(&session).target;
+    let net = intent::project_intent(view(&session))[0].address.unwrap();
+    edit(&mut session, track::ADD_VIA, json!({"at":a,"target":{"kind":"persistent","project":net.project,"scope":net.scope,"net":net.net}}));
+    let one = session.snapshot().unwrap();
+    edit(&mut session, track::DELETE_TRACKS, json!({"tracks":[whole]}));
+    route(&mut session, layer, &[a, m, b]).unwrap();
+    assert_eq!(view(&session).tracks().len(), 2);
+    let split = session.snapshot().unwrap();
+    let report = compare(&one, &split, board).unwrap();
+    assert!(report.changes.is_empty() && report.physical_only.is_empty(), "{report:?}");
+    route(&mut session, layer, &[a, b]).unwrap();
+    let stacked = session.snapshot().unwrap();
+    let report = compare(&split, &stacked, board).unwrap();
+    assert_eq!(
+        report.changes,
+        [NetChange { net, before_length_mm: 5., after_length_mm: 10., length_delta_mm: 5., split_islands: 0, joined_islands: 0 }]
+    );
+    assert!(report.physical_only.is_empty());
+}
+
 /// A standalone label has no accepted terminal row, but its promoted UUID can own routed
 /// copper through a native explicit via.
 #[test]

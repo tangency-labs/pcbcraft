@@ -54,6 +54,10 @@ from an explicitly assigned via, without standing in for an accepted terminal gr
 
 For matched nets, the engine compares the centreline length of straight
 segments, rounded per segment to a nanometre and reported in millimetres.
+Each stored segment counts in full. Splitting a segment into collinear pieces
+does not change the length beyond that rounding, but a stacked duplicate or
+overlapping segment adds its whole length again. `pcb.merge_tracks` can merge
+collinear and stacked duplicate segments first.
 Length only includes islands attributed unambiguously by their pad contacts or
 an existing explicit via assignment. An isolated track has no net of its own.
 Copper that cannot be attributed (for example, a detached track or an island
