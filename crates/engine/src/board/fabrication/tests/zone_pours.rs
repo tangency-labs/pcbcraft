@@ -488,7 +488,8 @@ fn clearance_read_back_from_the_files_matches_drc() {
         let (objects, zones) = file_findings(&s, &outputs, clearance as f64);
         assert_eq!(objects, drc_objects, "pour to copper findings at {clearance} nm");
         assert_eq!(zones, drc_zones, "pour to pour findings at {clearance} nm");
-        assert_eq!(!objects.is_empty() && !zones.is_empty(), tight, "{objects:?} {zones:?}");
+        assert_eq!(!objects.is_empty(), tight, "pour to copper findings: {objects:?}");
+        assert_eq!(!zones.is_empty(), tight, "pour to pour findings: {zones:?}");
         println!("clearance {clearance} nm: {} pour-object and {} pour-pour findings in both", objects.len(), zones.len());
     }
 }
