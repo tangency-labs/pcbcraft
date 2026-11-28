@@ -200,19 +200,20 @@ X10000000Y5000000D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nX20000
     assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pad_arc))]).bytes()).unwrap_err().contains("Unsupported Gerber record"));
 }
 
-/// A pour with many tall staggered holes keeps every hole's edges active in most bands, so the
-/// sweep visits about the square of the hole count. That work is charged to the mark budget as
-/// the sweep runs: a small budget stops it although its trapezoids alone would fit, and the
-/// full review budget still reads the pour.
+/// A pour with many tall staggered holes, each joined to the bottom edge by a cut-in, keeps
+/// every hole's edges active in most bands, so the sweep visits about the square of the hole
+/// count. That work is charged to the mark budget as the sweep runs: a small budget stops it
+/// although its trapezoids alone would fit, and the full review budget still reads the pour.
 #[test]
 fn fabrication_review_charges_pour_sweep_work_to_the_mark_budget() {
-    let mut pour = String::from("%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX8100000Y0D01*\nX8100000Y5000000D01*\nX0Y5000000D01*\nX0Y0D01*\n");
+    let mut pour = String::from("%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\n");
     for hole in 0..1600_i64 {
         let (x, y) = (1_000 + hole * 5_000, 1_000 + hole * 1_000);
         let (right, top) = (x + 2_000, y + 3_000_000);
-        pour += &format!("X{x}Y{y}D02*\nX{x}Y{top}D01*\nX{right}Y{top}D01*\nX{right}Y{y}D01*\nX{x}Y{y}D01*\n");
+        // Up the cut-in, around the hole clockwise, and back down the same cut-in.
+        pour += &format!("X{x}Y0D01*\nX{x}Y{y}D01*\nX{x}Y{top}D01*\nX{right}Y{top}D01*\nX{right}Y{y}D01*\nX{x}Y{y}D01*\nX{x}Y0D01*\n");
     }
-    pour += "G37*\n%TD.AperFunction*%\n";
+    pour += "X8100000Y0D01*\nX8100000Y5000000D01*\nX0Y5000000D01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n";
     let text = gerber("Copper,L1,Top", &pour);
     let mut small = 20_000;
     assert_eq!(super::gerber::read(&text, &mut small).err().as_deref(), Some("Fabrication geometry exceeds the review limit (G37*)"));
@@ -243,4 +244,30 @@ fn fabrication_review_counts_flattened_arc_points_toward_the_pour_limit() {
     pour += &"X300000000Y0I-300000000J0D01*\n".repeat(4_000);
     let error = super::gerber::read(&gerber("Copper,L1,Top", &pour), &mut super::MAX_MARKS.clone()).err();
     assert!(error.is_some_and(|error| error.contains("exceeds the review limit")), "the pour is refused");
+}
+
+/// Whether a point lies inside a polygon mark, by crossing number.
+fn inside(polygon: &[super::Point], x: f64, y: f64) -> bool {
+    let mut odd = false;
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+        if (ay > y) != (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+/// Each contour of a region statement is filled on its own and the region is their union
+/// (§4.10.1): a clockwise 6 mm square inside a counter-clockwise 10 mm square adds nothing and
+/// removes nothing, so the review draws copper inside it.
+#[test]
+fn fabrication_review_fills_each_pour_contour_on_its_own() {
+    let pour = "%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\n\
+X2000000Y2000000D02*\nX2000000Y8000000D01*\nX8000000Y8000000D01*\nX8000000Y2000000D01*\nX2000000Y2000000D01*\nG37*\n%TD.AperFunction*%\n";
+    let review = Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pour))]).bytes()).unwrap();
+    let marks = &review.layers[0].marks;
+    let covered = |x: f64, y: f64| marks.iter().any(|mark| matches!(mark, Mark::Polygon(v) if inside(v, x, y)));
+    assert!(covered(5e6, 5e6), "inside the inner square is copper");
+    assert!(covered(1e6, 1e6) && !covered(11e6, 5e6));
 }

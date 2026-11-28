@@ -129,7 +129,10 @@ impl Plot {
                 if !self.linear || contours.is_empty() || contours.iter().any(|contour| contour.len() < 3 || contour.first() != contour.last()) {
                     return Err("Gerber region is open".into());
                 }
-                trapezoids(&contours, &mut self.marks, budget)?;
+                // Each contour is filled on its own and the region is their union (§4.10.1).
+                for contour in &contours {
+                    trapezoids(std::slice::from_ref(contour), &mut self.marks, budget)?;
+                }
             }
             "G37*" => {
                 let mut vertices = self.region.take().ok_or("No open region")?;
@@ -421,8 +424,8 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
     contour.push(end);
 }
 
-/// Split pour contours into trapezoids under the nonzero rule, so the contours of one region
-/// unite and the coincident cut-ins of a contour cancel (§4.10). One sweep over the distinct
+/// Split pour contours into trapezoids under the nonzero rule, so the coincident cut-ins of a
+/// contour cancel (§4.10); the region reader passes one contour at a time. One sweep over the distinct
 /// vertex heights keeps only the edges crossing each band; a trapezoid grows while the same two
 /// edges bound it, so the marks stay near the edge count rather than bands times spans.
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
