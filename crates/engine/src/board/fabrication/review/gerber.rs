@@ -26,6 +26,8 @@ struct Plot {
     region: Option<Vec<Point>>,
     /// An open copper pour region: its contours, with arcs flattened for display.
     pour: Option<Vec<Vec<Point>>>,
+    /// Vertices in the open pour, counted as they are added.
+    pour_vertices: usize,
     /// The attribute dictionary's aperture function is Conductor, which only pours give regions.
     conductor: bool,
     /// G75 has selected multi-quadrant arcs, the only arc mode the writer uses.
@@ -117,6 +119,7 @@ impl Plot {
             "G36*" if self.region.is_none() && self.pour.is_none() && self.ready() => {
                 if self.conductor {
                     self.pour = Some(Vec::new());
+                    self.pour_vertices = 0;
                 } else {
                     self.region = Some(Vec::new());
                 }
@@ -183,6 +186,7 @@ impl Plot {
         let p = xy(position, coordinate)?;
         let previous = self.at.replace(p);
         let contours = self.pour.as_mut().ok_or("No open region")?;
+        let before = contours.last().map_or(0, Vec::len);
         match (operation, self.arc, offset, contours.last_mut()) {
             ("02*", None, None, last) => {
                 if last.is_some_and(|contour| contour.first() != contour.last()) {
@@ -203,7 +207,9 @@ impl Plot {
             }
             _ => return Err("Unsupported Gerber region contour".into()),
         }
-        if contours.iter().map(Vec::len).sum::<usize>() > MAX_POUR_VERTICES {
+        // A move starts a contour of one vertex; a draw adds what it appended to the last one.
+        self.pour_vertices += if operation == "02*" { 1 } else { contours.last().map_or(0, Vec::len) - before };
+        if self.pour_vertices > MAX_POUR_VERTICES {
             return Err("Fabrication geometry exceeds the review limit".into());
         }
         Ok(())

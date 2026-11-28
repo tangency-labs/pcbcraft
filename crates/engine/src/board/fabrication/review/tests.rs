@@ -234,3 +234,13 @@ fn fabrication_review_refuses_pour_arcs_without_radius() {
     assert!(read(&corner("X0Y1000000I-1000000J0D01*\n")).is_ok());
     assert!(read("X1000000Y0D02*\nG03*\nX1000000Y0I-1000000J0D01*\nG01*\n").is_ok());
 }
+
+/// The open pour's vertex count includes the chords that flattening appends for an arc: 4,000
+/// full circles of 300 mm radius flatten to about 4.1 million points, over the review's limit.
+#[test]
+fn fabrication_review_counts_flattened_arc_points_toward_the_pour_limit() {
+    let mut pour = String::from("G75*\n%TA.AperFunction,Conductor*%\nG36*\nX300000000Y0D02*\nG03*\n");
+    pour += &"X300000000Y0I-300000000J0D01*\n".repeat(4_000);
+    let error = super::gerber::read(&gerber("Copper,L1,Top", &pour), &mut super::MAX_MARKS.clone()).err();
+    assert!(error.is_some_and(|error| error.contains("exceeds the review limit")), "the pour is refused");
+}
