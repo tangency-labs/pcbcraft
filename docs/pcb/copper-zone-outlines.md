@@ -138,8 +138,10 @@ promise a maximum duration for an individual native kernel operation.
 current fill, the same material DRC checks, into the copper Gerber file of each
 zone's layer. Export never pours copper itself. While the fill for the current
 board is still being calculated, or after **Remove pours**, it is refused with a
-message naming **Pour copper**; it is also refused when the fill failed or left a
-zone without material.
+message naming **Pour copper**; it is also refused when the fill failed or a
+zone has no fill because its net is not active. A zone whose fill completed
+without keeping any island, for example because **Remove unconnected islands**
+removed them all, writes no copper and does not block the export.
 
 Each filled island is one dark region (`G36`/`G37`) tagged `.AperFunction,Conductor`
 and carrying its zone's net as `.N`, the same name its pads carry. Every outer
