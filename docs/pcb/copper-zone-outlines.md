@@ -143,6 +143,12 @@ zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
+The fill treats every closed Board Outline drawing as board, while DRC and the
+profile file treat a closed drawing inside another as a cut-out. A zone whose
+fill reaches a cut-out, or comes closer to it than the edge clearance, is refused
+before any file is written, with a message naming the zone's net and layer; keep
+the zone outline that far away from the cut-out.
+
 Each filled island is one dark region (`G36`/`G37`) tagged `.AperFunction,Conductor`
 and carrying its zone's net as `.N`, the same name its pads carry. Every outer
 boundary and hole of the island is one contour; holes join their outer boundary by

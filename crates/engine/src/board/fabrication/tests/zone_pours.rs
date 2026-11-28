@@ -549,6 +549,35 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     }
 }
 
+/// A closed Board Outline drawing inside the board is a cut-out for DRC and the profile file,
+/// but the fill unites every closed outline drawing and pours across it. Export is refused,
+/// naming the zone and the cut-out, before any file is produced, and the board is not edited;
+/// without the cut-out the same pours export.
+#[test]
+fn pours_reaching_a_board_cut_out_are_refused_before_any_file() {
+    use std::sync::Arc;
+
+    let mut s = notched_board();
+    let cut_out = [(17, 27), (22, 27), (22, 32), (17, 32)].map(|(x, y)| at(x * MM, y * MM));
+    add_fabrication_drawing(&mut s, LayerPurpose::Outline, &cut_out, true);
+    add_pours(&mut s, Connection::Solid, true);
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let front = copper_layers(&s)[0];
+    let layer = view(&s).layers().into_iter().find(|layer| layer.id == front).unwrap().name;
+    for error in [s.export_fabrication_archive(&json!({})).unwrap_err(), s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err()] {
+        let text = format!("{error:?}");
+        for part in ["ACCEPTED", layer.as_str(), "cut-out", "No fabrication files were generated"] {
+            assert!(text.contains(part), "{text} names {part:?}");
+        }
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "the refusal edits nothing");
+
+    let mut plain = notched_board();
+    add_pours(&mut plain, Connection::Solid, true);
+    assert!(file(&plain.export_fabrication(&json!({})).unwrap(), "-Top.gbr").contains("G36*"));
+}
+
 /// The test reader refuses a pour contour that retraces one line and encloses nothing, and an
 /// arc whose centre is its start point, and still reads a two-segment contour that encloses
 /// area: an arc closed by its chord.

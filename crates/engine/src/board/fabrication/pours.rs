@@ -30,8 +30,9 @@
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
+use crate::board::setup::LayerPurpose;
 use crate::board::{fill::ProblemKind, origin::Frame, view::BoardView};
-use pcbcraft_geometry::planar::{Boundary, Edge};
+use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
     collections::BTreeMap,
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
@@ -136,11 +137,22 @@ impl Pours {
         if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
             return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
         }
+        let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
             let refuse =
                 |reason: String| format!("Cannot write the {} to Gerber: {reason} No fabrication files were generated.", name(zone.net, zone.layer));
             for island in &zone.islands {
+                for cut_out in &cut_outs {
+                    if !island.region.boolean(cut_out, Operation::Intersection).map_err(|error| refuse(error.to_string()))?.is_empty() {
+                        return Err(refuse(
+                            "its fill reaches a board cut-out, a closed Board Outline drawing inside another, or comes closer to it than the \
+                             edge clearance. The profile and DRC treat the cut-out as a hole, but the fill treats every closed outline drawing \
+                             as board and pours across it. Keep the zone outline at least the edge clearance away from the cut-out."
+                                .into(),
+                        ));
+                    }
+                }
                 let boundaries = island.region.boundaries().map_err(|error| refuse(error.to_string()))?;
                 let contours =
                     boundaries.iter().map(|boundary| contour(boundary, frame, &mut pours.stats)).collect::<Result<_, _>>().map_err(refuse)?;
@@ -156,6 +168,33 @@ impl Pours {
             gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours));
         }
     }
+}
+
+/// The board cut-outs, grown by the edge clearance: closed Board Outline drawings that lie
+/// inside the other closed drawings. DRC and the profile treat such a drawing as a hole, but the
+/// fill unites every closed outline drawing and pours across it, so export refuses any island
+/// that reaches one rather than write copper the profile removes.
+fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
+    let layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+    let polygons = view
+        .drawings()
+        .into_iter()
+        .filter(|drawing| drawing.closed && layers.contains(&drawing.layer))
+        .map(|drawing| Regions::polygon(&drawing.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let edge = view.effective_rules().values.edge_clearance_nm;
+    let mut cut_outs = Vec::new();
+    for (index, polygon) in polygons.iter().enumerate() {
+        let others: Vec<_> = polygons.iter().enumerate().filter(|(other, _)| *other != index).map(|(_, other)| other.clone()).collect();
+        if others.is_empty() {
+            continue;
+        }
+        let rest = Regions::union_all(&others).map_err(|error| error.to_string())?;
+        if polygon.boolean(&rest, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
+            cut_outs.push(polygon.offset(edge).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(cut_outs)
 }
 
 /// Round half up, so equal fractions round alike everywhere in the output frame.
