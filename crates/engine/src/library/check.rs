@@ -71,12 +71,15 @@ pub struct FootprintCapture {
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
+/// The part identity, its source and its symbol reference are shared by every package of the
+/// part, so they are stored and charged once per part, not once per package; they serialize
+/// exactly as unshared values, so the canonical capture is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PackageCapture {
-    pub part: Reference,
+    pub part: Arc<Reference>,
     pub package: String,
-    pub source: CaptureSource,
-    pub symbol: Option<Reference>,
+    pub source: Arc<CaptureSource>,
+    pub symbol: Option<Arc<Reference>>,
     pub footprint: Reference,
     pub mapping: BTreeMap<String, Vec<String>>,
     pub unconnected_pads: Vec<String>,
@@ -717,9 +720,11 @@ impl Capture {
         }
         let mut packages = Vec::new();
         for (source, part) in parts {
-            work.text(&part.library)?;
-            work.text(&part.id)?;
-            let reference = part.reference();
+            // Every package of the part shares its identity and source: charge them once here.
+            let reference = Arc::new(part.reference());
+            let source = Arc::new(source);
+            work.reference(&reference)?;
+            work.source(&source)?;
             if part.packages.len() > MAX_PACKAGES {
                 let what = format!("Packages of part {}/{} revision {}", reference.library, reference.id, reference.revision);
                 return Err(CheckError::TooLarge { what, limit: MAX_PACKAGES });
@@ -730,18 +735,17 @@ impl Capture {
             } else {
                 BTreeSet::new()
             };
-            let file = match &source {
+            // `resolve_symbol` has charged the symbol reference once for this part.
+            let shared_symbol = part.symbol.clone().map(Arc::new);
+            let file = match source.as_ref() {
                 CaptureSource::Document { path } => path.as_str(),
                 _ => "record",
             };
             for (name, package) in &part.packages {
+                // Fixed overhead covers the shared identity pointers; the name and footprint
+                // reference are this package's own authored text.
                 work.charge(256)?;
                 work.text(name)?;
-                work.reference(&reference)?;
-                work.source(&source)?;
-                if let Some(symbol) = &part.symbol {
-                    work.reference(symbol)?;
-                }
                 let target = &package.footprint;
                 work.reference(target)?;
                 bounded_package(&reference, name, package, work)?;
@@ -755,10 +759,10 @@ impl Capture {
                     entry.insert(footprint);
                 }
                 packages.push(PackageCapture {
-                    part: reference.clone(),
+                    part: Arc::clone(&reference),
                     package: name.clone(),
-                    source: source.clone(),
-                    symbol: part.symbol.clone(),
+                    source: Arc::clone(&source),
+                    symbol: shared_symbol.clone(),
                     footprint: target.clone(),
                     mapping: package.mapping.clone(),
                     unconnected_pads: package.unconnected_pads.clone(),
@@ -775,7 +779,7 @@ impl Capture {
         let findings = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
-                let terminals = symbols.get(symbol).map_or(&[][..], Vec::as_slice);
+                let terminals = symbols.get(symbol.as_ref()).map_or(&[][..], Vec::as_slice);
                 package.terminals = copy_terminals(terminals, work)?;
             }
         }
@@ -921,14 +925,14 @@ fn evaluate_with_symbols(
         // Capture already charged this package's map entries and each resolved symbol;
         // surviving packages also charge their materialized terminal copies right after.
         let pad = |number: &str| Subject::PackagePad {
-            part: package.part.clone(),
+            part: Reference::clone(&package.part),
             package: package.package.clone(),
             number: number.into(),
-            source: package.source.clone(),
+            source: CaptureSource::clone(&package.source),
         };
         let owned_terminals: BTreeSet<&str>;
         let terminals: &BTreeSet<&str> = match (symbols, &package.symbol) {
-            (Some(_), Some(reference)) => symbol_terminals.get(reference).unwrap_or(&empty_terminals),
+            (Some(_), Some(reference)) => symbol_terminals.get(reference.as_ref()).unwrap_or(&empty_terminals),
             (Some(_), None) => &empty_terminals,
             (None, _) => {
                 owned_terminals = package.terminals.iter().map(String::as_str).collect();
@@ -941,10 +945,10 @@ fn evaluate_with_symbols(
             if mapped == 0 {
                 output.finding(&package.part, &package.source, Some(&package.package), terminal, 0)?;
                 let subject = Subject::Terminal {
-                    part: package.part.clone(),
+                    part: Reference::clone(&package.part),
                     package: package.package.clone(),
                     terminal: terminal.into(),
-                    source: package.source.clone(),
+                    source: CaptureSource::clone(&package.source),
                 };
                 findings.push(Finding::new(RuleId::PackageTerminalUnmapped, subject, mapped, Vec::new()));
             }

@@ -1723,7 +1723,7 @@ fn resident_kib() -> (u64, u64) {
 /// its growth; the peak is reset just before the check, so `check_rss_growth_kib` excludes the
 /// fixture and source text already held by the caller. Every measured case must stay inside
 /// `MAX_WORK`; the printed `BENCH` line is the filed measurement.
-fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool) {
+fn measure_native_library(case: &str, documents: &Documents, catalog: &Catalog, expect_clean: bool) {
     use std::time::Instant;
     let bytes: usize = documents.values().map(String::len).sum();
     assert!(bytes <= crate::library::sources::MAX_SOURCE_BYTES && documents.len() <= MAX_FILES, "{case}: bytes={bytes}");
@@ -1732,7 +1732,7 @@ fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool)
     let mut work = Budget::work(MAX_WORK);
     let mut output = Budget::report(MAX_REPORT_BYTES);
     let start = Instant::now();
-    let capture = Capture::new_bounded(documents, None, None, &Catalog::default(), &mut work, &mut output).unwrap();
+    let capture = Capture::new_bounded(documents, None, None, catalog, &mut work, &mut output).unwrap();
     let report = check(&capture);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let (_, peak) = resident_kib();
@@ -1776,7 +1776,7 @@ fn measure_native_limit_pretty_bga_footprints() {
     let labels = bga_1024_labels();
     let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
     fill_to_source_limit(&mut documents, "footprints", "tplbga", &bga_1024_footprint_json(LIBRARY, "tplbga", &labels, true, false), 4);
-    measure_native_library("pretty_bga_footprints", &documents, true);
+    measure_native_library("pretty_bga_footprints", &documents, &Catalog::default(), true);
 }
 
 /// Release measurement: compact 1,024-pad footprints with numeric pads up to 32 MiB.
@@ -1786,7 +1786,7 @@ fn measure_native_limit_compact_footprints() {
     let labels = numeric_1024_labels();
     let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
     fill_to_source_limit(&mut documents, "footprints", "tplfp", &bga_1024_footprint_json(LIBRARY, "tplfp", &labels, false, false), 4);
-    measure_native_library("compact_numeric_footprints", &documents, true);
+    measure_native_library("compact_numeric_footprints", &documents, &Catalog::default(), true);
 }
 
 /// Release measurement: clean 1,024-terminal parts mapped 1:1 with numeric labels, as many
@@ -1804,7 +1804,7 @@ fn measure_native_limit_one_to_one_parts() {
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
     fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", Some("sym"), "fp", packages, &full_map), 4);
-    measure_native_library("one_to_one_numeric_parts", &documents, true);
+    measure_native_library("one_to_one_numeric_parts", &documents, &Catalog::default(), true);
 }
 
 /// Release measurement: symbol-backed packages that map one terminal and list the other 1,023
@@ -1837,7 +1837,7 @@ fn measure_native_limit_unconnected_pad_lists() {
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
     fill_to_source_limit(&mut documents, "parts", "tplpart", &part, 4);
-    measure_native_library("unconnected_pad_lists", &documents, true);
+    measure_native_library("unconnected_pad_lists", &documents, &Catalog::default(), true);
 }
 
 /// Release measurement: symbol-less parts with 64 packages each on one 1,024-pad footprint,
@@ -1851,5 +1851,92 @@ fn measure_native_limit_symbolless_packages() {
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
     fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", None, "fp", MAX_PACKAGES, &json!({})), 4);
-    measure_native_library("symbolless_packages", &documents, true);
+    measure_native_library("symbolless_packages", &documents, &Catalog::default(), true);
+}
+
+/// A natively loadable library filled to the 32 MiB source limit with the longest identity text
+/// the native formats allow: a 64-character library ID, 64-character part IDs, 128-byte file names
+/// and a symbol from another registered library with a 64-character library and symbol ID. Each
+/// part has 64 one-terminal packages on a one-pad footprint from a third registered library.
+/// Returns the documents and a session whose catalog holds the referenced symbol and footprint.
+fn long_identity_library() -> (Documents, Session) {
+    let library = "z".repeat(64);
+    let symbol_library = "s".repeat(64);
+    let symbol_id = "y".repeat(64);
+    let terminal = ["1".to_owned()];
+    let mut session = Session::default();
+    let symbols = Documents::from([
+        ("library.json".into(), publishing::new_library(&symbol_library, "Symbols", "MIT OR Apache-2.0").unwrap()),
+        (format!("symbols/{symbol_id}.json"), bga_1024_symbol_json(&symbol_id, &terminal)),
+    ]);
+    let footprints = Documents::from([
+        ("library.json".into(), publishing::new_library("x", "Footprints", "MIT OR Apache-2.0").unwrap()),
+        ("footprints/f.json".into(), bga_1024_footprint_json("x", "f", &terminal, false, false)),
+    ]);
+    for (id, documents) in [("long-symbols", &symbols), ("short-footprints", &footprints)] {
+        let source = NativeSource::load(documents).unwrap();
+        assert!(source.problems().is_empty(), "{id}: {:?}", source.problems());
+        session.install_library_source(id, Arc::new(source)).unwrap();
+    }
+    // The shortest valid package IDs: `a`..`z`, then `aa`..`bl`.
+    let letter = |i: usize| char::from(b'a' + u8::try_from(i % 26).unwrap());
+    let key = |i: usize| if i < 26 { letter(i).to_string() } else { format!("{}{}", letter((i - 26) / 26), letter(i - 26)) };
+    let packages: serde_json::Map<String, Value> = (0..MAX_PACKAGES)
+        .map(|i| (key(i), json!({"name": "a", "footprint": {"library": "x", "id": "f", "revision": 1}, "mapping": {"1": ["1"]}})))
+        .collect();
+    let mut documents =
+        Documents::from([("library.json".into(), publishing::new_library(&library, "Long identities", "MIT OR Apache-2.0").unwrap())]);
+    let mut used: usize = documents.values().map(String::len).sum();
+    for n in 0..MAX_FILES - 1 {
+        let id = format!("p{n:05}{}", "p".repeat(58));
+        let part = json!({
+            "format": PART_FORMAT, "library": library, "id": id, "revision": 1, "name": "n",
+            "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "r", "locator": "l"},
+            "symbol": {"library": symbol_library, "id": symbol_id, "revision": 1}, "packages": packages
+        })
+        .to_string();
+        if used + part.len() > crate::library::sources::MAX_SOURCE_BYTES {
+            break;
+        }
+        used += part.len();
+        documents.insert(format!("parts/{n:05}{}.json", "q".repeat(118)), part);
+    }
+    (documents, session)
+}
+
+/// The identity of a part (its reference, file path and symbol reference) is stored and charged
+/// once per part, not once per package. Charging it for each of the 64 packages, as before, costs
+/// this natively loadable 32 MiB folder about 32 work units per byte, over `MAX_WORK`, so headless
+/// `library.check` and the desktop Check library job refused it instead of reporting.
+#[test]
+fn native_limit_long_identities_are_charged_once_per_part() {
+    let (documents, session) = long_identity_library();
+    let bytes: usize = documents.values().map(String::len).sum();
+    let path = documents.keys().find(|path| path.starts_with("parts/")).unwrap();
+    assert_eq!(path.len(), "parts/".len() + 128);
+    assert!(bytes > crate::library::sources::MAX_SOURCE_BYTES - 8 * 1024 && documents.len() <= MAX_FILES, "bytes={bytes}");
+    let source = NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "the folder must load natively: {:?}", source.problems().first());
+
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(MAX_REPORT_BYTES);
+    let capture = Capture::new_bounded(&documents, None, None, session.libraries(), &mut work, &mut output).unwrap();
+    assert!(check(&capture).is_clean());
+    assert_eq!(capture.packages().len(), (documents.len() - 1) * MAX_PACKAGES);
+    let [first, second, ..] = capture.packages() else { panic!("expected packages") };
+    assert!(Arc::ptr_eq(&first.part, &second.part) && Arc::ptr_eq(&first.source, &second.source));
+    let units = MAX_WORK - work.remaining;
+    assert!(units <= bytes * 12, "{units} work units for {bytes} bytes; per-package identity charges reach about 32 per byte");
+
+    let params = json!({"documents": documents});
+    let desktop = session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(desktop["findings"], json!([]));
+}
+
+/// Release measurement: the longest-identity folder of `long_identity_library` at 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_long_identity_packages() {
+    let (documents, session) = long_identity_library();
+    measure_native_library("long_identity_packages", &documents, session.libraries(), true);
 }
