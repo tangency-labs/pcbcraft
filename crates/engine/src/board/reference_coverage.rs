@@ -8,6 +8,8 @@ use uuid::Uuid;
 use super::{fill::Fill, track::Track};
 use crate::{CommandError, Point, Session};
 
+mod return_via;
+
 /// Inspect one straight track against its selected profile and already resolved zone copper.
 pub const INSPECT: &str = "pcb.inspect_reference_coverage";
 const MAX_SCANNED_ISLANDS: usize = 4096;
@@ -253,7 +255,11 @@ impl Session {
                 Some(json!({"side":side,"layer":layer,"expected_net":net,"result":result}))
             })
             .collect();
-        Ok(report(json!({"state":"evaluated","track_length_nm":shaft.length.round() as i64,"references":by_reference})))
+        let mut result = json!({"state":"evaluated","track_length_nm":shaft.length.round() as i64,"references":by_reference});
+        if let Some(limit_nm) = params.get("maximum_return_via_distance_nm").and_then(Value::as_i64) {
+            result["return_via_distance"] = return_via::inspect(view, &fill, track, profile, limit_nm);
+        }
+        Ok(report(result))
     }
 }
 

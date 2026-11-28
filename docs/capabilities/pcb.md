@@ -20,8 +20,8 @@
   retain named targets, declared layer dimensions and the net expected on each
   reference layer (bound by net UUID, so renames keep it) through native save/reopen.
   The profile command supports dry run and Undo. A separate [coverage query](../automation/board-commands.md#geometric-reference-coverage)
-  measures gaps and optionally checks a minimum plane edge margin under a straight track from current fill,
-  without qualifying electrical return paths or impedance.
+  measures gaps in current fill, with optional checks for minimum plane edge margin and maximum distance to a
+  same-net stitching via at a straight-route layer change. Neither check qualifies electrical return paths or impedance.
 
 ### Remaining scope
 

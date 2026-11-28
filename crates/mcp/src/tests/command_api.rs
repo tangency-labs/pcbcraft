@@ -200,7 +200,7 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
     let target = project.board_target().unwrap();
     let track = project.board_view(target).unwrap().tracks()[0].id;
     let request = json!({"command":reference_coverage::INSPECT,"inspect":false,"params":{
-        "board":target.board,"track":track,"profile":profile,"minimum_edge_margin_nm":200_000
+        "board":target.board,"track":track,"profile":profile,"minimum_edge_margin_nm":200_000,"maximum_return_via_distance_nm":1_500_000
     }});
     let before = session.inspect();
     let headless = crate::backend::call_session(session, "engine.execute", &request).unwrap();

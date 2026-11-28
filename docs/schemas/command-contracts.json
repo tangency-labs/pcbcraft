@@ -6173,6 +6173,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "maximum_return_via_distance_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "minimum_edge_margin_nm": {
             "maximum": 987300000,
             "minimum": 0,

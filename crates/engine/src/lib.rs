@@ -2762,6 +2762,12 @@ const CATALOG: &[Command] = &[
                 summary: "Request-local minimum separation from the conductor edge to the expected copper boundary",
                 kind: ParamKind::RuleLength,
             },
+            Param {
+                name: "maximum_return_via_distance_nm",
+                required: false,
+                summary: "Request-local maximum center distance to a through return via at a straight-route layer change",
+                kind: ParamKind::RuleLength,
+            },
         ],
     },
     Command {

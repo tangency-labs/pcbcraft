@@ -149,6 +149,105 @@ fn edge_margin_ignores_same_net_seams_and_does_not_mask_gaps() {
     assert_eq!(reference["edge_margin"], json!({"state":"coverage_gap","minimum_nm":200_000}));
 }
 
+/// Author both sides of a straight through-via transition on a four-layer board.
+fn transition_fixture(same_net: bool) -> (Session, Value, [Uuid; 4], Uuid) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let copper: [Uuid; 4] = copper_layers(&s).try_into().unwrap();
+    let gnd = named_net(&mut s, "GND", 0);
+    let other = named_net(&mut s, "VCC", 25_400_000);
+    let points = [5_000_000, 10_000_000, 15_000_000].map(|x_nm| Point { x_nm, y_nm: 10_000_000 });
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({"layer":copper[0],"points":points,"layer_changes":[{"at":1,"layer":copper[3]}],
+        "width_nm":200_000,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let other_net = if same_net { gnd } else { other };
+    let profile = json!({"id":PROFILE,"name":"Transition test","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+        "layers":[{"signal":copper[0],"reference_below":copper[1],"reference_below_net":gnd},
+                  {"signal":copper[3],"reference_above":copper[2],"reference_above_net":other_net}]});
+    s.apply(impedance::SET, &json!({"profiles":[profile],"expected_revision":s.revision()})).unwrap();
+    zone_rect(&mut s, gnd, copper[1], [2_000_000, 8_000_000, 22_000_000, 15_000_000]);
+    let v = view(&s);
+    let track = v.tracks().iter().find(|track| track.layer == copper[0]).unwrap().id;
+    let params = json!({"board":v.target.board,"profile":PROFILE,"track":track,"maximum_return_via_distance_nm":1_500_000});
+    (s, params, copper, gnd)
+}
+
+/// Place a via using the schematic net's identity anchor, then locate it by its distinct center.
+fn stitch(s: &mut Session, y_nm: i64, name: &str) -> Uuid {
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap();
+    let at = Point { x_nm: 10_000_000, y_nm };
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":at,"target":{"kind":"derived","anchor":net["anchor"]},
+        "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    view(s).vias().iter().find(|via| via.at == at).unwrap().id
+}
+
+/// The 1.5 mm limit flags a 2 mm stitch, accepts a closer 1 mm stitch,
+/// rejects a closer foreign via and is inclusive at exactly 1 mm.
+#[test]
+fn return_via_uses_nearest_same_net_stitch_and_inclusive_limit() {
+    let (mut s, mut params, copper, gnd) = transition_fixture(true);
+    zone_rect(&mut s, gnd, copper[2], [2_000_000, 8_000_000, 22_000_000, 15_000_000]);
+    let far = stitch(&mut s, 12_000_000, "GND");
+    stitch(&mut s, 9_000_000, "VCC");
+    let refill = json!({"board":params["board"]});
+    s.execute(REFILL_ZONES, &refill).unwrap();
+    let report = inspect(&mut s, &params);
+    let transition = &report["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["signal_via"], json!(view(&s).vias().iter().find(|via| via.at.y_nm == 10_000_000).unwrap().id));
+    assert_eq!(transition["to_signal_layer"], json!(copper[3]));
+    let check = &transition["result"]["checks"][0];
+    assert_eq!(check["expected_net"], json!(gnd));
+    assert_eq!(check["nearest_via"]["id"], json!(far));
+    assert_eq!(check["nearest_via"]["distance_nm"], 2_000_000);
+    assert_eq!(check["finding"], "beyond_limit");
+    let near = stitch(&mut s, 11_000_000, "GND");
+    s.execute(REFILL_ZONES, &refill).unwrap();
+    let before = s.inspect();
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let report = inspect(&mut s, &params);
+    let check = &report["return_via_distance"]["transitions"][0]["result"]["checks"][0];
+    assert_eq!(check["nearest_via"]["id"], json!(near));
+    assert_eq!(check["nearest_via"]["distance_nm"], 1_000_000);
+    assert_eq!(check["finding"], Value::Null);
+    params["maximum_return_via_distance_nm"] = json!(1_000_000);
+    assert_eq!(inspect(&mut s, &params)["return_via_distance"]["transitions"][0]["result"]["checks"][0]["finding"], Value::Null);
+    params["maximum_return_via_distance_nm"] = json!(-1);
+    assert!(matches!(s.execute(INSPECT, &params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.inspect(), before);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+/// A stitch touching only one plane cannot connect both; changing the reference net requires an unsupported model.
+#[test]
+fn return_via_requires_both_filled_planes_and_never_passes_stale_fill() {
+    let (mut s, params, copper, gnd) = transition_fixture(true);
+    stitch(&mut s, 11_000_000, "GND");
+    s.execute(REFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+    let report = inspect(&mut s, &params);
+    let check = &report["return_via_distance"]["transitions"][0]["result"]["checks"][0];
+    assert_eq!(check["nearest_via"], Value::Null);
+    assert_eq!(check["finding"], "no_return_via");
+    let mut unchanged = params.clone();
+    unchanged.as_object_mut().unwrap().remove("maximum_return_via_distance_nm");
+    assert!(inspect(&mut s, &unchanged).get("return_via_distance").is_none());
+    zone_rect(&mut s, gnd, copper[2], [2_000_000, 8_000_000, 22_000_000, 15_000_000]);
+    assert_eq!(inspect(&mut s, &params)["state"], "unavailable");
+
+    let (mut s, params, _, _) = transition_fixture(false);
+    s.execute(REFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+    assert_eq!(inspect(&mut s, &params)["return_via_distance"]["transitions"][0]["result"]["state"], "unsupported_model");
+}
+
 /// An off-center opening on a diagonal still removes some width. Its longitudinal span is
 /// projected from the contour, not the contour's axis-aligned bounding box.
 #[test]

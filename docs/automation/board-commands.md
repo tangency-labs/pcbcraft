@@ -146,14 +146,28 @@ instead gives `edge_margin.state: "coverage_gap"`; an unsupported margin query
 returns `"unavailable"` without discarding the gap result. Omitting the minimum
 leaves the gap-only response unchanged. The rule is not stored on the board.
 
+Optionally pass `maximum_return_via_distance_nm` (a nonnegative, request-local
+limit) to include `return_via_distance`. It checks a centered through via at
+an endpoint where straight tracks on different layers meet. For each shared
+reference net whose declared planes change, it looks for a separate through
+via that directly contacts the current fill on all of that net's involved
+planes. The nearest qualifying via is reported by ID and position, with its
+center-to-center distance rounded to nanometres. The exact distance is compared
+to the limit: equality passes. Findings are `beyond_limit` or `no_return_via`.
+If the same planes continue, the transition reports `no_plane_change`. Different
+reference-net sets give `unsupported_model`; stitching-capacitor paths are not
+modeled. Missing or inactive bindings or a refused scan give `unavailable`.
+An empty transition list means no centered straight-route transition was found;
+it does not qualify off-center or non-straight junctions. Omitting the option
+leaves the previous response unchanged.
+
 The reply includes the board revision and an `evaluated` result with the per-side
 reports, or an `unavailable` result if there is no current fill or usable mapping.
 A declared side with no bound active reference net or an over-budget geometry
 query is individually `unavailable`, not a pass. A `measured` side with no gaps
 has geometric coverage only: even copper on the expected net may be a disconnected
-island. This command does not qualify connectivity to a return network, numerical
-impedance, or layer transitions. It does not start a refill, edit native files,
-or change undo history.
+island. Neither check qualifies the full return network or numerical impedance.
+The command does not start a refill, edit native files, or change undo history.
 
 ## Saved board defaults
 
