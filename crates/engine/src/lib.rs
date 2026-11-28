@@ -4654,7 +4654,7 @@ impl Session {
 
     /// Check catalog parameters, board identity and availability without generating query data
     /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename
-    /// previews read or store only metadata and identity, and the assembly check does not
+    /// commands read or store only metadata and identity, and the assembly check does not
     /// interpret stored copper arcs or teardrops (it reads package definitions with their
     /// orientation statements, the board's silkscreen settings, and placements with their
     /// references and positions). Fabrication checks its copper support in the writer because a
@@ -4665,7 +4665,10 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | PREVIEW_REFERENCE_RENAME);
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | PREVIEW_REFERENCE_RENAME | APPLY_REFERENCE_RENAME
+            );
         if check_copper_geometry
             && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())

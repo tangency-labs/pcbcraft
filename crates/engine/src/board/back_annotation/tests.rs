@@ -64,10 +64,10 @@ fn previews_one_board_reference_rename_without_mutation() {
     assert!(!session.available("edit.undo"));
 }
 
-/// Reference previews read identity rather than copper geometry. An arc and a teardrop each
-/// independently leave the preview available, without lifting the guard on forward PCB updates.
+/// A shared reference rename leaves arcs and teardrops intact, while the forward update guard
+/// still refuses copper geometry it cannot evaluate.
 #[test]
-fn previews_board_reference_rename_with_arcs_or_teardrops() {
+fn board_reference_rename_preserves_arcs_and_teardrops() {
     use crate::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA, Point,
         board::{
@@ -119,8 +119,8 @@ fn previews_board_reference_rename_with_arcs_or_teardrops() {
         assert_eq!(board_view.teardrops().len(), usize::from(!with_arc));
         let footprint = board_view.footprint_ids().next().unwrap();
         let before = session.snapshot().unwrap();
-        let placement = board_view.placement(&footprint).unwrap();
-        let part = &before.components[&placement.component];
+        let component = board_view.placement(&footprint).unwrap().component;
+        let part = &before.components[&component];
         let revision = session.revision();
         let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
         assert_eq!(
@@ -130,10 +130,16 @@ fn previews_board_reference_rename_with_arcs_or_teardrops() {
             }]}})
         );
         assert_eq!(session.apply(PREVIEW_REFERENCE_RENAME, &params).unwrap(), revision);
-        assert!(matches!(session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":revision})),
-            Err(CommandError::Unavailable(detail)) if detail == blocked));
-        assert_eq!(session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+        let renamed_revision = session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
+        assert_eq!(renamed_revision, revision + 1);
+        let after = session.snapshot().unwrap();
+        assert_eq!(after.components[&component].reference(), "R50");
+        assert!(before.board == after.board);
+        assert!(matches!(session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":renamed_revision})),
+            Err(CommandError::Unavailable(detail)) if detail == blocked));
+        assert_eq!(session.revision(), renamed_revision);
     }
 }
 
@@ -157,6 +163,9 @@ fn validates_board_rename_identity_reference_and_revision() {
         ("footprint", json!("footprint-999"), "unknown placed footprint"),
         ("footprint", json!("footprint-01"), "footprint"),
         ("reference", json!("R6"), "already R6"),
+        ("reference", json!(""), "1 to 32"),
+        ("reference", json!("   "), "1 to 32"),
+        ("reference", json!("R\x071"), "1 to 32"),
         ("reference", json!("R 6"), "can't contain spaces"),
         ("reference", json!(first_bad), "32"),
     ] {
