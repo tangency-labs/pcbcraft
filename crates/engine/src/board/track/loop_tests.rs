@@ -399,6 +399,8 @@ fn unlocked_via_with_explicit_net_assignment_is_kept_and_reported() {
     assert_eq!(all_vias(&s), old_vias);
 }
 
+/// An unlocked via with a test-point mark keeps its old path in both the preview and the
+/// applied re-route: it is reported as kept, and its mark, lock state and net stay unchanged.
 #[test]
 fn unlocked_test_point_via_blocks_loop_removal_in_preview_and_commit() {
     let mut s = tests::routed_fixture();
@@ -504,7 +506,8 @@ fn shorting_reroute_is_refused_without_removing_old_copper() {
         "remove_loops": true,
         "expected_revision": revision,
     });
-    assert!(s.execute(ADD_TRACKS, &params).is_err());
+    let error = s.execute(ADD_TRACKS, &params).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("would connect")), "{error:?}");
     assert_eq!(s.revision(), revision);
     assert_eq!(all_tracks(&s), before_tracks);
 }

@@ -199,6 +199,8 @@ impl UnionFind {
         id
     }
 
+    /// Return the root of `x`'s set, shortening the path as it goes; an index outside the
+    /// forest is its own root.
     fn find(&mut self, mut x: usize) -> usize {
         while let Some(&p) = self.parent.get(x) {
             if p == x {
@@ -214,6 +216,7 @@ impl UnionFind {
         x
     }
 
+    /// Join the sets of `a` and `b`, keeping the lower root so the result is deterministic.
     fn union(&mut self, a: usize, b: usize) {
         let (ra, rb) = (self.find(a), self.find(b));
         if ra != rb {
