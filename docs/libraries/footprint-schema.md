@@ -105,7 +105,8 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in format 7 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `orientation` | Optional in formats 7 and 15 | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `courtyard_required` | Optional in format 15 | Report a footprint with pads but no courtyard |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -142,7 +143,7 @@ A `non_plated_holes` entry has exactly `center` and `diameter_nm` (1…100,000,0
 The array implies a non-plated through hole with no copper land. It has no pad
 number and does not participate in terminal mappings or connectivity. Footprint
 rotation and side changes transform its center. Removing the last non-plated
-hole omits the array from the next export, which stays at format 7.
+hole omits the array from the next export, which uses the current footprint format.
 
 ## Coordinates and generated reference
 
@@ -370,7 +371,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in `pcbcraft-footprint/7`, and its
+- An `orientation` statement appears only in footprint formats 7 and 15, and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -435,6 +436,7 @@ A finding between banded courtyards names both bands in millimeters.
 `courtyard_required: true` asks the library check to report the footprint
 when it has pads and draws no courtyard. The field is written only when true.
 
+A format 15 footprint without pads needs at least one non-plated hole.
 Earlier readers refuse format 15 rather than silently dropping a height.
 Removing every band and the flag omits those fields from the next export but
 keeps the current footprint format. Drafts and clipboard envelopes keep their

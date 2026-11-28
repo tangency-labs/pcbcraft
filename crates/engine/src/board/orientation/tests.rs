@@ -25,7 +25,7 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Only the current format 7 can carry a statement; without
+/// optional orientation statement. Use the current format for the statement; without
 /// one the bundled package's historical format is kept.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
@@ -422,9 +422,11 @@ fn quarter_turn_symmetry() {
     definition.graphics.clear();
     definition.artwork.clear();
     assert!(!orientation_marked(&definition));
-    let graphic = |geometry| super::super::definition::Artwork {
-        purpose: GraphicPurpose::Silkscreen,
-        graphic: crate::library_graphics::Graphic { geometry, stroke_nm: 100_000, fill: crate::library_graphics::Fill::None },
+    let graphic = |geometry| {
+        super::super::definition::Artwork::new(
+            GraphicPurpose::Silkscreen,
+            crate::library_graphics::Graphic { geometry, stroke_nm: 100_000, fill: crate::library_graphics::Fill::None },
+        )
     };
     let point = |x: i64, y: i64| crate::schematic::Point { x_nm: x, y_nm: y };
     let ring = graphic(Geometry::Circle { center: point(0, 0), radius_nm: 3 * MM });
@@ -463,6 +465,8 @@ fn quarter_turn_symmetry() {
     // Four bars that turn onto each other mark the part only when one is drawn differently.
     let bar = |x: i64, y: i64, stroke_nm: i64| super::super::definition::Artwork {
         purpose: GraphicPurpose::Silkscreen,
+        height_min_nm: None,
+        height_max_nm: None,
         graphic: crate::library_graphics::Graphic {
             geometry: Geometry::Line { from: point(3 * MM * x - MM * y, 3 * MM * y - MM * x), to: point(3 * MM * x + MM * y, 3 * MM * y + MM * x) },
             stroke_nm,
@@ -527,8 +531,8 @@ fn orientation_reader() {
         ("/orientation", Value::Null, "expected an orientation object"),
         ("/orientation", json!([true, "1", "ipc-7351"]), "expected an orientation object"),
         ("/orientation", json!(true), "expected an orientation object"),
-        ("/format", json!(LEGACY_FORMAT), "must be pcbcraft-footprint/7 for a definition with an orientation statement"),
-        ("/format", json!(NPTH_FORMAT), "must be pcbcraft-footprint/7 for a definition with an orientation statement"),
+        ("/format", json!(LEGACY_FORMAT), "for a definition with an orientation statement"),
+        ("/format", json!(NPTH_FORMAT), "for a definition with an orientation statement"),
         ("/format", json!("pcbcraft-footprint/2"), "unsupported footprint format pcbcraft-footprint/2"),
     ] {
         let mut bad = good.clone();
@@ -545,24 +549,26 @@ fn orientation_reader() {
     refused(read_saved(missing.to_string().as_bytes()), "missing field `polarized`");
     let mut historical = good.clone();
     historical["format"] = json!(MIXED_HOLES_FORMAT);
-    refused(read_saved(historical.to_string().as_bytes()), "must be pcbcraft-footprint/7 for a definition with an orientation statement");
+    refused(read_saved(historical.to_string().as_bytes()), "for a definition with an orientation statement");
+    historical["format"] = json!(crate::board::definition::ORIENTATION_FORMAT);
+    let read = read_saved(historical.to_string().as_bytes()).unwrap();
+    assert_eq!(serde_json::to_value(read.as_ref()).unwrap(), historical);
 }
 
-/// Format 7 is the current write format with or without a statement: a plain format 7
-/// package reads and writes back exactly, and an editor export of it writes format 7 with
-/// no statement. A historical format 6 copy keeps its format through read, write and a
-/// pinned project save/reopen.
+/// A plain current package reads and writes back exactly. A historical format 6 copy
+/// keeps its format through read, write and a pinned project save/reopen, but a new
+/// editor export uses the current format.
 #[test]
 fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     let mut plain = package("resistor-0402", "plain-current", None);
-    plain["format"] = json!("pcbcraft-footprint/7");
+    plain["format"] = json!(CURRENT_FORMAT);
     let parsed = read_saved(plain.to_string().as_bytes()).unwrap();
     assert_eq!(parsed.format, CURRENT_FORMAT);
     assert!(parsed.orientation.is_none());
     let written: Value = serde_json::from_slice(&write_saved(&parsed).unwrap()).unwrap();
     assert_eq!(written, plain, "round trip is exact");
     let exported = crate::authoring::Item::edit_footprint(&parsed).unwrap().export_native().unwrap();
-    assert_eq!(exported["format"], json!("pcbcraft-footprint/7"));
+    assert_eq!(exported["format"], json!(CURRENT_FORMAT));
     assert!(exported.get("orientation").is_none());
     assert!(read_saved(exported.to_string().as_bytes()).unwrap().orientation.is_none());
 
@@ -582,11 +588,11 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert!(saved.get("orientation").is_none());
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
     let exported = crate::authoring::Item::edit_footprint(&parsed).unwrap().export_native().unwrap();
-    assert_eq!(exported["format"], json!("pcbcraft-footprint/7"));
+    assert_eq!(exported["format"], json!(CURRENT_FORMAT));
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented package with a circular non-plated hole is format 7 and keeps both features
+/// An oriented package with a circular non-plated hole keeps both features
 /// through read, write and a pinned project save/reopen; formats 1 and 4 refuse it.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
@@ -600,7 +606,7 @@ fn oriented_footprint_with_npth_round_trip() {
     for format in [LEGACY_FORMAT, NPTH_FORMAT] {
         let mut downgraded = mounted.clone();
         downgraded["format"] = json!(format);
-        refused(read_saved(downgraded.to_string().as_bytes()), "must be pcbcraft-footprint/7 for a definition with an orientation statement");
+        refused(read_saved(downgraded.to_string().as_bytes()), "for a definition with an orientation statement");
     }
     let s = fixture(&[mounted.clone()]);
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -635,7 +641,7 @@ fn oriented_footprint_preserves_plated_slots_and_fabrication_guard() {
     refused(board.fabrication(), "cannot yet machine plated slots");
 }
 
-/// A project pins the format 7 copy and saves it again byte for byte; the editor declines to
+/// A project pins the current format and saves it again byte for byte; the editor declines to
 /// open it rather than drop the statement.
 #[test]
 fn pinned_copy_round_trip() {

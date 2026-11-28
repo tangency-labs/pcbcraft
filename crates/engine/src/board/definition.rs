@@ -364,7 +364,6 @@ fn zero_orientation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
         "ipc-7351" => Ok(Some(ZeroOrientation::Ipc7351)),
         _ => Err(serde::de::Error::unknown_variant(&name, &["ipc-7351"])),
     }
-
 }
 
 /// Validate portable identity segments before using them in a native relative filename.
@@ -507,15 +506,15 @@ impl FootprintDefinition {
     /// Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
         let format = self.format.as_str();
-        if matches!(format, LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT)
-            && self.has_height_content()
-        {
+        if matches!(format, LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT | ORIENTATION_FORMAT) && self.has_height_content() {
             return Err(format!("footprint format must be {CURRENT_FORMAT} for a courtyard height band or requirement"));
         }
         let matches_content = match format {
             ORIENTATION_FORMAT | CURRENT_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
-                return Err(format!("footprint format must be {ORIENTATION_FORMAT} or {CURRENT_FORMAT} for a definition with an orientation statement"));
+                return Err(format!(
+                    "footprint format must be {ORIENTATION_FORMAT} or {CURRENT_FORMAT} for a definition with an orientation statement"
+                ));
             }
             MIXED_HOLES_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),

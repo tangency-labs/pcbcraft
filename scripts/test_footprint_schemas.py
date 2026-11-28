@@ -67,7 +67,7 @@ class FootprintSchemaTests(unittest.TestCase):
 
     def test_courtyard_heights_require_new_format_and_courtyard_purpose(self):
         """Accept bounded courtyard bands and the courtyard flag only in format 15."""
-        names = tuple(f"footprint-v{n}" for n in (1, 4, 6, 7, 15))
+        names = tuple(f"footprint-v{n}" for n in (1, 4, 5, 6, 7, 15))
         schemas = [json.loads((ROOT / f"docs/schemas/{name}.schema.json").read_text()) for name in names]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
         validator = Draft202012Validator(schemas[-1], registry=registry)
@@ -84,7 +84,7 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in (dict(banded, purpose="silkscreen"), dict(banded, height_min_nm=-1), dict(banded, height_max_nm=100000001)):
             self.assertFalse(validator.is_valid(dict(value, artwork=[invalid])))
         hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
-        padless = dict(self.definition, format="pcbcraft-footprint/8", courtyard_required=True, pads=[])
+        padless = dict(plain, courtyard_required=True, pads=[])
         validator.validate(dict(padless, non_plated_holes=[hole]))
         self.assertFalse(validator.is_valid(padless))
 

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     ASSIGN_FOOTPRINT, CHECK_DESIGN, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session,
     board::{
-        definition::{Artwork, FootprintDefinition, GraphicRect, Source, basic_components},
+        definition::{Artwork, CURRENT_FORMAT, FootprintDefinition, GraphicRect, Source, basic_components},
         drc::{Report, Rules},
         track::tests::view,
     },
@@ -156,7 +156,7 @@ fn definition(id: &str, graphics: Vec<GraphicRect>, artwork: Vec<Artwork>) -> Fo
     definition.graphics = graphics;
     definition.artwork = artwork;
     definition.silkscreen.clear();
-    definition.format = FootprintDefinition::format_for(false, &definition.pads, definition.has_height_content()).into();
+    definition.format = CURRENT_FORMAT.into();
     definition.validate().unwrap();
     definition
 }
