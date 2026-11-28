@@ -6,9 +6,12 @@
 //! centre is rounded once to the file's 1 nm resolution (format 4.6 mm). Arcs use `G75`
 //! multi-quadrant circular interpolation (§4.7). They are split at the quarter-turn angles, so
 //! no written arc exceeds 90° and every extreme point of a loop is a vertex. A piece whose
-//! rounded end points are less than 1 + √2 µm (about 2.41 µm) apart is written as a line:
+//! rounded end points are less than 1 + √2 µm (about 2.41 µm) apart is written with lines:
 //! §4.14.2 lets processing move each coordinate by up to 0.5 µm, so each end point by up to
 //! √2/2 µm, and an arc whose end points come closer than 1 µm can turn into a nearly full circle.
+//! Such lines never fall on the clearance side of the arc: an arc bending around copper becomes
+//! its chord, which only removes copper, and an arc bending around a clearance becomes the two
+//! tangents at its ends, which meet in the copper.
 //!
 //! Holes, the clearances around other copper, are joined to their outer contour with
 //! horizontal cut-ins: pairs of fully-coincident linear segments (§§4.10.3, 4.10.4.7). A contour
@@ -21,14 +24,19 @@
 //! are the analytic radius and centre, c′ the written centre and r₁, r₂ the written start and end
 //! radii: the ring that §4.7.2 allows any rendering of the arc to occupy. The written centre is
 //! the one of the nine nanometre points around c that minimises this bound, which therefore
-//! never exceeds 3√2/2 nm (about 2.1 nm). A short piece written as a line adds its sagitta;
-//! a contour whose bound exceeds [`MAX_DEVIATION_NM`] is refused rather than written.
+//! never exceeds 3√2/2 nm (about 2.1 nm). A short piece written with lines adds the distance of
+//! its chord or tangent corner from the arc; a contour whose bound exceeds [`MAX_DEVIATION_NM`]
+//! in every cut-in direction is refused rather than written.
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
 use crate::board::{fill::ProblemKind, origin::Frame, view::BoardView};
 use pcbcraft_geometry::planar::{Boundary, Edge};
-use std::{collections::BTreeMap, f64::consts::FRAC_PI_2, fmt::Write as _};
+use std::{
+    collections::BTreeMap,
+    f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
+    fmt::Write as _,
+};
 use uuid::Uuid;
 
 /// Largest distance a written segment may lie from the fill's analytic boundary: one fifth of
@@ -172,22 +180,10 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// output resolution, a hole cannot be joined or the written boundary would lie more than
 /// [`MAX_DEVIATION_NM`] from the fill.
 pub(super) fn contour(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Vec<Segment>, String> {
-    let tolerated = |own: &Stats| {
-        if own.deviation_nm <= MAX_DEVIATION_NM {
-            return Ok(());
-        }
-        Err(format!(
-            "A short arc written as a line would lie {:.0} nm from the fill, more than the {MAX_DEVIATION_NM:.0} nm tolerance.",
-            own.deviation_nm
-        ))
-    };
     let mut own = Stats::default();
     let outer = oriented(written(&pieces(&boundary.outer, frame), &mut own)?, true)?;
     let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), &mut own)?, false)).collect::<Result<Vec<_>, _>>()?;
-    // The loops' own lines are checked first; cut-ins can only split arcs further.
-    tolerated(&own)?;
     let contour = bridge(outer, holes, &mut own)?;
-    tolerated(&own)?;
     stats.deviation_nm = stats.deviation_nm.max(own.deviation_nm);
     stats.segments += contour.len();
     stats.arcs += contour.iter().filter(|segment| segment.shape != Shape::Line).count();
@@ -253,18 +249,12 @@ fn written(pieces: &[Piece], stats: &mut Stats) -> Result<Vec<Segment>, String> 
 }
 
 /// Choose how a written segment from `start` to `end` follows its analytic piece. An arc keeps
-/// the circular interpolation unless its chord is under [`MIN_ARC_CHORD_NM`]; its written centre minimises the
+/// the circular interpolation, also when [`straighten`] will later write it with lines; its written centre minimises the
 /// deviation bound over the nine nanometre points around the analytic centre (ties keep the
 /// first in a fixed order, so the choice is deterministic). Records the bound in `stats`.
 fn shape(start: Vertex, end: Vertex, arc: Option<([f64; 2], f64, bool)>, stats: &mut Stats) -> Shape {
     let Some((center, radius, clockwise)) = arc else { return Shape::Line };
     let (a, b) = (float(start), float(end));
-    let chord = distance(a, b);
-    if chord < MIN_ARC_CHORD_NM {
-        let sagitta = radius - (radius * radius - chord * chord / 4.).max(0.).sqrt();
-        stats.deviation_nm = stats.deviation_nm.max(sagitta + std::f64::consts::FRAC_1_SQRT_2);
-        return Shape::Line;
-    }
     let base = vertex(center);
     let mut best = (base, f64::INFINITY);
     for dx in -1..=1 {
@@ -391,26 +381,86 @@ impl Turn {
     }
 }
 
-/// Join every hole to the outer contour with cut-ins all in one direction, trying the next
-/// direction when one would leave a cut-in tangent to an arc, too close to its own hole or within
-/// 1 µm of another edge, and refusing with the first direction's reason when none works.
+/// Join every hole to the outer contour with cut-ins all in one direction and write the short
+/// arcs with lines. The next direction is tried when one would leave a cut-in tangent to an arc,
+/// too close to its own hole, too close to another edge, or a line beyond [`MAX_DEVIATION_NM`];
+/// each candidate keeps its own measurements until it passes. Refuses with the first direction's
+/// reason when none works.
 fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, String> {
     let mut loops = vec![outer];
     loops.extend(holes);
-    if loops.len() == 1 {
-        return bridge_in(loops, stats);
-    }
+    let turns = if loops.len() == 1 { &Turn::ALL[..1] } else { &Turn::ALL[..] };
     let mut first = None;
-    for turn in Turn::ALL {
+    for &turn in turns {
         let turned = loops.iter().map(|segments| segments.iter().map(|segment| turn.segment(segment, false)).collect()).collect();
-        match bridge_in(turned, stats) {
-            Ok(contour) => return Ok(contour.iter().map(|segment| turn.segment(segment, true)).collect()),
+        let mut trial = Stats::default();
+        let candidate = bridge_in(turned, &mut trial).and_then(|contour| {
+            let contour = straighten(contour.iter().map(|segment| turn.segment(segment, true)).collect(), &mut trial);
+            if trial.deviation_nm > MAX_DEVIATION_NM {
+                return Err(format!(
+                    "A short arc written as lines would lie {:.0} nm from the fill, more than the {MAX_DEVIATION_NM:.0} nm tolerance.",
+                    trial.deviation_nm
+                ));
+            }
+            Ok(contour)
+        });
+        match candidate {
+            Ok(contour) => {
+                stats.deviation_nm = stats.deviation_nm.max(trial.deviation_nm);
+                stats.cut_ins += trial.cut_ins;
+                return Ok(contour);
+            }
             Err(reason) => {
                 first.get_or_insert(reason);
             }
         }
     }
     Err(first.unwrap_or_default())
+}
+
+/// The distance from its circle of a short arc's chord (counter-clockwise, copper on the
+/// centre's side) or of the corner where its end tangents meet (clockwise), from its half sweep.
+fn short_bend(radius: f64, half: f64, clockwise: bool) -> f64 {
+    if clockwise { radius * (1. / half.cos() - 1.) } else { radius * (1. - half.cos()) }
+}
+
+/// Write every arc whose chord is under [`MIN_ARC_CHORD_NM`] with lines that never enter the
+/// clearance side. The contour has copper on its left, so a counter-clockwise arc has its centre
+/// in the copper and its chord only removes copper: it becomes that one line. A clockwise arc
+/// bends around a clearance, where its chord would add copper, so it becomes the two tangents at
+/// its ends; they meet in the copper, and their corner is rounded away from the centre. A bend
+/// within the rounding of a vertex is one line either way. Records each distance in `stats`.
+fn straighten(contour: Vec<Segment>, stats: &mut Stats) -> Vec<Segment> {
+    let n = contour.len();
+    let mut out = Vec::with_capacity(n);
+    for (i, &segment) in contour.iter().enumerate() {
+        let Shape::Arc { clockwise, circle: (c, r), .. } = segment.shape else {
+            out.push(segment);
+            continue;
+        };
+        let (a, b) = (float(segment.start), float(contour[(i + 1) % n].start));
+        if distance(a, b) >= MIN_ARC_CHORD_NM {
+            out.push(segment);
+            continue;
+        }
+        let half = (distance(a, b) / (2. * r)).min(1.).asin();
+        let line = Segment { shape: Shape::Line, ..segment };
+        out.push(line);
+        if !clockwise || short_bend(r, half, true) <= FRAC_1_SQRT_2 {
+            stats.deviation_nm = stats.deviation_nm.max(short_bend(r, half, clockwise) + FRAC_1_SQRT_2);
+            continue;
+        }
+        let middle = [a[0] + b[0] - 2. * c[0], a[1] + b[1] - 2. * c[1]];
+        let reach = r / half.cos() / middle[0].hypot(middle[1]);
+        let ideal = [c[0] + middle[0] * reach, c[1] + middle[1] * reach];
+        let (x, y) = (ideal[0].floor() as i64, ideal[1].floor() as i64);
+        let corner = [(x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1)]
+            .into_iter()
+            .fold((x, y), |best, candidate| if distance(float(candidate), c) > distance(float(best), c) { candidate } else { best });
+        stats.deviation_nm = stats.deviation_nm.max(distance(float(corner), c) - r + FRAC_1_SQRT_2);
+        out.push(Segment { start: corner, exact: float(corner), shape: Shape::Line });
+    }
+    out
 }
 
 /// Whether a horizontal cut-in ending at `at` would be tangent to `segment` there, within the
@@ -929,40 +979,86 @@ mod tests {
         assert!((super::area(&contour) - area).abs() < 2. * 7_000_000., "{} against {area}", super::area(&contour));
     }
 
-    /// Arcs under the minimum chord are lines with their sagitta in the bound, and a loop that rounds
-    /// away entirely is refused rather than written empty.
+    /// A closed contour of one arc from `start` to `end` and the line back, with its short arcs
+    /// written as lines.
+    fn bent(start: Vertex, end: Vertex, arc: ([f64; 2], f64, bool)) -> (Vec<Segment>, Stats) {
+        let mut stats = Stats::default();
+        let shape = shape(start, end, Some(arc), &mut stats);
+        let contour = vec![Segment { start, exact: float(start), shape }, Segment { start: end, exact: float(end), shape: Shape::Line }];
+        (straighten(contour, &mut stats), stats)
+    }
+
+    /// Arcs under the minimum chord around copper are their chord, within the bound, and a loop
+    /// that rounds away entirely is refused rather than written empty.
     #[test]
     fn short_arcs_become_lines_and_collapsed_loops_are_refused() {
-        let mut stats = Stats::default();
-        let arc = Some(([0., 0.], 100_000., false));
-        assert_eq!(shape((100_000, 0), (99_999, 447), arc, &mut stats), Shape::Line);
+        let arc = ([0., 0.], 100_000., false);
+        let (lines, stats) = bent((100_000, 0), (99_999, 447), arc);
+        assert!(lines.len() == 2 && lines.iter().all(|segment| segment.shape == Shape::Line), "{lines:?}");
         assert!(stats.deviation_nm < 1.8, "{}", stats.deviation_nm);
-        assert!(matches!(shape((100_000, 0), (99_500, 9_987), arc, &mut stats), Shape::Arc { .. }));
+        assert!(matches!(bent((100_000, 0), (99_500, 9_987), arc).0[0].shape, Shape::Arc { .. }));
         let tiny = [Piece { start: [0.2, 0.1], arc: None }, Piece { start: [0.4, 0.3], arc: None }, Piece { start: [0.1, 0.4], arc: None }];
-        assert!(written(&tiny, &mut stats).is_err());
+        assert!(written(&tiny, &mut Stats::default()).is_err());
     }
 
     /// An arc is written only when its end points stay at least 1 µm apart after each moves by
     /// the ±0.5 µm per coordinate that §4.14.2 allows. A 1131 nm chord can close to 1 nm and
-    /// flip a quarter arc into a nearly full circle, so it is a line; a 2.5 µm chord stays an arc.
+    /// flip a quarter arc into a nearly full circle, so it is lines; a 2.5 µm chord stays an arc.
     #[test]
     fn arcs_keep_their_end_points_apart_under_the_allowed_perturbation() {
-        let mut stats = Stats::default();
-        let radius = 71_100f64.hypot(70_300.);
-        let arc = Some(([0., 0.], radius, false));
-        assert_eq!(shape((71_100, 70_300), (70_300, 71_100), arc, &mut stats), Shape::Line);
-        assert!(matches!(shape((72_000, 69_368), (70_232, 71_134), arc, &mut stats), Shape::Arc { .. }));
+        let arc = ([0., 0.], 71_100f64.hypot(70_300.), false);
+        assert!(bent((71_100, 70_300), (70_300, 71_100), arc).0.iter().all(|segment| segment.shape == Shape::Line));
+        assert!(matches!(bent((72_000, 69_368), (70_232, 71_134), arc).0[0].shape, Shape::Arc { .. }));
     }
 
-    /// A short arc written as a line moves the boundary by its sagitta. Beyond the documented
-    /// tolerance the contour is refused: a clearance circle of 500 nm radius would be a square whose
-    /// sides are 146 nm inside the circle.
+    /// A clearance whose round edge ends 2 µm past the top of its circle: the 2 µm piece is too
+    /// short for an arc, and its chord would put copper about 5 nm inside the clearance. It is
+    /// written as the two tangents at its ends instead, which keep every written point outside
+    /// the circle, and the pour's other lines near the circle stay outside it too.
+    #[test]
+    fn short_arcs_never_add_copper_to_a_clearance() {
+        let (c, r) = ([5 * MM, 5 * MM], 100_000);
+        let side = Regions::polygon(&[
+            [c[0] - 302_000, c[1] - 150_000],
+            [c[0] - 2_000, c[1] - 150_000],
+            [c[0] - 2_000, c[1] + 150_000],
+            [c[0] - 302_000, c[1] + 150_000],
+        ]);
+        let hole = Regions::circle(c, 2 * r).unwrap().boolean(&side.unwrap(), Operation::Union).unwrap();
+        let (contour, _, _) = written_board(&[hole]);
+        let center = Frame::BOARD_ZERO.to_output_nm([c[0] as f64, c[1] as f64]);
+        let lines = lines(&contour);
+        let near: Vec<_> = (0..contour.len())
+            .filter(|&i| contour[i].shape == Shape::Line)
+            .map(|i| lines[i])
+            .filter(|&(a, b)| [a, b].iter().all(|&p| (distance(float(p), center) - r as f64).abs() < 3_000.))
+            .collect();
+        assert!(near.len() >= 2, "the short piece is written with lines: {near:?}");
+        for (a, b) in near {
+            let middle = [(a.0 + b.0) as f64 / 2., (a.1 + b.1) as f64 / 2.];
+            assert!(distance(middle, center) >= r as f64 - 1., "the line {a:?}-{b:?} enters the clearance");
+        }
+    }
+
+    /// A line beyond the documented tolerance is refused: copper with 1.5 µm corner radii has
+    /// corner arcs too short to write, and their chords cut 439 nm into the corners.
     #[test]
     fn a_line_beyond_the_tolerance_is_refused() {
-        let material = rect(0, 0, 100, 100).boolean(&Regions::circle([5 * MM, 5 * MM], 1_000).unwrap(), Operation::Difference).unwrap();
+        let material = Regions::rounded_core(&[[4 * MM, 4 * MM], [5 * MM, 4 * MM], [5 * MM, 5 * MM], [4 * MM, 5 * MM]], 1_500.).unwrap();
         let boundaries = material.boundaries().unwrap();
         let error = contour(&boundaries[0], Frame::BOARD_ZERO, &mut Stats::default()).unwrap_err();
         assert!(error.contains("100 nm"), "{error}");
+    }
+
+    /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
+    /// too close to write safely; the holes are joined along another axis instead, within the
+    /// tolerance.
+    #[test]
+    fn a_direction_whose_split_is_unsafe_gives_way_to_another() {
+        let holes = [Regions::circle([5 * MM, 5 * MM], 6_000).unwrap(), Regions::circle([5 * MM - 20_000, 5 * MM - 2_400], 6_000).unwrap()];
+        let (_, stats, _) = written_board(&holes);
+        assert_eq!(stats.cut_ins, 2);
+        assert!(stats.deviation_nm <= MAX_DEVIATION_NM, "{}", stats.deviation_nm);
     }
 
     /// Facing edges of two holes 500 nm apart could touch under the ±0.5 µm perturbation of
