@@ -2692,8 +2692,10 @@ mod tests {
     }
 
     /// Courtyard Outline rectangles and non-polygon courtyard Artwork rendered through the
-    /// generic Properties form (`Draft::show`) must place Minimum height above Maximum height,
-    /// matching `show_courtyard_heights` on polygon courtyards.
+    /// generic Properties form (`Draft::show`) must show Purpose, then Minimum height, then
+    /// Maximum height. Polygon courtyards use their own panel, which lists Stroke and then the
+    /// two heights and shows Purpose only when expanded; its height fields are covered by
+    /// `polygon_courtyard_panel_sets_and_clears_the_height_band`.
     #[test]
     fn courtyard_properties_render_minimum_height_above_maximum_height() {
         use pcbcraft_engine::{
