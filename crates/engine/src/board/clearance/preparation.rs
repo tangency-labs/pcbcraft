@@ -84,7 +84,7 @@ impl Preparation {
                         std::mem::take(&mut self.members),
                         merged,
                     ));
-                    match ClearanceQuery::from_geometry(&self.source, geometry) {
+                    match ClearanceQuery::from_geometry(&self.source, geometry, Coverage::Complete) {
                         Ok(query) => self.ready = Some(Arc::new(query)),
                         Err(error) => {
                             self.failed = Some(error.to_string());

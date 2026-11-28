@@ -20,17 +20,19 @@ pub struct CopperCheck {
 }
 
 impl CopperCheck {
-    /// Start from a complete copper check. Boards with zones must use ordinary design DRC,
-    /// whose fill may affect clearance and short findings beyond the edited neighborhood.
+    /// Start from a complete, canonical copper query. Disposable routing and teardrop
+    /// projections are refused even when their source authority is current. Boards with zones
+    /// must use ordinary design DRC, whose fill may affect findings beyond the edited area.
     pub fn new(query: ClearanceQuery) -> Result<Self, CommandError> {
         let view = supported_view(&query)?;
         let report = finish(&query, full(&query, view));
         Ok(Self { query, report })
     }
 
-    /// Advance within the same open board. Recheck both former and current neighborhoods and
-    /// their complete contact islands. If the prior page, identities or nonlocal inputs cannot
-    /// be reused, perform a full copper check. Refusals leave the previous result untouched.
+    /// Advance to a complete capture of the same open board. Recheck both former and current
+    /// neighborhoods and their complete contact islands. If the prior page, identities or
+    /// nonlocal inputs cannot be reused, perform a full copper check. Refusals leave the
+    /// previous result untouched.
     pub fn update(&mut self, query: ClearanceQuery) -> Result<(), CommandError> {
         if !self.authority().same_open_board(query.authority()) || query.authority().revision() < self.authority().revision() {
             return Err(CommandError::InvalidParams("copper check requires the same open board and a nondecreasing revision".into()));
@@ -53,9 +55,11 @@ impl CopperCheck {
     }
 }
 
-/// Zone geometry has a separate fill and connectivity authority, not represented by this query.
+/// Only canonical linear copper includes every represented object and its connectivity.
+/// Zone geometry has separate fill and connectivity authority, not represented by this query.
 fn supported_view(query: &ClearanceQuery) -> Result<BoardView<'_>, CommandError> {
-    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
+    let view = query.complete_view()?;
+    view.require_linear_copper().map_err(CommandError::Unavailable)?;
     if !view.zones().is_empty() {
         return Err(CommandError::Unavailable("Boards with zones require a full design check".into()));
     }

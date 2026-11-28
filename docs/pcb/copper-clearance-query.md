@@ -75,8 +75,11 @@ short even if the previous marker lies far from the edit. It recomputes indexed
 pairs and shorts only where findings can have changed. The snapshot still
 prepares complete contact geometry. If the old detail page was truncated or
 the check cannot reuse its findings (for example, after a rule change), it
-runs a full copper check. Boards with zones, circular copper or teardrops
-remain on the ordinary design-check path. The report is capped separately
+runs a full copper check. Construction and updates need complete, canonical
+queries; disposable routing and teardrop projections are refused even if they
+refer to the current revision. A refused update keeps the previous report and
+its authority. Boards with zones, circular copper or teardrops remain on the
+ordinary design-check path. The report is capped separately
 from other DRC checks; consumers must validate its snapshot authority before
 showing it as current. This engine API does not schedule jobs or add a command.
 

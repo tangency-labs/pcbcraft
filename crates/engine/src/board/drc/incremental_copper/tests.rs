@@ -149,3 +149,181 @@ fn rule_change_rebuilds_and_foreign_capture_leaves_result_unchanged() {
     assert_eq!(source.revision(), revision);
     assert_eq!(encode_documents(source.snapshot().unwrap()).unwrap(), bytes);
 }
+
+/// Refuse both kinds of partial capture, even when the source legitimately owns a known short.
+#[test]
+fn same_session_projections_cannot_replace_current_short_findings() {
+    let mut session = bridged_split(Bridge::Vias);
+    let bridge = view(&session).vias()[0].id;
+    apply(&mut session, DELETE_TRACKS, json!({"vias": [bridge]}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    assert!(history.0 > 0 && history.1 > 0);
+    let mut check = CopperCheck::new(capture(&session)).unwrap();
+    assert_matches_full(&check, &session, "canonical short");
+    let report = check.report().clone();
+    assert_eq!(report.counts.get(&Kind::Short), Some(&1));
+    let revision = check.authority().revision();
+    let target = view(&session).target;
+    let routing = || {
+        let query = capture(&session);
+        query.with_objects(query.objects().to_vec()).unwrap()
+    };
+    let teardrop = || session.teardrop_base_query(target).unwrap();
+    for (for_new, for_update) in [(routing(), routing()), (teardrop(), teardrop())] {
+        assert!(for_new.authority().is_current(&session));
+        assert!(for_update.authority().is_current(&session));
+        assert!(matches!(CopperCheck::new(for_new), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(check.update(for_update), Err(CommandError::InvalidParams(_))));
+        assert_eq!(check.report(), &report);
+        assert_eq!(check.authority().revision(), revision);
+        assert!(check.authority().is_current(&session));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        let after = session.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&after, &snapshot));
+        assert_eq!(encode_documents(after).unwrap(), bytes);
+    }
+}
+
+/// The ordinary linear query accepts a zone's board, but cannot report the zone's filled copper.
+#[test]
+fn zone_board_cannot_start_or_replace_copper_report() {
+    let mut session = routed_fixture();
+    let mut check = CopperCheck::new(capture(&session)).unwrap();
+    let previous = check.report().clone();
+    let previous_revision = check.authority().revision();
+    let target = view(&session).target;
+    let layer = copper_layers(&session)[0];
+    apply(
+        &mut session,
+        crate::board::zones::ADD_ZONE,
+        json!({"target": target, "layer": layer, "points": [
+            point(80_000_000, 80_000_000), point(85_000_000, 80_000_000),
+            point(85_000_000, 85_000_000), point(80_000_000, 85_000_000)
+        ]}),
+    );
+    assert!(matches!(CopperCheck::new(capture(&session)), Err(CommandError::Unavailable(_))));
+    assert!(matches!(check.update(capture(&session)), Err(CommandError::Unavailable(_))));
+    assert_eq!(check.report(), &previous);
+    assert_eq!(check.authority().revision(), previous_revision);
+    assert!(!check.authority().is_current(&session));
+}
+
+/// Authored arcs refuse canonical capture rather than appearing as missing straight copper.
+#[test]
+fn circular_copper_cannot_prepare_a_canonical_capture() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let mut session = routed_fixture();
+    let target = view(&session).target;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: copper_layers(&session)[0],
+        width_nm: 250_000,
+        center: point(80_000_000, 80_000_000),
+        start: point(85_000_000, 80_000_000),
+        end: point(80_000_000, 85_000_000),
+        direction: Direction::Clockwise,
+    };
+    apply(&mut session, SET_ARCS, json!({"board": target.board, "arcs": [arc]}));
+    assert!(matches!(session.clearance_query(target, 200_000), Err(CommandError::Unavailable(_))));
+    assert!(matches!(session.teardrop_base_query(target), Err(CommandError::Unavailable(_))));
+}
+
+/// Removing one member of a listed isolated pair must recover an unlisted pair in a remote
+/// cluster, where the edit would not otherwise dirty any tracks.
+#[test]
+fn deleting_from_truncated_page_recovers_unlisted_clearance() {
+    use crate::INITIALIZE_BOARD_SETUP;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    let front = copper_layers(&session)[0];
+    let isolated = add_track(&mut session, front, 80_000_000);
+    add_track(&mut session, front, 80_500_000);
+    for (base, count) in [(120_000_000, 45), (180_000_000, 5)] {
+        for row in 0..count {
+            add_track(&mut session, front, base + row * 500_000);
+        }
+    }
+    let capture = |session: &Session| session.clearance_query(view(session).target, 24_000_000).unwrap();
+    let mut check = CopperCheck::new(capture(&session)).unwrap();
+    let before = check.report().clone();
+    assert_eq!(before.counts.get(&Kind::Clearance), Some(&1_001));
+    assert_eq!(before.total, 1_001);
+    assert_eq!(before.violations.len(), 1_000);
+    let listed_track = isolated.to_string();
+    assert!(before.violations.iter().any(|finding| finding.items.contains(&listed_track)));
+    apply(&mut session, DELETE_TRACKS, json!({"tracks": [isolated]}));
+    let fresh = CopperCheck::new(capture(&session)).unwrap();
+    check.update(capture(&session)).unwrap();
+    let after = check.report();
+    assert_eq!(after.counts.get(&Kind::Clearance), Some(&1_000));
+    assert_eq!(after.total, 1_000);
+    assert_eq!(after.violations.len(), 1_000);
+    assert!(after.violations.iter().any(|finding| !before.violations.contains(finding)));
+    assert_eq!(after, fresh.report());
+    assert!(check.authority().is_current(&session));
+}
+
+/// Run one fixed saved-artifact edit with matched prepared inputs and alternate path order.
+/// Timing output is diagnostic only; correctness, not wall time, is asserted.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn saved_reference_edit_matches_full_copper_check() {
+    use crate::{board::view::BoardTarget, persistence::decode_packed};
+    use std::time::Instant;
+
+    let fixture: Value = serde_json::from_str(include_str!("../../../../../../tools/performance/fixtures/reference-v1.json")).unwrap();
+    let target: BoardTarget = serde_json::from_value(fixture["board"].clone()).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(fixture["project"].clone()).unwrap();
+    let ns = |start: Instant| start.elapsed().as_nanos();
+    for sample in 0..9 {
+        let mut session = Session::default();
+        session.open_snapshot(decode_packed(&bytes).unwrap().project);
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let track = board.tracks()[0].id;
+        let tracks = board.tracks().len();
+        let vias = board.vias().len();
+        let mut incremental = CopperCheck::new(session.clearance_query(target, 200_000).unwrap()).unwrap();
+        // The same committed edit as the reference fixture's shared-edit replay.
+        apply(&mut session, MOVE_TRACKS, json!({"board": target.board, "tracks": [track], "dx_nm": 0, "dy_nm": 100_000}));
+        let start = Instant::now();
+        let after = session.clearance_query(target, 200_000).unwrap();
+        let prepare_ns = ns(start);
+        let objects = after.objects().len();
+        let full_input = after.chain_source();
+        let prior = incremental.query.chain_source();
+        let prior_report = incremental.report().clone();
+        let run_full = || {
+            let start = Instant::now();
+            let check = CopperCheck::new(full_input).unwrap();
+            (check, ns(start))
+        };
+        let run_incremental = || {
+            let start = Instant::now();
+            incremental.update(after).unwrap();
+            ns(start)
+        };
+        let ((full, full_ns), incremental_ns) = if sample % 2 == 0 {
+            (run_full(), run_incremental())
+        } else {
+            let elapsed = run_incremental();
+            (run_full(), elapsed)
+        };
+        assert_eq!(incremental.report(), full.report());
+        assert_matches_full(&incremental, &session, "saved reference shared edit");
+        let prior = CopperCheck { query: prior, report: prior_report };
+        assert!(recheck(&prior, &full.query, view(&session)).is_some(), "fixture must exercise incremental reuse");
+        if sample > 0 {
+            eprintln!(
+                "copper-replay sample={sample} tracks={tracks} vias={vias} objects={objects} findings={} prepare_ns={prepare_ns} full_ns={full_ns} incremental_ns={incremental_ns}",
+                full.report().total,
+            );
+        }
+    }
+}
