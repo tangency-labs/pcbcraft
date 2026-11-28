@@ -18,7 +18,8 @@ pinned symbol or footprint as an independent draft; reviewed application to
 existing instances remains separate work. Refresh, Relocate, Remove and Delete
 operate on source registrations, not Project rows.
 Library folders start collapsed, and item types with no entries are hidden.
-The Browser header menu offers **Expand all** and **Collapse all**. Drag the
+The Browser header menu offers **Expand all branches** and **Collapse all branches**.
+The adjacent chevron folds or unfolds the Browser panel. Drag the
 Browser's right edge or the divider beside docked Preview to change their
 widths; both use the shared splitter and support Escape cancellation. Compact hosts use the full pane and
 retain that width for wider layouts. The tree does not scroll horizontally.
@@ -140,8 +141,8 @@ Opening a project never searches or refreshes a library to replace its geometry.
 It compares existing part instances with native revisions already loaded in the
 session, without refreshing sources or accessing the network. It works through
 the shared engine command, including live and headless MCP with `inspect: false`.
-In the desktop app, Parts Library's **Review library updates** (also
-**Libraries → Updates** on the ribbon) lists the instances this query reports
+In the desktop app, Parts Library's **Project → Updates** ribbon tool (also
+**Libraries → Updates** in Schematic) lists the instances this query reports
 with a supported update; see
 [adopt non-geometric revisions](#adopt-non-geometric-revisions).
 
@@ -258,8 +259,8 @@ mapping. Neither preview nor Apply writes to a library source.
 
 ## Adopt non-geometric revisions
 
-With a project open, choose **Review library updates** in Parts Library, or
-**Updates** on the ribbon's Libraries tab, which opens the same review. Select
+With a project open, choose **Project → Updates** on the Parts Library ribbon, or
+**Libraries → Updates** in Schematic, which opens the same review. Select
 instances, choose **Preview selected updates**, and read the exact before and
 after fields. **Apply reviewed updates** uses the same command and Undo history
 as the schematic editor. **Undo adoption** reverses the change directly from

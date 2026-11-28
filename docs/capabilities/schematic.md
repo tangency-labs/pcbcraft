@@ -22,6 +22,10 @@
   edits for selected symbols, attached-wire movement and read-only terminal/library details.
 - place, rotate, mirror horizontally or vertically about the symbol center with attached wires, edit
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
+- edit references, values, component fields and footprint assignments on several components as
+  one undo step, with a dry run listing every change (`part.set_fields`).
+- mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
+  selection center, snapped so pins stay on the grid.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
 - Local/global net labels with automatic orientation away from snapped pins and upright default
@@ -40,10 +44,14 @@
 - Explicit plain-text conversion to local/global net-label groups.
 - Complete hierarchical subtree/interface clipboard, independent duplication or explicitly selected
   cut relocation, stable cached previews and pan/zoom.
+- A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
+  **Across sheets**, `nets.sheet_overview`).
 
 ### Remaining scope
 
 - Repeated child instances remain deferred.
+- Drawing that inter-sheet flow on the root sheet:
+  [#287](https://github.com/tangency-labs/pcbcraft/issues/287).
 - Remaining group G-drag: [#44](https://github.com/tangency-labs/pcbcraft/issues/44).
 - Template editing and logos: [#46](https://github.com/tangency-labs/pcbcraft/issues/46).
 
@@ -132,8 +140,8 @@
 
 The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
-saved paper size and project-export bookmarks. There is no export action in
-the UI or MCP yet.
+saved paper size. A project PDF includes hierarchy bookmarks and internal
+sheet and net navigation links. There is no export action in the UI or MCP yet.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow

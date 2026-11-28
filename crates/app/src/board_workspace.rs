@@ -722,13 +722,14 @@ impl PcbApp {
         let enabled = navigation_enabled && self.views.active.id() == id;
         let owner_enabled = enabled;
         let enabled = enabled && !egui::Popup::is_any_open(ui.ctx());
+        self.board_nudge(ui, id, enabled);
         if self.session.project().is_some_and(|project| project.board_target().is_none())
             && self.views.view(id).is_some_and(|view| !view.unavailable())
         {
             self.empty_board_pane(ui, id, enabled);
             return;
         }
-        let highlighted = self.views.board_highlight_for(id, &self.session);
+        let highlighted = self.views.board_paint_highlight(id, &self.session);
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())

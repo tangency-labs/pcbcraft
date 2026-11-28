@@ -79,12 +79,16 @@ schematic bindings with their focus and selection conditions; the
 [board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) page does the same for
 the PCB editor, whose keys deliberately reuse several letters differently. The
 [library editor keyboard shortcuts](libraries/library-editor-keyboard-shortcuts.md) page
-covers the Symbol Editor, Footprint Editor and Parts Library workspaces, which
-dispatch their own small set of chords rather than the project-workspace
-bindings.
+covers the Symbol Editor, Footprint Editor and Parts Library. Parts Library
+shows the open project name and uses the project File menu. The definition
+editors show the item name and keep file operations under File and authoring
+actions under Library.
 Every workspace, including Home, the Parts Library and the symbol and footprint editors, ends the app bar with the
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
+
+[![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
+
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
@@ -211,6 +215,8 @@ Hover a symbol and press **G**, or choose **Grab (keep connected)** from its con
 menu, to move it without holding a mouse button. Attached wires follow the symbol;
 press **R** to rotate the preview and click to finish, or use **Esc** or right-click
 to cancel. Ordinary symbol dragging keeps the same connected movement and supports **R**.
+
+[![Grabbing D1 in the flasher schematic moves the symbol preview while the wires bend to follow its pins.](book/images/grab-symbol.png)](book/images/grab-symbol.png)
 
 Press **M** with a symbol selected, or hover a symbol with no selection, to pick
 it up while leaving its wiring in place. Click to place it elsewhere, or press
@@ -454,7 +460,16 @@ right and **Y** flips it top to bottom. The same actions are in the symbol's
 right-click menu and in **Capture → Mirror X**/**Mirror Y**. Mirroring composes
 with the current rotation, rotating afterwards turns the mirrored drawing, and
 applying the same axis twice restores the original pose. Attached wires stay on
-their terminals, and reference/value text remains upright and editable. With a
+their terminals, and reference/value text remains upright and editable. Net
+labels stay where they are; a rotation or mirror that would leave a label on
+another pin of the part is refused with a message naming the label and the pin. With
+several items selected, for example by a box selection, **X**, **Y** and the
+ribbon buttons mirror the whole selection as one undo step about its center.
+The center is snapped so pins and wire corners stay on the grid; symbols
+mirror as above, wires and net labels are reflected, and wires to unselected
+parts stay on their pins. A move, rotation or mirror that would run such a
+following wire through a net label or power symbol of another net is refused
+with a message instead of joining the two nets; reroute that wire first. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it
 with its wires. Right-click a symbol for the same actions, and press **Esc** to
 clear the selection.
@@ -503,8 +518,12 @@ pins; inspecting them does not change the project. Each ribbon group's caption, 
 
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
-Deleting a sheet removes its symbols, wires and associated board footprints in
-one undo step, and the project always retains at least one sheet. Each pane keeps
+Deleting a sheet removes its symbols and wires in one undo step. Parts with
+symbols on other sheets keep their footprints. When a part loses its last
+placed symbol, its footprint is removed immediately if it is outside the
+board’s accepted state. Accepted footprints stay until you review and apply
+[Update PCB](pcb/single-board-update.md#initializing-accepted-state).
+The project always retains at least one sheet. Each pane keeps
 its sheet target, camera and selection independently.
 
 New sheets use A4 landscape paper with the Default frame. With nothing selected,
@@ -537,6 +556,8 @@ stay in place and target that view. The large Parts Catalog captures its opening
 view/revision; compact placement captures the current view when the gesture starts.
 A stale drag or modal choice cannot edit a different view or newer project state. Selecting a sheet in Browser or
 switching workspace changes that pane without adding document tabs.
+
+[![Workspace picker with actions to switch to PCB Layout, open it beside the schematic, or open it in another window.](book/images/workspace-picker.png)](book/images/workspace-picker.png)
 
 On the desktop, **View → New window** opens another view without moving an
 existing one. Multiple native windows and splits can coexist, and each detached
@@ -1076,6 +1097,9 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+
+[![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.
 PCBcraft saves and verifies the archive, switches to it, and keeps the original

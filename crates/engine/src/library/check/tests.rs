@@ -490,6 +490,33 @@ fn unsupported_or_mismatched_format_is_an_error() {
     }
 }
 
+/// The current footprint format accepts an orientation statement; historical format 6
+/// remains readable without one but cannot carry it.
+#[test]
+fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::MIXED_HOLES_FORMAT;
+
+    let mut fixture = fixture();
+    let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
+    definition["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
+    let current = edited(&fixture, |_| definition.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":current}))?;
+    assert_eq!(report["findings"], json!([]));
+
+    definition["format"] = json!(MIXED_HOLES_FORMAT);
+    let invalid = edited(&fixture, |_| definition.to_string());
+    let catalog = Catalog::default();
+    assert_eq!(
+        Capture::from_documents(&invalid, &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: MIXED_HOLES_FORMAT.into() })
+    );
+    let _ = definition.as_object_mut().ok_or("expected a footprint definition object")?.remove("orientation");
+    let historical = edited(&fixture, |_| definition.to_string());
+    assert!(check(&Capture::from_documents(&historical, &catalog)?).is_clean());
+    Ok(())
+}
+
 /// The checker rejects invalid exact identities even when every pad is valid and distinct.
 #[test]
 fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {
