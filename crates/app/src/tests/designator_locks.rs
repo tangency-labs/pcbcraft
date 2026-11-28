@@ -162,7 +162,9 @@ fn designator_lock_native_save_limit_preserves_disk_and_recovers() {
     let path = root.join("Native lock limit");
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Native lock limit"})).unwrap();
-    for index in 0..32 {
+    // Full-metadata symbols leave less than one more full set under the document cap.
+    let filled = persistence::MAX_DOCUMENT_BYTES / (64 * 8192) - 1;
+    for index in 0..=filled as i64 {
         session
             .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*25_400_000i64,"y_nm":0,"expected_revision":session.revision()}))
             .unwrap();
@@ -171,13 +173,13 @@ fn designator_lock_native_save_limit_preserves_disk_and_recovers() {
     let symbol = &symbols[0];
     native_limit_fields(&mut session, symbol, json!({"designator_locked":true}));
     native_limit_fields(&mut session, symbol, json!({"designator_locked":false}));
-    for symbol in &symbols[..31] {
+    for symbol in &symbols[..filled] {
         native_limit_fields(&mut session, symbol, json!({"metadata":native_limit_metadata(64*8192)}));
         let snapshot = session.snapshot().unwrap();
         session = Session::default();
         session.open_snapshot(snapshot);
     }
-    let last = &symbols[31];
+    let last = &symbols[filled];
     native_limit_fields(&mut session, last, json!({"metadata":native_limit_metadata(0)}));
     let ctx = egui::Context::default();
     let mut files = ProjectFiles::default();
