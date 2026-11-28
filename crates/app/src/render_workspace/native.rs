@@ -639,10 +639,11 @@ impl PcbApp {
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
             let aspect = canvas.width() / canvas.height();
+            let pixels = canvas.size() * ui.ctx().pixels_per_point();
             if std::mem::take(&mut state.fit) {
                 state.camera.fit_aspect(bounds, f64::from(aspect));
             }
-            let pose = raytrace::Pose { camera: state.camera, aspect };
+            let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
                 && state.trace.submitted == Some(pose)
                 && let Some(texture) = &state.trace.texture
@@ -699,7 +700,7 @@ impl PcbApp {
                 && let (Some(request), Some(project)) = (current, snapshot)
             {
                 let now = Instant::now();
-                let pose = raytrace::Pose { camera: state.camera, aspect };
+                let pose = raytrace::Pose::for_viewport(state.camera, pixels);
                 if trace.observe(pose, navigating, now) && trace.pending {
                     self.render_worker.raytrace.cancel(request);
                 }
@@ -865,7 +866,7 @@ mod tests {
     fn live_tracing_waits_through_a_drag_and_restarts_the_delay_on_release() {
         let mut trace = LiveTrace { enabled: true, ..LiveTrace::default() };
         let started = Instant::now();
-        let first = raytrace::Pose { camera: Camera::default(), aspect: 1.5 };
+        let first = raytrace::Pose::for_viewport(Camera::default(), egui::vec2(900.0, 600.0));
         assert!(trace.observe(first, false, started));
         assert_eq!(trace.settle_remaining(started), Some(LiveTrace::SETTLE));
         let first_ready = started + LiveTrace::SETTLE;
@@ -894,6 +895,10 @@ mod tests {
         assert_eq!(trace.settle_remaining(settled), Some(Duration::ZERO));
         trace.submitted = Some(moved);
         assert_eq!(trace.settle_remaining(settled), None);
+        let resized = raytrace::Pose::for_viewport(moved.camera, egui::vec2(1800.0, 1200.0));
+        assert!(trace.observe(resized, false, settled));
+        assert!(trace.submitted.is_none());
+        assert_eq!(trace.settle_remaining(settled), Some(LiveTrace::SETTLE));
         trace.clear_frames();
         assert!(trace.enabled);
         assert_eq!(trace.settle_remaining(settled), None);
@@ -1054,14 +1059,33 @@ mod tests {
         let board = h.state().session.project().unwrap().board_view(target).unwrap();
         let (mesh, thickness) = display_board(board, copper::CHORD_NM).unwrap();
         let mut plated_wall_faces = 0;
-        super::super::scene::visit(mesh, board, thickness.nm(), copper::RASTER_OFFSET_MM, 0, Visibility::ALL, |material, _, normals| {
-            if matches!(material, super::super::scene::Material::Copper) && normals.iter().all(|normal| normal.z.abs() < 0.01) {
-                assert!(normals[0] != normals[1] || normals[0] != normals[2]);
-                plated_wall_faces += 1;
-            }
-        })
+        let mut rim = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut lands = rim;
+        super::super::scene::visit(
+            mesh,
+            board,
+            thickness.nm(),
+            copper::RASTER_OFFSET_MM,
+            u64::MAX,
+            Visibility { substrate: false, ..Visibility::ALL },
+            |material, points, normals| {
+                assert!(matches!(material, super::super::scene::Material::Copper));
+                let range = if normals.iter().all(|normal| normal.z.abs() < 0.01) {
+                    assert!(normals[0] != normals[1] || normals[0] != normals[2]);
+                    plated_wall_faces += 1;
+                    &mut rim
+                } else {
+                    &mut lands
+                };
+                for point in points {
+                    range.0 = range.0.min(point.z);
+                    range.1 = range.1.max(point.z);
+                }
+            },
+        )
         .unwrap();
         assert!(plated_wall_faces > 100, "the round via should have finely tessellated copper walls");
+        assert!((rim.0 - lands.0).abs() < 1e-9 && (rim.1 - lands.1).abs() < 1e-9, "both rims should meet the lands");
 
         click(&mut h, "Choose a board in this project");
         assert!(matches!(h.state().dialog, Dialog::BrowseRenderBoard(_)));

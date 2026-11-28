@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::view::BoardView;
+use pcbcraft_engine::board::{setup::Side, view::BoardView};
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
@@ -59,11 +59,33 @@ pub(super) fn visit(
     }
     if visibility.substrate || visibility.plating {
         let plated = visibility.plating.then(|| PlatedDrills::collect(board, visibility));
+        let layers = super::copper::layers(board);
+        let face_visible = |side| {
+            layers.is_empty()
+                || layers.iter().enumerate().any(|(index, layer)| layer.side == Some(side) && visible_layers & super::copper::layer_bit(index) != 0)
+        };
+        let front = face_visible(Side::Front);
+        let back = face_visible(Side::Back);
         for triangle in mesh.triangles {
             let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize])));
             if drill.is_some() || visibility.substrate {
-                let material = if drill.is_some() { Material::Copper } else { Material::Substrate };
-                append(material, triangle.map(|i| positions[i as usize]), drill);
+                let mut points = triangle.map(|i| positions[i as usize]);
+                let material = if drill.is_some() {
+                    // The exterior copper is raised for depth separation. Bring the barrel
+                    // rim to the same plane so the offset does not open a slit under the land.
+                    for (point, index) in points.iter_mut().zip(triangle) {
+                        let z = mesh.positions_nm[index as usize][2];
+                        if front && z == 0 {
+                            point.z += copper_offset_mm;
+                        } else if back && z == -thickness_nm {
+                            point.z -= copper_offset_mm;
+                        }
+                    }
+                    Material::Copper
+                } else {
+                    Material::Substrate
+                };
+                append(material, points, drill);
             }
         }
     }

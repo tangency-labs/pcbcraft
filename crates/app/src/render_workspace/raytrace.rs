@@ -12,7 +12,9 @@ use solidcore_record::Vec3;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_render::{
     ProductMesh, ProductScene,
-    job::{CancelToken, DirectionalLightOptions, DirectionalLights, ImageHost, ImageRequest, JobId, JobOptions, Phase, StudioLighting},
+    job::{
+        CancelToken, DenoiseSettings, DirectionalLightOptions, DirectionalLights, ImageHost, ImageRequest, JobId, JobOptions, Phase, StudioLighting,
+    },
     lighting::environment::EnvironmentSource,
 };
 use solidcraft_viewport::{
@@ -30,7 +32,7 @@ pub(super) type Outcome = Result<ColorImage, String>;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pose {
     pub camera: Camera,
-    pub aspect: f32,
+    pub size: [u32; 2],
 }
 
 struct Pending {
@@ -202,10 +204,17 @@ fn compatible(adapter: &wgpu::Adapter) -> bool {
     supports(&adapter.get_info()) && adapter.limits().max_storage_buffers_per_shader_stage >= 6
 }
 
-/// Keep the live camera aspect at a bounded rendering resolution.
-fn image_size(aspect: f32, edge: f32) -> [u32; 2] {
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 4.0 / 3.0 };
-    if aspect >= 1.0 { [edge as u32, (edge / aspect).round().max(1.0) as u32] } else { [(edge * aspect).round().max(1.0) as u32, edge as u32] }
+impl Pose {
+    /// Include the pane's physical pixel size in frame identity and bound large renders.
+    pub(super) fn for_viewport(camera: Camera, pixels: egui::Vec2) -> Self {
+        const MAX_EDGE: f64 = 2560.0;
+        const MAX_PIXELS: f64 = 3_000_000.0;
+        let width = f64::from(pixels.x).max(1.0);
+        let height = f64::from(pixels.y).max(1.0);
+        let scale = 1.0_f64.min(MAX_EDGE / width.max(height)).min((MAX_PIXELS / (width * height)).sqrt());
+        let size = [width, height].map(|edge| (edge * scale).floor().max(1.0) as u32);
+        Self { camera, size }
+    }
 }
 
 /// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
@@ -258,7 +267,7 @@ fn studio_environment() -> Result<Arc<EnvironmentSource>, String> {
         let elevation = FRAC_PI_2 - PI * (row as f64 + 0.5) / HEIGHT as f64;
         for column in 0..WIDTH {
             let azimuth = TAU * (column as f64 + 0.5) / WIDTH as f64;
-            let radiance = 0.14
+            let radiance = 0.38
                 + 0.18 * elevation.sin().max(0.0)
                 + 1.8 * softbox(azimuth, elevation, [75.0, 30.0], [37.0, 8.0])
                 + 2.8 * softbox(azimuth, elevation, [132.0, 57.0], [51.0, 27.0])
@@ -290,8 +299,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     let Frame { scene, pose, environment } = frame;
     let camera = pose.camera;
     let grazing = camera.back().z.abs() < 15_f64.to_radians().sin();
-    let close_up = camera.distance < scene.bounds.diagonal() * 0.30;
-    let [width, height] = image_size(pose.aspect, if grazing || close_up { 1440.0 } else { 960.0 });
+    let [width, height] = pose.size;
     // Directional lights illuminate both sides without putting emitter geometry in the camera view.
     let directional_lights = DirectionalLights::new(&[
         DirectionalLightOptions { direction: [0.24, -0.4, 1.0], color: [1.0, 0.94, 0.86], intensity: 1.2 },
@@ -299,7 +307,8 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     ])
     .map_err(|error| error.to_string())?;
     let options = JobOptions {
-        samples: if grazing { 16 } else { 8 },
+        samples: if grazing { 16 } else { 12 },
+        exposure_ev: 0.65,
         max_depth: 3,
         lighting: Some(StudioLighting {
             environment: [if environment.is_some() { 0.0 } else { 0.55 }; 3],
@@ -307,6 +316,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
             ..StudioLighting::default()
         }),
         denoise: true,
+        denoise_settings: DenoiseSettings { passes: 1, strength: 0.35, firefly_suppression: true, ..DenoiseSettings::default() },
         ..JobOptions::default()
     };
     // The selected ImageHost supplies the compute integrator. The per-request CPU raytrace
@@ -321,7 +331,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
         integrator: Default::default(),
         raytrace: None,
         background: [43, 46, 54],
-        transparent_background: false,
+        transparent_background: true,
     };
     cancel.check().map_err(|err| err.to_string())?;
     // PCBcraft revisions start at zero. SolidCraft reserves zero for invalid job identities.
@@ -415,7 +425,7 @@ mod tests {
         println!("Hardware ray tracing: {report:?}");
         let host = solidcraft_gpu::path::host_on_adapter(&adapter).unwrap();
         let path = std::env::var_os("PCBCRAFT_RAYTRACE_FIXTURE")
-            .map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sensor-node.pc"), std::path::PathBuf::from);
+            .map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc"), std::path::PathBuf::from);
         println!("Board fixture: {}", path.display());
         let project = pcbcraft_storage::preview(&path).unwrap();
         let request = Request {
@@ -430,7 +440,7 @@ mod tests {
         println!("Board scene build: {:?}", started.elapsed());
         let mut camera = Camera::default();
         camera.fit_aspect(&solidcraft_viewport::vec::Bounds { min: scene.bounds.min, max: scene.bounds.max }, 1.5);
-        let pose = Pose { camera, aspect: 1.5 };
+        let pose = Pose::for_viewport(camera, egui::vec2(1728.0, 1152.0));
         let overview = pose;
         camera.yaw = 4_f64.to_radians();
         camera.pitch = 8_f64.to_radians();
@@ -443,7 +453,7 @@ mod tests {
         let studio = studio_environment().unwrap();
         let capture = std::env::var_os("PCBCRAFT_RAYTRACE_CAPTURE_DIR").is_some();
         let mut serial = 0;
-        for (view, pose, size) in [("overview", overview, [960, 640]), ("grazing", grazing, [1440, 960]), ("close-up", close_up, [1440, 960])] {
+        for (view, pose) in [("overview", overview), ("grazing", grazing), ("close-up", close_up)] {
             if view == "close-up" && !capture {
                 continue;
             }
@@ -458,8 +468,9 @@ mod tests {
                 let frame = Frame { scene: scene.clone(), pose, environment: environment.cloned() };
                 let image = render(&host, serial, 0, frame, CancelToken::default(), |_| {}).unwrap();
                 println!("{view} / {look}: {:?}", started.elapsed());
-                assert_eq!(image.size, size);
+                assert_eq!(image.size, [1728, 1152]);
                 if view != "close-up" {
+                    assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
                     assert_has_copper_and_substrate(&image);
                 }
                 if let Some(previous) = previous {
@@ -468,6 +479,19 @@ mod tests {
                 save_capture(&format!("{view}-{look}.png"), &image);
                 previous = Some(image.pixels);
             }
+        }
+
+        if capture {
+            let visibility = pcbcraft_chrome::render_workspace::Visibility { substrate: false, ..request.visibility };
+            let scene = build_scene(&project, Request { visibility, ..request }, &CancelToken::default()).unwrap();
+            let copper = &scene.meshes[0].mesh;
+            let rim = copper.normals.iter().enumerate().find(|(_, normal)| normal.z.abs() < 0.01).unwrap().0;
+            let target = Vec3::new(copper.positions[rim].x, copper.positions[rim].y, 0.0);
+            let camera = Camera { target, distance: 4.0, ..Camera::default() };
+            let pose = Pose { camera, ..overview };
+            let frame = Frame { scene, pose, environment: Some(studio) };
+            let image = render(&host, serial + 1, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            save_capture("plated-hole.png", &image);
         }
 
         let copper_z = |index: usize| {
@@ -497,7 +521,7 @@ mod tests {
     fn save_capture(name: &str, image: &ColorImage) {
         if let Some(directory) = std::env::var_os("PCBCRAFT_RAYTRACE_CAPTURE_DIR") {
             let path = std::path::PathBuf::from(directory).join(name);
-            let bytes: Vec<_> = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+            let bytes: Vec<_> = image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
             image::save_buffer(path, &bytes, image.size[0] as u32, image.size[1] as u32, image::ColorType::Rgba8).unwrap();
         }
     }
@@ -505,7 +529,7 @@ mod tests {
     fn assert_has_copper_and_substrate(image: &ColorImage) {
         assert!(image.pixels.iter().filter(|pixel| pixel.g() > pixel.r().saturating_add(12)).count() > 40);
         assert!(image.pixels.iter().any(|pixel| pixel.r() > pixel.g().saturating_add(6)));
-        let dark = image.pixels.iter().filter(|pixel| pixel.r() < 4 && pixel.g() < 4 && pixel.b() < 4).count();
+        let dark = image.pixels.iter().filter(|pixel| pixel.a() > 0 && pixel.r() < 4 && pixel.g() < 4 && pixel.b() < 4).count();
         assert!(dark < image.pixels.len() / 100, "unexpected black emitter covering the view: {dark} pixels");
     }
 }
