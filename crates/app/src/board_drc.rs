@@ -12,6 +12,8 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 
+const DISCARDED: &str = "Board or copper fill changed; check discarded";
+
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
 struct Ran {
@@ -111,38 +113,44 @@ impl Drc {
         }
     }
 
-    /// Poll without blocking. The latest request can publish a historical report after an edit,
-    /// but cannot publish to another board or project opening.
+    /// Poll without blocking. A check can finish after an authored edit, but not after
+    /// its fill authority, view target or project opening is revoked.
     pub(super) fn poll(&mut self, session: &Session, target: Option<BoardTarget>) -> bool {
         let clear_result = self.result.is_some() && self.displayed_result(session, target).is_none();
         if clear_result {
             self.result = None;
             self.focus = None;
         }
-        if self.waiting && !self.queue.same_open_board(session, target) {
+        if self.waiting && !self.queue.check_source_valid(session, target) {
             self.cancel();
-            self.notice = Some("Board changed; check discarded".into());
+            self.notice = Some(DISCARDED.into());
         }
         let completion = self.queue.poll();
         let changed = clear_result || completion.is_some();
-        if let Some(completion) = completion
-            && completion.id == self.generation
-        {
-            self.waiting = false;
-            if !completion.source.is_same_open_board(session, target) {
-                self.notice = Some("Board changed; check discarded".into());
-            } else {
-                match completion.report {
-                    Ok(Some(report)) => {
-                        self.result = Some(Ran { source: completion.source, report });
-                        self.notice = None;
-                    }
-                    Ok(None) => self.notice = Some("Check canceled".into()),
-                    Err(error) => self.notice = Some(error),
-                }
-            }
+        if let Some(completion) = completion {
+            self.publish_completion(completion, session, target);
         }
         self.queue.busy() || changed
+    }
+
+    /// Revalidate the generation and authority when transferring a worker result to the card.
+    fn publish_completion(&mut self, completion: jobs::Completion, session: &Session, target: Option<BoardTarget>) {
+        if completion.id != self.generation {
+            return;
+        }
+        self.waiting = false;
+        if !completion.source.can_show_check_on(session, target) {
+            self.notice = Some(DISCARDED.into());
+            return;
+        }
+        match completion.report {
+            Ok(Some(report)) => {
+                self.result = Some(Ran { source: completion.source, report });
+                self.notice = None;
+            }
+            Ok(None) => self.notice = Some("Check canceled".into()),
+            Err(error) => self.notice = Some(error),
+        }
     }
 
     /// Whether Escape should cancel an outstanding check in the focused view.
@@ -150,9 +158,9 @@ impl Drc {
         self.waiting
     }
 
-    /// Readable reports belong to this board and opening, even after edits to the board.
+    /// Readable reports belong to this board, opening and fill epoch, even after authored edits.
     fn displayed_result(&self, session: &Session, target: Option<BoardTarget>) -> Option<&Ran> {
-        self.result.as_ref().filter(|ran| ran.source.is_same_open_board(session, target))
+        self.result.as_ref().filter(|ran| ran.source.can_show_check_on(session, target))
     }
 
     /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
@@ -332,7 +340,7 @@ mod tests {
         assert!(!first.pending());
         assert!(first.result.is_none());
         assert!(first.markers(&session, Some(target)).is_empty());
-        assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+        assert_eq!(first.notice.as_deref(), Some(DISCARDED));
         Ok(())
     }
 
@@ -374,6 +382,101 @@ mod tests {
         assert!(!drc.status(&session, Some(target)).ends_with(" (out of date)"));
         assert!(!drc.markers(&session, Some(target)).is_empty());
         assert!(drc.finding_items(&session, target, 0).is_some());
+        Ok(())
+    }
+
+    /// Stop a real queued check immediately before its native fill/diagnostics phase.
+    fn advance_to_fill(drc: &mut Drc, session: &Session, target: BoardTarget) -> Result<(), &'static str> {
+        for _ in 0..16 {
+            if drc.queue.progress_for(drc.generation).is_some_and(|p| p.stage == "Dimensions and shorts") {
+                return Ok(());
+            }
+            if !drc.poll(session, Some(target)) {
+                break;
+            }
+        }
+        Err("DRC did not reach the fill phase")
+    }
+
+    /// An old check computes in its captured slot even when a committed edit has
+    /// already installed and completed a newer slot used for painting copper.
+    #[test]
+    fn historical_zoned_check_keeps_the_new_live_fill() -> Result<(), Box<dyn std::error::Error>> {
+        let mut editor = crate::tests::fill_harness();
+        let session = &mut editor.state_mut().session;
+        let target = session.project().and_then(|p| p.board_target()).ok_or("missing zoned board")?;
+        let args = json!({"board":target.board});
+        let view = session.project().and_then(|p| p.board_view(target)).ok_or("missing board view")?;
+        let layer = view.zones().first().ok_or("missing copper zone")?.layer;
+        // Start in an enabled, empty slot so old fill has to compute after the edit.
+        drop(session.prepare_zone_refill(&args)?);
+        assert!(view.filled_zones().is_none());
+        let revision = session.revision();
+        let mut drc = Drc::default();
+        drc.run(session, target)?;
+        advance_to_fill(&mut drc, session, target)?;
+        session.apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":target.board,"layer":layer,"width_nm":250_000,
+                "points":[{"x_nm":0,"y_nm":4_000_000},{"x_nm":1_000_000,"y_nm":4_000_000}],"expected_revision":revision}),
+        )?;
+        assert!(session.revision() > revision);
+        // Automatic fill is not a repour command and does not replace fill authority.
+        let mut live = session.prepare_zone_fill(target, false)?;
+        assert!(live.step(1));
+        let new_fill = live.take_result()?.ok_or("new fill canceled")?;
+        assert!(!new_fill.zones.is_empty());
+        finish(&mut drc, session, target)?;
+        let historical = drc.displayed_result(session, Some(target)).ok_or("expected historical report")?;
+        assert_eq!(historical.source.revision(), revision);
+        assert!(!historical.report.counts.contains_key(&Kind::ZoneFillUnavailable));
+        assert!(drc.status(session, Some(target)).ends_with(" (out of date)"));
+        assert!(drc.markers(session, Some(target)).is_empty());
+        let current = session.project().and_then(|p| p.board_view(target)).and_then(|v| v.filled_zones()).ok_or("current fill was displaced")??;
+        assert!(std::sync::Arc::ptr_eq(&new_fill, &current));
+        Ok(())
+    }
+
+    /// Unfill cancels running work and explicit repour rejects a result completed but not yet
+    /// published, although neither command creates an authored snapshot or Undo entry.
+    #[test]
+    fn explicit_fill_changes_revoke_queued_and_completed_zoned_checks() -> Result<(), Box<dyn std::error::Error>> {
+        let mut editor = crate::tests::fill_harness();
+        let session = &mut editor.state_mut().session;
+        let snapshot = session.snapshot().ok_or("missing zoned snapshot")?;
+        let target = snapshot.board_target().ok_or("missing zoned board")?;
+        let args = json!({"board":target.board});
+        let revision = session.revision();
+        let history = session.inspect();
+        let mut drc = Drc::default();
+        drc.run(session, target)?;
+        advance_to_fill(&mut drc, session, target)?;
+        let state = session.execute(pcbcraft_engine::UNFILL_ZONES, &args)?;
+        assert_eq!(state["zone_fill"]["result"]["state"], "unfilled");
+        let old_generation = drc.generation;
+        finish(&mut drc, session, target)?;
+        assert_ne!(drc.generation, old_generation, "queue must cancel the revoked check before advancing it");
+        assert_eq!(drc.notice.as_deref(), Some(DISCARDED));
+        assert!(drc.result.is_none());
+
+        // A new check while unfilled can legitimately report unavailable zone fill.
+        drc.run(session, target)?;
+        let completion = (0..100).find_map(|_| drc.queue.poll()).ok_or("missing completed DRC")?;
+        assert!(matches!(&completion.report, Ok(Some(report)) if report.counts.contains_key(&Kind::ZoneFillUnavailable)));
+        let state = session.execute(pcbcraft_engine::REFILL_ZONES, &args)?;
+        assert_eq!(state["zone_fill"]["result"]["state"], "ready");
+        drc.publish_completion(completion, session, Some(target));
+        assert_eq!(drc.notice.as_deref(), Some(DISCARDED));
+        assert!(drc.result.is_none());
+        assert!(!drc.pending());
+        assert!(drc.markers(session, Some(target)).is_empty());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect(), history);
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().ok_or("missing zoned snapshot")?));
+        // The first Undo still reverts the last authored edit (adding the zone).
+        session.apply("edit.undo", &serde_json::Value::Null)?;
+        let view = session.project().and_then(|p| p.board_view(target)).ok_or("missing board after Undo")?;
+        assert!(view.zones().is_empty());
         Ok(())
     }
 }

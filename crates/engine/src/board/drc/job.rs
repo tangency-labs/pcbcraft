@@ -6,9 +6,11 @@ use super::*;
 #[path = "release_board_checks.rs"]
 mod release_board_checks;
 use crate::board::{
+    fill::{self, FillJob},
     pair_index::{PairStep, PairWalk},
     track::{Copper, IslandBuilder, lands_from_footprints},
 };
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
@@ -29,9 +31,9 @@ pub struct CheckJob {
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
     report: Option<Report>,
-    zone_worker: Option<super::super::fill::FillJob>,
-    zone_problems: Option<Vec<super::super::fill::Problem>>,
-    zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    zone_worker: Option<FillJob>,
+    zone_problems: Option<Vec<fill::Problem>>,
+    zone_fill: Option<Arc<fill::Fill>>,
 }
 
 impl Session {
@@ -88,6 +90,11 @@ impl CheckJob {
         self.zone_fill = fill;
         self.zone_problems = Some(problems);
         Ok(())
+    }
+
+    /// Share worker cancellation with an in-progress native pour so it can stop between kernel calls.
+    pub fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.zone_worker.as_ref().map(FillJob::cancellation)
     }
 
     /// Captured source authority; a host must additionally validate its view/request generation.
@@ -188,10 +195,25 @@ impl CheckJob {
                     view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
                     if let Some(problems) = self.zone_problems.take() {
                         BoardView::add_zone_problems(problems, &mut self.found);
-                    } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
+                    } else if let Some(job) = &mut self.zone_worker {
+                        // Only use the slot captured at submission. Looking it up again via
+                        // the historical view could replace the slot for a later edit.
+                        job.step(1);
+                        let material = match job.take_result() {
+                            Ok(Some(material)) => Ok(material),
+                            Err(message) => Err(message),
+                            Ok(None) => {
+                                // Revoked or canceled: this is not a fill failure or a clean check.
+                                self.phase = 10;
+                                return true;
+                            }
+                        };
+                        let (fill, problems) = fill::diagnostics_for_fill(view, g, rules, material);
                         self.zone_fill = fill;
                         BoardView::add_zone_problems(problems, &mut self.found);
+                    } else if !view.zones().is_empty() {
+                        // The check was requested with pouring already suppressed.
+                        BoardView::add_zone_problems(fill::unavailable(view, fill::POUR_SUPPRESSED.into()), &mut self.found);
                     }
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);

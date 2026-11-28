@@ -100,6 +100,9 @@ impl Work for CheckJob {
     fn take_output(&mut self) -> Result<Option<Report>, String> {
         Ok(self.take_report())
     }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.cancellation()
+    }
 }
 impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     type Output = Result<pcbcraft_engine::board::track::preparation::PreparedCopperEdit, pcbcraft_engine::CommandError>;
@@ -259,10 +262,10 @@ impl<J: Work> Queue<J> {
             .or_else(|| self.active.as_ref().and_then(Running::source))
             .is_some_and(|s| s.is_current(session))
     }
-    /// A DRC snapshot can finish after an edit, but never transfers to another board or opening.
-    pub(super) fn same_open_board(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
+    /// Allow the latest DRC to finish after authored edits, but not after fill or view revocation.
+    pub(super) fn check_source_valid(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
         let source = self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source));
-        source.is_some_and(|s| s.is_same_open_board(session, target))
+        source.is_some_and(|s| s.can_show_check_on(session, target))
     }
     /// The retained queue has capacity two, including the executing request.
     pub fn busy(&self) -> bool {

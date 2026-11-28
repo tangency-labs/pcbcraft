@@ -35,6 +35,8 @@ pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 /// Inspect the current source's pending/ready/unavailable fill without scheduling work.
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
 
+pub(super) const POUR_SUPPRESSED: &str = "Copper pours are removed. Use Pour copper to fill zones.";
+
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
@@ -478,10 +480,21 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    let mut captured = None;
-    let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
-        *captured = Some(filled.clone());
+    diagnostics_for_fill(view, geometry, rules, view.fill_for_check())
+}
+
+/// Diagnose material for the given source without inspecting or updating its live cache.
+pub(super) fn diagnostics_for_fill(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    rules: super::rules::Values,
+    fill: Result<Arc<Fill>, String>,
+) -> (Option<Arc<Fill>>, Vec<Problem>) {
+    let filled = match fill {
+        Ok(filled) => filled,
+        Err(message) => return (None, unavailable(view, message)),
+    };
+    let inspect = || -> Result<Vec<Problem>, String> {
         let mut problems = filled.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
         // and edge inset, including the numerical reserve. Repeat the geometric checks only
@@ -547,11 +560,11 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         }
         Ok(problems)
     };
-    let problems = match inspect(&mut captured) {
+    let problems = match inspect() {
         Ok(problems) => problems,
         Err(message) => unavailable(view, message),
     };
-    (captured, problems)
+    (Some(filled), problems)
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

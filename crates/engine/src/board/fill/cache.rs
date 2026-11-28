@@ -89,7 +89,7 @@ impl BoardView<'_> {
     /// Use the same fill slot in a headless consumer that reports zone completion.
     pub(super) fn fill_reporting(self, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
         if !self.zone_fill_enabled() {
-            return Err("Copper pours are removed. Use Pour copper to fill zones.".into());
+            return Err(POUR_SUPPRESSED.into());
         }
         let slot = self.project().fill_slot(false);
         if let Some(result) = slot.get() {
@@ -178,7 +178,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
         if !refresh && !view.zone_fill_enabled() {
-            return Err(CommandError::Unavailable("Copper pours are removed. Use Pour copper to fill zones.".into()));
+            return Err(CommandError::Unavailable(POUR_SUPPRESSED.into()));
         }
         let effective = view.effective_rules();
         let progress = super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() };
