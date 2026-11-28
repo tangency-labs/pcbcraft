@@ -580,3 +580,25 @@ fn a_zone_net_via_takes_the_class_default_size() {
     assert_eq!(size(inherited), (1_000_000, 400_000, Some(net)));
     assert_eq!(size(inherited), size(explicit));
 }
+
+/// Taking a zone net in empty copper adds no whole-board work to placement: no island pass and
+/// no extra footprint projection. The via is checked against the copper it could touch.
+#[test]
+fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
+    use crate::board::{track::WHOLE_BOARD_ISLANDS, view::FOOTPRINT_GEOMETRY_RESOLUTIONS};
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let work = || (WHOLE_BOARD_ISLANDS.get(), FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.get()));
+    let passes = |s: &mut Session, x: i64| {
+        let before = work();
+        let id = via(s, None, x);
+        let after = work();
+        ((after.0 - before.0, after.1 - before.1), view(s).vias().iter().find(|v| v.id == id).unwrap().net_assignment.map(|a| a.net))
+    };
+    let (outside, unassigned) = passes(&mut s, 10_000_000);
+    let (inside, assigned) = passes(&mut s, -30_000_000);
+    assert_eq!((unassigned, assigned), (None, Some(net)));
+    assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
+}

@@ -316,6 +316,25 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
     }
 
+    /// Resolve only placements with a physical pad whose copper rectangle meets `reach`
+    /// (`[min_x, min_y, max_x, max_y]` in nm), so a local contact test projects nearby
+    /// footprints alone and builds no accepted-net index when none is near.
+    pub(super) fn footprints_meeting(self, reach: [f64; 4]) -> impl Iterator<Item = FootprintView<'a>> {
+        let meets = move |footprint: &&'a super::Footprint| {
+            let definition = self.project.board.definition_for(footprint);
+            footprint.projected_pads(definition).any(|(_, _, physical)| {
+                physical.is_some_and(|p| {
+                    let corners = rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation);
+                    let (xs, ys) = (corners.map(|c| c.x_nm as f64), corners.map(|c| c.y_nm as f64));
+                    let low = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+                    let high = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    low(xs) <= reach[2] && high(xs) >= reach[0] && low(ys) <= reach[3] && high(ys) >= reach[1]
+                })
+            })
+        };
+        self.resolve_footprints(self.project.board.footprints().iter().filter(meets))
+    }
+
     /// Find a canonical placement without resolving geometry or accepted-net membership.
     pub(super) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;

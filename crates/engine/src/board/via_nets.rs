@@ -111,9 +111,10 @@ impl BoardView<'_> {
 /// refuse the placement and name the nets, so the caller chooses one explicitly. Returns the
 /// assigned address, or `None` when the via stays automatic.
 pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
-    let Some(at) = next.board.vias.iter().find(|v| v.id == via).map(|v| v.at) else {
+    let Some(placed) = next.board.vias.iter().find(|v| v.id == via).cloned() else {
         return Ok(None);
     };
+    let at = placed.at;
     let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
     if nets.is_empty() {
         return Ok(None);
@@ -121,11 +122,17 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
     let target = next.board_target().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     // Copper whose membership cannot be resolved keeps the automatic result: zones never guess.
-    let Ok((_, contacted)) = view.copper_with_nets() else {
+    // Only a via that touches copper needs the board's islands to learn that copper's net.
+    let Ok(touches) = super::track::via_touches_copper(view, &placed) else {
         return Ok(None);
     };
-    if contacted.contains_key(&via) {
-        return Ok(None);
+    if touches {
+        let Ok((_, contacted)) = view.copper_with_nets() else {
+            return Ok(None);
+        };
+        if contacted.contains_key(&via) {
+            return Ok(None);
+        }
     }
     let rows = next.inspect_net_registry().unwrap_or(Value::Null);
     let name = |net: Uuid| {
