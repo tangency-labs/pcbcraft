@@ -100,7 +100,8 @@ impl CheckJob {
             "Preparing board",
             "Copper contacts",
             "Pad contacts",
-            "Resolving nets",
+            "Indexing report filter",
+            "Resolving design rules",
             "Dimensions and shorts",
             "Copper clearance",
             "Unrouted connections",
@@ -117,19 +118,25 @@ impl CheckJob {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
             2 => self.lands.len().saturating_mul(self.lands.len().saturating_sub(1)) / 2,
-            5 => count.saturating_mul(count.saturating_sub(1)) / 2,
-            7 => count,
-            8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
+            3 => self
+                .geometry
+                .as_ref()
+                .zip(self.source.snapshot.board_view(self.source.target))
+                .map_or(0, |(g, view)| self.found.filter.rows(g, view.zones())),
+            6 => count.saturating_mul(count.saturating_sub(1)) / 2,
+            8 => count,
+            9 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
             _ => 1,
         };
-        CheckProgress { stage: stage[self.phase as usize], completed: self.work.min(total), total }
+        let completed = if self.phase == 3 { self.found.filter.row } else { self.work };
+        CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
-    /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
+    /// Advance at most `budget` filter/pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 10 {
+        if self.phase == 11 {
             return true;
         }
         if budget == 0 {
@@ -177,13 +184,19 @@ impl CheckJob {
                 }
             }
             3 => {
+                if let Some(g) = &self.geometry
+                    && !self.found.filter.prepare(view, g, budget)
+                {
+                    return false;
+                }
+            }
+            4 => {
                 if let Some(g) = &self.geometry {
-                    self.found.filter.prepare(view, g);
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }
             }
-            4 => {
+            5 => {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
@@ -198,7 +211,7 @@ impl CheckJob {
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
                 }
             }
-            5 => {
+            6 => {
                 if let (Some(g), Some(walk)) = (&self.geometry, &mut self.clearance_walk) {
                     let mut done = false;
                     for _ in 0..budget {
@@ -227,7 +240,7 @@ impl CheckJob {
                 }
                 self.clearance_walk = None;
             }
-            6 => {
+            7 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
                     for l in r.lines {
@@ -244,7 +257,7 @@ impl CheckJob {
                     }
                 }
             }
-            7 => {
+            8 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
                     view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
@@ -259,7 +272,7 @@ impl CheckJob {
                 }
                 self.cursor = (0, 1);
             }
-            8 => {
+            9 => {
                 for _ in 0..budget {
                     let (i, j) = self.cursor;
                     if i >= self.courtyards.len() {
@@ -279,7 +292,7 @@ impl CheckJob {
                     return false;
                 }
             }
-            9 => {
+            10 => {
                 let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
                 report.class_rules = self.class_rules.take();
                 self.report = Some(report);
@@ -288,7 +301,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 10
+        self.phase == 11
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {
@@ -336,6 +349,68 @@ mod tests {
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(revision, session.revision());
         assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
+    /// Exercise the job's actual filter phase in isolation, so unrelated copper algorithms
+    /// cannot hide a single unbounded index batch. Include a wide conflicting membership row.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn report_filter_preparation_honors_the_budget_and_can_be_dropped() {
+        use crate::board::{clearance::ObjectKind, geometry::Contour};
+        use std::time::Instant;
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let at = Point { x_nm: 0, y_nm: 0 };
+        for count in [10_000usize, 65_536] {
+            let mut job = s.design_check_job(&json!({"net":"N1"})).unwrap();
+            job.phase = 3;
+            let mut geometry = BoardGeometry::new(view(&s));
+            geometry.intent.names.insert(0, "OTHER".into());
+            geometry.intent.names.insert(1, "N1".into());
+            geometry.items.extend((0..count).map(|index| Item {
+                name: Uuid::from_u128(index as u128 + 1).to_string(),
+                kind: ObjectKind::Track,
+                contour: Contour::capsule(at, at, 100_000.),
+                layers: Vec::new(),
+                island: 0,
+                intended_nets: vec![1],
+                net: None,
+                mechanical: false,
+                at,
+            }));
+            // Force the first row to spend 513 operations before advancing.
+            geometry.items[0].intended_nets = (0..513).map(|index| if index == 512 { 1 } else { 0 }).collect();
+            job.geometry = Some(geometry);
+            assert!(!job.step(1));
+            assert_eq!(job.found.filter.membership, 1);
+            assert!(job.take_report().is_none());
+            // Cancel during indexing. Reuse only the synthetic input, not the job's cursor/index.
+            let geometry = job.geometry.take();
+            drop(job);
+            let mut job = s.design_check_job(&json!({"net":"N1"})).unwrap();
+            job.geometry = geometry;
+            job.phase = 3;
+            let start = Instant::now();
+            let mut longest = std::time::Duration::ZERO;
+            let mut batches = 0;
+            while job.phase == 3 {
+                let start_batch = Instant::now();
+                assert!(!job.step(256));
+                longest = longest.max(start_batch.elapsed());
+                batches += 1;
+                let filter = &job.found.filter;
+                let consumed = if filter.row == 0 { filter.membership } else { filter.row + 512 };
+                assert_eq!(consumed, (batches * 256).min(count + 512));
+                assert!(job.take_report().is_none());
+                assert!(batches <= (count + 512).div_ceil(256));
+            }
+            assert_eq!(batches, (count + 512).div_ceil(256));
+            assert_eq!(job.found.filter.net_items.len(), count);
+            eprintln!("DRC filter: {count} tracks / {batches} batches; total {:?}, max batch {longest:?}", start.elapsed());
+            let mut fresh = s.design_check_job(&json!({"kind":"no_outline"})).unwrap();
+            assert!((0..200).any(|_| fresh.step(256)));
+            assert_eq!(fresh.take_report().unwrap().total, 0);
+        }
     }
 
     /// Reopening the identical document or editing/undoing cannot revive old report authority.

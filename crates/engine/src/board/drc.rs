@@ -20,7 +20,7 @@ use super::{
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
 /// Check the addressed board against explicit rules; returns a report and edits nothing.
@@ -76,6 +76,61 @@ pub enum Kind {
     CourtyardOverlap,
 }
 
+const FINDING_KINDS: &[Kind] = &[
+    Kind::ZoneNetUnavailable,
+    Kind::ZoneDisconnected,
+    Kind::ZoneFillUnavailable,
+    Kind::NetClassConflict,
+    Kind::ViaNetUnresolved,
+    Kind::UnsupportedNetClasses,
+    Kind::UnsupportedGeometry,
+    Kind::Short,
+    Kind::Clearance,
+    Kind::TrackWidth,
+    Kind::ViaDiameter,
+    Kind::ViaDrill,
+    Kind::AnnularRing,
+    Kind::Unconnected,
+    Kind::NoOutline,
+    Kind::AmbiguousOutline,
+    Kind::OutsideBoard,
+    Kind::EdgeClearance,
+    Kind::CourtyardOverlap,
+];
+const MAX_FILTER_NET_CHARS: usize = 200;
+
+/// Publish the same serialized variants used by the report and runtime filter.
+pub(crate) fn kind_schema() -> Value {
+    json!({"type":"string", "enum": FINDING_KINDS})
+}
+
+/// Decode only a published, case-sensitive finding kind.
+pub(crate) fn parse_kind(value: &Value) -> Result<Kind, &'static str> {
+    value
+        .as_str()
+        .and_then(|name| Kind::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name)).ok())
+        .filter(|kind| FINDING_KINDS.contains(kind))
+        .ok_or("kind must be a DRC finding kind")
+}
+
+/// Match Rust's Unicode White_Space and control sets explicitly: ECMA `\\s` differs from
+/// `str::trim` for some scalars. The schema and runtime both count Unicode characters.
+pub(crate) fn net_schema() -> Value {
+    json!({
+        "type":"string", "minLength":1, "maxLength":MAX_FILTER_NET_CHARS,
+        "pattern":r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]",
+        "not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}
+    })
+}
+
+/// Reject blank or control-bearing text without trimming or normalizing an exact-name filter.
+pub(crate) fn parse_net(value: &Value) -> Result<&str, &'static str> {
+    value
+        .as_str()
+        .filter(|name| !name.trim().is_empty() && name.chars().count() <= MAX_FILTER_NET_CHARS && !name.chars().any(char::is_control))
+        .ok_or("net must be a nonblank name of at most 200 characters without controls")
+}
+
 /// Intended membership participating in a short. `net` is snapshot-local accepted or logical
 /// membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects.
@@ -125,27 +180,47 @@ pub struct Report {
 struct Filter {
     kind: Option<Kind>,
     net: Option<String>,
-    net_items: HashSet<String>,
+    net_items: BTreeSet<String>,
+    row: usize,
+    membership: usize,
 }
 
 impl Filter {
-    /// Resolve matching item identities once from the checked snapshot, not display messages.
-    fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry) {
-        let Some(name) = self.net.as_deref() else { return };
-        let intent = view.project().board_intent_memberships();
-        let memberships: HashSet<_> = intent.names.iter().filter_map(|(&id, label)| (label == name).then_some(id)).collect();
-        self.net_items = geometry
-            .items
-            .iter()
-            .filter(|item| item.net.as_deref() == Some(name) || item.intended_nets.iter().any(|id| memberships.contains(id)))
-            .map(|item| item.name.clone())
-            .chain(
-                view.zones()
-                    .iter()
-                    .filter(|zone| intent.ids.get(&zone.net).is_some_and(|id| memberships.contains(id)))
-                    .map(|zone| zone.id.to_string()),
-            )
-            .collect();
+    /// Number of copper and zone rows to index. A kind-only request does not index anything.
+    fn rows(&self, geometry: &BoardGeometry, zones: &[super::zones::Zone]) -> usize {
+        if self.net.is_some() { geometry.items.len() + zones.len() } else { 0 }
+    }
+
+    /// Index items from the captured copper membership and active zone UUIDs. Each budget unit
+    /// processes one row or one additional membership of a multi-net copper item; ordered inserts
+    /// avoid an all-items rehash in any batch. Dropping the owning job discards the partial index.
+    fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
+        let Some(name) = self.net.as_deref() else { return true };
+        let zones = view.zones();
+        let total = geometry.items.len() + zones.len();
+        for _ in 0..budget {
+            if self.row == total {
+                break;
+            }
+            if let Some(item) = geometry.items.get(self.row) {
+                let exact = self.membership == 0 && item.net.as_deref() == Some(name);
+                let member = item.intended_nets.get(self.membership).and_then(|id| geometry.intent.names.get(id));
+                if exact || member.is_some_and(|label| label == name) {
+                    self.net_items.insert(item.name.clone());
+                } else if self.membership + 1 < item.intended_nets.len() && !geometry.intent.names.is_empty() {
+                    self.membership += 1;
+                    continue;
+                }
+            } else {
+                let zone = &zones[self.row - geometry.items.len()];
+                if view.project().borrowed_electrical_connectivity().active_net_name(zone.net) == Some(name) {
+                    self.net_items.insert(zone.id.to_string());
+                }
+            }
+            self.row += 1;
+            self.membership = 0;
+        }
+        self.row == total
     }
 
     /// Both criteria must match; either involved item can match an exact net name.
@@ -347,7 +422,7 @@ impl BoardView<'_> {
             return found.finish(rules, effective.sources);
         }
         let geometry = BoardGeometry::new(self);
-        found.filter.prepare(self, &geometry);
+        found.filter.prepare(self, &geometry, usize::MAX);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
@@ -936,13 +1011,10 @@ impl Session {
         if let Some(fields) = overrides.as_object_mut() {
             fields.remove("board");
             if let Some(value) = fields.remove("kind") {
-                filter.kind = Some(serde_json::from_value(value).map_err(|_| CommandError::InvalidParams("kind must be a DRC finding kind".into()))?);
+                filter.kind = Some(parse_kind(&value).map_err(|message| CommandError::InvalidParams(message.into()))?);
             }
             if let Some(value) = fields.remove("net") {
-                let name =
-                    value.as_str().filter(|name| !name.trim().is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control));
-                filter.net =
-                    Some(name.ok_or_else(|| CommandError::InvalidParams("net must be a nonblank net name of at most 200 characters".into()))?.into());
+                filter.net = Some(parse_net(&value).map_err(|message| CommandError::InvalidParams(message.into()))?.into());
             }
         }
         Ok((view, view.resolve_rules(&overrides)?, filter))

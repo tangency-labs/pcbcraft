@@ -443,6 +443,8 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    /// The already-resolved membership names used to project this copper geometry.
+    pub(super) intent: super::via_nets::Memberships,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -578,7 +580,7 @@ impl BoardGeometry {
                 }
             }
         }
-        Self { items, lands, members, index: OnceLock::new() }
+        Self { items, lands, members, intent, index: OnceLock::new() }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.

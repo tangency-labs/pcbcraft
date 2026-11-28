@@ -148,6 +148,8 @@ enum ParamKind {
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
     Text,
+    DrcKind,
+    DrcNet,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -432,6 +434,8 @@ impl ParamKind {
             Self::NetLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
             Self::Name | Self::Text => json!({"type": "string"}),
+            Self::DrcKind => board::drc::kind_schema(),
+            Self::DrcNet => board::drc::net_schema(),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
@@ -898,6 +902,8 @@ impl ParamKind {
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
+            Self::DrcKind => board::drc::parse_kind(value).map(drop),
+            Self::DrcNet => board::drc::parse_net(value).map(drop),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2730,12 +2736,17 @@ const CATALOG: &[Command] = &[
         summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
         params: &[
             BOARD,
-            Param { name: "kind", required: false, summary: "Only report findings of this serialized kind, e.g. clearance", kind: ParamKind::Text },
+            Param {
+                name: "kind",
+                required: false,
+                summary: "Only report findings of this serialized kind, e.g. clearance",
+                kind: ParamKind::DrcKind,
+            },
             Param {
                 name: "net",
                 required: false,
                 summary: "Only report findings involving this exact case-sensitive net name",
-                kind: ParamKind::Text,
+                kind: ParamKind::DrcNet,
             },
             Param {
                 name: "clearance_nm",

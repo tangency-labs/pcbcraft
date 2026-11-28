@@ -381,7 +381,7 @@ impl Drc {
 mod tests {
     use super::*;
     use pcbcraft_engine::Session;
-    use serde_json::json;
+    use serde_json::{Value, json};
     /// Each traversal visits the visible rows once, in order, with no wrap or empty-list selection.
     #[test]
     fn stepping_visits_each_matching_row_once_in_both_directions() {
@@ -404,21 +404,48 @@ mod tests {
         let mut session = Session::default();
         assert!(session.apply("project.new", &json!({"create_board":true})).is_ok());
         let Some(target) = session.project().and_then(|project| project.board_target()) else { panic!("fixture board missing") };
+        let before_drawing = session.inspect();
+        let outline = session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"board":target.board,"layer":outline,"closed":false,
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let before = session.snapshot().unwrap();
+        let state = session.inspect();
         let mut drc = Drc::default();
-        drc.draft = Filter { kind: Some(Kind::Clearance), net: "N1".into() };
-        assert!(drc.run(&session, target).is_ok());
-        for _ in 0..100 {
-            drc.poll(&session, Some(target));
+        for (filter, status, markers) in [
+            (Filter::default(), "DRC 1 issue", 1),
+            (Filter { kind: Some(Kind::NoOutline), net: String::new() }, "DRC 1 matching (filtered)", 1),
+            (Filter { kind: Some(Kind::NoOutline), net: "N1".into() }, "DRC 0 matching (filtered)", 0),
+            (Filter::default(), "DRC 1 issue", 1),
+        ] {
+            drc.draft = filter;
+            assert!(drc.run(&session, target).is_ok());
+            for _ in 0..100 {
+                drc.poll(&session, Some(target));
+            }
+            assert_eq!(drc.status(Some(target), session.revision()), status);
+            assert_eq!(drc.markers(Some(target)).len(), markers);
         }
-        assert_eq!(drc.status(Some(target), session.revision()), "DRC 0 matching (filtered)");
-        assert!(drc.markers(Some(target)).is_empty());
-        drc.draft = Filter::default();
-        assert!(drc.run(&session, target).is_ok());
-        for _ in 0..100 {
-            drc.poll(&session, Some(target));
-        }
-        assert_eq!(drc.status(Some(target), session.revision()), "DRC 1 issue");
+        drc.draft.net = "\u{00a0}".into();
+        assert!(drc.run(&session, target).is_err());
         assert_eq!(drc.markers(Some(target)).len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.inspect(), state);
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(session.inspect()["project"], before_drawing["project"]);
     }
 
     /// Checks for separate views never share a completion generation or a report slot.

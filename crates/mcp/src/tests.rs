@@ -2275,14 +2275,48 @@ fn design_check_report_survives_suppressed_project_inspection() {
 fn design_check_filters_are_available_through_mcp() {
     let mut server = server();
     let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let layer = created["project"]["boards"][0]["layers"][0]["id"].clone();
+    let added = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::ADD_DRAWING,"params":{
+            "layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"closed":false,"expected_revision":created["revision"]
+        }}),
+    ));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
     let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
-    let report = body(&run(&mut server, json!({"kind":"no_outline"})));
-    assert_eq!(report["revision"], created["revision"]);
-    assert_eq!(report["design_check"]["total"], 1);
-    assert_eq!(report["design_check"]["violations"][0]["kind"], "no_outline");
-    let report = body(&run(&mut server, json!({"kind":"no_outline","net":"N1"})));
-    assert_eq!(report["design_check"]["total"], 0);
-    assert_eq!(run(&mut server, json!({"kind":"not_a_kind"}))["isError"], true);
+    for (params, total) in [
+        (json!({}), 1),
+        (json!({"kind":"no_outline"}), 1),
+        (json!({"kind":"no_outline","net":"N1"}), 0),
+        (json!({"kind":"no_outline","net":"界".repeat(200)}), 0),
+        (json!({}), 1),
+    ] {
+        let response = run(&mut server, params);
+        assert_ne!(response["isError"], true, "{response}");
+        let report = body(&response);
+        assert_eq!(report["revision"], added["revision"]);
+        assert_eq!(report["design_check"]["total"], total);
+        if total == 1 {
+            assert_eq!(report["design_check"]["violations"][0]["kind"], "no_outline");
+        }
+    }
+    for params in [
+        json!({"kind":"not_a_kind"}),
+        json!({"kind":"No_Outline"}),
+        json!({"kind":null}),
+        json!({"net":""}),
+        json!({"net":" \u{00a0}"}),
+        json!({"net":"N\n1"}),
+        json!({"net":"N\u{0085}1"}),
+        json!({"net":"界".repeat(201)}),
+        json!({"net":1}),
+    ] {
+        assert_eq!(run(&mut server, params)["isError"], true);
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    }
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], created["project"]);
 }
 
 /// The read-only assembly orientation report also survives suppressed project inspection.

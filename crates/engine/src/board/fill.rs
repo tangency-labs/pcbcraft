@@ -160,7 +160,7 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
                 .or_insert(Some(*id));
         }
     }
-    for (id, index) in project.board_intent_memberships().ids {
+    for (&id, &index) in &geometry.intent.ids {
         membership
             .entry(index)
             .and_modify(|previous| {

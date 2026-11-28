@@ -68,10 +68,13 @@ behavior and other refusal cases.
 representative `at` point and `items`), `counts` per kind and the `total`, listing at
 most 1000 findings. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
-maximums downward. Optional `kind` (for example `"clearance"`) and `net` (an exact,
-case-sensitive net name) restrict the report, not the rules or checks that run. A
-net matches either involved copper object's snapshot membership or a named net in
-the finding; findings without a matching net are excluded. The filters combine
+maximums downward. Optional `kind` (one of the serialized finding kinds, for
+example `"clearance"`) and `net` (an exact, case-sensitive name of 1–200 Unicode
+characters, not blank and without control characters) restrict the report, not the
+rules or checks that run. A net matches an involved copper object's snapshot
+membership, a named net in the finding, or an involved zone's active persistent
+net in the checked snapshot, including when its copper is unfilled. A retired or
+ambiguous zone net is not redirected by name. The filters combine
 with AND. The report counts all matching findings before applying the 1000-row
 limit. A filtered total of zero is not a clean-board result. The report includes
 per-property `sources`. Kinds include `short`,

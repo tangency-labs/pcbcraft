@@ -106,6 +106,86 @@ fn kind_and_exact_net_filter_match_checker_counts() -> Result<(), CommandError> 
     panic!("fixture checker did not finish within the step budget");
 }
 
+/// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
+/// checker paths reject the wrong case and never rebind a retired UUID to the same text.
+#[test]
+fn exact_net_matches_unfilled_zone_without_vias() {
+    use crate::board::{fill::UNFILL_ZONES, zones::ADD_ZONE};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let name = "ZoneNet";
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let target = &nets["nets"][0]["anchor"];
+    let layer = copper_layers(&s)[0];
+    let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":{"kind":"derived","anchor":target},"points":points,"expected_revision":s.revision()})).unwrap();
+    let zone = &view(&s).zones()[0];
+    let (id, net) = (zone.id, zone.net);
+    assert!(view(&s).vias().is_empty());
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    let check = |s: &Session, params: Value, total: usize| {
+        let expected = s.check_design(&params).unwrap();
+        assert_eq!(expected["total"], total, "{expected}");
+        if total == 1 {
+            assert_eq!(expected["violations"][0]["items"], json!([id]));
+        }
+        for budget in [1, 256] {
+            let mut job = s.design_check_job(&params).unwrap();
+            assert!(job.browser_zone_request().is_none());
+            assert!((0..2000).any(|_| job.step(budget)));
+            assert_eq!(json!(job.take_report()), expected);
+        }
+    };
+    let filter = |name| json!({"kind":"zone_fill_unavailable","net":name});
+    check(&s, json!({"kind":"zone_fill_unavailable"}), 1);
+    check(&s, filter(name), 1);
+    check(&s, filter("zonenet"), 0);
+
+    let label = s.project().unwrap().net_labels()[0].id();
+    s.apply(crate::net_labels::DELETE, &json!({"id":label,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(view(&s).zone_net_state(net), "retired");
+    check(&s, json!({"kind":"zone_fill_unavailable"}), 1);
+    check(&s, filter(name), 0);
+}
+
+/// The catalog ships the actual filter vocabulary and both command paths share its validation.
+#[test]
+fn report_filter_contract_matches_runtime_and_snapshot() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let described = crate::command(CHECK_DESIGN).unwrap().to_json();
+    let locked: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    assert_eq!(crate::command_api::contract_of(&described), locked["commands"][CHECK_DESIGN]);
+    let snapshot = s.snapshot().unwrap();
+    let state = s.inspect();
+    for (params, accepted) in [
+        (json!({"kind":"clearance","net":"N1"}), true),
+        (json!({"net":" N1 "}), true),
+        (json!({"net":"\u{feff}"}), true),
+        (json!({"net":"界".repeat(200)}), true),
+        (json!({"kind":"unknown"}), false),
+        (json!({"kind":0}), false),
+        (json!({"kind":{"clearance":null}}), false),
+        (json!({"kind":null}), false),
+        (json!({"net":""}), false),
+        (json!({"net":" \u{a0}\u{3000}"}), false),
+        (json!({"net":"N\u{7f}1"}), false),
+        (json!({"net":"N\u{85}1"}), false),
+        (json!({"net":"N1\n"}), false),
+        (json!({"net":"界".repeat(201)}), false),
+        (json!({"net":null}), false),
+    ] {
+        assert_eq!(s.execute(CHECK_DESIGN, &params).is_ok(), accepted, "sync {params}");
+        assert_eq!(s.design_check_job(&params).is_ok(), accepted, "job {params}");
+    }
+    assert_eq!(s.inspect(), state);
+    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+}
+
 /// Filtering occurs before the row cap, so an earlier kind cannot crowd matching findings out.
 #[test]
 fn matching_total_includes_rows_beyond_the_report_cap() {
