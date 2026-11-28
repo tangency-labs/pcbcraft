@@ -195,6 +195,10 @@ impl Plot {
                 let (i, j) = offset.split_once('J').ok_or("Expected I and J offsets")?;
                 let start = previous.ok_or("No starting point for arc")?;
                 let center = point(start.x_nm + coordinate(i)?, start.y_nm + coordinate(j)?);
+                // An arc needs a circle: its centre may be neither of its end points.
+                if center == start || center == p {
+                    return Err("Gerber arc without radius".into());
+                }
                 flatten(contour, start, p, center, clockwise);
             }
             _ => return Err("Unsupported Gerber region contour".into()),
