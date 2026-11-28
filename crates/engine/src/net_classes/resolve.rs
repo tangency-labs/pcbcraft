@@ -1,12 +1,12 @@
 //! Deterministic intersection of dimensional requirements and explicit preference conflicts.
 use super::{MAX_CLASSES, Property, Rules};
 use crate::{CommandError, Project, board::view::BoardTarget};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// The exact authored rule identity/revision or the released fallback behind a dimension.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     Builtin,
@@ -21,7 +21,7 @@ pub(crate) fn pair_clearance(left: i64, right: i64) -> i64 {
 }
 
 /// All applicable values remain inspectable, including overridden preferences and weaker limits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contribution {
     pub source: Source,
     pub value_nm: i64,
@@ -42,7 +42,7 @@ pub enum ContributionStatus {
 }
 
 /// A contradiction names the implicated dimensions and the exact contributing records.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflict {
     pub properties: Vec<Property>,
     pub message: String,
@@ -51,7 +51,7 @@ pub struct Conflict {
 
 /// Inspectable result, never a successful checking claim. Null preferences have no resolved winner;
 /// contradictory hard bounds stay visible and must not be consumed while conflicts are present.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub classes: Vec<Uuid>,
     pub board: Option<BoardTarget>,

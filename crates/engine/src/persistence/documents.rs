@@ -1963,6 +1963,7 @@ pub struct DocumentsEncoder {
     compact_memberships: Option<CompactMemberships>,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
+    defer_instance_validation: bool,
     generated_legs: Vec<GeneratedLegRecord<'static>>,
     test_point_pad: Option<String>,
 }
@@ -1999,9 +2000,17 @@ impl DocumentsEncoder {
             compact_memberships: None,
             use_compact_memberships,
             size_limit_exceeded: false,
+            defer_instance_validation: false,
             generated_legs: Vec::new(),
             test_point_pad: None,
         }
+    }
+
+    /// Encode an already accepted immutable snapshot for an isolated read-only checker, not
+    /// for saving. The worker's normal decoder validates all instances before using them;
+    /// do not rebuild the electrical graph just to validate a clone on the sending thread.
+    pub(crate) fn for_checker_transport(project: Arc<Project>) -> Self {
+        Self { defer_instance_validation: true, ..Self::new(project) }
     }
 
     /// Write at most `records` records or phase transitions. The board-header transition also
@@ -2015,7 +2024,8 @@ impl DocumentsEncoder {
         match self.step_records(records) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
-                *self = Self::new(project);
+                let defer_instance_validation = self.defer_instance_validation;
+                *self = Self { defer_instance_validation, ..Self::new(project) };
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2039,7 +2049,9 @@ impl DocumentsEncoder {
                     p.validate_no_connects()?;
                     crate::part_instances::storage::validate_project(p)?;
                     let records = p.sheet_instances();
-                    Project::clone(p).install_sheet_instances(records.clone())?;
+                    if !self.defer_instance_validation {
+                        Project::clone(p).install_sheet_instances(records.clone())?;
+                    }
                     self.instance_records = Some(records);
                     if self.use_compact_memberships {
                         self.compact_memberships = Some(CompactMemberships::from_memberships(&p.part_group_memberships)?);

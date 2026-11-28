@@ -38,6 +38,9 @@ fn main() {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn pcbcraft_fill_worker(request: &str, progress: &js_sys::Function) -> String {
+    if let Some(check) = request.strip_prefix(pcbcraft_engine::board::drc::worker::REQUEST_PREFIX) {
+        return pcbcraft_engine::board::drc::worker::execute(check);
+    }
     pcbcraft_engine::board::fill::worker::execute_reporting(request, &mut |completed| {
         let _ = progress.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from(completed as u32));
     })

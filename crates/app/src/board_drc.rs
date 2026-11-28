@@ -448,6 +448,68 @@ mod tests {
         assert_eq!(session.inspect()["project"], before_drawing["project"]);
     }
 
+    /// The card forwards the entire qualified display name; it neither truncates nor merges
+    /// two independent local nets whose authored labels alone already use 200 scalars.
+    #[test]
+    fn card_accepts_distinct_qualified_maximum_local_names() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        session.apply("sheet.create", &json!({"name":"Auxiliary","expected_revision":session.revision()})).unwrap();
+        let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+        let primary = "𐐀".repeat(200);
+        for sheet in sheets {
+            session
+                .apply(
+                    "schematic.place_net_label",
+                    &json!({"sheet":sheet,"name":primary,"style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let layer = project
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+            .unwrap()
+            .id;
+        let registry = project.inspect_net_registry().unwrap();
+        let mut names = Vec::new();
+        for (index, row) in registry["nets"].as_array().unwrap().iter().enumerate() {
+            let name = row["name"].as_str().unwrap();
+            assert!(name.chars().count() > 200);
+            let x = index as i64 * 20_000_000;
+            let points = [[x, 0], [x + 10_000_000, 0], [x + 10_000_000, 10_000_000], [x, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+            session
+                .apply(
+                    "pcb.add_zone",
+                    &json!({"layer":layer,"target":{"kind":"derived","anchor":row["anchor"]},"points":points,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let zone = session.project().unwrap().board_view(target).unwrap().zones().iter().find(|zone| zone.points == points).unwrap();
+            names.push((name.to_owned(), zone.id.to_string()));
+        }
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0].1, names[1].1);
+        session.execute("pcb.unfill_zones", &json!({})).unwrap();
+        let revision = session.revision();
+        let mut drc = Drc::default();
+        for (name, zone) in names {
+            drc.draft = Filter { kind: Some(Kind::ZoneFillUnavailable), net: name };
+            drc.run(&session, target).unwrap();
+            assert!((0..100).any(|_| {
+                drc.poll(&session, Some(target));
+                !drc.pending()
+            }));
+            assert_eq!(drc.status(Some(target), revision), "DRC 1 matching (filtered)");
+            assert_eq!(drc.finding_items(&session, target, 0).unwrap(), [zone]);
+        }
+        assert_eq!(session.revision(), revision);
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {

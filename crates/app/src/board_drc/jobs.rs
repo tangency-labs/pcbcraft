@@ -77,16 +77,24 @@ impl Work for CheckJob {
     type Output = Report;
     #[cfg(target_arch = "wasm32")]
     fn browser_request(&mut self) -> Option<Result<String, String>> {
-        self.browser_zone_request()
+        if self.browser_isolated_filter() { Some(self.browser_filter_request()) } else { self.browser_zone_request() }
     }
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
-        true
+        !self.browser_isolated_filter()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_progress(&self, _completed: usize) -> CheckProgress {
+        if self.browser_isolated_filter() { CheckProgress { stage: "Checking exact net in worker", completed: 0, total: 1 } } else { self.progress() }
     }
     #[cfg(target_arch = "wasm32")]
     fn browser_response(&mut self, response: &str) -> Result<Option<Report>, String> {
-        self.accept_browser_zones(response)?;
-        Ok(None)
+        if self.browser_isolated_filter() {
+            self.accept_browser_filter(response).map(Some)
+        } else {
+            self.accept_browser_zones(response)?;
+            Ok(None)
+        }
     }
     fn source(&self) -> &CheckSource {
         self.source()

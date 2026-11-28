@@ -69,10 +69,11 @@ representative `at` point and `items`), `counts` per kind and the `total`, listi
 most 1000 findings. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. Optional `kind` (one of the serialized finding kinds, for
-example `"clearance"`) and `net` (an exact, case-sensitive name of 1–200 Unicode
-characters, not blank and without control characters) restrict the report, not the
-rules or checks that run. A net matches an involved copper object's snapshot
-membership, a named net in the finding, or an involved zone's active persistent
+example `"clearance"`) and `net` (the exact, case-sensitive display name, not blank
+and without control characters) restrict the report, not the rules or checks that
+run. Include any sheet-path qualification shown in the name, even if it makes the
+name longer than a schematic label. A net matches any of an involved copper object's
+snapshot memberships, a named net in the finding, or an involved zone's active persistent
 net in the checked snapshot, including when its copper is unfilled. A retired or
 ambiguous zone net is not redirected by name. The filters combine
 with AND. The report counts all matching findings before applying the 1000-row

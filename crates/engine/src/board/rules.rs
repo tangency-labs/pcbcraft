@@ -155,7 +155,7 @@ impl Settings {
 }
 
 /// Provenance is explicit even when a request happens to supply the existing value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// Released fallback when the board has no authored record.

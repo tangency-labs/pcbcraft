@@ -491,7 +491,7 @@ impl BoardGeometry {
         merged: Vec<Vec<usize>>,
     ) -> Self {
         let project = view.project();
-        let intent = project.board_intent_memberships();
+        let mut intent = project.board_intent_memberships();
         let intrinsic = super::via_nets::node_membership(project, &lands, view.tracks().len(), view.vias(), &intent);
         let names: Vec<Option<String>> = members
             .iter()
@@ -578,6 +578,13 @@ impl BoardGeometry {
                         mechanical: true,
                     });
                 }
+            }
+        }
+        // Keep accepted/logical membership names from the same pad projection even on
+        // via-free boards. A conflicting track deliberately has no single island name.
+        for (land, member) in lands.iter().zip(intrinsic) {
+            if let (Some(member), Some(name)) = (member, &land.net) {
+                intent.names.entry(member).or_insert_with(|| name.clone());
             }
         }
         Self { items, lands, members, intent, index: OnceLock::new() }

@@ -106,6 +106,40 @@ fn kind_and_exact_net_filter_match_checker_counts() -> Result<(), CommandError> 
     panic!("fixture checker did not finish within the step budget");
 }
 
+/// A width row names only a via-free track, but either accepted shorted membership matches.
+#[test]
+fn exact_net_matches_both_memberships_of_a_via_free_track() {
+    use super::short_tests::{Bridge, bridged_split};
+    let session = bridged_split(Bridge::Track);
+    let board = view(&session);
+    assert!(board.vias().is_empty());
+    assert_eq!(board.tracks().len(), 1);
+    let track = board.tracks()[0].id;
+    let revision = session.revision();
+    let short = session.check_design(&json!({"kind":"short"})).unwrap();
+    let names: BTreeSet<_> = short["violations"][0]["nets"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2, "fixture must have two distinct accepted names");
+    let base = json!({"kind":"track_width","min_track_width_nm":300_000});
+    let unfiltered = session.execute(CHECK_DESIGN, &base).unwrap();
+    let expected = &unfiltered["design_check"];
+    assert_eq!(expected["total"], 1);
+    assert_eq!(expected["violations"][0]["items"], json!([track]));
+    assert!(expected["violations"][0].get("nets").is_none());
+    for (name, total) in names.into_iter().map(|name| (name, 1)).chain([("THIS_NET_DOES_NOT_EXIST", 0)]) {
+        let mut params = base.clone();
+        params["net"] = json!(name);
+        let report = session.execute(CHECK_DESIGN, &params).unwrap();
+        assert_eq!(report["design_check"]["total"], total);
+        if total == 1 {
+            assert_eq!(&report["design_check"], expected);
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..10_000).any(|_| job.step(1)));
+        assert_eq!(json!(job.take_report()), report["design_check"]);
+    }
+    assert_eq!(session.revision(), revision);
+}
+
 /// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
 /// checker paths reject the wrong case and never rebind a retired UUID to the same text.
 #[test]
@@ -152,6 +186,102 @@ fn exact_net_matches_unfilled_zone_without_vias() {
     check(&s, filter(name), 0);
 }
 
+/// Two unrelated nets on separate sheets deliberately share a length-limit local label.
+fn duplicate_long_zone_names() -> (Session, String, Vec<(String, Uuid)>) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Power.A","expected_revision":s.revision()})).unwrap();
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    let primary = "𐐀".repeat(crate::MAX_NAME);
+    for sheet in sheets {
+        s.apply(
+            crate::net_labels::ADD,
+            &json!({"sheet":sheet.id(),"name":primary,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let nets = nets["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 2);
+    let layer = copper_layers(&s)[0];
+    let mut names = Vec::new();
+    for (index, net) in nets.iter().enumerate() {
+        let name = net["name"].as_str().unwrap();
+        assert!(name.ends_with(&format!("::{primary}")) && name.chars().count() > crate::MAX_NAME, "{name}");
+        let x = index as i64 * 20_000_000;
+        let points = [[x, 0], [x + 10_000_000, 0], [x + 10_000_000, 10_000_000], [x, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        s.apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"target":{"kind":"derived","anchor":net["anchor"]},"points":points,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let id = view(&s).zones().iter().find(|zone| zone.points == points).unwrap().id;
+        names.push((name.to_owned(), id));
+    }
+    assert_ne!(names[0].0, names[1].0);
+    assert_ne!(names[0].1, names[1].1);
+    s.execute(crate::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+    (s, primary, names)
+}
+
+/// Canonical names accepted by the command schema distinguish both long local names.
+#[test]
+fn qualified_maximum_local_zone_names_select_distinct_rows() {
+    let (session, primary, names) = duplicate_long_zone_names();
+    let mut params = json!({"kind":"zone_fill_unavailable"});
+    assert_eq!(session.execute(CHECK_DESIGN, &params).unwrap()["design_check"]["total"], 2);
+    for (name, id) in names.into_iter().map(|(name, id)| (name, Some(id))).chain([(primary, None)]) {
+        params["net"] = json!(name);
+        let checked = session.execute(CHECK_DESIGN, &params).unwrap();
+        let expected = &checked["design_check"];
+        assert_eq!(expected["total"], usize::from(id.is_some()));
+        if let Some(id) = id {
+            assert_eq!(expected["violations"][0]["items"], json!([id]));
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..1000).any(|_| job.step(1)));
+        assert_eq!(&json!(job.take_report()), expected);
+    }
+}
+
+/// A real cold unfilled zone requires the isolated browser report path, not foreground graph
+/// initialization. Different filter requests cannot consume each other's reports.
+#[test]
+fn browser_exact_net_worker_handles_cold_zones_and_source_authority() {
+    use std::sync::Arc;
+    let (mut session, _, names) = duplicate_long_zone_names();
+    let mut cold = session.project().unwrap().clone();
+    cold.named_graph = Arc::default();
+    session.open_snapshot(Arc::new(cold));
+    session.execute(crate::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+    let captured = session.snapshot().unwrap();
+    assert!(captured.named_graph.get().is_none());
+    let request = |name: &str| {
+        let mut job = session.design_check_job(&json!({"kind":"zone_fill_unavailable","net":name})).unwrap();
+        assert!(job.browser_isolated_filter());
+        assert!(job.browser_zone_request().is_none(), "fill is disabled, but lookup still needs isolation");
+        let request = job.browser_filter_request().unwrap();
+        let response = worker::execute(request.strip_prefix(worker::REQUEST_PREFIX).unwrap());
+        (job, response)
+    };
+    let (mut first, response) = request(&names[0].0);
+    let (mut second, other) = request(&names[1].0);
+    assert!(captured.named_graph.get().is_none(), "capture and isolated work must not warm the foreground graph");
+    assert!(second.accept_browser_filter(&response).unwrap_err().contains("Foreign"));
+    let report = first.accept_browser_filter(&response).unwrap();
+    assert_eq!(report.total, 1);
+    assert_eq!(report.violations[0].items, [names[0].1.to_string()]);
+    assert!(first.accept_browser_filter(&response).is_err(), "the response is consumed once");
+    assert!(second.accept_browser_filter(&other).is_err());
+    let (mut stale, response) = request(&names[0].0);
+    // Explicit repour revokes the worker's derived authority even without an authored edit.
+    let revision = session.revision();
+    let _refill = session.prepare_zone_refill(&json!({})).unwrap();
+    assert!(stale.accept_browser_filter(&response).unwrap_err().contains("Obsolete"));
+    assert_eq!(session.revision(), revision);
+}
+
 /// The catalog ships the actual filter vocabulary and both command paths share its validation.
 #[test]
 fn report_filter_contract_matches_runtime_and_snapshot() {
@@ -176,7 +306,7 @@ fn report_filter_contract_matches_runtime_and_snapshot() {
         (json!({"net":"N\u{7f}1"}), false),
         (json!({"net":"N\u{85}1"}), false),
         (json!({"net":"N1\n"}), false),
-        (json!({"net":"界".repeat(201)}), false),
+        (json!({"net":"界".repeat(201)}), true),
         (json!({"net":null}), false),
     ] {
         assert_eq!(s.execute(CHECK_DESIGN, &params).is_ok(), accepted, "sync {params}");

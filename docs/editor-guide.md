@@ -868,13 +868,15 @@ zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboar
 input; closing the card or leaving its view also cancels it. **Run again** keeps
 only the latest queued request. An edit, rule change or
 project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
-same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
+canvas markers. Desktop checks run on bounded workers. Browser checks without a net
+filter advance in cooperative batches; exact-net checks use an isolated worker so the
+cold name graph and match index are built and discarded outside the editor. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. Both the
 card and headless report list at most 1,000 violations, while `counts` and `total`
 cover every finding that matches the active filters. In the card, choose a **Kind**,
-enter an exact case-sensitive **Net** name, or use both, then choose **Apply filters**.
+enter an exact case-sensitive **Net** display name (including any sheet-path qualifier),
+or use both, then choose **Apply filters**.
 Empty **Net** and **All kinds** restore the full report. Use **Next finding** or
 **Previous finding** to step through the listed matches without wrapping. When either
 button has keyboard focus, Down goes to the next finding and Up to the previous one.

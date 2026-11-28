@@ -7,7 +7,7 @@ use crate::{
     net_classes::{self, Property},
     nets::{ClassBinding, NetAddress},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ pub const ROUTE_RULES: &str = "pcb.route_rules";
 
 /// Effective dimensions retain the scoped assigning nets, original binding sources and exact
 /// class revisions. Conflicts remain inspectable independently of the consuming operation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Applied {
     pub nets: Vec<NetAddress>,
     pub bindings: Vec<ClassBinding>,
@@ -124,7 +124,7 @@ impl Applied {
 
 /// Deduplicated object policies explain each finding/query without copying complete rule
 /// contributions into every geometric pair. Indices are local to this captured result.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
     pub policies: Vec<Applied>,
     pub objects: BTreeMap<String, usize>,

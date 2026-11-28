@@ -97,7 +97,6 @@ const FINDING_KINDS: &[Kind] = &[
     Kind::EdgeClearance,
     Kind::CourtyardOverlap,
 ];
-const MAX_FILTER_NET_CHARS: usize = 200;
 
 /// Publish the same serialized variants used by the report and runtime filter.
 pub(crate) fn kind_schema() -> Value {
@@ -114,10 +113,11 @@ pub(crate) fn parse_kind(value: &Value) -> Result<Kind, &'static str> {
 }
 
 /// Match Rust's Unicode White_Space and control sets explicitly: ECMA `\\s` differs from
-/// `str::trim` for some scalars. The schema and runtime both count Unicode characters.
+/// `str::trim` for some scalars. Do not impose the authored label length on a
+/// display name: qualification adds a hierarchy path and potentially a collision suffix.
 pub(crate) fn net_schema() -> Value {
     json!({
-        "type":"string", "minLength":1, "maxLength":MAX_FILTER_NET_CHARS,
+        "type":"string", "minLength":1,
         "pattern":r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]",
         "not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}
     })
@@ -125,16 +125,13 @@ pub(crate) fn net_schema() -> Value {
 
 /// Reject blank or control-bearing text without trimming or normalizing an exact-name filter.
 pub(crate) fn parse_net(value: &Value) -> Result<&str, &'static str> {
-    value
-        .as_str()
-        .filter(|name| !name.trim().is_empty() && name.chars().count() <= MAX_FILTER_NET_CHARS && !name.chars().any(char::is_control))
-        .ok_or("net must be a nonblank name of at most 200 characters without controls")
+    value.as_str().filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control)).ok_or("net must be a nonblank name without controls")
 }
 
 /// Intended membership participating in a short. `net` is snapshot-local accepted or logical
 /// membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortNet {
     /// Index in this checked snapshot's membership projection, never a saved net ID.
     pub net: usize,
@@ -149,7 +146,7 @@ pub struct ShortNet {
 /// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
     pub kind: Kind,
     pub message: String,
@@ -157,12 +154,12 @@ pub struct Violation {
     pub items: Vec<String>,
     /// Conflicting memberships for short findings, absent from other kinds. Copper item
     /// references above and logical terminals here belong to the checked board snapshot.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
 
 /// The result of one check. `violations` is capped; `counts` covers every finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub rules: Rules,
     /// Per-property built-in, saved board-rule or request-local provenance.
@@ -1034,3 +1031,4 @@ mod courtyard;
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};
+pub mod worker;

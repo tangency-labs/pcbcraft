@@ -29,6 +29,8 @@ pub struct CheckJob {
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
     report: Option<Report>,
+    browser_filter_params: Option<Value>,
+    browser_filter_source: Option<String>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
     zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
@@ -63,9 +65,11 @@ impl Session {
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
+            browser_filter_params: filter.net.as_ref().map(|_| params.clone()),
             found: Findings { filter, ..Findings::default() },
             courtyards: Vec::new(),
             report: None,
+            browser_filter_source: None,
             zone_worker,
             zone_problems: None,
             zone_fill: None,
@@ -74,6 +78,25 @@ impl Session {
 }
 
 impl CheckJob {
+    /// Exact-net browser checks keep their graph and transient address index in the isolated worker.
+    pub fn browser_isolated_filter(&self) -> bool {
+        self.found.filter.net.is_some()
+    }
+
+    /// Start the same-build report transport, keeping the original publication authority locally.
+    pub fn browser_filter_request(&mut self) -> Result<String, String> {
+        let params = self.browser_filter_params.as_ref().ok_or("No exact-net check was requested.")?;
+        let (payload, identity) = super::worker::request(&self.source, params)?;
+        self.browser_filter_source = Some(identity);
+        Ok(payload)
+    }
+
+    /// Accept a complete isolated report for this exact request, never resume a foreground check.
+    pub fn accept_browser_filter(&mut self, response: &str) -> Result<Report, String> {
+        let expected = self.browser_filter_source.take();
+        super::worker::accept(&self.source, expected.as_deref(), response)
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
@@ -407,6 +430,19 @@ mod tests {
             assert_eq!(batches, (count + 512).div_ceil(256));
             assert_eq!(job.found.filter.net_items.len(), count);
             eprintln!("DRC filter: {count} tracks / {batches} batches; total {:?}, max batch {longest:?}", start.elapsed());
+            assert!(job.browser_isolated_filter(), "browser must not own this populated index");
+            // Exercise both index disposal paths in the worker-side engine. Keep other DRC
+            // phases out of this isolate: they are covered by the real board parity tests.
+            if count == 10_000 {
+                job.phase = 10;
+                assert!(!job.step(0));
+                assert!(job.step(256));
+                assert!(job.found.filter.net_items.is_empty());
+                assert_eq!(job.take_report().unwrap().total, 0);
+            } else {
+                assert!(job.take_report().is_none());
+            }
+            drop(job);
             let mut fresh = s.design_check_job(&json!({"kind":"no_outline"})).unwrap();
             assert!((0..200).any(|_| fresh.step(256)));
             assert_eq!(fresh.take_report().unwrap().total, 0);
