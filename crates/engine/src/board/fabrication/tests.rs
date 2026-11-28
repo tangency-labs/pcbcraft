@@ -964,6 +964,10 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                     "01*" if !contours.is_empty() => {
                         let start: Point = position.ok_or("draw without position")?;
                         let arc = offset.map(|(i, j)| (Point { x_nm: start.x_nm + i, y_nm: start.y_nm + j }, mode == "G02*"));
+                        // An arc needs a circle: its centre may be neither of its end points.
+                        if arc.is_some_and(|(center, _)| center == start || center == point) {
+                            return Err("arc without radius");
+                        }
                         contours.last_mut().ok_or("invalid region operation")?.push((point, arc));
                     }
                     _ => return Err("invalid region operation"),

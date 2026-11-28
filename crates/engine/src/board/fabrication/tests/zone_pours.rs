@@ -549,8 +549,9 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     }
 }
 
-/// The test reader refuses a pour contour that retraces one line and encloses nothing, and
-/// still reads a two-segment contour that encloses area: an arc closed by its chord.
+/// The test reader refuses a pour contour that retraces one line and encloses nothing, and an
+/// arc whose centre is its start point, and still reads a two-segment contour that encloses
+/// area: an arc closed by its chord.
 #[test]
 fn reader_rejects_a_retraced_two_line_pour_contour() {
     let s = pour_board(Connection::Thermal);
@@ -566,6 +567,8 @@ fn reader_rejects_a_retraced_two_line_pour_contour() {
     assert_eq!(try_read_gerber(&retraced, function, polarity).unwrap_err(), "region contour not closed");
     let half_disc = with("X0Y0D02*\nG03*\nX2000000Y0I1000000J0D01*\nG01*\nX0Y0D01*\n");
     assert!(try_read_gerber(&half_disc, function, polarity).is_ok());
+    let no_radius = with("X0Y0D02*\nG03*\nX2000000Y0I0J0D01*\nG01*\nX0Y0D01*\n");
+    assert_eq!(try_read_gerber(&no_radius, function, polarity).unwrap_err(), "arc without radius");
 }
 
 /// Remove pour regions (each with its .N scope) from a copper file's text.
