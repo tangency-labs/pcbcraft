@@ -117,6 +117,14 @@ fn generated_numbers_never_match_and_question_mark_takes_one_character() {
     assert_eq!(one["candidates"], json!([{"target":address(&s,ids[0]),"names":["D1"],"classes":[]}]));
     let none = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"d*"})).unwrap();
     assert_eq!(none["candidates"], json!([]));
+
+    // Join D1 to a second authored name on the same wire, in reverse name order.
+    apply(&mut s, crate::DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":127_000_000},"to":{"x_nm":12_700_000,"y_nm":127_000_000},"bends":[]}));
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"D0","style":"local","x_nm":12_700_000,"y_nm":127_000_000}));
+    let aliases = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"D?"})).unwrap();
+    assert_eq!(aliases["candidates"], json!([{"target":address(&s,ids[0]),"names":["D0","D1"],"classes":[]}]));
+    let non_primary = s.execute(FIND_CLASS_CANDIDATES, &json!({"pattern":"D1"})).unwrap();
+    assert_eq!(non_primary["candidates"], json!([{"target":address(&s,ids[0]),"names":["D1"],"classes":[]}]));
 }
 
 /// A matching net without a saved identity is listed separately with a derived target. Only the
