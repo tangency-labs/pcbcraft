@@ -207,6 +207,18 @@ pub fn scrolling_dialog_width(ctx: &egui::Context, id: &str, title: &str, width:
 /// Draw a shared modal with a preferred content width bounded by the viewport. Callers retain
 /// their field focus, validation and actions; the title stays fixed while long bodies scroll.
 pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    modal_width(ctx, id, title, width, true, add)
+}
+
+/// Show a responsive wide form that only its close button or Escape dismisses. A click on the
+/// backdrop leaves it open, so text the user has typed is not discarded by a stray click.
+pub fn form_dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    modal_width(ctx, id, title, width, false, add)
+}
+
+/// The shared modal body. `backdrop_closes` decides whether a backdrop click reports a close;
+/// the header's close button and Escape always do.
+fn modal_width(ctx: &egui::Context, id: &str, title: &str, width: f32, backdrop_closes: bool, add: impl FnOnce(&mut Ui)) -> bool {
     use solidcraft_ui_kit::{self as kit, Container, Surface};
     let t = Tokens::get();
     let mut closed = false;
@@ -234,7 +246,7 @@ pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add:
             });
         });
     });
-    closed || modal.should_close()
+    closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
 }
 
 /// A save prompt returns a choice without owning the application's save or close lifecycle.

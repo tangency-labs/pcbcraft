@@ -1,6 +1,7 @@
 //! #324: every reporting entry point opens one local report draft instead of a blank GitHub form.
 
 use super::*;
+use crate::issue_report::{COPIED, OPENED, TOO_LONG};
 use egui::accesskit::Role;
 
 /// Browser tabs the last frame asked to open.
@@ -42,6 +43,19 @@ fn click_and_collect(h: &mut Harness<'_, PcbApp>, label: &str) -> (Vec<String>, 
     }
     h.run();
     (urls, texts)
+}
+
+/// The complete formatted report the form offers for manual copying, if shown.
+fn full_report(h: &Harness<'_, PcbApp>) -> Option<String> {
+    h.query_by_role_and_label(Role::MultilineTextInput, "Full report").map(|node| node.value().unwrap_or_default())
+}
+
+/// Type into the labelled multiline answer.
+fn answer(h: &mut Harness<'_, PcbApp>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::MultilineTextInput, label).focus();
+    h.run();
+    h.get_by_role_and_label(Role::MultilineTextInput, label).type_text(text);
+    h.run();
 }
 
 /// The draft's editable technical details, which only the report form has.
@@ -92,18 +106,67 @@ fn the_draft_copies_and_hands_off_without_touching_the_project() {
     assert!(text[0].contains(&format!("PCBCraft {}", display_version())), "{}", text[0]);
     assert!(h.get_by_label("Continue on GitHub").accesskit_node().is_disabled());
 
-    h.get_by_role_and_label(Role::MultilineTextInput, "What happened").focus();
-    h.run();
-    h.get_by_role_and_label(Role::MultilineTextInput, "What happened").type_text("Ω wire & label");
-    h.run();
+    answer(&mut h, "What happened", "Ω wire & label");
     let (urls, text) = click_and_collect(&mut h, "Continue on GitHub");
     assert_eq!(urls.len(), 1, "{urls:?}");
     assert!(urls[0].starts_with("https://github.com/tangency-labs/pcbcraft/issues/new?title=%CE%A9%20wire%20%26%20label&body="), "{}", urls[0]);
     assert!(urls[0].contains("%23%23%20What%20happened%0A%0A%CE%A9%20wire%20%26%20label"), "{}", urls[0]);
     assert!(text.is_empty(), "a report that fits the link is not copied again");
-    h.get_by_label("GitHub opened in your browser with this report filled in. No issue is created until you submit the form there.");
+    h.get_by_label(OPENED);
 
     click(&mut h, "Close");
     assert_eq!(h.state().session().revision(), revision);
     assert_eq!(encode(&h), saved);
+}
+
+/// The app cannot see whether the host opened the tab or wrote the clipboard, so the notices say
+/// only what was asked. After either action the complete report stays in the form for manual
+/// copying, and the draft stays open for a retry, including when a long report only fits the
+/// clipboard.
+#[test]
+fn the_handoff_claims_only_what_it_asked_and_keeps_the_full_report() {
+    let mut h = harness();
+    choose(&mut h, "Help", "Report an Issue…");
+    assert_eq!(full_report(&h), None, "the full report appears once the user hands the draft off");
+    answer(&mut h, "What happened", "Wire ends jump");
+    let (_, text) = click_and_collect(&mut h, "Copy report");
+    h.get_by_label(COPIED);
+    assert_eq!(full_report(&h).as_deref(), Some(text[0].as_str()));
+
+    let (urls, _) = click_and_collect(&mut h, "Continue on GitHub");
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    h.get_by_label(OPENED);
+    assert_eq!(full_report(&h).as_deref(), Some(text[0].as_str()));
+    h.get_by_label("Continue on GitHub");
+
+    answer(&mut h, "Steps to reproduce (optional)", &"é".repeat(3000));
+    let (urls, copied) = click_and_collect(&mut h, "Continue on GitHub");
+    assert_eq!(urls, vec!["https://github.com/tangency-labs/pcbcraft/issues/new?title=Wire%20ends%20jump".to_owned()]);
+    assert_eq!(copied.len(), 1);
+    h.get_by_label(TOO_LONG);
+    assert_eq!(full_report(&h).as_deref(), Some(copied[0].as_str()));
+    for notice in [COPIED, OPENED, TOO_LONG] {
+        assert!(!notice.contains("opened in your browser") && !notice.contains(" was copied"), "{notice}");
+    }
+}
+
+/// A click on the dimmed backdrop keeps a filled draft open with its answers. Escape, like the
+/// Close button, is the explicit dismissal that discards it.
+#[test]
+fn a_backdrop_click_keeps_a_filled_draft() {
+    let mut h = harness();
+    choose(&mut h, "Help", "Report an Issue…");
+    answer(&mut h, "What happened", "Wire ends jump");
+    // Two clicks over the editor outside the form: the first may only move focus off the field.
+    let outside = h.get_by_label("Home").rect().center();
+    h.event(egui::Event::PointerMoved(outside));
+    for pressed in [true, false, true, false] {
+        h.event(egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run();
+    }
+    let kept = h.query_by_role_and_label(Role::MultilineTextInput, "What happened").map(|node| node.value().unwrap_or_default());
+    assert_eq!(kept.as_deref(), Some("Wire ends jump"));
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label("Continue on GitHub").is_none());
 }

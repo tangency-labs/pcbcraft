@@ -1,5 +1,6 @@
 //! The local issue report every reporting entry point opens. The draft stays in the app until
-//! the user copies it or continues to a prefilled GitHub issue form; nothing is submitted for them.
+//! the user closes it, also after copying it or continuing to a prefilled GitHub issue form;
+//! nothing is submitted for them.
 
 use egui::Ui;
 use pcbcraft_chrome::{controls, shell};
@@ -105,16 +106,20 @@ pub(crate) fn issue_url(title: &str, body: &str) -> (String, bool) {
     if SIGN_IN_PREFIX.len() + encode(&full).len() <= MAX_SIGN_IN_URL { (full, true) } else { (format!("{ISSUE_URL}?title={}", encode(title)), false) }
 }
 
-const COPIED: &str = "Report copied. Paste it wherever you need it.";
-const OPENED: &str = "GitHub opened in your browser with this report filled in. No issue is created until you submit the form there.";
-const TOO_LONG: &str = "The report is too long for a link, so it was copied. Paste it into the GitHub form that opened.";
+// The app only queues clipboard and browser requests; the host may refuse either without
+// telling it. The notices say what was asked, and the full report stays in the form.
+pub(crate) const COPIED: &str = "Asked to copy the report. If it does not paste, copy the full report below.";
+pub(crate) const OPENED: &str = "Asked your browser to open the GitHub form with this report filled in. If no tab opened, copy the full report below into a new issue. No issue is created until you submit the form.";
+pub(crate) const TOO_LONG: &str = "The report is too long for a link. Asked your browser to open the GitHub form with the title only, and asked to copy the report. If either did not happen, copy the full report below.";
 
 /// Show the report form in a modal. Copy works for any draft; Continue on GitHub needs a
-/// description and opens the prefilled form, copying the report too when it does not fit the link.
+/// description and asks the browser to open the prefilled form, asking to copy the report too
+/// when it does not fit the link. After either, the complete report is shown for manual
+/// copying and the draft stays open. A backdrop click keeps it; Close or Escape discards it.
 /// Neither action touches the open project.
 pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
     let mut close = false;
-    let closing = shell::scrolling_dialog_width(ctx, "issue_report", "Report an Issue", 520.0, |ui| {
+    let closing = shell::form_dialog_width(ctx, "issue_report", "Report an Issue", 520.0, |ui| {
         form(ui, draft);
         ui.horizontal_wrapped(|ui| {
             if controls::button(ui, "Copy report").clicked() {
@@ -133,6 +138,11 @@ pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
         });
         if let Some(notice) = draft.notice {
             ui.label(shell::dim(notice));
+            // Read-only: the copy is rebuilt from the answers every frame, so edits here are dropped.
+            let mut report = draft.text();
+            let label = "Full report";
+            ui.label(label);
+            controls::text_area(ui, label, egui::Id::unique("issue_report_full"), &mut report, 6, usize::MAX);
         } else if !draft.can_continue() {
             ui.label(shell::dim("Describe what happened to continue on GitHub."));
         }
