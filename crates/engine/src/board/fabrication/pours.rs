@@ -624,6 +624,7 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
     let mut along = Vec::with_capacity(loops.len());
     for (l, segments) in loops.iter().enumerate() {
         let n = segments.len();
+        let first = parts.len();
         let mut prefix = vec![0.];
         for k in 0..n {
             let (a, b) = (segments[k].start, segments[(k + 1) % n].start);
@@ -647,6 +648,7 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
             prefix.push(prefix[k] + distance(float(a), float(b)));
         }
         along.push(prefix);
+        folds(&parts[first..])?;
     }
     parts.extend(cut_ins.map(|(h, v, landing)| {
         let heading = [(h.0 - v.0) as f64, (h.1 - v.1) as f64];
@@ -670,6 +672,38 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
                     MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Check the corners of one loop of three or more pieces. Pieces that share a corner are not
+/// compared by [`separated`], yet where the loop turns back by more than a right angle the
+/// allowed perturbation could fold them onto each other, as in a triangle a few hundred
+/// nanometres high. Moving each end by up to √2/2 µm (plus its fuzz) turns a piece of length L
+/// by up to asin(√2 µm / L); after both pieces turn toward each other by that much, the corner
+/// must stay open and keep the far end of the shorter piece 1 µm from the other one.
+fn folds(parts: &[Part]) -> Result<(), String> {
+    let n = parts.len();
+    if n < 3 {
+        return Ok(());
+    }
+    let turn = |part: &Part, length: f64| ((1_000. * std::f64::consts::SQRT_2 + 2. * part.fuzz) / length).min(1.).asin();
+    for k in 0..n {
+        let (p, q) = (&parts[(k + n - 1) % n], &parts[k]);
+        let ([x, y], [u, v]) = (p.heading[1], q.heading[0]);
+        let dot = x * u + y * v;
+        if dot >= 0. {
+            continue;
+        }
+        let corner = (-dot / (x.hypot(y) * u.hypot(v))).clamp(-1., 1.).acos();
+        let (lp, lq) = (distance(float(p.a), float(p.b)), distance(float(q.a), float(q.b)));
+        let open = corner - turn(p, lp) - turn(q, lq);
+        if open <= 0. || lp.min(lq) * open.sin() < 1_000. {
+            return Err(format!(
+                "Two of its edges meet at a {:.1}° corner. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm, which could fold them onto each other.",
+                corner.to_degrees()
+            ));
         }
     }
     Ok(())
@@ -1217,6 +1251,19 @@ mod tests {
         let error = cap((9_900, 2_000)).unwrap_err();
         assert!(error.contains("no copper"), "{error}");
         assert!(cap((0, 10_100)).is_ok());
+    }
+
+    /// A triangle 500 nm high has every edge sharing a vertex, yet moving its apex by the
+    /// allowed 0.5 µm folds it flat; it is refused, while one 5 µm high is kept.
+    #[test]
+    fn edges_that_could_fold_onto_each_other_are_refused() {
+        let triangle = |height: i64| {
+            let corners = [(0, 0), (20_000, 0), (10_000, height)];
+            vec![corners.map(|start| Segment { start, exact: float(start), shape: Shape::Line }).to_vec()]
+        };
+        let error = separated(&triangle(500), std::iter::empty()).unwrap_err();
+        assert!(error.contains("fold"), "{error}");
+        assert!(separated(&triangle(5_000), std::iter::empty()).is_ok());
     }
 
     /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
