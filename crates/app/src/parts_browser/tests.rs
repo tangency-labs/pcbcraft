@@ -876,6 +876,51 @@ fn assignment_component_browser_routes_native_parts() {
     click(&mut h, "Cancel");
 }
 
+/// A refused manufacturer part names each unmet requirement in words, with values formatted as the
+/// form shows them, instead of printing the engine's structured findings.
+#[test]
+fn refused_manufacturer_part_names_unmet_requirements_in_words() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().begin_footprint_assignment(None);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    h.get_by_role_and_label(egui::Role::ComboBox, "Resistance").click();
+    h.run();
+    click(&mut h, "Range");
+    for (label, text) in [("Resistance minimum", "4.7k"), ("Resistance maximum", "5.1k")] {
+        h.get_by_role_and_label(egui::Role::TextInput, label).click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, label).type_text(text);
+        h.run();
+    }
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(&mut h, "Illustrative Manufacturer · TEST-R100M-0603");
+    click(&mut h, "Apply");
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    if let Some(raw) = h.query_by_label_contains("does_not_meet") {
+        panic!("refusal shows structured findings: {:?}", raw.accesskit_node().value());
+    }
+    let refusal = h.query_by_label_contains("Resistance 100 mΩ does not meet 4.7 kΩ to 5.1 kΩ.").expect("unmet resistance in words");
+    assert!(refusal.rect().max.y <= h.get_by_label("Apply").rect().min.y, "refusal hidden at {:?}", refusal.rect());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").click();
+    h.run();
+    click(&mut h, "Unassigned");
+    click(&mut h, "Apply");
+    assert!(h.query_by_label_contains("Selected package differs from the manufacturer's package.").is_some());
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Cancel");
+}
+
 /// Original bounded scale fixture shares one symbol across many independent reusable part records.
 fn scale_catalog(libraries: usize, parts: usize) -> library::sources::Catalog {
     use library::sources::{Catalog, Documents, NativeSource};

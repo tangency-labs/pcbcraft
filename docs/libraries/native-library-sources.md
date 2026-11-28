@@ -443,7 +443,10 @@ Both are read-only shared engine operations and need no open project. Resolving
 a definition neither pins it into a project nor changes assignment/placement.
 Native part Value controls normalize the explicit primary quantity. The part
 selection form edits typed requirements, package and MPN; symbol-only Value
-controls retain free text.
+controls retain free text. Applying an MPN that misses a requirement is refused
+with one sentence per unmet field, such as "Resistance 100 mΩ does not meet
+4.7 kΩ to 5.1 kΩ."; `part.set_selection` keeps the structured findings in its
+refusal for agents.
 
 `schematic.place_part` accepts the exact part identity and `definition_digest`
 from `library.resolve_part`, coordinates and `expected_revision`. Optional
