@@ -711,7 +711,10 @@ fn folds(parts: &[Part]) -> Result<(), String> {
 
 /// Whether two pieces meet, so their distance is not checked (see [`separated`]).
 fn meet(p: &Part, q: &Part, along: &[Vec<f64>]) -> bool {
-    if [p.a, p.b].iter().any(|end| *end == q.a || *end == q.b) {
+    // Loops touch only through cut-ins: pieces of two loops that merely round to one point are
+    // still measured.
+    let other_loops = matches!((p.owner, q.owner), (Owner::Loop(l, _), Owner::Loop(m, _)) if l != m);
+    if !other_loops && [p.a, p.b].iter().any(|end| *end == q.a || *end == q.b) {
         return true;
     }
     match (p.owner, q.owner) {
@@ -1264,6 +1267,25 @@ mod tests {
         let error = separated(&triangle(500), std::iter::empty()).unwrap_err();
         assert!(error.contains("fold"), "{error}");
         assert!(separated(&triangle(5_000), std::iter::empty()).is_ok());
+    }
+
+    /// Two holes whose boundaries round to one written vertex: pieces of different loops that
+    /// only share a rounded point are still measured, so the loops are refused; holes 3 µm apart
+    /// pass. (The fill kernel leaves no material at all for holes a few nanometres apart, so the
+    /// loops are built by hand.)
+    #[test]
+    fn loops_that_share_only_a_rounded_point_are_refused() {
+        let square = |x: i64, y: i64, w: i64, hole: bool| {
+            let mut corners = vec![(x, y), (x + w, y), (x + w, y + w), (x, y + w)];
+            if hole {
+                corners.reverse();
+            }
+            corners.into_iter().map(|start| Segment { start, exact: float(start), shape: Shape::Line }).collect::<Vec<_>>()
+        };
+        let loops = |gap: i64| [square(0, 0, 100_000, false), square(10_000, 10_000, 10_000, true), square(20_000 + gap, 20_000 + gap, 10_000, true)];
+        let error = separated(&loops(0), std::iter::empty()).unwrap_err();
+        assert!(error.contains("1 µm"), "{error}");
+        assert!(separated(&loops(3_000), std::iter::empty()).is_ok());
     }
 
     /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
