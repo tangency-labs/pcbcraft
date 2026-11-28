@@ -357,6 +357,18 @@ One successful change is one Undo step; splitting a list across requests does
 not group the edits into one Undo step. Live MCP uses deferred copper
 preparation, so this command is not an `edit.transaction` step.
 
+Optionally pass `max_objects` (integer from 0 to 65,536). It counts the entire
+valid selection, including tracks that already have the requested width. If
+more objects match, the command returns `cap_exceeded` with
+`details.{matched,changed,already_ok,refused,max_objects}`: `changed` and
+`already_ok` are zero and every match is refused. Other failures retain their
+ordinary error and do not include counts. The cap is checked after the list
+has been resolved but before any width is set.
+
+A successful reply includes `property_edit` with `matched`, `changed`,
+`already_ok` and `refused` (zero), even with `inspect: false`. Repeating the
+same edit at the current revision reports `changed: 0` and adds no Undo step.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

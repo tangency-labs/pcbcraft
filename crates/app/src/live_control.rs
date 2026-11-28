@@ -592,13 +592,8 @@ impl PcbApp {
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let (revision, report) = edit.commit(&mut self.session)?;
-                    Ok(if let Some(report) = report {
-                        report
-                    } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
-                        json!({"revision":revision})
-                    } else {
-                        self.session.inspect()
-                    })
+                    let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
+                    Ok(self.session.prepared_edit_reply(command, revision, report, inspect))
                 })
             };
             if self.session.revision() != revision {
@@ -1313,6 +1308,78 @@ mod copper_tests {
             authority,
         )
     }
+    /// A deferred live property edit agrees with headless execution in both inspection modes.
+    #[test]
+    fn deferred_property_replies_match_headless_counts_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
+        use pcbcraft_mcp::{Backend, Headless};
+
+        for inspect in [None, Some(false)] {
+            let (mut app, ctx, add) = fixture();
+            let track_params = &add["params"]["params"];
+            app.session.apply(pcbcraft_engine::ADD_TRACKS, track_params)?;
+            let snapshot = app.session.snapshot().ok_or("missing fixture project")?;
+            let board = snapshot.board_view(snapshot.board_target().ok_or("missing board target")?).ok_or("missing board view")?;
+            let id = board.tracks().first().ok_or("missing fixture track")?.id;
+            app.session = Session::default();
+            app.session.open_snapshot(snapshot.clone());
+            let mut headless = Headless::with_project(snapshot);
+            let rename = json!({"name":"Property reply fixture"});
+            app.session.apply("project.rename", &rename)?;
+            headless.call("engine.execute", json!({"command":"project.rename","params":rename}))?;
+            let before_edit = app.session.inspect();
+            let revision = app.session.revision();
+            let mut body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::SET_PROPERTY,"params":{
+                "board":track_params["board"],"ids":[id],"property":"width_nm","value":300_000,"max_objects":1,"expected_revision":revision}}});
+            if let Some(inspect) = inspect {
+                body["params"]["inspect"] = json!(inspect);
+            }
+            let deferred = |app: &mut PcbApp, body: &Value| -> Result<Value, mpsc::TryRecvError> {
+                assert!(app.defer_copper(body));
+                let (request, reply, _) = request(app, body.clone());
+                app.start_remote_copper(&ctx, request, false);
+                assert!(app.remote_copper.request.is_some());
+                for _ in 0..100 {
+                    app.poll_remote_copper(&ctx);
+                    if app.remote_copper.request.is_none() {
+                        break;
+                    }
+                }
+                assert!(!app.remote_copper.queue.busy());
+                assert!(app.remote_copper.request.is_none());
+                reply.try_recv()
+            };
+            for changed in [1, 0] {
+                let live = deferred(&mut app, &body)?;
+                assert_eq!(live["result"], headless.call("engine.execute", body["params"].clone())?);
+                let mut expected = if inspect.is_none() { app.session.inspect() } else { json!({"revision":revision+1}) };
+                expected["property_edit"] = json!({"matched":1,"changed":changed,"already_ok":1-changed,"refused":0});
+                assert_eq!(live["result"], expected);
+                assert_eq!(app.session.revision(), revision + 1);
+                body["params"]["params"]["expected_revision"] = json!(revision + 1);
+            }
+            app.session.apply("edit.undo", &Value::Null)?;
+            headless.call("engine.execute", json!({"command":"edit.undo","params":null}))?;
+            let before_refusal = app.session.inspect();
+            assert_eq!(before_refusal["project"], before_edit["project"]);
+            assert_eq!(before_refusal["can_undo"], true);
+            assert_eq!(before_refusal["can_redo"], true);
+            let snapshot = app.session.snapshot().ok_or("missing project after undo")?;
+            body["params"]["params"]["max_objects"] = json!(0);
+            body["params"]["params"]["expected_revision"] = json!(app.session.revision());
+            let live = deferred(&mut app, &body)?;
+            let failure = headless.call("engine.execute", body["params"].clone()).unwrap_err();
+            assert_eq!(failure.code(), "cap_exceeded");
+            assert_eq!(failure.details(), &json!({"matched":1,"changed":0,"already_ok":0,"refused":1,"max_objects":0}));
+            assert_eq!(live["code"], failure.code());
+            assert_eq!(live["error"], failure.message());
+            assert_eq!(live["details"], *failure.details());
+            assert!(Arc::ptr_eq(&app.session.snapshot().ok_or("refusal closed project")?, &snapshot));
+            assert_eq!(app.session.inspect(), before_refusal);
+            assert_eq!(headless.call("project.inspect", Value::Null)?, before_refusal);
+        }
+        Ok(())
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]

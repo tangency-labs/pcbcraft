@@ -105,19 +105,72 @@ fn set_property_refuses_bad_targets_values_and_locked_tracks_atomically() {
     }
 }
 
-/// Catalog limits match the underlying track count and integer-width bounds, independent
-/// of the particular board's geometry and design rules.
+/// Catalog limits cover selection size, width and the optional caller cap.
 #[test]
-fn set_property_catalog_accepts_track_limits_and_refuses_the_next_id() {
-    let command = crate::command(SET_PROPERTY).unwrap();
+fn set_property_catalog_accepts_track_limits_and_refuses_the_next_id() -> Result<(), Box<dyn std::error::Error>> {
+    let command = crate::command(SET_PROPERTY).ok_or("missing property command")?;
     let ids: Vec<_> = (1..=MAX_TRACKS as u128).map(Uuid::from_u128).collect();
     let mut params = json!({"ids":ids,"property":WIDTH_PROPERTY,"value":MIN_WIDTH_NM,"expected_revision":0});
-    crate::check_params(command, &params).unwrap();
+    crate::check_params(command, &params)?;
     params["value"] = json!(MAX_WIDTH_NM);
-    crate::check_params(command, &params).unwrap();
-    params["ids"].as_array_mut().unwrap().push(json!(Uuid::from_u128(MAX_TRACKS as u128 + 1)));
+    crate::check_params(command, &params)?;
+    for (cap, valid) in [(json!(0), true), (json!(MAX_TRACKS), true), (json!(-1), false), (json!(MAX_TRACKS + 1), false), (json!(1.5), false)] {
+        params["max_objects"] = cap;
+        let result = crate::check_params(command, &params);
+        if valid {
+            result?;
+        } else {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.code(), crate::error_codes::ErrorCode::InvalidParams);
+            assert!(refusal.to_string().contains("`max_objects` must be a nonnegative integer within the board track limit"), "{refusal}");
+        }
+    }
+    params["max_objects"] = json!(MAX_TRACKS);
+    params["ids"].as_array_mut().ok_or("missing IDs array")?.push(json!(Uuid::from_u128(MAX_TRACKS as u128 + 1)));
     let refusal = crate::check_params(command, &params).unwrap_err();
     assert!(refusal.to_string().contains(&format!("at most {MAX_TRACKS} IDs")), "{refusal}");
+    Ok(())
+}
+
+/// A cap counts already-correct tracks; refusal and a repeated edit leave revision and history alone.
+#[test]
+fn set_property_counts_noops_and_caps_the_full_selection() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{error_codes::ErrorCode, persistence::encode_packed};
+
+    let mut session = property_fixture();
+    let ids: Vec<_> = view(&session).tracks().iter().take(51).map(|track| track.id).collect();
+    let first = ids.first().ok_or("fixture has no tracks")?;
+    let value = DEFAULT_WIDTH_NM + 50_000;
+    session.apply(SET_TRACK_WIDTH, &json!({"tracks":[first],"width_nm":value,"expected_revision":session.revision()}))?;
+    let snapshot = session.snapshot().ok_or("missing edited project")?;
+    let before = encode_packed(snapshot.clone())?;
+    let revision = session.revision();
+    let mut params = json!({"ids":ids,"property":WIDTH_PROPERTY,"value":value,"max_objects":50,"expected_revision":revision});
+    let refusal = session.execute_set_property(&params, false).unwrap_err();
+    assert_eq!(refusal.code(), ErrorCode::CapExceeded);
+    assert_eq!(refusal.details(), json!({"matched":51,"changed":0,"already_ok":0,"refused":51,"max_objects":50}));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.undo.len(), 1);
+    let refused_snapshot = session.snapshot().ok_or("refusal closed project")?;
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &refused_snapshot));
+    assert_eq!(encode_packed(refused_snapshot)?, before);
+
+    params["max_objects"] = json!(51);
+    let result = session.execute_set_property(&params, false)?;
+    assert_eq!(result, json!({"revision":revision+1,"property_edit":{"matched":51,"changed":50,"already_ok":1,"refused":0}}));
+    let changed_snapshot = session.snapshot().ok_or("missing changed project")?;
+    params["expected_revision"] = json!(revision + 1);
+    let mut job = session.prepare_copper_edit(SET_PROPERTY, &params)?;
+    while !job.step(32) {}
+    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
+    assert!(!prepared.is_effectful());
+    let (current, report) = session.commit_copper_edit_with_report(prepared)?;
+    let no_op = session.prepared_edit_reply(SET_PROPERTY, current, report, false);
+    assert_eq!(no_op, json!({"revision":revision+1,"property_edit":{"matched":51,"changed":0,"already_ok":51,"refused":0}}));
+    assert_eq!(session.execute_set_property(&params, false)?, no_op);
+    assert_eq!(session.undo.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&changed_snapshot, &session.snapshot().ok_or("no-op closed project")?));
+    Ok(())
 }
 
 /// Curved pads exclude their bounding corners and include copper within the track end's radius.

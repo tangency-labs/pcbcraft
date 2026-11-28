@@ -229,6 +229,7 @@ enum ParamKind {
     PreviousRoute,
     TrackWidth,
     BoardProperty,
+    PropertyCap,
     TrackIds,
     LayerChanges,
     TrackEnds,
@@ -460,6 +461,7 @@ impl ParamKind {
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::BoardProperty => json!({"type":"string","enum":[board::track::WIDTH_PROPERTY]}),
+            Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -791,6 +793,7 @@ impl ParamKind {
             }
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
             Self::BoardProperty if value.as_str() == Some(board::track::WIDTH_PROPERTY) => Ok(()),
+            Self::PropertyCap if value.as_u64().is_some_and(|n| n <= board::track::MAX_TRACKS as u64) => Ok(()),
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -934,6 +937,7 @@ impl ParamKind {
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::BoardProperty => Err("must name a supported property (`width_nm`)"),
+            Self::PropertyCap => Err("must be a nonnegative integer within the board track limit"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
@@ -2703,6 +2707,12 @@ const CATALOG: &[Command] = &[
                 summary: "New value for the property; track width uses integer nanometers",
                 kind: ParamKind::TrackWidth,
             },
+            Param {
+                name: "max_objects",
+                required: false,
+                summary: "Refuse the whole edit if more existing objects match than this limit",
+                kind: ParamKind::PropertyCap,
+            },
         ],
     },
     Command {
@@ -3410,6 +3420,11 @@ pub enum CommandError {
     OutOfScope {
         command: &'static str,
     },
+    /// The full, valid UUID selection exceeds the caller's limit; no objects were edited.
+    PropertyCap {
+        matched: usize,
+        max_objects: usize,
+    },
     /// A transaction refused its zero-based step, preserving the original command error.
     TransactionStep {
         index: usize,
@@ -3427,7 +3442,7 @@ impl CommandError {
             Self::Unavailable(_) => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
-            Self::CapExceeded(_) => ErrorCode::CapExceeded,
+            Self::CapExceeded(_) | Self::PropertyCap { .. } => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
             Self::TransactionStep { source, .. } => source.code(),
@@ -3443,6 +3458,9 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::PropertyCap { matched, max_objects } => {
+                json!({"matched":matched,"changed":0,"already_ok":0,"refused":matched,"max_objects":max_objects})
+            }
             Self::TransactionStep { index, source } => {
                 let mut details = source.details();
                 if let Some(map) = details.as_object_mut() {
@@ -3468,6 +3486,7 @@ impl std::fmt::Display for CommandError {
                 "`{command}` was requested with command API version {stated}, but this session runs version {current}; refresh the command catalog"
             ),
             Self::OutOfScope { command } => write!(f, "`{command}` cannot run in a read-only session"),
+            Self::PropertyCap { matched, max_objects } => write!(f, "{matched} objects match, exceeding max_objects ({max_objects})"),
             Self::StaleAnnotation { current, part_instances } => {
                 write!(f, "annotation preview is stale at revision {current}; preview again")?;
                 if !part_instances.is_empty() {
@@ -4549,6 +4568,9 @@ impl Session {
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
+        }
+        if id == SET_PROPERTY {
+            return self.execute_set_property(params, true);
         }
         self.apply(id, params)?;
         if id == no_connect::CHECK {

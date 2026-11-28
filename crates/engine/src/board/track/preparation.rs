@@ -323,6 +323,21 @@ impl Session {
         }
         Ok((revision, prepared.report))
     }
+
+    /// Shape the final reply without changing any other prepared command's report semantics.
+    /// Property counts accompany both full inspection and revision-only replies.
+    pub fn prepared_edit_reply(&self, command: &str, revision: u64, report: Option<Value>, inspect: bool) -> Value {
+        match report {
+            Some(mut report) if command == SET_PROPERTY && inspect => {
+                let mut reply = self.inspect();
+                reply["property_edit"] = report["property_edit"].take();
+                reply
+            }
+            Some(report) => report,
+            None if inspect => self.inspect(),
+            None => json!({"revision":revision}),
+        }
+    }
 }
 impl CopperEditJob {
     /// Keep the unroute continuation private until the shared deletion checks finish.
@@ -540,11 +555,12 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, replacements, property_counts } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
+                self.report = property_counts.map(|counts| json!({"property_edit":counts}));
                 if self.candidate.is_none() || self.added.is_empty() {
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
@@ -555,7 +571,7 @@ impl CopperEditJob {
                         command: self.command,
                         params: self.params.clone(),
                         class_rules: None,
-                        report: None,
+                        report: self.report.take(),
                     }));
                     return Ok(true);
                 }

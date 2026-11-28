@@ -10318,6 +10318,11 @@
             "type": "array",
             "uniqueItems": true
           },
+          "max_objects": {
+            "maximum": 65536,
+            "minimum": 0,
+            "type": "integer"
+          },
           "property": {
             "enum": [
               "width_nm"

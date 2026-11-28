@@ -207,6 +207,10 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
+            if id == pcbcraft_engine::SET_PROPERTY {
+                let inspect = params["inspect"].as_bool() != Some(false);
+                return session.execute_set_property(&params["params"], inspect).map_err(Failure::from);
+            }
             if params["inspect"].as_bool() == Some(false)
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
