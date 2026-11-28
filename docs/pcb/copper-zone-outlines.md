@@ -159,13 +159,14 @@ meet a circular edge tangentially, which the specification forbids, or would lea
 an arc piece that cannot be written within tolerance, all cut-ins of that contour
 turn to another direction. Circular boundary pieces stay
 circular arcs (`G75` with `G02`/`G03`), split at quarter turns. Every vertex and arc
-centre is rounded once to the file's 1 nm resolution, so the written boundary lies
-within about 2 nm of the fill; arcs whose end points are less than about 2.4 µm
-apart are written as lines, so the processing tolerance of the Gerber specification
-(±0.5 µm per coordinate, §4.14.2) cannot turn one into a nearly full circle. Such
-an arc that bulges into copper becomes its chord; one that bulges into a clearance
-becomes two lines through the point where its end tangents meet, so the written
-copper never enters the clearance.
+centre is rounded once to the file's 1 nm resolution, so lines and the arcs that
+stay arcs lie within about 2 nm of the fill. Arcs whose end points are less than
+about 2.4 µm apart are written as lines, so the processing tolerance of the Gerber
+specification (±0.5 µm per coordinate, §4.14.2) cannot turn one into a nearly full
+circle. Such an arc that bulges into copper becomes its chord; one that bulges into
+a clearance becomes two lines through the point where its end tangents meet, so the
+written copper never enters the clearance. These lines may lie further from the
+fill, up to the 100 nm limit below.
 Export never changes the fill: a zone that cannot be written within 100 nm of it,
 such as a tiny clearance circle that would become a square, or whose edges come
 within about 2.4 µm of each other without meeting, such as a copper strip that
