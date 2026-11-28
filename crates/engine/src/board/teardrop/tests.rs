@@ -325,11 +325,13 @@ mod regeneration {
         assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
     }
 
-    /// Two surviving teardrops whose vias and tracks stay clear of each other must still
-    /// enforce clearance against earlier staged tapers in ID order through the spatial index,
-    /// leaving snapshot, revision, Undo and Redo unchanged when blocked.
+    /// Two surviving sites whose vias and tracks stay clear of each other: after the move each
+    /// taper flank sits 24,000 nm (< 35,000 nm) from the other site's via. Every taper vertex lies
+    /// on its own via circle or track capsule, so the other via is as close as the other taper and,
+    /// as base copper, is reported first. Intents are checked in ID order against the private index,
+    /// so intent 1 is refused against via 2, leaving snapshot, revision, Undo and Redo unchanged.
     #[test]
-    fn staged_teardrop_clearance_block_uses_indexed_prior_tapers_without_publishing() {
+    fn staged_teardrops_are_checked_in_id_order_against_indexed_base_copper_without_publishing() {
         let layer_setup = {
             let (mut session, _) = checked_site();
             session
@@ -394,8 +396,9 @@ mod regeneration {
         let history = (session.undo.len(), session.redo.len());
         assert!(history.0 > 0 && history.1 > 0);
 
-        // Moving site 2 left by 1_000_000 nm leaves all vias and tracks >= 40_400 nm apart,
-        // but brings taper 2 within 24_000 nm (< 35_000 nm) of earlier staged taper 1.
+        // Moving site 2 left by 1_000_000 nm leaves all vias and tracks >= 40_400 nm apart, but
+        // taper 1's flank (tangent at (200_000, 20_150_000), direction (-3, 4)) passes 274_000 nm
+        // from via 2's centre (340_000, 20_420_000): 24_000 nm from its 250_000 nm land.
         let params = json!({"tracks":[track2],"vias":[via2],"dx_nm":-1_000_000,"dy_nm":0,"expected_revision":revision});
         let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
         for _ in 0..1_000 {
@@ -407,8 +410,9 @@ mod regeneration {
             job.take_result(),
             Err(CommandError::InvalidParams(message))
                 if message.contains("CopperClearance")
-                    && message.contains(&intent2.id.to_string())
                     && message.contains(&intent1.id.to_string())
+                    && message.contains(&via2.to_string())
+                    && !message.contains(&intent2.id.to_string())
         ));
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
