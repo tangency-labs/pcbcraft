@@ -41,7 +41,8 @@ fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
     for index in 1..ROWS {
         paste(&mut session, &row, target, index)?;
     }
-    let tap_at = Point { x_nm: row_x(0) - 8 * GRID_NM, y_nm: (row_y(0) + row_y(1)) / 2 };
+    // Keep the right tap pin left of the first trunk; only the branch wire should connect it.
+    let tap_at = Point { x_nm: row_x(0) - 12 * GRID_NM, y_nm: (row_y(0) + row_y(1)) / 2 };
     session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":tap_at.x_nm,"y_nm":tap_at.y_nm,"expected_revision":session.revision()}))?;
     let seed = session.snapshot().ok_or("missing placed-symbol snapshot")?;
     let by_pos: BTreeMap<_, _> = seed.symbols().iter().map(|symbol| ((symbol.position.x_nm, symbol.position.y_nm), symbol)).collect();
