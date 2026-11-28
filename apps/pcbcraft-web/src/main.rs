@@ -43,6 +43,32 @@ pub fn pcbcraft_fill_worker(request: &str, progress: &js_sys::Function) -> Strin
     })
 }
 
+/// Check the shipped snapshot in the isolated worker and send bounded editor report frames.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn pcbcraft_check_worker(board: &str, docs: &js_sys::Array, send: &js_sys::Function) -> Result<(), wasm_bindgen::JsValue> {
+    use pcbcraft_engine::{board::drc::browser, persistence::Documents};
+    use wasm_bindgen::{JsCast as _, JsValue};
+
+    let run = || -> Result<(), String> {
+        let mut files = Documents::new();
+        let mut bytes = 0_usize;
+        for file in docs.iter() {
+            let pair = file.dyn_into::<js_sys::Array>().map_err(|_| "Invalid checker document pair.")?;
+            let path = pair.get(0).as_string().ok_or("Missing checker document path.")?;
+            let data = pair.get(1).dyn_into::<js_sys::Uint8Array>().map_err(|_| "Missing checker document bytes.")?;
+            bytes = bytes.saturating_add(data.length() as usize);
+            if bytes > browser::MAX_BYTES || files.insert(path, data.to_vec()).is_some() {
+                return Err("Invalid isolated checker document bundle.".into());
+            }
+        }
+        browser::execute(&files, board, &mut |frame| {
+            send.call1(&JsValue::UNDEFINED, &JsValue::from_str(frame)).map_err(|_| "Could not send isolated checker report.".to_owned()).map(drop)
+        })
+    };
+    run().map_err(|error| JsValue::from_str(&error))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     eprintln!("pcbcraft-web only runs in a browser. Build it with `trunk build --release` from apps/pcbcraft-web.");

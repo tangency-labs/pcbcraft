@@ -40,7 +40,7 @@ const MAX_LISTED: usize = 1000;
 pub use super::rules::Values as Rules;
 
 /// What a violation is about. The serialized names are stable for MCP clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// An authored zone refers to a retired or unresolved persistent net.
@@ -907,5 +907,6 @@ pub(crate) mod short_tests;
 
 mod courtyard;
 
+pub mod browser;
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};

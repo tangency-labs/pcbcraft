@@ -45,6 +45,7 @@ pub(super) struct EditorViews {
 #[derive(Debug)]
 struct ReportProbe {
     source: ViewInput,
+    drc_result: Option<u64>,
     board: BoardTarget,
     schematic: HashMap<SheetTarget, (Point, Arc<Selection>)>,
     first_sheet: Option<SheetTarget>,
@@ -674,15 +675,15 @@ impl EditorViews {
     /// placement, or the PCB side alone when a placed part is pending removal.
     pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session);
+        self.show_report_probe(source, None, parts, view.footprints_for_parts(parts), view, session);
     }
 
     /// Project a current finding. The marker, not the owning placement, locates the fault.
     fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
+        let Some((result, items)) = self.view(source).and_then(|view| view.board.drc.finding(session, board, index)) else { return };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session);
+        self.show_report_probe(source, Some(result), &parts, footprints, view, session);
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -704,7 +705,7 @@ impl EditorViews {
     fn show_report_probe(
         &mut self,
         source: ViewId,
-        board: BoardTarget,
+        drc_result: Option<u64>,
         parts: &BTreeSet<u64>,
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
@@ -736,7 +737,8 @@ impl EditorViews {
         self.pending_reveal.clear();
         self.report_probe = Some(ReportProbe {
             source: input,
-            board,
+            drc_result,
+            board: project.target,
             schematic,
             first_sheet,
             footprints: Arc::new(footprints),
@@ -753,9 +755,13 @@ impl EditorViews {
         }
     }
 
-    /// Do not paint a captured report after an edit, reopen or change of source document.
+    /// Check at paint/reveal time, even before the DRC queue notices a fill revocation.
+    /// Update PCB probes have no DRC owner and retain their existing view authority.
     fn probe_is_current(&self, probe: &ReportProbe, session: &Session) -> bool {
-        self.owner(probe.source.view()).is_some() && self.view(probe.source.view()).is_some_and(|view| view.accepts(probe.source, session))
+        self.owner(probe.source.view()).is_some()
+            && self.view(probe.source.view()).is_some_and(|view| {
+                view.accepts(probe.source, session) && probe.drc_result.is_none_or(|id| view.board.drc.owns_probe(session, probe.board, id))
+            })
     }
 
     /// A report applies only to a live project pane in its captured opening.

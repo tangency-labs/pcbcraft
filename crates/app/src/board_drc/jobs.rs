@@ -23,10 +23,15 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
-    /// Some isolated work prepares a job that must subsequently resume incremental phases.
-    #[cfg(target_arch = "wasm32")]
-    fn browser_prepares(&self) -> bool {
-        false
+    /// A zoned editor check streams documents instead of encoding a monolithic pour request.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_check(&self) -> Option<pcbcraft_engine::persistence::DocumentsEncoder> {
+        None
+    }
+    /// Convert a finished isolated editor report to this job's output type.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_card(_report: pcbcraft_engine::board::drc::browser::Card) -> Result<Self::Output, String> {
+        Err("This job has no isolated browser checker adapter".into())
     }
     /// Translate intermediate worker counts for jobs that expose that worker's progress.
     #[cfg(target_arch = "wasm32")]
@@ -73,21 +78,40 @@ impl Work for pcbcraft_engine::board::fill::FillJob {
         CheckProgress { completed: completed.min(progress.total), ..progress }
     }
 }
+/// Editor checks return card data only; live MCP keeps the full engine report.
+pub(super) struct EditorCheck(pub CheckJob);
+
+impl Work for EditorCheck {
+    type Output = pcbcraft_engine::board::drc::browser::Card;
+
+    /// Retain the same captured source after converting the engine output for the card.
+    fn source(&self) -> &CheckSource {
+        self.0.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.0.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.0.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.0.take_report().map(Into::into))
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.0.cancellation()
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_check(&self) -> Option<pcbcraft_engine::persistence::DocumentsEncoder> {
+        self.0.browser_documents()
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn browser_card(report: Self::Output) -> Result<Self::Output, String> {
+        Ok(report)
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
-    #[cfg(target_arch = "wasm32")]
-    fn browser_request(&mut self) -> Option<Result<String, String>> {
-        self.browser_zone_request()
-    }
-    #[cfg(target_arch = "wasm32")]
-    fn browser_prepares(&self) -> bool {
-        true
-    }
-    #[cfg(target_arch = "wasm32")]
-    fn browser_response(&mut self, response: &str) -> Result<Option<Report>, String> {
-        self.accept_browser_zones(response)?;
-        Ok(None)
-    }
     fn source(&self) -> &CheckSource {
         self.source()
     }
@@ -167,6 +191,8 @@ impl<T> Completion<T> {
 pub(crate) struct Queue<J: Work = CheckJob> {
     active: Option<Running<J>>,
     pending: Option<Request<J>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    use_browser: bool,
     #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
     use_native: bool,
     pub replaced: u64,
@@ -178,6 +204,8 @@ impl<J: Work> Default for Queue<J> {
         Self {
             active: None,
             pending: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            use_browser: false,
             #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
             use_native: false,
             replaced: 0,
@@ -198,16 +226,27 @@ impl<J: Work> Queue<J> {
     pub fn enable_native_worker(&mut self) {
         self.use_native = true;
     }
+    /// Exercise the production browser transfer/queue state machine with a deterministic test wire.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::board_drc) fn enable_browser_transport(&mut self) {
+        self.use_browser = true;
+    }
+
+    /// Select a host scheduler without transferring any captured documents at submission.
     fn start_request(&self, request: Request<J>) -> Running<J> {
         #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
         {
             if self.use_native {
                 Running::Native(Box::new(native::Running::start(request)))
             } else {
-                Running::Incremental(Box::new(incremental::Running::start(request)))
+                Running::Incremental(Box::new(incremental::Running::start(request, self.use_browser)))
             }
         }
-        #[cfg(not(all(test, feature = "performance-harness", not(target_arch = "wasm32"))))]
+        #[cfg(all(test, not(feature = "performance-harness"), not(target_arch = "wasm32")))]
+        {
+            Running::start(request, self.use_browser)
+        }
+        #[cfg(any(target_arch = "wasm32", not(test)))]
         {
             Running::start(request)
         }
@@ -331,14 +370,21 @@ mod incremental {
     pub(super) struct Running<J: Work> {
         request: Option<Request<J>>,
         canceled: bool,
+        isolated_check: Option<Box<super::browser_check::Transfer>>,
         #[cfg(target_arch = "wasm32")]
         worker: Option<u32>,
         #[cfg(target_arch = "wasm32")]
         failure: Option<String>,
     }
     impl<J: Work> Running<J> {
-        /// Retain incremental jobs directly; kernel jobs capture one same-build isolated request.
-        pub fn start(request: Request<J>) -> Self {
+        /// Retain incremental jobs directly; zoned DRC starts its capture only during polling.
+        pub fn start(request: Request<J>, #[cfg(not(target_arch = "wasm32"))] use_browser: bool) -> Self {
+            #[cfg(target_arch = "wasm32")]
+            let use_browser = true;
+            let isolated_check = use_browser
+                .then(|| request.job.browser_check())
+                .flatten()
+                .map(|encoder| Box::new(super::browser_check::Transfer::new(encoder, request.job.source().target())));
             #[cfg(target_arch = "wasm32")]
             let mut request = request;
             #[cfg(target_arch = "wasm32")]
@@ -353,6 +399,7 @@ mod incremental {
             Self {
                 request: Some(request),
                 canceled: false,
+                isolated_check,
                 #[cfg(target_arch = "wasm32")]
                 worker,
                 #[cfg(target_arch = "wasm32")]
@@ -370,6 +417,7 @@ mod incremental {
         /// Signal cooperative cancellation without waiting for the current batch.
         pub fn cancel(&mut self) {
             self.canceled = true;
+            self.isolated_check = None;
             #[cfg(target_arch = "wasm32")]
             if let Some(worker) = self.worker.take() {
                 super::browser_worker::cancel(worker);
@@ -381,6 +429,9 @@ mod incremental {
         /// Copy the latest progress when available; never block the caller.
         pub fn progress(&self) -> Option<CheckProgress> {
             let request = self.request.as_ref()?;
+            if let Some(check) = &self.isolated_check {
+                return Some(check.progress());
+            }
             #[cfg(target_arch = "wasm32")]
             if let Some(id) = self.worker {
                 return Some(request.job.browser_progress(super::browser_worker::progress(id)));
@@ -401,12 +452,8 @@ mod incremental {
                 };
                 let mut request = self.request.take()?;
                 let schedule_failure = response.as_ref().err().is_some_and(|e| e.contains("worker capacity")).then_some(ScheduleFailure::Capacity);
-                let result = response.and_then(|response| request.job.browser_response(&response));
-                if request.job.browser_prepares() && result.is_ok() {
-                    self.request = Some(request);
-                } else {
-                    return Some(Completion { id: request.id, source: request.job.source().clone(), report: result, schedule_failure });
-                }
+                let report = response.and_then(|response| request.job.browser_response(&response));
+                return Some(Completion { id: request.id, source: request.job.source().clone(), report, schedule_failure });
             }
             let request = self.request.as_mut()?;
             if !self.canceled && !request.job.step_reporting(256, &mut |_| {}) {
@@ -421,8 +468,17 @@ mod incremental {
             })
         }
 
-        /// Yield after two browser milliseconds; tests use one deterministic batch per poll.
+        /// Give transport exactly one unit per poll, including while waiting on a worker.
+        /// Other browser work retains the usual cooperative time slice.
         pub fn poll(&mut self) -> Option<Completion<J::Output>> {
+            if let Some(check) = &mut self.isolated_check {
+                let result = check.poll()?;
+                self.isolated_check = None;
+                let request = self.request.take()?;
+                let schedule_failure = result.as_ref().err().is_some_and(|e| e.contains("worker capacity")).then_some(ScheduleFailure::Capacity);
+                let report = result.and_then(J::browser_card).map(Some);
+                return Some(Completion { id: request.id, source: request.job.source().clone(), report, schedule_failure });
+            }
             #[cfg(target_arch = "wasm32")]
             {
                 let began = checker_now();
@@ -450,6 +506,10 @@ mod incremental {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_check;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use browser_check::test_wire;
 #[cfg(target_arch = "wasm32")]
 mod browser_worker;
 #[cfg(not(target_arch = "wasm32"))]

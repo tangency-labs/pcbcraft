@@ -1886,10 +1886,12 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
 
 /// Keep a legal routed connection while accepting two independently named schematic nets.
 /// Every fixture edit uses the same engine commands as the app and MCP.
-fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
+fn shorted_routable<'a>(zoned: bool) -> Harness<'a, PcbApp> {
     let mut h = routable();
     let line = airwires(&h)[0].clone();
     let layer = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+    let outline = layer_named(&h, "Board Outline");
     let s = &mut h.state_mut().session;
     let board = line.from.terminal.board.board;
     s.apply(
@@ -1908,11 +1910,36 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
         )
         .unwrap();
     }
+    if zoned {
+        let project = s.project().unwrap();
+        let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+        s.apply(
+            "schematic.place_net_label",
+            &json!({"name":"POUR_ONLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,
+            "expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
     let wire = s.project().unwrap().wires()[0].id();
     s.apply(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
     s.apply(pcbcraft_engine::board::update::PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;
     s.apply(pcbcraft_engine::board::update::APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    if zoned {
+        let view = s.project().unwrap().board_view(line.from.terminal.board).unwrap();
+        let address = view.footprint_ids().find_map(|id| view.net_class_target_for_copper(&format!("{id}:1")).ok().flatten()).unwrap();
+        let corners = |lo, hi| [[lo, lo], [hi, lo], [hi, hi], [lo, hi]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        s.apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board,"layer":outline,"points":corners(-20_000_000,30_000_000),"closed":true,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(
+            pcbcraft_engine::board::zones::ADD_ZONE,
+            &json!({"board":board,"target":address,"layer":bottom,"points":corners(20_000_000,22_000_000),"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
     h.run();
     h
 }
@@ -1921,7 +1948,7 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
 /// selection. A marker-only finding replaces that highlight without guessing a counterpart.
 #[test]
 fn drc_shows_and_focuses_an_existing_short() {
-    let mut h = shorted_routable();
+    let mut h = shorted_routable(false);
     let pcb = h.state().views.active.id();
     click(&mut h, "Choose workspace");
     click(&mut h, "Open Schematic beside current view");
@@ -1963,6 +1990,61 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// A clicked Short loses both board and sheet probe authority on Unfill or repour,
+/// before the card even polls again. Update PCB's independent probe stays current.
+#[test]
+fn fill_epoch_discards_drc_cross_probe_but_not_update_probe() {
+    for command in [pcbcraft_engine::UNFILL_ZONES, pcbcraft_engine::REFILL_ZONES] {
+        let mut h = shorted_routable(true);
+        let pcb = h.state().views.active.id();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Open Schematic beside current view");
+        let schematic = h.state().views.hosts[&h.state().views.host]
+            .layout
+            .visible_views()
+            .into_iter()
+            .find(|&id| h.state().views.view(id).unwrap().workspace == Workspace::Schematic)
+            .unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, pcb);
+        h.run();
+        let board = h.state().views.active.board.target.unwrap();
+        let snapshot = h.state().session.snapshot().unwrap();
+        let view = snapshot.board_view(board).unwrap();
+        assert_eq!(view.zones().len(), 1);
+        let parts: BTreeSet<_> = view.footprint_ids().filter_map(|id| view.footprint_part(&id)).collect();
+        let revision = h.state().session.revision();
+        let history = h.state().session.inspect();
+        click(&mut h, "Analyze");
+        click(&mut h, "Run design rules check");
+        finish_drc(&mut h);
+        h.get_all_by_label_contains("Short · Copper island connects intended nets").next().unwrap().click();
+        h.run();
+        let app = h.state_mut();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session).len(), 2);
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols.len(), 2);
+        assert!(app.views.active.board.drc.markers(&app.session, Some(board)).iter().any(|(_, focused)| *focused));
+        let args = json!({"board":board.board});
+        app.session.execute(command, &args).unwrap();
+        assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
+        assert!(app.views.highlight_for(schematic, &app.session).is_empty());
+        assert!(app.views.active.board.drc.markers(&app.session, Some(board)).is_empty());
+        assert!(app.views.active.board.drc.finding(&app.session, board, 0).is_none());
+        assert!(!app.views.reveal_highlight(schematic, &app.session, crate::preferences::SelectionFollow::Off));
+        app.session.execute(pcbcraft_engine::REFILL_ZONES, &args).unwrap();
+        app.views.probe_update_parts(pcb, board, &parts, &app.session);
+        app.session.execute(command, &args).unwrap();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session).len(), 2);
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols.len(), 2);
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.inspect(), history);
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert!(app.views.active.board.selection.is_empty());
+        assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
+    }
+}
+
 /// Vias of different sizes show their sizes as "Mixed" and offer no field that would overwrite
 /// the other dimension; vias of one size stay editable.
 #[test]

@@ -6,7 +6,7 @@ use pcbcraft_chrome::{properties, shell, units, workspace};
 use pcbcraft_engine::{
     Session,
     board::{
-        drc::{CheckSource, Kind, Report},
+        drc::{CheckSource, Kind, browser::Card},
         view::BoardTarget,
     },
     schematic::Point,
@@ -17,8 +17,9 @@ const DISCARDED: &str = "Board or copper fill changed; check discarded";
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
 struct Ran {
+    id: u64,
     source: CheckSource,
-    report: Report,
+    report: Card,
 }
 
 /// Per-view DRC state: whether the card is open, the last result and the focused finding.
@@ -29,7 +30,7 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
-    queue: jobs::Queue,
+    queue: jobs::Queue<jobs::EditorCheck>,
     generation: u64,
     waiting: bool,
     notice: Option<String>,
@@ -94,7 +95,7 @@ impl Drc {
     pub(super) fn run(&mut self, session: &Session, target: BoardTarget) -> Result<(), String> {
         let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
         self.generation = self.generation.wrapping_add(1);
-        self.queue.submit(jobs::Request { id: self.generation, job });
+        self.queue.submit(jobs::Request { id: self.generation, job: jobs::EditorCheck(job) });
         self.waiting = true;
         self.notice = None;
         self.focus = None;
@@ -134,7 +135,7 @@ impl Drc {
     }
 
     /// Revalidate the generation and authority when transferring a worker result to the card.
-    fn publish_completion(&mut self, completion: jobs::Completion, session: &Session, target: Option<BoardTarget>) {
+    fn publish_completion(&mut self, completion: jobs::Completion<Card>, session: &Session, target: Option<BoardTarget>) {
         if completion.id != self.generation {
             return;
         }
@@ -145,7 +146,8 @@ impl Drc {
         }
         match completion.report {
             Ok(Some(report)) => {
-                self.result = Some(Ran { source: completion.source, report });
+                self.result = Some(Ran { id: completion.id, source: completion.source, report });
+                self.focus = None;
                 self.notice = None;
             }
             Ok(None) => self.notice = Some("Check canceled".into()),
@@ -194,13 +196,17 @@ impl Drc {
             .unwrap_or_default()
     }
 
-    /// Borrow the current finding addresses by index, without allocating a copy on activation.
-    pub(super) fn finding_items(&self, session: &Session, board: BoardTarget, index: usize) -> Option<&[String]> {
+    /// Borrow the finding addresses and the exact result that authorizes their use.
+    pub(super) fn finding(&self, session: &Session, board: BoardTarget, index: usize) -> Option<(u64, &[String])> {
         let ran = self.result.as_ref()?;
-        if ran.source.target() != board || !ran.source.is_current(session) {
-            return None;
-        }
-        Some(&ran.report.violations.get(index)?.items)
+        self.owns_probe(session, board, ran.id).then_some(())?;
+        Some((ran.id, &ran.report.violations.get(index)?.items))
+    }
+
+    /// Paint only while the clicked result is still open, installed and current, including its
+    /// fill epoch. This checks authority independently of whether the editor has polled DRC.
+    pub(super) fn owns_probe(&self, session: &Session, board: BoardTarget, id: u64) -> bool {
+        self.open && self.result.as_ref().is_some_and(|ran| ran.id == id && ran.source.target() == board && ran.source.is_current(session))
     }
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
@@ -375,13 +381,110 @@ mod tests {
         assert!(!stale.report.violations.is_empty());
         assert!(drc.status(&session, Some(target)).ends_with(" (out of date)"));
         assert!(drc.markers(&session, Some(target)).is_empty());
-        assert!(drc.finding_items(&session, target, 0).is_none());
+        assert!(drc.finding(&session, target, 0).is_none());
 
         drc.run(&session, target)?;
         finish(&mut drc, &session, target)?;
         assert!(!drc.status(&session, Some(target)).ends_with(" (out of date)"));
         assert!(!drc.markers(&session, Some(target)).is_empty());
-        assert!(drc.finding_items(&session, target, 0).is_some());
+        assert!(drc.finding(&session, target, 0).is_some());
+        Ok(())
+    }
+
+    /// A large zoned snapshot uses the production browser transfer in both edit races.
+    /// The test controls worker delivery so it can distinguish a partial reply from publication.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn browser_zoned_edits_before_start_and_before_completion_keep_history() -> Result<(), Box<dyn std::error::Error>> {
+        use jobs::test_wire;
+        let mut editor = crate::tests::fill_harness();
+        let session = &mut editor.state_mut().session;
+        let target = session.project().and_then(|p| p.board_target()).ok_or("missing zoned board")?;
+        let view = session.project().and_then(|p| p.board_view(target)).ok_or("missing board view")?;
+        let layer = view.zones().first().ok_or("missing copper zone")?.layer;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        for row in 0..40 {
+            let points: Vec<_> = (0..=250).map(|i| p(i * 500_000, 20_000_000 + row * 1_000_000)).collect();
+            session.apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":target.board,"layer":layer,"width_nm":250_000,
+                "points":points,"expected_revision":session.revision()}),
+            )?;
+        }
+        let tracks = session.project().and_then(|p| p.board_view(target)).ok_or("missing board view")?.tracks().len();
+        assert_eq!(tracks, 10_000);
+        let edit = |session: &mut Session, y_nm| {
+            session.apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":target.board,"layer":layer,"width_nm":100_000,
+                "points":[p(0,y_nm), p(1_000_000,y_nm)],"expected_revision":session.revision()}),
+            )
+        };
+        let start_worker = |drc: &mut Drc, session: &Session| -> Result<(), &'static str> {
+            for _ in 0..30 {
+                assert!(drc.poll(session, Some(target)));
+                assert!(drc.pending());
+                assert!(!test_wire::running(), "capture must yield across polls on 10,000 records");
+            }
+            for _ in 0..400 {
+                if test_wire::running() {
+                    return Ok(());
+                }
+                assert!(drc.poll(session, Some(target)));
+            }
+            Err("browser capture did not start the worker")
+        };
+        let finish_reply = |drc: &mut Drc, session: &Session| -> Result<(), &'static str> {
+            for _ in 0..500 {
+                if !drc.poll(session, Some(target)) {
+                    return Ok(());
+                }
+            }
+            Err("browser reply did not finish")
+        };
+        let mut drc = Drc::default();
+        drc.queue.enable_browser_transport();
+        let old_revision = session.revision();
+        drc.run(session, target)?;
+        drc.run(session, target)?; // queued behind its canceled predecessor
+        edit(session, 61_000_000)?;
+        start_worker(&mut drc, session)?;
+        test_wire::complete()?;
+        assert!(drc.poll(session, Some(target)));
+        assert!(drc.result.is_none(), "a partial report is never published");
+        finish_reply(&mut drc, session)?;
+        let prior = drc.displayed_result(session, Some(target)).ok_or("missing report from queued snapshot")?;
+        assert_eq!(prior.source.revision(), old_revision);
+        assert!(!prior.report.counts.contains_key(&Kind::ZoneFillUnavailable));
+        assert!(!prior.report.counts.contains_key(&Kind::TrackWidth));
+
+        let middle_revision = session.revision();
+        drc.run(session, target)?;
+        start_worker(&mut drc, session)?;
+        test_wire::complete()?;
+        edit(session, 62_000_000)?;
+        assert!(drc.poll(session, Some(target)));
+        assert_eq!(drc.result.as_ref().ok_or("missing prior report during partial delivery")?.source.revision(), old_revision);
+        finish_reply(&mut drc, session)?;
+        let history = drc.displayed_result(session, Some(target)).ok_or("missing report from running snapshot")?;
+        assert_eq!(history.source.revision(), middle_revision);
+        assert_eq!(history.report.counts.get(&Kind::TrackWidth), Some(&1));
+        assert_eq!(history.report.violations.len(), 1_000);
+        assert!(drc.status(session, Some(target)).ends_with(" (out of date)"));
+        assert!(drc.markers(session, Some(target)).is_empty());
+        assert!(drc.finding(session, target, 0).is_none());
+
+        drc.run(session, target)?;
+        start_worker(&mut drc, session)?;
+        let revision = session.revision();
+        let undo = session.inspect();
+        session.execute(pcbcraft_engine::UNFILL_ZONES, &json!({"board":target.board}))?;
+        finish_reply(&mut drc, session)?;
+        assert!(!test_wire::running(), "fill epoch revocation retires the worker");
+        assert!(drc.result.is_none());
+        assert_eq!(drc.notice.as_deref(), Some(DISCARDED));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect(), undo);
         Ok(())
     }
 

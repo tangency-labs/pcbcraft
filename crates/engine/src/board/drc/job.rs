@@ -76,6 +76,12 @@ impl Session {
 }
 
 impl CheckJob {
+    /// Start a cooperative browser transfer from the captured snapshot, not the live editor.
+    /// Only checks that would call the fill kernel need the isolated editor route.
+    pub fn browser_documents(&self) -> Option<crate::persistence::DocumentsEncoder> {
+        self.zone_worker.as_ref().map(|_| crate::persistence::DocumentsEncoder::new(self.source.snapshot.clone()))
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
