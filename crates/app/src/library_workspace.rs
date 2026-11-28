@@ -487,7 +487,8 @@ impl PcbApp {
     /// Execute a source action after the presentation pass, with availability checked again.
     /// Why **Item › Delete part** is unavailable for the active Library pane, shown as the
     /// tool's tooltip; `None` enables it. `editable` already requires an idle, writable folder
-    /// library and a non-conflicting selection. The command path repeats these checks.
+    /// library and a non-conflicting selection; an open authoring tab for the part, or an
+    /// orderable draft using it, also disables the tool. The command path repeats these checks.
     fn delete_part_refusal(&self, idle: bool, editable: bool) -> Option<&'static str> {
         let state = self.views.active.library.as_ref();
         let part = state.and_then(|state| state.selected.as_ref()).filter(|key| matches!(key.kind, Kind::Part | Kind::ManufacturerPart));
@@ -503,6 +504,8 @@ impl PcbApp {
             Some("Resolve the conflicting revision before deleting this part")
         } else if !editable {
             Some("Delete part works only in a writable folder library")
+        } else if part.is_some_and(|key| self.part_drafts_open(key)) {
+            Some("Close this part's open authoring tab and any orderable drafts that use it, then delete it")
         } else {
             None
         }
