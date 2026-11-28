@@ -99,3 +99,9 @@ class TriageLabelsWorkflowTests(unittest.TestCase):
         fetched, posted = self.run_workflow("Part of #83", title="[Bug] DRC misses a crossing", kind="issue")
         self.assertEqual(fetched, [])
         self.assertEqual(posted, ["area: checks", "bug"])
+
+    def test_library_title_prefixes_add_only_the_area_label(self):
+        for prefix in ("Library", "Libraries"):
+            with self.subTest(prefix=prefix):
+                _, posted = self.run_workflow("", title=f"{prefix}: allow deleting items on Windows", kind="issue")
+                self.assertEqual(posted, ["area: libraries"])
