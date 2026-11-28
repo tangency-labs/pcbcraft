@@ -506,6 +506,7 @@ impl PcbApp {
         let preferences = cc.storage.and_then(|s| s.get_string(PREFERENCES_KEY)).map(|text| Preferences::parse(&text)).unwrap_or_default();
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
+        views.set_snap_defaults(preferences.schematic_grid_snap, preferences.board_grid_snap);
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
@@ -941,6 +942,21 @@ impl PcbApp {
             params["at"] = json!(at);
         }
         self.run(command, &params);
+        if self.message.is_none() {
+            self.select(Selection::default());
+        }
+    }
+
+    /// Join two selected wires at the crossing their menu was opened on, through the shared
+    /// command at that revision, so an edit made meanwhile fails visibly. Success clears the
+    /// selection, whose wires were split at the junction.
+    fn join_wires(&mut self, join: &schematic_canvas::JoinTarget) {
+        let [wire, other] = &join.wires;
+        let mut params = json!({"wire": wire, "other": other, "expected_revision": join.revision});
+        if let Some(at) = join.at {
+            params["at"] = json!(at);
+        }
+        self.run(pcbcraft_engine::JOIN_WIRES, &params);
         if self.message.is_none() {
             self.select(Selection::default());
         }
@@ -1514,6 +1530,7 @@ impl PcbApp {
         let mut cancel_pour = false;
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
+        let mut snap = self.views.active.camera.snap_enabled();
         let grid_workspace = self.views.active.workspace;
         let every = grid::shown_every(self.views.active.camera.snap_step()).unwrap_or(1);
         let grid_style = if !self.preferences.grid_visible(self.views.active.workspace == Workspace::Board) {
@@ -1671,6 +1688,7 @@ impl PcbApp {
                     grid_changed = grid::spacing_menu(
                         ui,
                         &mut spacing,
+                        &mut snap,
                         grid_workspace.grid_presets(),
                         grid_workspace.grid_default_nm(),
                         every,
@@ -1690,6 +1708,9 @@ impl PcbApp {
         );
         if let Some(id) = grid_view.filter(|_| grid_changed) {
             self.set_view_grid(id, spacing);
+        }
+        if let Some(id) = grid_view.filter(|_| self.views.active.camera.snap_enabled() != snap) {
+            self.set_view_snap(id, snap);
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(target);
@@ -1851,7 +1872,7 @@ impl PcbApp {
                             &self.views.active.schematic.selection,
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
-                            self.views.active.schematic.selected_sheet_symbol,
+                            self.views.active.schematic.selected_hierarchy,
                             &highlight,
                             &self.views.active.inspection,
                             self.views.active.filters,
@@ -1952,13 +1973,13 @@ impl PcbApp {
                     Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
-            (None, Click::SelectSheetSymbol(id)) => {
+            (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_sheet_symbol = Some(id);
+                self.views.active.schematic.selected_hierarchy = Some((kind, id));
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_sheet_symbol = Some(drag.block.id);
+                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {
@@ -2099,6 +2120,7 @@ impl PcbApp {
             }
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),
+            (None, Click::JoinWires(join)) => self.join_wires(&join),
             (None, Click::Edit(action, symbol)) => {
                 self.select(Selection::one_symbol(symbol));
                 self.edit_selected(action);
@@ -2378,12 +2400,14 @@ impl PcbApp {
             }
             self.consume_inspection_edit_keys(ctx);
             let selected_net_label = self.views.active.schematic.selection.single_net_label().is_some();
+            let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
             let hierarchy_hovered = self.views.active.schematic.selection.len() <= 1
                 && ctx.input(|i| [Key::E, Key::Delete, Key::Backspace, Key::R, Key::M, Key::X, Key::Y].into_iter().any(|key| i.key_pressed(key)))
                 && self.views.active.snapshot(&self.session).is_some_and(|project| {
                     selected_net_label
+                        || selected_hierarchy
                         || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
-                            hierarchy::hovered(&project, &self.views.active.camera, pointer, self.views.active.filters)
+                            hierarchy::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                                 || net_labels::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                         })
                 });
