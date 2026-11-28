@@ -81,14 +81,28 @@ class FootprintSchemaTests(unittest.TestCase):
         validator.validate(plain)
         historical = Draft202012Validator(schemas[-2], registry=registry)
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/7")))
-        for invalid in (dict(banded, purpose="silkscreen"), dict(banded, height_min_nm=-1), dict(banded, height_max_nm=100000001)):
+        for invalid in (
+            dict(banded, purpose="silkscreen"),
+            dict(banded, height_min_nm=-1),
+            dict(banded, height_max_nm=100000001),
+            dict(banded, height_min_nm=1000000.5),
+            dict(banded, height_min_nm="1000000"),
+        ):
             self.assertFalse(validator.is_valid(dict(value, artwork=[invalid])))
+        validator.validate(dict(plain, artwork=[dict(courtyard, height_min_nm=1000000.0, height_max_nm=2000000.0)]))
         rectangle = next(graphic for graphic in plain["graphics"] if graphic["purpose"] == "courtyard")
         banded_rectangle = dict(rectangle, height_min_nm=0, height_max_nm=1200000)
         validator.validate(dict(plain, graphics=[banded_rectangle]))
+        validator.validate(dict(plain, graphics=[dict(rectangle, height_min_nm=1000000.0, height_max_nm=2000000.0)]))
         self.assertFalse(historical.is_valid(dict(plain, format="pcbcraft-footprint/7", graphics=[banded_rectangle])))
-        for invalid in (dict(banded_rectangle, purpose="silkscreen"), dict(banded_rectangle, height_min_nm=-1),
-                        dict(banded_rectangle, height_max_nm=100000001), dict(banded_rectangle, unknown=True)):
+        for invalid in (
+            dict(banded_rectangle, purpose="silkscreen"),
+            dict(banded_rectangle, height_min_nm=-1),
+            dict(banded_rectangle, height_max_nm=100000001),
+            dict(banded_rectangle, height_min_nm=1000000.5),
+            dict(banded_rectangle, height_min_nm="1000000"),
+            dict(banded_rectangle, unknown=True),
+        ):
             self.assertFalse(validator.is_valid(dict(plain, graphics=[invalid])))
         hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
         padless = dict(plain, courtyard_required=True, pads=[])

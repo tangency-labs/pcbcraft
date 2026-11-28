@@ -40,12 +40,19 @@ pub(super) struct Courtyard {
     bottom: bool,
     /// Bounds of every courtyard graphic: the pair candidate filter.
     bounds: Bounds,
+    /// Smallest band containing every courtyard graphic of this footprint, precomputed once
+    /// during capture so pair checks never re-fold polygon bands.
+    height: HeightBand,
+    /// Whether any courtyard graphic on this footprint recorded an explicit height bound.
+    height_explicit: bool,
     /// Supported graphics as simple polygons with positive orientation.
     polygons: Vec<Polygon>,
     /// Combined bounds of graphics that cannot be decided exactly.
     unsupported: Option<Bounds>,
     /// The smallest band containing every unsupported graphic's band.
     unsupported_height: HeightBand,
+    /// Whether any unsupported courtyard graphic recorded an explicit height bound.
+    unsupported_height_explicit: bool,
 }
 
 impl Courtyard {
@@ -55,12 +62,24 @@ impl Courtyard {
         let mut polygons = Vec::new();
         let mut unsupported = None;
         let mut unsupported_height: Option<HeightBand> = None;
+        let mut unsupported_height_explicit = false;
+        let mut height: Option<HeightBand> = None;
+        let mut height_explicit = false;
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard) {
             match (graphic.exact && graphic.closed).then(|| Polygon::new(&graphic.points)).flatten() {
-                Some(polygon) => polygons.push(Polygon { height: graphic.height, ..polygon }),
+                Some(polygon) => {
+                    height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                    height_explicit |= graphic.height_explicit;
+                    polygons.push(Polygon { height: graphic.height, height_explicit: graphic.height_explicit, ..polygon });
+                }
                 None => {
-                    unsupported = join(unsupported, bounds(&graphic.points));
-                    unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
+                    if let Some(graphic_bounds) = bounds(&graphic.points) {
+                        unsupported = join(unsupported, Some(graphic_bounds));
+                        unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
+                        unsupported_height_explicit |= graphic.height_explicit;
+                        height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                        height_explicit |= graphic.height_explicit;
+                    }
                 }
             }
         }
@@ -69,16 +88,13 @@ impl Courtyard {
             id: footprint.id.clone(),
             bottom: footprint.bottom,
             bounds: all,
+            height: height.unwrap_or_default(),
+            height_explicit,
             polygons,
             unsupported,
             unsupported_height: unsupported_height.unwrap_or_default(),
+            unsupported_height_explicit,
         })
-    }
-
-    /// The smallest band containing every courtyard graphic of this footprint.
-    fn height(&self) -> HeightBand {
-        let unsupported = self.unsupported.map(|_| self.unsupported_height);
-        self.polygons.iter().map(|polygon| polygon.height).chain(unsupported).reduce(HeightBand::union).unwrap_or_default()
     }
 
     /// Report the pair when same-side courtyards overlap. An exact interior overlap of
@@ -93,24 +109,26 @@ impl Courtyard {
             .iter()
             .flat_map(|a| other.polygons.iter().map(move |b| (a, b)))
             .filter(|(a, b)| a.height.meets(b.height) && bounds_overlap(a.bounds, b.bounds))
-            .find_map(|(a, b)| a.overlap_witness(b).map(|at| (at, a.height, b.height)));
-        let (message, at, heights) = match exact {
-            Some((at, a, b)) => (OVERLAP, at, (a, b)),
+            .find_map(|(a, b)| a.overlap_witness(b).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
+        let (message, at, heights, explicit) = match exact {
+            Some((at, a, b, explicit)) => (OVERLAP, at, (a, b), explicit),
             None => {
-                // Each pair keeps `self`'s band first, matching the order of the reported items.
-                let pairs = [
-                    (self.unsupported, other.bounds, self.unsupported_height, other.height(), true),
-                    (other.unsupported, self.bounds, other.unsupported_height, self.height(), false),
-                ];
-                let (a, b, heights) = pairs.into_iter().find_map(|(a, b, a_height, b_height, self_first)| {
-                    let heights = if self_first { (a_height, b_height) } else { (b_height, a_height) };
-                    a.filter(|a| a_height.meets(b_height) && bounds_overlap(*a, b)).map(|a| (a, b, heights))
-                })?;
+                // Each branch keeps `self`'s band first, matching the order of the reported items,
+                // and reads precomputed footprint height bands without re-folding polygons.
+                let (a, b, heights, explicit) = self
+                    .unsupported
+                    .filter(|a| self.unsupported_height.meets(other.height) && bounds_overlap(*a, other.bounds))
+                    .map(|a| (a, other.bounds, (self.unsupported_height, other.height), self.unsupported_height_explicit || other.height_explicit))
+                    .or_else(|| {
+                        other.unsupported.filter(|b| other.unsupported_height.meets(self.height) && bounds_overlap(*b, self.bounds)).map(|b| {
+                            (b, self.bounds, (self.height, other.unsupported_height), self.height_explicit || other.unsupported_height_explicit)
+                        })
+                    })?;
                 let at = Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 };
-                (CONSERVATIVE, at, heights)
+                (CONSERVATIVE, at, heights, explicit)
             }
         };
-        let message = if heights.0.is_default() && heights.1.is_default() {
+        let message = if !explicit && heights.0.is_default() && heights.1.is_default() {
             message.to_owned()
         } else {
             format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
@@ -126,6 +144,8 @@ struct Polygon {
     bounds: Bounds,
     /// The vertical space this outline claims.
     height: HeightBand,
+    /// Whether this outline explicitly recorded a height bound.
+    height_explicit: bool,
 }
 
 /// Where a point lies relative to a polygon, decided exactly.
@@ -176,7 +196,7 @@ impl Polygon {
             Ordering::Less => kept.reverse(),
             Ordering::Greater => {}
         }
-        let polygon = Self { bounds: bounds(&kept)?, points: kept, height: HeightBand::default() };
+        let polygon = Self { bounds: bounds(&kept)?, points: kept, height: HeightBand::default(), height_explicit: false };
         polygon.is_simple().then_some(polygon)
     }
 

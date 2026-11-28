@@ -470,3 +470,108 @@ fn conservative_overlap_uses_the_union_of_unsupported_bands() {
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert_eq!(findings[0].message, format!("{CONSERVATIVE} in height: 0 to 4 mm and 1.5 to 2 mm"));
 }
+
+/// An explicit `height_min_nm: 0` with no upper bound still marks the courtyard as banded, so
+/// findings involving it name both bands on both exact (rectangle and artwork) and conservative
+/// paths, while two genuinely unbanded courtyards keep their plain legacy messages.
+#[test]
+fn explicit_zero_min_band_is_named_in_exact_and_conservative_findings() {
+    let mut rect_zero = courtyard_rect(0, 0, 2_000_000, 2_000_000);
+    rect_zero.height_min_nm = Some(0);
+    let explicit_rect = definition("rect-zero", vec![rect_zero], Vec::new());
+    let plain_rect = definition("rect-plain", vec![courtyard_rect(0, 0, 2_000_000, 2_000_000)], Vec::new());
+
+    // Exact rectangle path (both item orders) and exact artwork path.
+    for (a, b) in [
+        (explicit_rect.clone(), plain_rect.clone()),
+        (plain_rect.clone(), explicit_rect.clone()),
+        (banded("art-zero", Some(0), None), banded("art-plain", None, None)),
+        (banded("art-plain", None, None), banded("art-zero", Some(0), None)),
+    ] {
+        let s = overlapping_in_plan(a, b);
+        let findings = courtyard_findings(&s);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].message, format!("{OVERLAP} in height: from 0 mm up and from 0 mm up"));
+    }
+
+    // Two genuinely unbanded rectangles keep the plain overlap finding.
+    let s = overlapping_in_plan(plain_rect.clone(), plain_rect.clone());
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, OVERLAP);
+
+    // Conservative unsupported paths: explicit (Some(0), None) on either side names bands;
+    // two unbanded unsupported/exact outlines keep plain CONSERVATIVE.
+    let mut explicit_ring_art = courtyard_art(Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 });
+    explicit_ring_art.height_min_nm = Some(0);
+    let explicit_ring = definition("ring-zero", Vec::new(), vec![explicit_ring_art]);
+    let plain_ring = definition("ring-plain", Vec::new(), vec![courtyard_art(Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 })]);
+
+    for (a, b) in [
+        (explicit_ring.clone(), plain_rect.clone()),
+        (plain_rect.clone(), explicit_ring.clone()),
+        (plain_ring.clone(), explicit_rect.clone()),
+        (explicit_rect.clone(), plain_ring.clone()),
+    ] {
+        let s = overlapping_in_plan(a, b);
+        let findings = courtyard_findings(&s);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].message, format!("{CONSERVATIVE} in height: from 0 mm up and from 0 mm up"));
+    }
+
+    let s = overlapping_in_plan(plain_ring, plain_rect);
+    let findings = courtyard_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].message, CONSERVATIVE);
+}
+
+/// Footprint-level height bands are precomputed once during `Courtyard::capture` across up to
+/// 256 exact polygons and unsupported outlines, so conservative pair checks read the cached
+/// band directly in both item orders without re-folding polygon lists.
+#[test]
+fn conservative_fallback_uses_precomputed_height_across_many_polygons() {
+    let mut artwork = Vec::with_capacity(256);
+    for i in 0..256_i64 {
+        let x0 = (i - 128) * 100_000;
+        let mut poly = courtyard_art(Geometry::Rectangle { min: p(x0, -1_000_000), max: p(x0 + 40_000, 1_000_000) });
+        if i % 2 == 0 {
+            poly.height_min_nm = Some(0);
+            poly.height_max_nm = Some(1_000_000);
+        } else {
+            poly.height_min_nm = Some(3_000_000);
+            poly.height_max_nm = Some(4_000_000);
+        }
+        artwork.push(poly);
+    }
+    let many = definition("many-256", Vec::new(), artwork);
+    let ring = banded_rings("mid-ring", &[(1_500_000, 2_000_000)]);
+
+    for many_first in [true, false] {
+        let s = if many_first { overlapping_in_plan(many.clone(), ring.clone()) } else { overlapping_in_plan(ring.clone(), many.clone()) };
+        let captured: Vec<_> = view(&s).footprints().filter_map(|fp| Courtyard::capture(&fp)).collect();
+        assert_eq!(captured.len(), 2);
+        let many_cy = if many_first { &captured[0] } else { &captured[1] };
+        assert_eq!(many_cy.polygons.len(), 256);
+        assert_eq!(many_cy.height, HeightBand { min_nm: 0, max_nm: Some(4_000_000) });
+        assert!(many_cy.height_explicit);
+
+        let findings = courtyard_findings(&s);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let expected_bands = if many_first { ("0 to 4 mm", "1.5 to 2 mm") } else { ("1.5 to 2 mm", "0 to 4 mm") };
+        assert_eq!(findings[0].message, format!("{CONSERVATIVE} in height: {} and {}", expected_bands.0, expected_bands.1));
+    }
+
+    // Mixed footprint (exact polygon + unsupported circle) caches the union of both kinds.
+    let mut exact = courtyard_art(Geometry::Rectangle { min: p(-1_000_000, -1_000_000), max: p(0, 1_000_000) });
+    exact.height_min_nm = Some(0);
+    exact.height_max_nm = Some(1_000_000);
+    let mut unsup = courtyard_art(Geometry::Circle { center: p(500_000, 0), radius_nm: 400_000 });
+    unsup.height_min_nm = Some(3_000_000);
+    unsup.height_max_nm = Some(5_000_000);
+    let mixed = definition("mixed-bands", Vec::new(), vec![exact, unsup]);
+    let s = overlapping_in_plan(mixed, ring);
+    let captured: Vec<_> = view(&s).footprints().filter_map(|fp| Courtyard::capture(&fp)).collect();
+    assert_eq!(captured[0].height, HeightBand { min_nm: 0, max_nm: Some(5_000_000) });
+    assert_eq!(captured[0].unsupported_height, HeightBand { min_nm: 3_000_000, max_nm: Some(5_000_000) });
+    assert!(captured[0].height_explicit && captured[0].unsupported_height_explicit);
+}

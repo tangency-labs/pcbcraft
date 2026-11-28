@@ -421,9 +421,11 @@ and `/11`. These checks follow the actual slot geometry in the pinned definition
 
 A courtyard rectangle in `graphics` or a courtyard object in `artwork` may
 record `height_min_nm` and `height_max_nm`, the vertical space the part claims
-above the board surface. Both are optional integers from 0 to 100 mm. An absent
-minimum means the board surface and an absent maximum means no limit, so a
-courtyard without either field claims all the space above the board, as before.
+above the board surface. Both are optional integer nanometer counts from 0 to
+100 mm (canonical JSON writes plain integers; mathematically integral JSON
+numbers such as `1000000.0` normalize to integers on read). An absent minimum
+means the board surface and an absent maximum means no limit, so a courtyard
+without either field claims all the space above the board, as before.
 The minimum must not exceed the maximum; equal values are allowed. Graphics for
 other purposes cannot carry a height band. A footprint may draw several courtyard
 outlines with different bands, for example a low body and a raised part above it.
@@ -431,7 +433,9 @@ outlines with different bands, for example a low body and a raised part above it
 Design checking reports two same-side courtyards only when their outlines
 overlap in plan and their bands share a positive thickness. Bands that only
 touch, such as one ending at 1 mm and another starting at 1 mm, are allowed.
-A finding between banded courtyards names both bands in millimeters.
+A finding involving any courtyard with an explicit height bound (including
+`height_min_nm: 0` with no upper bound) names both bands in millimeters; two
+unbanded courtyards keep the plain overlap finding.
 
 `courtyard_required: true` asks the library check to report the footprint
 when it has pads and draws no courtyard. The field is written only when true.

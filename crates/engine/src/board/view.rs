@@ -130,6 +130,9 @@ pub struct GraphicView {
     pub reference: bool,
     /// The vertical space a courtyard claims; the default band for every other graphic.
     pub height: super::definition::HeightBand,
+    /// Whether the authored graphic explicitly recorded a height bound, even if it matches the
+    /// default band from 0 mm up.
+    pub height_explicit: bool,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -583,6 +586,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             exact: true,
             reference: false,
             height: g.height_band(),
+            height_explicit: g.has_height(),
         })
         .collect();
     for artwork in &definition.artwork {
@@ -604,6 +608,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     exact: false,
                     reference: false,
                     height: Default::default(),
+                    height_explicit: false,
                 }));
             } else {
                 result.push(GraphicView {
@@ -618,6 +623,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     ),
                     reference: false,
                     height: artwork.height_band(),
+                    height_explicit: artwork.has_height(),
                 });
             }
         }
@@ -642,6 +648,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         exact: false,
         reference: false,
         height: Default::default(),
+        height_explicit: false,
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
@@ -666,6 +673,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             exact: false,
             reference: true,
             height: Default::default(),
+            height_explicit: false,
         })
         .collect()
 }

@@ -1,6 +1,6 @@
 //! Original native footprint definitions, pinned independently from symbol graphics and placements.
 use crate::schematic::{Point, TextAlign};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Stable identity of an immutable library item revision; paths and labels are only locators.
@@ -131,10 +131,10 @@ pub struct Artwork {
     pub graphic: crate::library_graphics::Graphic,
     /// Lowest height the part occupies inside a courtyard, above the board surface. Absent
     /// means the board surface. Only courtyard artwork may carry a height.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_height_nm")]
     pub height_min_nm: Option<i64>,
     /// Highest height the part occupies inside a courtyard. Absent means unlimited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_height_nm")]
     pub height_max_nm: Option<i64>,
 }
 
@@ -153,6 +153,68 @@ impl Artwork {
     pub fn has_height(&self) -> bool {
         self.height_min_nm.is_some() || self.height_max_nm.is_some()
     }
+}
+
+/// Accept `null`, JSON integers, and mathematically integral JSON numbers (such as
+/// `1000000.0` or `1e6`) to match JSON Schema Draft 2020-12 integer semantics while keeping
+/// canonical `i64` storage and integer-only serialization. Fractional and non-numeric values
+/// are refused at decode; out-of-range integers fail height validation with its range error.
+fn optional_height_nm<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionVisitor;
+
+    impl<'de> de::Visitor<'de> for OptionVisitor {
+        type Value = Option<i64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional integral nanometer height")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(HeightIntVisitor).map(Some)
+        }
+    }
+
+    struct HeightIntVisitor;
+
+    impl<'de> de::Visitor<'de> for HeightIntVisitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integral nanometer height")
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            i64::try_from(value).map_err(|_| E::custom("courtyard heights must be between 0 and 100 mm"))
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
+            if !value.is_finite() || value.fract() != 0.0 {
+                return Err(E::invalid_type(de::Unexpected::Float(value), &self));
+            }
+            if !(-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&value) {
+                return Err(E::custom("courtyard heights must be between 0 and 100 mm"));
+            }
+            Ok(value as i64)
+        }
+    }
+
+    deserializer.deserialize_option(OptionVisitor)
 }
 
 /// Heights are only meaningful on courtyards, must lie between the board surface and
@@ -244,10 +306,10 @@ pub struct GraphicRect {
     pub height_nm: i64,
     pub rotation: u16,
     /// Lowest occupied height of a courtyard rectangle; absent means the board surface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_height_nm")]
     pub height_min_nm: Option<i64>,
     /// Highest occupied height of a courtyard rectangle; absent means unlimited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_height_nm")]
     pub height_max_nm: Option<i64>,
 }
 
@@ -257,7 +319,8 @@ impl GraphicRect {
         HeightBand::from_bounds(self.height_min_nm, self.height_max_nm)
     }
 
-    fn has_height(&self) -> bool {
+    /// Whether either height bound is recorded.
+    pub fn has_height(&self) -> bool {
         self.height_min_nm.is_some() || self.height_max_nm.is_some()
     }
 }

@@ -267,7 +267,7 @@ mod live {
                             },
                             "required": ["clearance_nm"]
                         },
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value/courtyard_required; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -2267,6 +2267,57 @@ mod live {
             );
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard"})).is_err());
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).is_ok());
+        }
+
+        /// Discovery for `app.library_edit` documents `courtyard_required` on `metadata` and
+        /// optional courtyard `height_min_nm`/`height_max_nm` bounds, while `Kind::LibraryAction`
+        /// aligns integral JSON numbers with Draft 2020-12 integer semantics and rejects
+        /// fractional or string heights.
+        #[test]
+        fn library_edit_discovery_documents_courtyard_height_and_requirement_fields() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_edit").expect("app.library_edit in catalog");
+            let description = described["params"]["properties"]["action"]["description"].as_str().expect("action description");
+            assert!(description.contains("courtyard_required"), "missing courtyard_required in description: {description}");
+            assert!(
+                description.contains("height_min_nm/height_max_nm") && description.contains("0..=100_000_000"),
+                "missing courtyard height bounds in description: {description}"
+            );
+            assert!(
+                Kind::LibraryAction
+                    .validate(&json!({
+                        "operation": "metadata",
+                        "name": "R",
+                        "license": "MIT",
+                        "source": "Original user-authored definition",
+                        "reference_prefix": "R",
+                        "default_value": "10k",
+                        "courtyard_required": true
+                    }))
+                    .is_ok()
+            );
+            let replace_outline = |min: Value, max: Value| {
+                json!({
+                    "operation": "replace",
+                    "object": 3,
+                    "primitive": {
+                        "type": "outline",
+                        "graphic": {
+                            "purpose": "courtyard",
+                            "center": {"x_nm": 0, "y_nm": 0},
+                            "width_nm": 2_000_000,
+                            "height_nm": 1_000_000,
+                            "rotation": 0,
+                            "height_min_nm": min,
+                            "height_max_nm": max
+                        }
+                    }
+                })
+            };
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000), json!(2_000_000))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.0), json!(null))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(0.0), json!(100_000_000.0))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.5), json!(null))).is_err());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!("1000000"), json!(null))).is_err());
         }
 
         /// Group selection reaches every pad of a 26 x 26 ball grid; the published `maxItems` and

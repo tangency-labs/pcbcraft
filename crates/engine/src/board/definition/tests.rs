@@ -189,6 +189,82 @@ fn courtyard_two_bands_round_trip() {
     assert_eq!(edited.artwork, definition.artwork);
 }
 
+/// Integral JSON numbers such as `1000000.0` or `1e6` match Draft 2020-12 integer semantics
+/// on both courtyard artwork and courtyard rectangles, normalize to canonical integers on
+/// re-save, and still refuse fractional, non-numeric, or out-of-range values.
+#[test]
+fn courtyard_height_integral_json_numbers_normalize_to_canonical_integers() {
+    let mut base = (*basic_components("resistor-0402").unwrap()).clone();
+    base.format = CURRENT_FORMAT.into();
+    base.artwork.push(banded(GraphicPurpose::Courtyard, 1_000_000, Some(1_000_000), Some(2_000_000)));
+    let rect_idx = base.graphics.iter().position(|g| g.purpose == GraphicPurpose::Courtyard).unwrap();
+    let encoded: Value = serde_json::from_slice(&write_saved(&base).unwrap()).unwrap();
+
+    // Artwork and rectangle accept mathematically integral floats and null, canonicalizing to plain integers.
+    let mut value = encoded.clone();
+    value["artwork"][0]["height_min_nm"] = serde_json::from_str("1000000.0").unwrap();
+    value["artwork"][0]["height_max_nm"] = serde_json::from_str("1e8").unwrap();
+    value["graphics"][rect_idx]["height_min_nm"] = serde_json::from_str("-0.0").unwrap();
+    value["graphics"][rect_idx]["height_max_nm"] = serde_json::from_str("1e6").unwrap();
+    let parsed = read_saved(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(parsed.artwork[0].height_min_nm, Some(1_000_000));
+    assert_eq!(parsed.artwork[0].height_max_nm, Some(100_000_000));
+    assert_eq!(parsed.graphics[rect_idx].height_min_nm, Some(0));
+    assert_eq!(parsed.graphics[rect_idx].height_max_nm, Some(1_000_000));
+    let canonical = String::from_utf8(write_saved(&parsed).unwrap()).unwrap();
+    assert!(canonical.contains("\"height_min_nm\": 1000000") || canonical.contains("\"height_min_nm\":1000000"), "{canonical}");
+    assert!(!canonical.contains("1000000.0") && !canonical.contains("1e6") && !canonical.contains("1e8"), "{canonical}");
+
+    // Null clears optional bounds cleanly for form/editor round-trips.
+    let mut cleared = encoded.clone();
+    cleared["artwork"][0]["height_min_nm"] = Value::Null;
+    cleared["artwork"][0]["height_max_nm"] = Value::Null;
+    let parsed_cleared = read_saved(&serde_json::to_vec(&cleared).unwrap()).unwrap();
+    assert_eq!(parsed_cleared.artwork[0].height_min_nm, None);
+    assert_eq!(parsed_cleared.artwork[0].height_max_nm, None);
+
+    // Fractional, non-numeric, and out-of-range float inputs are refused on both artwork and rectangles.
+    for target in ["artwork", "graphics"] {
+        for (raw, expected_range) in
+            [("1000000.5", false), ("\"1000000\"", false), ("true", false), ("-1.0", true), ("100000001.0", true), ("1e20", true)]
+        {
+            let mut bad = encoded.clone();
+            let slot = if target == "artwork" { &mut bad["artwork"][0] } else { &mut bad["graphics"][rect_idx] };
+            slot["height_min_nm"] = serde_json::from_str(raw).unwrap();
+            slot["height_max_nm"] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+            if expected_range {
+                assert!(err.contains("courtyard heights must be between 0 and 100 mm"), "{target} {raw}: {err}");
+            }
+        }
+    }
+}
+
+/// Transforming courtyard artwork preserves its purpose and height band without cloning geometry.
+#[test]
+fn artwork_transform_preserves_height_band() {
+    let artwork = banded(GraphicPurpose::Courtyard, 1_000_000, Some(250_000), Some(3_500_000));
+    let primitive = crate::authoring::Primitive::Artwork { artwork };
+    let transform = crate::library_graphics::Transform {
+        pivot: Point { x_nm: 0, y_nm: 0 },
+        offset: Point { x_nm: 500_000, y_nm: -250_000 },
+        quarter_turns: 1,
+        mirror_x: false,
+        mirror_y: false,
+    };
+    let crate::authoring::Primitive::Artwork { artwork: moved } = primitive.transformed(transform).unwrap() else {
+        panic!("expected artwork");
+    };
+    assert_eq!(moved.purpose, GraphicPurpose::Courtyard);
+    assert_eq!(moved.height_min_nm, Some(250_000));
+    assert_eq!(moved.height_max_nm, Some(3_500_000));
+    let Geometry::Rectangle { min, max } = moved.graphic.geometry else {
+        panic!("expected rectangle geometry");
+    };
+    assert_eq!(min, Point { x_nm: -500_000, y_nm: -1_250_000 });
+    assert_eq!(max, Point { x_nm: 1_500_000, y_nm: 750_000 });
+}
+
 /// The library check reports a footprint that requires a courtyard and draws none, and no
 /// other footprint.
 #[test]
