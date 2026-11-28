@@ -221,6 +221,7 @@ enum ParamKind {
     ZonePoints,
     ZoneIds,
     DrawingPoints,
+    DrawingArcs,
     DrawingId,
     TrackPath,
     PreviousRoute,
@@ -406,6 +407,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
             Self::DrawingPoints => board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS),
+            Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -738,6 +740,26 @@ impl ParamKind {
                 }) =>
             {
                 Ok(())
+            }
+            Self::DrawingArcs => {
+                let Some(items) = value.as_array() else {
+                    return Err("must contain at most 256 circular arc edge records");
+                };
+                if items.len() > board::drawing::MAX_POINTS {
+                    return Err("must contain at most 256 circular arc edge records");
+                }
+                if !items.iter().all(|item| item.is_object() && item.get("center").is_some_and(|center| Self::Point.validate(center).is_ok())) {
+                    return Err("must contain circular arc edge objects with valid centers");
+                }
+                serde_json::from_value::<Vec<board::drawing::DrawingArc>>(value.clone())
+                    .map_err(|_| "must contain circular arc edge records")
+                    .and_then(|arcs| {
+                        if arcs.iter().all(|arc| arc.edge < board::drawing::MAX_POINTS && crate::wire::valid_point(&arc.center)) {
+                            Ok(())
+                        } else {
+                            Err("must contain circular arc edges with valid indices and bounded centers")
+                        }
+                    })
             }
             Self::DrawingId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
@@ -1386,7 +1408,12 @@ const CATALOG: &[Command] = &[
             SYMBOL_X,
             SYMBOL_Y,
             NET_ROTATION,
-            Param { name: "text", required: true, kind: ParamKind::ClipboardText, summary: "Native board clipboard/1, /2 or /3 UTF-8 envelope" },
+            Param {
+                name: "text",
+                required: true,
+                kind: ParamKind::ClipboardText,
+                summary: "Native board clipboard UTF-8 envelope (pcbcraft-clipboard/1, /2, /3, /4, /7, /8, /9, /11, /12 or /13)",
+            },
             Param {
                 name: "reuse_components",
                 required: false,
@@ -2476,6 +2503,7 @@ const CATALOG: &[Command] = &[
                 summary: "Physical stroke in nanometers; required outside Board Outline",
                 kind: ParamKind::TrackWidth,
             },
+            Param { name: "arcs", required: false, summary: "Optional circular-arc edges keyed by segment index", kind: ParamKind::DrawingArcs },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
         ],
@@ -2494,6 +2522,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Physical stroke in nanometers; omitted retains the current width",
                 kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "arcs",
+                required: false,
+                summary: "Optional circular-arc edges keyed by segment index; omitted leaves straight edges",
+                kind: ParamKind::DrawingArcs,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },

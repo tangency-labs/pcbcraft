@@ -72,8 +72,12 @@ Board → Pour copper** explicitly recalculates it. Circular tracks participate
 as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
-material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
-the actual derived copper while retaining zone outlines, so affected airwires
+material is never displayed as current. A closed Board Outline is required. If
+any closed Board Outline contains an arc, including a curved cut-out, fill and
+DRC's zone-fill check report fill as unavailable instead of using arc chords.
+Curved artwork on other layers does not block fill.
+**Layout → Board → Remove pours** removes the actual derived copper while
+retaining zone outlines, so affected airwires
 return. It stays unfilled across edits and DRC until **Pour copper** is used again.
 B pours; Ctrl+B (Command+B on macOS) removes pours. These actions apply to all
 zones on the addressed board, each on its own assigned copper layer.
@@ -111,8 +115,9 @@ their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting
 plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
-A non-plated hole gets clearance on every copper layer. Circular tracks participate in zone clearance and connectivity on their copper layer.
-Active teardrops still make fill unavailable.
+A non-plated hole gets clearance on every copper layer. Circular tracks
+participate in zone clearance and connectivity on their copper layer. Active
+teardrops and curved closed Board Outlines still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping
@@ -218,7 +223,8 @@ a document undo entry.
 
 ## Storage and limits
 
-Current board files use [format 59](../formats/native-project-storage.md#current-board-records).
+Current board files use [formats 59–62 and 76](../formats/native-project-storage.md#current-board-records)
+(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, or 76 with drawing arcs).
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off.

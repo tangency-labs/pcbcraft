@@ -67,7 +67,7 @@ end caps.
 Canvas picking and editing remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers, track width, electrical shorts and spacing
-to straight Board Outline edges. When a current zone fill cannot be computed,
+to Board Outline edges (straight and circular-arc). When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries,
 route planning, copper preparation, group transforms, and clipboard capture
 and paste still refuse arc boards. Default fabrication exports and recipes

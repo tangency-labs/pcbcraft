@@ -34,6 +34,7 @@ pub(super) struct Encoder {
     canonical: Option<Documents>,
     original: Option<Arc<Documents>>,
     old_board: Option<String>,
+    old_board_format: &'static str,
     new_board: Option<String>,
 }
 impl Encoder {
@@ -47,6 +48,7 @@ impl Encoder {
         };
         Ok(Self {
             old_board: original.as_ref().and_then(|source| source.snapshot.board_document_path()),
+            old_board_format: original.as_ref().map_or("", |source| source.snapshot.board_write_format()),
             new_board: snapshot.board_document_path(),
             current: DocumentsEncoder::new(snapshot),
             previous: original.as_ref().map(|source| DocumentsEncoder::new(source.snapshot.clone())),
@@ -66,7 +68,14 @@ impl Encoder {
         }
         let Some(mut documents) = self.current.step(records)? else { return Ok(None) };
         if let (Some(canonical), Some(original)) = (&self.canonical, &self.original) {
-            super::retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
+            super::retain_unchanged_documents(
+                &mut documents,
+                canonical,
+                original,
+                self.old_board.as_deref(),
+                self.old_board_format,
+                self.new_board.as_deref(),
+            )?;
         }
         Ok(Some(documents))
     }

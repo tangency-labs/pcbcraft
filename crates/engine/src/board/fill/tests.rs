@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
-    Session,
+    CommandError, Session,
     board::{
+        arc::Direction,
+        drawing::{ADD_DRAWING, DrawingArc, SET_DRAWING},
+        drc::Kind::ZoneFillUnavailable,
+        setup::LayerPurpose,
         track::tests::{copper_layers, routed_fixture, view},
         zones::{ADD_ZONE, Options},
     },
@@ -21,6 +25,58 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
     assert_eq!(ready["revision"], revision);
     assert_eq!(s.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
+}
+
+/// A multi-vertex outline with an inward arc must not pour across the notch's chord.
+#[test]
+fn curved_outer_outline_refuses_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    let outline = view(&s).drawings().into_iter().find(|d| d.closed).unwrap();
+    let arcs = [DrawingArc { edge: 0, center: Point { x_nm: 10_000_000, y_nm: -5_000_000 }, direction: Direction::Counterclockwise }];
+    s.apply(SET_DRAWING, &json!({"drawing":outline.id,"points":outline.points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    assert_curved_outline_fill_unavailable(&mut s);
+}
+
+/// A two-vertex circular cut-out is valid drawing geometry, not a malformed polygon.
+#[test]
+fn circular_cutout_refuses_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    assert_curved_outline_fill_unavailable(&mut s);
+}
+
+/// Even a closed curved drawing on a different layer is not a fill boundary.
+#[test]
+fn curved_silkscreen_does_not_block_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Silkscreen);
+    let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones.len(), 1);
+    assert!(!fill.zones[0].islands.is_empty());
+}
+
+/// Author the same closed circle on the selected layer to isolate layer purpose in fill.
+fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
+    let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
+    let points = [Point { x_nm: 9_000_000, y_nm: 15_000_000 }, Point { x_nm: 11_000_000, y_nm: 15_000_000 }];
+    let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
+    let arcs = [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Clockwise });
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":250_000,"arcs":arcs,"expected_revision":s.revision()}))
+        .unwrap();
+}
+
+/// Assert that both the explicit pour and DRC surface the refusal without publishing copper.
+fn assert_curved_outline_fill_unavailable(s: &mut Session) {
+    let error = s.execute(REFILL_ZONES, &json!({})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(ref message) if message.contains("curved Board Outline")), "{error:?}");
+    let status = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    assert_eq!(status["zone_fill"]["result"]["state"], "unavailable");
+    let v = view(s);
+    let report = v.check_design(v.effective_rules().values);
+    assert_eq!(report.counts.get(&ZoneFillUnavailable), Some(&1), "{report:#?}");
+    assert!(report.violations.iter().any(|finding| finding.kind == ZoneFillUnavailable && finding.message.contains("curved Board Outline")));
 }
 
 #[test]
@@ -1102,4 +1158,86 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// Adding a drawing arc preserves the explicit board/59 zone policy in the new envelope.
+#[test]
+fn curved_board_round_trip_retains_required_island_policy() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+
+    let mut s = two_islands(true);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000,0),p(0,5_000_000)],"closed":false,
+            "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let mut board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/76");
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.zones[0].options.remove_unconnected_islands);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    let mut incomplete = saved;
+    incomplete.insert(path, serde_json::to_vec(&board).unwrap());
+    assert!(decode_documents(&incomplete).unwrap_err().contains("remove_unconnected_islands is required"));
+}
+
+/// Boards combining circular copper tracks with curved drawings refill across native and
+/// worker codecs when only non-outline artwork is curved, and still refuse curved outlines.
+#[test]
+fn curved_drawings_and_circular_copper_refill_parity() {
+    use super::super::arc::{ArcTrack, SET_ARCS};
+    use crate::persistence::{encode_documents, test_board_path};
+
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let add_foreign_arc = |s: &mut Session| {
+        let [front, _] = copper_layers(s).try_into().unwrap();
+        let target = view(s).target;
+        let arc = ArcTrack {
+            id: Uuid::from_u128(11),
+            layer: front,
+            width_nm: 200_000,
+            center: p(8_000_000, 14_000_000),
+            start: p(8_000_000, 12_000_000),
+            end: p(10_000_000, 14_000_000),
+            direction: Direction::Clockwise,
+        };
+        s.apply(SET_ARCS, &json!({"arcs":[arc],"board":target.board,"expected_revision":s.revision()})).unwrap();
+        target
+    };
+
+    let mut silk = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut silk, LayerPurpose::Silkscreen);
+    let silk_target = add_foreign_arc(&mut silk);
+    let saved = encode_documents(silk.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&test_board_path(&saved)]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/76");
+    let native = compute(view(&silk)).unwrap();
+    let area_has = |at| native.zones[0].islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    assert!(!area_has([8_000_000, 12_000_000]));
+    assert!(!area_has([8_000_000, 11_800_000]));
+    assert!(area_has([8_000_000, 11_600_000]));
+    let mut job = silk.prepare_zone_fill(silk_target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
+    let ready = silk.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+
+    let mut outline = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut outline, LayerPurpose::Outline);
+    let outline_target = add_foreign_arc(&mut outline);
+    assert_curved_outline_fill_unavailable(&mut outline);
+    let mut job = outline.prepare_zone_fill(outline_target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let error = job.accept_worker_response(&super::worker::execute(&request)).unwrap_err();
+    assert!(error.contains("curved Board Outline"), "{error}");
 }

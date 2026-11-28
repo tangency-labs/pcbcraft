@@ -215,12 +215,15 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Build material inside all supported closed Board Outline paths. Missing closure is an
-/// unavailable fill; an authored zone outline is not used as a substitute board boundary.
+/// Build material from straight, closed Board Outline paths only. Missing closure or a
+/// curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
 fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     let layers: BTreeSet<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Outline).map(|l| l.id).collect();
     let mut paths = Vec::new();
     for path in view.drawings().into_iter().filter(|d| d.closed && layers.contains(&d.layer)) {
+        if !path.arcs.is_empty() {
+            return Err("Zone fill does not support curved Board Outline drawings, including cut-outs.".into());
+        }
         let polygon = Regions::polygon(&path.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
         paths.push(polygon);
     }

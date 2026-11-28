@@ -321,6 +321,7 @@ fn working_documents(snapshot: &Arc<Project>, previous: Option<&Arc<Project>>, o
             &canonical,
             original,
             old.board_document_path().as_deref(),
+            old.board_write_format(),
             snapshot.board_document_path().as_deref(),
         )?;
     }

@@ -2,10 +2,22 @@
 //! A convex integer core expanded by a floating radius preserves the existing nanometer
 //! projection, including rotated pad rounding and half-nanometer track/via radii.
 use super::arc::{
-    ArcTrack,
+    ArcTrack, Direction,
     geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
+    squared_distance,
 };
 use crate::schematic::Point;
+use std::cmp::Ordering;
+
+/// One circular-arc edge in board coordinates (X right, Y down), reusing the shared copper-arc
+/// center, endpoint and direction contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArcEdge {
+    pub center: Point,
+    pub start: Point,
+    pub end: Point,
+    pub direction: Direction,
+}
 
 /// Exact rounded copper: a convex core or a native circular sweep.
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +217,101 @@ impl Contour {
         enter < leave
     }
 
+    /// Exact analytic separation from this contour to a circular-arc edge in nanometers.
+    /// Zero or negative means contact; core containment returns zero. Circular copper sweeps
+    /// normalize numerical tangency using the documented arc contact tolerance.
+    pub(crate) fn gap_to_arc(&self, arc: ArcEdge) -> f64 {
+        if let Some(copper_arc) = self.arc_geometry() {
+            let Ok(edge_arc) = ArcGeometry::from_edge(arc) else {
+                return f64::INFINITY;
+            };
+            let gap = copper_arc.distance_to_arc(&edge_arc) - copper_arc.half_width();
+            return if gap.abs() <= CONTACT_TOLERANCE_NM { 0. } else { gap };
+        }
+        if self.contains_core(arc.start) || self.contains_core(arc.end) {
+            return 0.;
+        }
+        let d_core = self.edges().map(|(a, b)| segment_to_arc_distance(a, b, arc)).fold(f64::INFINITY, f64::min);
+        if d_core == 0. && self.radius == 0. {
+            return 0.;
+        }
+        d_core - self.radius
+    }
+
+    /// Test whether an unexpanded circular-arc board edge enters copper's open interior.
+    /// Exact tangency is distinct from penetration, including sharp rectangular cores and
+    /// circular copper sweeps.
+    pub(crate) fn penetrates_arc(&self, arc: ArcEdge) -> bool {
+        if let Some(copper_arc) = self.arc_geometry() {
+            return ArcGeometry::from_edge(arc)
+                .is_ok_and(|edge_arc| copper_arc.distance_to_arc(&edge_arc) < copper_arc.half_width() - CONTACT_TOLERANCE_NM);
+        }
+        if self.radius > 0. {
+            return self.contains_core(arc.start)
+                || self.contains_core(arc.end)
+                || self.edges().any(|(a, b)| segment_to_arc_distance(a, b, arc) < self.radius);
+        }
+        self.arc_enters_core(arc)
+    }
+
+    /// Test open-interior penetration by splitting the circular sweep at computed intersections
+    /// and sampling intervening midpoints, skipping angular spans at floating-point noise scale.
+    fn arc_enters_core(&self, arc: ArcEdge) -> bool {
+        let cross = |a: Point, b: Point, p: Point| {
+            (b.x_nm - a.x_nm) as i128 * (p.y_nm - a.y_nm) as i128 - (b.y_nm - a.y_nm) as i128 * (p.x_nm - a.x_nm) as i128
+        };
+        let orientation = cross(self.core[0], self.core[1], self.core[3]).signum();
+        if orientation == 0 {
+            return false;
+        }
+        let strictly_inside = |x: f64, y: f64| {
+            self.edges().all(|(a, b)| {
+                let c = (b.x_nm as f64 - a.x_nm as f64) * (y - a.y_nm as f64) - (b.y_nm as f64 - a.y_nm as f64) * (x - a.x_nm as f64);
+                (orientation as f64) * c > 0.
+            })
+        };
+        let (cx, cy) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
+        let r = arc_radius(arc);
+        let (a0, sweep, sign) = arc_angles(arc);
+        let mut params = vec![0.0_f64, sweep];
+        for (a, b) in self.edges() {
+            let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len_sq = dx * dx + dy * dy;
+            if len_sq == 0. {
+                continue;
+            }
+            let (fx, fy) = (ax - cx, ay - cy);
+            let half_b = fx * dx + fy * dy;
+            let c = fx * fx + fy * fy - r * r;
+            let disc = half_b * half_b - len_sq * c;
+            if disc < 0. {
+                continue;
+            }
+            let root = disc.sqrt();
+            for t in [(-half_b - root) / len_sq, (-half_b + root) / len_sq] {
+                if !(0.0..=1.0).contains(&t) {
+                    continue;
+                }
+                let (ix, iy) = (fx + t * dx, fy + t * dy);
+                if ray_in_arc(arc, ix, iy) {
+                    let delta = (sign * (iy.atan2(ix) - a0)).rem_euclid(std::f64::consts::TAU);
+                    if delta > 0. && delta < sweep {
+                        params.push(delta);
+                    }
+                }
+            }
+        }
+        params.sort_by(f64::total_cmp);
+        params.windows(2).any(|w| {
+            if w[1] - w[0] <= 1e-12 {
+                return false;
+            }
+            let angle = a0 + sign * 0.5 * (w[0] + w[1]);
+            strictly_inside(cx + r * angle.cos(), cy + r * angle.sin())
+        })
+    }
+
     /// Test copper contact between two pads, including containment and rounded edges.
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         self.touches(other)
@@ -234,6 +341,35 @@ impl Contour {
                 y_nm: (a.1 + self.radius).max(b.1 + other.radius).ceil() as i64,
             },
         ]
+    }
+
+    /// The middle of the gap between this contour and a circular-arc edge: halfway between the
+    /// nearest point on the copper boundary and the nearest point on the arc, rounded to whole
+    /// nanometres. Display geometry only: matches [`Self::gap_midpoint`] for straight edges, and
+    /// uses the sweep midpoint for circular copper.
+    pub(crate) fn gap_midpoint_to_arc(&self, arc: ArcEdge) -> Point {
+        if let Some(copper_arc) = self.arc_geometry() {
+            return copper_arc.midpoint();
+        }
+        let ((ax, ay), (bx, by)) = self.nearest_core_arc_pair(arc);
+        let (dx, dy) = (bx - ax, by - ay);
+        let length = dx.hypot(dy);
+        let shift = if length > 0. { self.radius / 2. / length } else { 0. };
+        Point { x_nm: ((ax + bx) / 2. + dx * shift).round() as i64, y_nm: ((ay + by) / 2. + dy * shift).round() as i64 }
+    }
+
+    /// The nearest pair of a core point and a point on `arc`, in caller order.
+    fn nearest_core_arc_pair(&self, arc: ArcEdge) -> Witness {
+        for endpoint in [arc.start, arc.end] {
+            if self.contains_core(endpoint) {
+                let point = point_xy(endpoint);
+                return (point, point);
+            }
+        }
+        self.edges()
+            .map(|(a, b)| closest_segment_arc_pair(a, b, arc))
+            .min_by(|left, right| witness_distance_sq(*left).total_cmp(&witness_distance_sq(*right)))
+            .unwrap_or_else(|| (point_xy(self.core[0]), closest_point_on_arc(self.core[0], arc)))
     }
 
     /// The middle of the gap between two contours: halfway between the nearest points of their
@@ -492,4 +628,648 @@ fn closest_parallel_station_follows_the_tip() {
     let source = [p(0, 0), p(10, 0)];
     assert_eq!(closest_station(source, [p(4, 1), p(20, 1)]), 1.);
     assert_eq!(closest_station(source, [p(20, 1), p(4, 1)]), 0.4);
+}
+
+/// Authored radius of an arc from its center to its start endpoint, in nanometers.
+pub(crate) fn arc_radius(arc: ArcEdge) -> f64 {
+    ((arc.start.x_nm - arc.center.x_nm) as f64).hypot((arc.start.y_nm - arc.center.y_nm) as f64)
+}
+
+/// Start angle, positive angular sweep in `(0, 2π)` and direction sign (`+1` CW, `-1` CCW)
+/// in board coordinates (X right, Y down).
+fn arc_angles(arc: ArcEdge) -> (f64, f64, f64) {
+    let a0 = ((arc.start.y_nm - arc.center.y_nm) as f64).atan2((arc.start.x_nm - arc.center.x_nm) as f64);
+    let a1 = ((arc.end.y_nm - arc.center.y_nm) as f64).atan2((arc.end.x_nm - arc.center.x_nm) as f64);
+    let sign = match arc.direction {
+        Direction::Clockwise => 1.0,
+        Direction::Counterclockwise => -1.0,
+    };
+    let mut sweep = sign * (a1 - a0);
+    if sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+    (a0, sweep, sign)
+}
+
+/// Whether the ray `(vx, vy)` from `arc.center` lies on the closed arc sweep (including endpoints),
+/// using floating-point cross products without `atan2` wrap-around ambiguity.
+pub(crate) fn ray_in_arc(arc: ArcEdge, vx: f64, vy: f64) -> bool {
+    let (mut sx, mut sy) = ((arc.start.x_nm - arc.center.x_nm) as f64, (arc.start.y_nm - arc.center.y_nm) as f64);
+    let (mut ex, mut ey) = ((arc.end.x_nm - arc.center.x_nm) as f64, (arc.end.y_nm - arc.center.y_nm) as f64);
+    if arc.direction == Direction::Counterclockwise {
+        std::mem::swap(&mut sx, &mut ex);
+        std::mem::swap(&mut sy, &mut ey);
+    }
+    let cross_se = sx * ey - sy * ex;
+    let cross_sv = sx * vy - sy * vx;
+    let cross_ve = vx * ey - vy * ex;
+    if cross_se > 0.0 {
+        cross_sv >= 0.0 && cross_ve >= 0.0
+    } else if cross_se < 0.0 {
+        cross_sv >= 0.0 || cross_ve >= 0.0
+    } else {
+        cross_sv >= 0.0
+    }
+}
+
+/// Compare `a * sqrt(m)` with `b * sqrt(n)` without rounding an endpoint onto/off a ray.
+/// The terms used below have a nonnegative radicand and squared magnitudes bounded by u128.
+fn cmp_radicals(a: i128, m: u128, b: i128, n: u128) -> Ordering {
+    let a = if m == 0 { 0 } else { a };
+    let b = if n == 0 { 0 } else { b };
+    match a.signum().cmp(&b.signum()) {
+        Ordering::Equal => {
+            let order = (a.unsigned_abs().pow(2) * m).cmp(&(b.unsigned_abs().pow(2) * n));
+            if a < 0 { order.reverse() } else { order }
+        }
+        order => order,
+    }
+}
+
+fn relative(p: Point, center: Point) -> (i128, i128) {
+    (i128::from(p.x_nm) - i128::from(center.x_nm), i128::from(p.y_nm) - i128::from(center.y_nm))
+}
+
+/// Strict sweep membership for a horizontal circle root at `(side * sqrt(root_sq), y)`.
+fn strictly_in_arc(arc: ArcEdge, side: i128, root_sq: u128, y: i128) -> bool {
+    let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
+    if arc.direction == Direction::Counterclockwise {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let after_start = cmp_radicals(s.0 * y, 1, s.1 * side, root_sq).is_gt();
+    let before_end = cmp_radicals(e.1 * side, root_sq, e.0 * y, 1).is_gt();
+    match (s.0 * e.1).cmp(&(s.1 * e.0)) {
+        Ordering::Greater => after_start && before_end,
+        Ordering::Less => after_start || before_end,
+        Ordering::Equal => after_start,
+    }
+}
+
+/// Closed integer bounding box `[min_x, min_y, max_x, max_y]` of a circular arc, including any
+/// cardinal extrema that lie on the arc sweep.
+pub(crate) fn arc_bounds(arc: ArcEdge) -> [i64; 4] {
+    let r_sq = squared_distance(arc.center, arc.start) as u128;
+    let end_sq = squared_distance(arc.center, arc.end) as u128;
+    let (ex, ey) = relative(arc.end, arc.center);
+    let projected_axis = |v: i128| {
+        let guess = (v as f64 * ((r_sq as f64) / (end_sq as f64)).sqrt()).round() as i64;
+        match cmp_radicals(v, r_sq, i128::from(guess), end_sq) {
+            Ordering::Less => (guess - 1, guess),
+            Ordering::Equal => (guess, guess),
+            Ordering::Greater => (guess, guess + 1),
+        }
+    };
+    let (lo_x, hi_x) = projected_axis(ex);
+    let (lo_y, hi_y) = projected_axis(ey);
+    let mut min_x = arc.start.x_nm.min(arc.end.x_nm).min(arc.center.x_nm + lo_x);
+    let mut min_y = arc.start.y_nm.min(arc.end.y_nm).min(arc.center.y_nm + lo_y);
+    let mut max_x = arc.start.x_nm.max(arc.end.x_nm).max(arc.center.x_nm + hi_x);
+    let mut max_y = arc.start.y_nm.max(arc.end.y_nm).max(arc.center.y_nm + hi_y);
+    let floor = r_sq.isqrt();
+    let r = if floor * floor < r_sq { floor + 1 } else { floor } as i64;
+    if integer_ray_in_arc(arc, (1, 0)) {
+        max_x = max_x.max(arc.center.x_nm.saturating_add(r));
+    }
+    if integer_ray_in_arc(arc, (-1, 0)) {
+        min_x = min_x.min(arc.center.x_nm.saturating_sub(r));
+    }
+    if integer_ray_in_arc(arc, (0, 1)) {
+        max_y = max_y.max(arc.center.y_nm.saturating_add(r));
+    }
+    if integer_ray_in_arc(arc, (0, -1)) {
+        min_y = min_y.min(arc.center.y_nm.saturating_sub(r));
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Closest point on a circular arc to `p`, considering endpoints and the radial projection
+/// when that ray lies inside the arc sweep.
+fn closest_point_on_arc(p: Point, arc: ArcEdge) -> XY {
+    let p_xy = point_xy(p);
+    let mut best = point_xy(arc.start);
+    let mut best_sq = witness_distance_sq((p_xy, best));
+    let end = point_xy(arc.end);
+    let end_sq = witness_distance_sq((p_xy, end));
+    if end_sq < best_sq {
+        best = end;
+        best_sq = end_sq;
+    }
+    let (cx, cy) = point_xy(arc.center);
+    let (vx, vy) = (p_xy.0 - cx, p_xy.1 - cy);
+    let dist = vx.hypot(vy);
+    if dist > 0.0 && ray_in_arc(arc, vx, vy) {
+        let r = arc_radius(arc);
+        let proj = (cx + vx * r / dist, cy + vy * r / dist);
+        if witness_distance_sq((p_xy, proj)) < best_sq {
+            best = proj;
+        }
+    }
+    best
+}
+
+/// Paired closest witnesses `(on_segment, on_arc)` between a closed segment and a circular arc.
+/// A segment-arc intersection yields that shared crossing point.
+fn closest_segment_arc_pair(a: Point, b: Point, arc: ArcEdge) -> Witness {
+    let mut best = (point_xy(a), closest_point_on_arc(a, arc));
+    let mut consider = |pair: Witness| {
+        if witness_distance_sq(pair) < witness_distance_sq(best) {
+            best = pair;
+        }
+    };
+    consider((point_xy(b), closest_point_on_arc(b, arc)));
+    let ((ax, ay), (bx, by)) = (point_xy(a), point_xy(b));
+    let (dx, dy) = (bx - ax, by - ay);
+    let len_sq = dx * dx + dy * dy;
+    if len_sq == 0.0 {
+        return best;
+    }
+    consider((closest_point(arc.start, a, b), point_xy(arc.start)));
+    consider((closest_point(arc.end, a, b), point_xy(arc.end)));
+    let (cx, cy) = point_xy(arc.center);
+    let (fx, fy) = (ax - cx, ay - cy);
+    let r = arc_radius(arc);
+    let half_b = fx * dx + fy * dy;
+    let t_closest = (-half_b / len_sq).clamp(0.0, 1.0);
+    let (mx, my) = (fx + t_closest * dx, fy + t_closest * dy);
+    let m_dist = mx.hypot(my);
+    if m_dist > 0.0 && ray_in_arc(arc, mx, my) {
+        consider(((cx + mx, cy + my), (cx + mx * r / m_dist, cy + my * r / m_dist)));
+    }
+    let c = fx * fx + fy * fy - r * r;
+    let disc = half_b * half_b - len_sq * c;
+    if disc >= 0.0 {
+        let root = disc.sqrt();
+        for t in [(-half_b - root) / len_sq, (-half_b + root) / len_sq] {
+            if (0.0..=1.0).contains(&t) {
+                let (ix, iy) = (fx + t * dx, fy + t * dy);
+                if ray_in_arc(arc, ix, iy) {
+                    let hit = (cx + ix, cy + iy);
+                    return (hit, hit);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Exact analytic shortest distance from a point to a circular arc in nanometers.
+pub(crate) fn point_to_arc_distance(p: Point, arc: ArcEdge) -> f64 {
+    let ds = ((p.x_nm - arc.start.x_nm) as f64).hypot((p.y_nm - arc.start.y_nm) as f64);
+    let de = ((p.x_nm - arc.end.x_nm) as f64).hypot((p.y_nm - arc.end.y_nm) as f64);
+    let mut best = ds.min(de);
+    let (vx, vy) = ((p.x_nm - arc.center.x_nm) as f64, (p.y_nm - arc.center.y_nm) as f64);
+    let dist = vx.hypot(vy);
+    if dist > 0.0 && ray_in_arc(arc, vx, vy) {
+        best = best.min((dist - arc_radius(arc)).abs());
+    }
+    best
+}
+
+/// Exact analytic shortest distance between a closed segment and a circular arc in nanometers;
+/// zero when they intersect or touch.
+pub(crate) fn segment_to_arc_distance(a: Point, b: Point, arc: ArcEdge) -> f64 {
+    let mut best = point_to_arc_distance(a, arc).min(point_to_arc_distance(b, arc));
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    let (dx, dy) = (bx - ax, by - ay);
+    let len_sq = dx * dx + dy * dy;
+    if len_sq == 0.0 {
+        return best;
+    }
+    best = best.min(point_distance(arc.start, a, b)).min(point_distance(arc.end, a, b));
+    let (cx, cy) = (arc.center.x_nm as f64, arc.center.y_nm as f64);
+    let (fx, fy) = (ax - cx, ay - cy);
+    let r = arc_radius(arc);
+    let half_b = fx * dx + fy * dy;
+    let t_closest = (-half_b / len_sq).clamp(0.0, 1.0);
+    let (mx, my) = (fx + t_closest * dx, fy + t_closest * dy);
+    let m_dist = mx.hypot(my);
+    if m_dist > 0.0 && ray_in_arc(arc, mx, my) {
+        best = best.min((m_dist - r).abs());
+    }
+    let c = fx * fx + fy * fy - r * r;
+    let disc = half_b * half_b - len_sq * c;
+    if disc >= 0.0 {
+        let root = disc.sqrt();
+        for t in [(-half_b - root) / len_sq, (-half_b + root) / len_sq] {
+            if (0.0..=1.0).contains(&t) {
+                let (ix, iy) = (fx + t * dx, fy + t * dy);
+                if ray_in_arc(arc, ix, iy) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A nonzero radial step from the authored end to its projection onto the start circle.
+/// Fill and inter-contour meeting use this same closed segment, not a proximity threshold.
+#[derive(Clone, Copy)]
+struct RadialJoin {
+    center: Point,
+    end: Point,
+    ray: (i128, i128),
+    end_sq: u128,
+    radius_sq: u128,
+}
+
+/// Order nonnegative rational numbers without overflowing a cross product. The uncommon
+/// wide-product case uses Euclid's division, reversing the order at each reciprocal.
+fn compare_fractions(mut n: u128, mut d: u128, mut m: u128, mut e: u128) -> Ordering {
+    if let (Some(left), Some(right)) = (n.checked_mul(e), m.checked_mul(d)) {
+        return left.cmp(&right);
+    }
+    let mut reverse = false;
+    loop {
+        let (a, b) = (n % d, m % e);
+        let order = (n / d).cmp(&(m / e));
+        if order.is_ne() || a == 0 || b == 0 {
+            let order = order.then_with(|| a.cmp(&b));
+            return if reverse { order.reverse() } else { order };
+        }
+        (n, d, m, e) = (d, a, e, b);
+        reverse = !reverse;
+    }
+}
+
+/// Compare `sqrt(a) + sqrt(b)` to `sqrt(c)` using bounded squared distances.
+fn compare_distance_sum(a: u128, b: u128, c: u128) -> Ordering {
+    if let Some(remainder) = c.checked_sub(a + b) { (4 * a * b).cmp(&(remainder * remainder)) } else { Ordering::Greater }
+}
+
+fn cross_int(a: (i128, i128), b: (i128, i128)) -> i128 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+fn dot_int(a: (i128, i128), b: (i128, i128)) -> i128 {
+    a.0 * b.0 + a.1 * b.1
+}
+
+impl RadialJoin {
+    /// Return a closing segment only when the authored end is off the start circle.
+    fn of(arc: ArcEdge) -> Option<Self> {
+        let radius_sq = squared_distance(arc.center, arc.start) as u128;
+        let end_sq = squared_distance(arc.center, arc.end) as u128;
+        (radius_sq != end_sq).then_some(Self { center: arc.center, end: arc.end, ray: relative(arc.end, arc.center), end_sq, radius_sq })
+    }
+
+    /// Whether rational `n/d` is on the join in center-to-end units, `[1, sqrt(r²/e²)]`
+    /// (or the reverse). Integer products for either individual square fit in u128.
+    fn contains_fraction(self, n: i128, d: i128) -> bool {
+        if n.signum() != d.signum() || n == 0 {
+            return false;
+        }
+        let (n, d) = (n.unsigned_abs(), d.unsigned_abs());
+        let order = compare_fractions(n * n, d * d, self.radius_sq, self.end_sq);
+        if self.radius_sq > self.end_sq { n >= d && !order.is_gt() } else { n <= d && !order.is_lt() }
+    }
+
+    /// Test integer point membership on the closed join, including its projected end.
+    fn contains(self, point: Point) -> bool {
+        let v = relative(point, self.center);
+        cross_int(v, self.ray) == 0 && if self.ray.0 != 0 { self.contains_fraction(v.0, self.ray.0) } else { self.contains_fraction(v.1, self.ray.1) }
+    }
+
+    /// Check exact contact with a closed integer segment, including collinear overlap.
+    fn meets_segment(self, a: Point, b: Point) -> bool {
+        let dir = relative(b, a);
+        let v = relative(a, self.center);
+        let den = cross_int(self.ray, dir);
+        if den == 0 {
+            return self.contains(a) || self.contains(b) || point_on_segment(self.end, a, b);
+        }
+        let segment = cross_int(v, self.ray);
+        (0..=den.abs()).contains(&(segment * den.signum())) && self.contains_fraction(cross_int(v, dir), den)
+    }
+
+    /// Compare `a * sqrt(radius_sq / end_sq)` with `b` without rounding the projected end.
+    fn compare_projected(self, a: i128, b: i128) -> Ordering {
+        let sign = a.signum().cmp(&b.signum());
+        if sign.is_eq() && a != 0 {
+            let absolute = compare_fractions(a.unsigned_abs().pow(2), b.unsigned_abs().pow(2), self.end_sq, self.radius_sq);
+            if a < 0 { absolute.reverse() } else { absolute }
+        } else {
+            sign
+        }
+    }
+
+    /// Sweep membership at a real intersection of the radial line and another arc's circle.
+    fn root_ray_in_sweep(self, arc: ArcEdge, line_cross: i128, disc: u128, side: i128) -> bool {
+        let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
+        if arc.direction == Direction::Counterclockwise {
+            std::mem::swap(&mut s, &mut e);
+        }
+        // Multiply cross(v, root) by the positive ray length squared. The result is
+        // line_cross * dot(v, ray) + side * cross(v, ray) * sqrt(discriminant).
+        let cross_at_root = |v| {
+            let along = dot_int(v, self.ray);
+            let across = side * cross_int(v, self.ray);
+            let lhs_sign = if disc == 0 { 0 } else { across.signum() };
+            let rhs_sign = -line_cross.signum() * along.signum();
+            if lhs_sign == rhs_sign && lhs_sign != 0 {
+                let order = compare_fractions(disc, line_cross.unsigned_abs().pow(2), along.unsigned_abs().pow(2), across.unsigned_abs().pow(2));
+                if lhs_sign < 0 { order.reverse() } else { order }
+            } else {
+                lhs_sign.cmp(&rhs_sign)
+            }
+        };
+        let after_start = !cross_at_root(s).is_lt();
+        let before_end = !cross_at_root(e).is_gt();
+        match cross_int(s, e).cmp(&0) {
+            Ordering::Greater => after_start && before_end,
+            Ordering::Less => after_start || before_end,
+            Ordering::Equal => after_start,
+        }
+    }
+
+    /// Test the projected endpoint against another arc's inclusive angular sweep without
+    /// rounding. `offset` is this join's center relative to the other arc's center.
+    fn projected_ray_in_sweep(self, arc: ArcEdge, offset: (i128, i128)) -> bool {
+        let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
+        if arc.direction == Direction::Counterclockwise {
+            std::mem::swap(&mut s, &mut e);
+        }
+        let after_start = !self.compare_projected(cross_int(s, self.ray), -cross_int(s, offset)).is_lt();
+        let before_end = !self.compare_projected(cross_int(self.ray, e), -cross_int(offset, e)).is_lt();
+        match cross_int(s, e).cmp(&0) {
+            Ordering::Greater => after_start && before_end,
+            Ordering::Less => after_start || before_end,
+            Ordering::Equal => after_start,
+        }
+    }
+
+    /// Check exact contact between two closed radial joins, including collinear overlap.
+    fn meets_join(self, other: Self) -> bool {
+        let v = relative(other.center, self.center);
+        let den = cross_int(self.ray, other.ray);
+        if den != 0 {
+            return self.contains_fraction(cross_int(v, other.ray), den) && other.contains_fraction(cross_int(v, self.ray), den);
+        }
+        if cross_int(v, self.ray) != 0 {
+            return false;
+        }
+        if self.contains(other.end) || other.contains(self.end) {
+            return true;
+        }
+        // With neither authored end contained, collinear joins meet only if both extend
+        // into their gap and their projected ends reach or pass each other. Orient the
+        // common line from our authored end toward the other one.
+        let gap = relative(other.end, self.end);
+        let a = dot_int(self.ray, gap).signum();
+        let b = dot_int(other.ray, gap).signum();
+        if a * (self.radius_sq as i128 - self.end_sq as i128).signum() <= 0 || b * (other.radius_sq as i128 - other.end_sq as i128).signum() >= 0 {
+            return false;
+        }
+        // Signed distance from our projected end to the other's is the sum of three
+        // signed roots: the center displacement and the two directed circle radii.
+        let terms = [(dot_int(v, gap).signum(), dot_int(v, v) as u128), (-a, self.radius_sq), (b, other.radius_sq)];
+        let mut positive = [0; 3];
+        let mut negative = [0; 3];
+        let (mut pos, mut neg) = (0, 0);
+        for (sign, square) in terms {
+            if sign > 0 {
+                positive[pos] = square;
+                pos += 1;
+            } else if sign < 0 {
+                negative[neg] = square;
+                neg += 1;
+            }
+        }
+        match (pos, neg) {
+            (0, _) => true,
+            (_, 0) => false,
+            (1, _) => !compare_distance_sum(negative[0], negative[1], positive[0]).is_lt(),
+            _ => !compare_distance_sum(positive[0], positive[1], negative[0]).is_gt(),
+        }
+    }
+
+    /// Check exact contact with the circular part of an arc, not its own radial join.
+    fn meets_sweep(self, arc: ArcEdge) -> bool {
+        if self.contains(arc.start) || on_sweep_circle(self.end, arc) {
+            return true;
+        }
+        if self.center == arc.center {
+            let r = squared_distance(arc.center, arc.start) as u128;
+            return (self.radius_sq.min(self.end_sq)..=self.radius_sq.max(self.end_sq)).contains(&r) && integer_ray_in_arc(arc, self.ray);
+        }
+        let offset = relative(self.center, arc.center);
+        let a = self.end_sq as i128;
+        let b = dot_int(offset, self.ray);
+        let other_radius = squared_distance(arc.start, arc.center);
+        let k = dot_int(offset, offset) + self.radius_sq as i128 - other_radius;
+        // Classify the circle equation and its vertex at both endpoints before rounding.
+        let projected_f = self.compare_projected(2 * b, -k);
+        if projected_f.is_eq() && self.projected_ray_in_sweep(arc, offset) {
+            return true;
+        }
+        let cross = cross_int(self.ray, offset);
+        let disc = a * other_radius - cross * cross;
+        if disc < 0 {
+            return false;
+        }
+        let authored_f = squared_distance(self.end, arc.center) - other_radius;
+        let authored_vertex = (a + b).cmp(&0);
+        let projected_vertex = self.compare_projected(a, -b);
+        // Clip each circle root to the radial interval using the signs of the equation
+        // and position relative to the vertex, without approximating either endpoint.
+        [-1, 1].into_iter().any(|side| {
+            let left = side < 0;
+            let to_root = |vertex: Ordering, equation: Ordering| {
+                if disc == 0 {
+                    vertex
+                } else if left {
+                    if vertex.is_lt() { equation.reverse() } else { Ordering::Greater }
+                } else if vertex.is_gt() {
+                    equation
+                } else {
+                    Ordering::Less
+                }
+            };
+            let from_authored = to_root(authored_vertex, authored_f.cmp(&0));
+            let from_projected = to_root(projected_vertex, projected_f);
+            // Endpoints on the sweep were tested exactly above; only test interior roots here.
+            from_authored.is_ne()
+                && from_projected.is_ne()
+                && from_authored != from_projected
+                && self.root_ray_in_sweep(arc, cross, disc as u128, side)
+        })
+    }
+}
+
+/// Radial closing joins distinguish proper crossings, collinear overlaps, endpoint touches and gaps.
+#[cfg(test)]
+#[test]
+fn radial_joins_distinguish_crossing_overlap_touch_and_gap() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let join = |center, start, end| {
+        super::arc::validate_arc_geometry(center, start, end).unwrap();
+        RadialJoin::of(ArcEdge { center, start, end, direction: Direction::Clockwise }).unwrap()
+    };
+    let rising = join(p(-1, -2), p(2, -2), p(0, 0));
+    let falling = join(p(-1, 3), p(2, 3), p(0, 1));
+    assert!(rising.meets_join(falling) && falling.meets_join(rising), "proper crossing at (1/4, 1/2)");
+    assert!(!rising.meets_join(join(p(-1, 3), p(1, 3), p(0, 1))), "reversed displacement stays away");
+
+    let diagonal = join(p(-1, -1), p(1, 0), p(0, 0));
+    let overlap = join(p(2, 2), p(4, 3), p(1, 1));
+    assert!(diagonal.meets_join(overlap) && overlap.meets_join(diagonal), "overlap without shared authored endpoints");
+    assert!(!diagonal.meets_join(join(p(2, 2), p(4, 2), p(1, 1))), "collinear projections leave a gap");
+    assert!(join(p(-1, 0), p(-1, 2), p(0, 0)).meets_join(join(p(3, 0), p(3, 2), p(2, 0))), "projected ends touch exactly");
+}
+
+/// Integer point membership in the start-radius sweep and its closing radial segment.
+pub(crate) fn point_on_arc(point: Point, arc: ArcEdge) -> bool {
+    point == arc.start || point == arc.end || on_sweep_circle(point, arc) || RadialJoin::of(arc).is_some_and(|join| join.contains(point))
+}
+
+/// Test integer point membership in the inclusive start-radius sweep, excluding the radial join.
+fn on_sweep_circle(point: Point, arc: ArcEdge) -> bool {
+    squared_distance(arc.center, point) == squared_distance(arc.center, arc.start) && integer_ray_in_arc(arc, relative(point, arc.center))
+}
+
+/// Test a nonzero integer ray from the arc center against the inclusive sweep, regardless of radius.
+fn integer_ray_in_arc(arc: ArcEdge, v: (i128, i128)) -> bool {
+    let (mut s, mut e) = (relative(arc.start, arc.center), relative(arc.end, arc.center));
+    if arc.direction == Direction::Counterclockwise {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let after_start = s.0 * v.1 >= s.1 * v.0;
+    let before_end = v.0 * e.1 >= v.1 * e.0;
+    match (s.0 * e.1).cmp(&(s.1 * e.0)) {
+        Ordering::Greater => after_start && before_end,
+        Ordering::Less => after_start || before_end,
+        Ordering::Equal => after_start,
+    }
+}
+
+/// Whether an integer point lies on the closed straight segment, including point segments.
+pub(crate) fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
+    let (dx, dy) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+    let (px, py) = (i128::from(p.x_nm) - i128::from(a.x_nm), i128::from(p.y_nm) - i128::from(a.y_nm));
+    dx * py == dy * px && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&p.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&p.y_nm)
+}
+
+/// Segment contact with the sweep or its radial join, not with a padded arc.
+pub(crate) fn segment_meets_arc(a: Point, b: Point, arc: ArcEdge) -> bool {
+    if on_sweep_circle(a, arc)
+        || on_sweep_circle(b, arc)
+        || point_on_segment(arc.start, a, b)
+        || point_on_segment(arc.end, a, b)
+        || RadialJoin::of(arc).is_some_and(|join| join.meets_segment(a, b))
+    {
+        return true;
+    }
+    let (dx, dy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (fx, fy) = (i128::from(a.x_nm - arc.center.x_nm), i128::from(a.y_nm - arc.center.y_nm));
+    let len_sq = dx * dx + dy * dy;
+    if len_sq == 0 {
+        return false;
+    }
+    let cross = dx * fy - dy * fx;
+    let disc = len_sq * squared_distance(arc.center, arc.start) - cross * cross;
+    if disc < 0 {
+        return false;
+    }
+    let root = (disc as f64).sqrt();
+    let along = fx * dx + fy * dy;
+    [-1, 1].into_iter().any(|side| {
+        if cmp_radicals(side, disc as u128, along, 1).is_lt() || cmp_radicals(side, disc as u128, along + len_sq, 1).is_gt() {
+            return false;
+        }
+        let t = (side as f64 * root - along as f64) / len_sq as f64;
+        ray_in_arc(arc, fx as f64 + t * dx as f64, fy as f64 + t * dy as f64)
+    })
+}
+
+/// Whether the circular sweeps or their radial joins share a boundary point.
+pub(crate) fn arcs_meet(a: ArcEdge, b: ArcEdge) -> bool {
+    let (join_a, join_b) = (RadialJoin::of(a), RadialJoin::of(b));
+    if on_sweep_circle(a.start, b)
+        || on_sweep_circle(b.start, a)
+        || on_sweep_circle(a.end, b)
+        || on_sweep_circle(b.end, a)
+        || join_a.is_some_and(|join| join.meets_sweep(b) || join_b.is_some_and(|other| join.meets_join(other)))
+        || join_b.is_some_and(|join| join.meets_sweep(a))
+    {
+        return true;
+    }
+    let (r1, r2, centers) = (squared_distance(a.center, a.start), squared_distance(b.center, b.start), squared_distance(a.center, b.center));
+    if centers == 0 {
+        // Coincident sweeps overlap iff one contains an endpoint ray of the other. The
+        // authored end need not itself lie on the circle, so test rays on equal circles.
+        return r1 == r2 && [(a.end, b), (b.end, a)].into_iter().any(|(end, arc)| integer_ray_in_arc(arc, relative(end, arc.center)));
+    }
+    // Separate disjoint, tangent and secant circles in integer space before taking a root.
+    // The validated ±1 m coordinates bound both nonnegative products below u128::MAX.
+    let discriminant = (4 * r1 as u128 * r2 as u128).checked_sub((centers - r1 - r2).unsigned_abs().pow(2));
+    let Some(discriminant) = discriminant else { return false };
+    let (dx, dy) = delta(a.center, b.center);
+    let denom = 2.0 * centers as f64;
+    let along_a = (centers + r1 - r2) as f64 / denom;
+    let along_b = (r1 - r2 - centers) as f64 / denom;
+    let across = (discriminant as f64).sqrt() / denom;
+    [-across, across]
+        .into_iter()
+        .any(|t| ray_in_arc(a, along_a * dx - t * dy, along_a * dy + t * dx) && ray_in_arc(b, along_b * dx - t * dy, along_b * dy + t * dx))
+}
+
+/// An exact tangent through the authored end must not miss after floating-point root rounding.
+#[cfg(test)]
+#[test]
+fn tangent_segment_meets_exact_radius_arc_end() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcEdge { center: p(0, 0), start: p(5_000_000, 0), end: p(3_000_000, 4_000_000), direction: Direction::Clockwise };
+    let (a, b) = (p(5_800_000, 1_900_000), p(-4_200_000, 9_400_000));
+    assert!(RadialJoin::of(arc).is_none());
+    assert!(segment_meets_arc(a, b, arc));
+    assert!(segment_meets_arc(b, a, arc));
+}
+
+/// A shared authored end must meet even when rounded circle intersections miss both sweeps.
+#[cfg(test)]
+#[test]
+fn exact_radius_arcs_meet_at_shared_end() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let end = p(3_000_000, 4_000_000);
+    let a = ArcEdge { center: p(0, 0), start: p(5_000_000, 0), end, direction: Direction::Clockwise };
+    let b = ArcEdge { center: p(3_793_359, 6_720_088), start: p(3_793_359, 9_553_513), end, direction: Direction::Counterclockwise };
+    assert!(RadialJoin::of(a).is_none() && RadialJoin::of(b).is_none());
+    assert!(arcs_meet(a, b));
+    assert!(arcs_meet(b, a));
+}
+
+/// Count half-open ray crossings using the start-radius circle followed by a radial join
+/// from its projected end to the authored end (at most 1 nm). That closes the fill path at
+/// the shared vertex without treating nearby independent edges as meeting. Sweep interiors
+/// exclude tangencies (even parity); a sweep endpoint counts when its adjacent arc has Y > ray Y.
+pub(crate) fn arc_horizontal_crossings(point: Point, arc: ArcEdge) -> usize {
+    let (px, py) = relative(point, arc.center);
+    let (sx, sy) = relative(arc.start, arc.center);
+    let (ex, ey) = relative(arc.end, arc.center);
+    let r_sq = squared_distance(arc.center, arc.start);
+    let e_sq = squared_distance(arc.center, arc.end);
+    let mut count = 0;
+    let root_sq = r_sq - py * py;
+    if root_sq > 0 {
+        let root_sq = root_sq as u128;
+        for side in [-1, 1] {
+            if cmp_radicals(side, root_sq, px, 1).is_gt() && strictly_in_arc(arc, side, root_sq, py) {
+                count += 1;
+            }
+        }
+    }
+    let dir = if arc.direction == Direction::Clockwise { 1 } else { -1 };
+    if sy == py && sx > px && (dir * sx > 0 || (sx == 0 && sy < 0)) {
+        count += 1;
+    }
+    let end_y = cmp_radicals(ey, r_sq as u128, py, e_sq as u128);
+    if end_y.is_eq() && cmp_radicals(ex, r_sq as u128, px, e_sq as u128).is_gt() && (-dir * ex > 0 || (ex == 0 && ey < 0)) {
+        count += 1;
+    }
+    // A radial join's ray intersection is X = ex * py / ey. A horizontal join (ey == 0)
+    // cannot straddle the ray ordinate, so there is no division or rounding at that case.
+    if end_y.is_gt() != (ey > py) && (ex * py - px * ey).signum() == ey.signum() {
+        count += 1;
+    }
+    count
 }

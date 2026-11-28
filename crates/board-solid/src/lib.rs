@@ -14,7 +14,7 @@ use pcbcraft_engine::board::{
 };
 use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{
-    Body, Result, Transform,
+    Body, ErrorCode, GeometryError, Result, Transform,
     substrate::{self, BoardPoint, OutlinePath, RoundDrill},
 };
 
@@ -58,10 +58,10 @@ impl BoardSolid {
     /// Use the stackup's finished thickness declaration, not the minimum or sum of stock plies.
     /// The solid is in the shared board/1 frame: the origin at board zero, +X along board X, +Y
     /// along board −Y, and Z = 0 at the finished top surface, so the body spans −thickness..0.
-    /// An invalid outline or unavailable kernel is returned to the caller without changing board
-    /// state or undo.
+    /// An invalid outline, curved Board Outline drawing, or unavailable kernel is returned to
+    /// the caller without changing board state or undo.
     pub fn build(board: BoardView<'_>) -> Result<Self> {
-        let (thickness, outline, drills) = board_profile(board);
+        let (thickness, outline, drills) = board_profile(board)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
         let body = substrate::build(&outline, &drills, thickness.nm())?.transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
@@ -70,31 +70,37 @@ impl BoardSolid {
 
 /// Build a disposable 3D display mesh and report the same thickness source as the solid.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
-    let (thickness, outline, drills) = board_profile(board);
+    let (thickness, outline, drills) = board_profile(board)?;
     Ok((substrate::display_board(&outline, &drills, thickness.nm(), chord_nm)?, thickness))
 }
 
 /// Return planar board stock for surface artwork in the same frame as the display mesh.
 pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar::Regions> {
-    substrate::planar_outline(&outline_paths(board))
+    substrate::planar_outline(&outline_paths(board)?)
 }
 
 /// Collect the board/1 outline for both the substrate and surface artwork.
-fn outline_paths(board: BoardView<'_>) -> Vec<OutlinePath> {
+fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
     let outline_layers: BTreeSet<_> =
         board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
     board
         .drawings()
         .into_iter()
         .filter(|drawing| outline_layers.contains(&drawing.layer))
-        .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
+        .map(|drawing| {
+            if !drawing.arcs.is_empty() {
+                return Err(GeometryError::new(ErrorCode::InvalidParams, "board substrate does not yet support curved Board Outline drawings"));
+            }
+            Ok(OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
+        })
         .collect()
 }
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
-fn board_profile(board: BoardView<'_>) -> (Thickness, Vec<OutlinePath>, Vec<RoundDrill>) {
+fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
+    let outline = outline_paths(board)?;
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         // Circular pad drills only; plated slot openings are not yet subtracted.
@@ -104,7 +110,7 @@ fn board_profile(board: BoardView<'_>) -> (Thickness, Vec<OutlinePath>, Vec<Roun
         pads.chain(holes)
     });
     let drills: Vec<_> = vias.chain(footprints).collect();
-    (thickness, outline_paths(board), drills)
+    Ok((thickness, outline, drills))
 }
 
 /// Convert an editor point to board/1 XY in nanometres. Exchange and display share the

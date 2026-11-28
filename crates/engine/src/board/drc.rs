@@ -11,7 +11,7 @@
 //! and solder mask checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
-    geometry::Contour,
+    geometry::{ArcEdge, Contour, arc_bounds, arc_horizontal_crossings, arcs_meet, point_on_arc, point_on_segment, segment_meets_arc},
     setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
@@ -155,18 +155,46 @@ impl Findings {
     }
 }
 
-/// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
-fn in_polygon(point: Point, polygon: &[Point]) -> bool {
+/// Half-open ray casting for a closed outline. Straight-only contours keep the legacy fill
+/// convention. For a contour with arcs, exact boundary points are outside the fill.
+fn in_contour(point: Point, contour: &OutlineContour) -> bool {
+    if point.x_nm < contour.bounds[0] || point.x_nm > contour.bounds[2] || point.y_nm < contour.bounds[1] || point.y_nm > contour.bounds[3] {
+        return false;
+    }
     let (x, y) = (point.x_nm as f64, point.y_nm as f64);
-    let mut inside = false;
-    for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
+    let mut crossings = 0usize;
+    for edge in &contour.edges {
+        match *edge {
+            ContourEdge::Line(a, b) => {
+                if contour.curved {
+                    if point_on_segment(point, a, b) {
+                        return false;
+                    }
+                    // Use the exact sign of X_intersection - X_query, not a rounded
+                    // intersection coordinate. Keep the historical straight-only path below.
+                    let dx = i128::from(b.x_nm - a.x_nm);
+                    let dy = i128::from(b.y_nm - a.y_nm);
+                    let px = i128::from(point.x_nm - a.x_nm);
+                    let py = i128::from(point.y_nm - a.y_nm);
+                    if (a.y_nm > point.y_nm) != (b.y_nm > point.y_nm) && (dx * py - dy * px).signum() == dy.signum() {
+                        crossings += 1;
+                    }
+                } else {
+                    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+                    if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+                        crossings += 1;
+                    }
+                }
+            }
+            ContourEdge::Arc(arc) => {
+                if point_on_arc(point, arc) {
+                    return false;
+                }
+                crossings += arc_horizontal_crossings(point, arc);
+            }
         }
     }
-    inside
+    crossings % 2 == 1
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -660,26 +688,74 @@ impl BoardView<'_> {
     }
 }
 
-/// The board's Board Outline drawings: closed polygons that bound the board, and every
-/// edge, closed or open, that copper must keep its edge clearance from. Closed polygons whose
+/// One edge of a closed Board Outline contour: either a straight segment or a true circular arc.
+#[derive(Clone, Copy)]
+enum ContourEdge {
+    Line(Point, Point),
+    Arc(ArcEdge),
+}
+
+impl ContourEdge {
+    /// First endpoint of this edge.
+    fn start(self) -> Point {
+        match self {
+            Self::Line(a, _) => a,
+            Self::Arc(arc) => arc.start,
+        }
+    }
+
+    /// Closed integer bounds `[min x, min y, max x, max y]` of this edge.
+    fn bounds(self) -> [i64; 4] {
+        match self {
+            Self::Line(a, b) => [a.x_nm.min(b.x_nm), a.y_nm.min(b.y_nm), a.x_nm.max(b.x_nm), a.y_nm.max(b.y_nm)],
+            Self::Arc(arc) => arc_bounds(arc),
+        }
+    }
+}
+
+/// One closed Board Outline contour of straight and circular-arc edges with cached bounds.
+pub(super) struct OutlineContour {
+    edges: Vec<ContourEdge>,
+    bounds: [i64; 4],
+    curved: bool,
+}
+
+#[cfg(test)]
+impl OutlineContour {
+    /// Build a straight-edged closed outline contour and its bounding box for DRC tests.
+    fn straight(points: &[Point]) -> Self {
+        let mut edges = Vec::with_capacity(points.len());
+        let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
+            let edge = ContourEdge::Line(start, end);
+            let eb = edge.bounds();
+            bounds = [bounds[0].min(eb[0]), bounds[1].min(eb[1]), bounds[2].max(eb[2]), bounds[3].max(eb[3])];
+            edges.push(edge);
+        }
+        Self { edges, bounds, curved: false }
+    }
+}
+
+/// The board's Board Outline drawings: closed contours that bound the board, and every
+/// edge, closed or open, that copper must keep its edge clearance from. Closed contours whose
 /// boundaries cross, touch or share an edge are grouped into one union component, while each
-/// disjoint closed polygon forms its own component. A point is on the board when it lies
+/// disjoint closed contour forms its own component. A point is on the board when it lies
 /// inside an odd number of components: an outer contour (or union of meeting outer contours)
 /// is board, a disjoint contour nested inside it is a cut-out, and one nested inside a
-/// cut-out is board again, as for the 3D board substrate. Each multi-polygon component is
+/// cut-out is board again, as for the 3D board substrate. Each multi-contour component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
-    pub(super) polygons: Vec<Vec<Point>>,
-    /// The drawing of each closed polygon, in the order of `polygons`.
+    pub(super) polygons: Vec<OutlineContour>,
+    /// The drawing of each closed contour, in the order of `polygons`.
     drawings: Vec<Uuid>,
-    /// Connected component index of each closed polygon under boundary meeting.
+    /// Connected component index of each closed contour under boundary meeting.
     component: Vec<usize>,
     /// Number of connected components in `component`.
     component_count: usize,
-    /// Multi-polygon components whose boundaries meet: marker point and sorted drawing UUIDs.
+    /// Multi-contour components whose boundaries meet: marker point and sorted drawing UUIDs.
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
 }
@@ -689,25 +765,23 @@ pub(super) struct OutlineEdge {
     closed: bool,
     start: Point,
     end: Point,
+    arc: Option<ArcEdge>,
 }
 
 impl OutlineEdge {
-    /// Measure the shared gap and distinguish interior penetration from boundary contact.
+    /// Measure the shared gap to this straight or circular-arc edge and distinguish interior
+    /// penetration from boundary contact.
     fn measure(&self, contour: &Contour) -> (f64, bool) {
-        let gap = contour.gap(&Contour::capsule(self.start, self.end, 0.));
-        let crosses = gap < 0. || (gap == 0. && contour.penetrates_segment(self.start, self.end));
-        (gap, crosses)
+        if let Some(arc) = self.arc {
+            let gap = contour.gap_to_arc(arc);
+            let crosses = gap < 0. || (gap == 0. && contour.penetrates_arc(arc));
+            (gap, crosses)
+        } else {
+            let gap = contour.gap(&Contour::capsule(self.start, self.end, 0.));
+            let crosses = gap < 0. || (gap == 0. && contour.penetrates_segment(self.start, self.end));
+            (gap, crosses)
+        }
     }
-}
-
-/// The edges of a closed polygon, including its closing edge.
-fn polygon_edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
-    polygon.iter().copied().zip(polygon.iter().copied().cycle().skip(1))
-}
-
-/// Closed bounds `[min x, min y, max x, max y]` of a point set.
-fn point_bounds(points: &[Point]) -> [i64; 4] {
-    points.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, p| [b[0].min(p.x_nm), b[1].min(p.y_nm), b[2].max(p.x_nm), b[3].max(p.y_nm)])
 }
 
 /// Whether two closed bounds share at least one point.
@@ -715,21 +789,26 @@ fn bounds_meet(a: [i64; 4], b: [i64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-/// Whether two closed polygons cross, touch or share any boundary point, exactly in integer
-/// nanometers. Only edges that reach the other polygon's bounds are compared, so contours far
-/// apart, or a small cut-out well inside the outer contour, cost little.
-fn polygons_meet(a: &[Point], b: &[Point]) -> bool {
-    let (a_bounds, b_bounds) = (point_bounds(a), point_bounds(b));
-    if !bounds_meet(a_bounds, b_bounds) {
+/// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
+/// the other contour's bounds are compared, so contours far apart, or a small cut-out well
+/// inside the outer contour, cost little.
+fn contours_meet(a: &OutlineContour, b: &OutlineContour) -> bool {
+    if !bounds_meet(a.bounds, b.bounds) {
         return false;
     }
-    let b_edges: Vec<_> = edges_near(b, a_bounds).collect();
-    edges_near(a, b_bounds).any(|(p, q)| b_edges.iter().any(|&(r, s)| courtyard::segments_meet(p, q, r, s)))
-}
-
-/// The edges of a closed polygon whose bounds meet the given bounds.
-fn edges_near(polygon: &[Point], bounds: [i64; 4]) -> impl Iterator<Item = (Point, Point)> + '_ {
-    polygon_edges(polygon).filter(move |&(p, q)| bounds_meet(point_bounds(&[p, q]), bounds))
+    let b_edges: Vec<_> = b.edges.iter().copied().filter(|edge| bounds_meet(edge.bounds(), a.bounds)).collect();
+    a.edges.iter().copied().filter(|edge| bounds_meet(edge.bounds(), b.bounds)).any(|u| {
+        b_edges.iter().any(|&v| {
+            bounds_meet(u.bounds(), v.bounds())
+                && match (u, v) {
+                    (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
+                    (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => {
+                        segment_meets_arc(p, q, arc)
+                    }
+                    (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
+                }
+        })
+    })
 }
 
 /// The copper's smallest distance to any outline edge, and whether an edge enters its interior.
@@ -748,7 +827,10 @@ fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
         .iter()
         .map(|edge| (edge, edge.measure(contour)))
         .min_by(|(_, (a_gap, a_crosses)), (_, (b_gap, b_crosses))| b_crosses.cmp(a_crosses).then_with(|| a_gap.total_cmp(b_gap)))?;
-    Some(contour.gap_midpoint(&Contour::capsule(edge.start, edge.end, 0.)))
+    Some(match edge.arc {
+        Some(arc) => contour.gap_midpoint_to_arc(arc),
+        None => contour.gap_midpoint(&Contour::capsule(edge.start, edge.end, 0.)),
+    })
 }
 
 /// Use the authored endpoints to locate off-board arc copper. Edge distances separately
@@ -767,13 +849,17 @@ impl Outline {
         !crosses && gap >= clearance_nm as f64 && self.contains(contour)
     }
 
-    /// Group closed outline polygons whose boundaries meet, as used by the board containment test.
-    pub(super) fn closed_components(&self) -> Vec<Vec<&[Point]>> {
+    /// Group straight closed outline polygons whose boundaries meet, as used by the board
+    /// containment test. Returns `None` when any closed outline contour has a curved arc edge.
+    pub(super) fn closed_components(&self) -> Option<Vec<Vec<Vec<Point>>>> {
+        if self.polygons.iter().any(|contour| contour.curved) {
+            return None;
+        }
         let mut components = vec![Vec::new(); self.component_count];
         for (polygon, &component) in self.polygons.iter().zip(&self.component) {
-            components[component].push(polygon.as_slice());
+            components[component].push(polygon.edges.iter().map(|edge| edge.start()).collect());
         }
-        components
+        Some(components)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
@@ -788,7 +874,7 @@ impl Outline {
         let mut seen = vec![false; self.component_count];
         let mut around = 0usize;
         for (polygon, &comp) in self.polygons.iter().zip(&self.component) {
-            if !seen[comp] && in_polygon(point, polygon) {
+            if !seen[comp] && in_contour(point, polygon) {
                 seen[comp] = true;
                 around += 1;
             }
@@ -805,10 +891,15 @@ impl Outline {
     pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
         let mut off = outline_anchors(contour).into_iter().filter(|point| !self.on_board(*point));
         let point = off.next()?;
-        let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
+        let on_edge = |p: Point| {
+            self.edges.iter().any(|edge| match edge.arc {
+                Some(arc) => point_on_arc(p, arc),
+                None => courtyard::segments_meet(p, p, edge.start, edge.end),
+            })
+        };
         let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
         let around =
-            self.polygons.iter().zip(&self.drawings).filter(|(polygon, _)| in_polygon(point, polygon)).map(|(_, drawing)| *drawing).collect();
+            self.polygons.iter().zip(&self.drawings).filter(|(contour, _)| in_contour(point, contour)).map(|(_, drawing)| *drawing).collect();
         Some((marker, around))
     }
 
@@ -818,13 +909,13 @@ impl Outline {
     /// enclosing components so meeting outer contours do not outrank a nested cut-out.
     fn innermost_cut_out(&self, contour: &Contour) -> Option<Uuid> {
         let point = outline_anchors(contour).into_iter().find(|point| !self.on_board(*point))?;
-        let enclosing: Vec<(usize, &[Point], Uuid)> = self
+        let enclosing: Vec<(usize, &OutlineContour, Uuid)> = self
             .polygons
             .iter()
             .zip(&self.drawings)
             .zip(&self.component)
-            .filter(|((polygon, _), _)| in_polygon(point, polygon))
-            .map(|((polygon, drawing), &comp)| (comp, polygon.as_slice(), *drawing))
+            .filter(|((polygon, _), _)| in_contour(point, polygon))
+            .map(|((polygon, drawing), &comp)| (comp, polygon, *drawing))
             .collect();
         enclosing
             .iter()
@@ -832,7 +923,7 @@ impl Outline {
                 let mut seen = vec![false; self.component_count];
                 let mut depth = 0usize;
                 for &(other_comp, outer, _) in &enclosing {
-                    if other_comp != comp && !seen[other_comp] && poly.first().is_some_and(|&v| in_polygon(v, outer)) {
+                    if other_comp != comp && !seen[other_comp] && poly.edges.first().is_some_and(|edge| in_contour(edge.start(), outer)) {
                         seen[other_comp] = true;
                         depth += 1;
                     }
@@ -868,7 +959,8 @@ impl Outline {
 
 impl BoardView<'_> {
     /// Collect Board Outline drawings shared by DRC and route planning. Open paths contribute
-    /// edges only; closed drawings contribute a polygon and their closing edge.
+    /// edges only; closed drawings contribute a contour and their closing edge, preserving
+    /// true circular-arc edges without chord approximation.
     pub(super) fn outline_edges(self) -> Outline {
         let layers = self.layers();
         let outline: Vec<_> = self
@@ -876,21 +968,35 @@ impl BoardView<'_> {
             .into_iter()
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
             .collect();
-        let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
-        let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
-        let edges = outline
-            .iter()
-            .flat_map(|drawing| {
-                let points = &drawing.points;
-                let count = if drawing.closed { points.len() } else { points.len().saturating_sub(1) };
-                (0..count).map(move |i| OutlineEdge {
-                    drawing: drawing.id,
-                    closed: drawing.closed,
-                    start: points[i],
-                    end: points[(i + 1) % points.len()],
-                })
-            })
-            .collect();
+        let mut polygons = Vec::new();
+        let mut drawings = Vec::new();
+        let mut edges = Vec::new();
+        for drawing in &outline {
+            let points = &drawing.points;
+            let count = if drawing.closed { points.len() } else { points.len().saturating_sub(1) };
+            let mut contour_edges = Vec::with_capacity(if drawing.closed { count } else { 0 });
+            let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+            for i in 0..count {
+                let start = points[i];
+                let end = points[(i + 1) % points.len()];
+                let arc =
+                    drawing.arcs.iter().find(|arc| arc.edge == i).map(|arc| ArcEdge { center: arc.center, start, end, direction: arc.direction });
+                edges.push(OutlineEdge { drawing: drawing.id, closed: drawing.closed, start, end, arc });
+                if drawing.closed {
+                    let edge = match arc {
+                        Some(arc) => ContourEdge::Arc(arc),
+                        None => ContourEdge::Line(start, end),
+                    };
+                    let eb = edge.bounds();
+                    bounds = [bounds[0].min(eb[0]), bounds[1].min(eb[1]), bounds[2].max(eb[2]), bounds[3].max(eb[3])];
+                    contour_edges.push(edge);
+                }
+            }
+            if drawing.closed {
+                polygons.push(OutlineContour { edges: contour_edges, bounds, curved: !drawing.arcs.is_empty() });
+                drawings.push(drawing.id);
+            }
+        }
         let mut component = vec![usize::MAX; polygons.len()];
         let mut component_count = 0usize;
         let mut ambiguous = Vec::new();
@@ -904,15 +1010,17 @@ impl BoardView<'_> {
             while let Some(i) = stack.pop() {
                 members.push(i);
                 for (j, other) in polygons.iter().enumerate() {
-                    if component[j] == usize::MAX && polygons_meet(&polygons[i], other) {
+                    if component[j] == usize::MAX && contours_meet(&polygons[i], other) {
                         component[j] = component_count;
                         stack.push(j);
                     }
                 }
             }
             if members.len() > 1 {
-                let mut pairs: Vec<(Uuid, Point)> =
-                    members.into_iter().map(|idx| (drawings[idx], polygons[idx].first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }))).collect();
+                let mut pairs: Vec<(Uuid, Point)> = members
+                    .into_iter()
+                    .map(|idx| (drawings[idx], polygons[idx].edges.first().map(|edge| edge.start()).unwrap_or(Point { x_nm: 0, y_nm: 0 })))
+                    .collect();
                 pairs.sort_by_key(|(id, _)| *id);
                 if let Some(&(_, at)) = pairs.first() {
                     let ids: Vec<Uuid> = pairs.into_iter().map(|(id, _)| id).collect();

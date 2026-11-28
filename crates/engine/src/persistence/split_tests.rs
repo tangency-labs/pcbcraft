@@ -546,7 +546,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => CURRENT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::FILLED_DRAWING_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::CURVED_DRAWING_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
         path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
@@ -581,7 +581,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::FILLED_DRAWING_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::CURVED_DRAWING_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1616,4 +1616,104 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     let _ = take_padstack_scan_visits();
     assert_eq!(super::documents::check_board_document_size(&bad_override).unwrap_err(), override_err);
     assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+}
+
+/// Phase 31 checks board drawings one item per step for curved-drawing write-format selection,
+/// short-circuits on the first curved drawing, matches `Project::board_write_format()` and
+/// `check_board_document_size`, and restores the lower precedence format once curved drawings are removed.
+#[test]
+fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
+    use crate::{ADD_DRAWING, DELETE_DRAWING, board::drawing::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Metered drawing checks","create_board":true})).unwrap();
+    let outline_layer =
+        s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let straight_points = |index: i64| json!([{"x_nm":index * 5_000_000,"y_nm":0},{"x_nm":index * 5_000_000 + 2_000_000,"y_nm":0}]);
+    for index in 0..4_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+
+    let straight = s.snapshot().unwrap();
+    let mut encoder = DocumentsEncoder::new(straight.clone());
+    let mut seen_straight = Vec::new();
+    let straight_docs = bounded_document_steps("straight drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_drawing_checks_progress() {
+            seen_straight.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_straight, vec![0, 1, 2, 3, 4], "phase 31 must check one straight drawing per step");
+    assert_eq!(straight_docs, encode_documents(straight.clone()).unwrap());
+    let straight_board: Value = serde_json::from_slice(&straight_docs[&board_path(&straight_docs)]).unwrap();
+    assert_eq!(straight_board["format"], CURRENT_BOARD_FORMAT);
+    assert_eq!(straight.board_write_format(), CURRENT_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&straight).is_ok());
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Metered curved short-circuit","create_board":true})).unwrap();
+    let outline_layer =
+        s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    for index in 0..2_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+    apply(
+        &mut s,
+        ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "points": [{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}],
+            "arcs": [{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}],
+            "closed": false
+        }),
+    );
+    let curved_id = s.project().unwrap().board.drawings.as_ref().unwrap().items.last().unwrap().id;
+    for index in 3..5_i64 {
+        apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
+    }
+
+    let curved = s.snapshot().unwrap();
+    let mut encoder = DocumentsEncoder::new(curved.clone());
+    let mut seen_curved = Vec::new();
+    let curved_docs = bounded_document_steps("curved drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_drawing_checks_progress() {
+            seen_curved.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_curved, vec![0, 1, 2], "phase 31 must short-circuit on the first curved drawing");
+    assert_eq!(curved_docs, encode_documents(curved.clone()).unwrap());
+    let curved_board: Value = serde_json::from_slice(&curved_docs[&board_path(&curved_docs)]).unwrap();
+    assert_eq!(curved_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(curved.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&curved).is_ok());
+    assert_eq!(encode_documents(decode_documents(&curved_docs).unwrap()).unwrap(), curved_docs);
+
+    // Curved drawings take precedence over board-only footprints and pad overrides, and revert once removed.
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let mut combined = (*s.snapshot().unwrap()).clone();
+    let fp = Arc::make_mut(&mut combined.board).footprints_mut().last_mut().unwrap();
+    fp.board_reference = Some("FID1".into());
+    let combined = Arc::new(combined);
+    let combined_docs = encode_documents(combined.clone()).unwrap();
+    let combined_board: Value = serde_json::from_slice(&combined_docs[&board_path(&combined_docs)]).unwrap();
+    assert_eq!(combined_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(combined.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&combined).is_ok());
+
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":curved_id}));
+    let mut reverted = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut reverted.board).footprints_mut().last_mut().unwrap().board_reference = Some("FID1".into());
+    let reverted = Arc::new(reverted);
+    let reverted_docs = encode_documents(reverted.clone()).unwrap();
+    let reverted_board: Value = serde_json::from_slice(&reverted_docs[&board_path(&reverted_docs)]).unwrap();
+    assert_eq!(reverted_board["format"], super::documents::BOARD_ONLY_FORMAT);
+    assert_eq!(reverted.board_write_format(), super::documents::BOARD_ONLY_FORMAT);
+    assert!(super::documents::check_board_document_size(&reverted).is_ok());
 }

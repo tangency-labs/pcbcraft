@@ -60,7 +60,7 @@ expose both placement scopes.
 - The built-in Assistant requests a compact MCP command catalog with `list_commands` and `detail: false`, so it can read the full list of command IDs and short summaries within its tool output limit. `list_commands` still returns full descriptors by default, and `describe_command` returns the schema for an individual command (#636).
 - Live MCP UI input (`ui.click`, `ui.drag`, `ui.key`, `ui.text`, `ui.move`, `ui.scroll`) now works in detached editor windows as well as the main window. Input needs the addressed window's focus and current layout, and is cancelled on focus loss, physical input, a resize, redocking, closing the window or a revoked connection. See [UI automation](docs/automation/ui-automation.md).
 - Live MCP can size a native window for a recording: `ui.resize` requests a client size in logical points and `ui.window` reports the measured size, scale and maximized/fullscreen state, with the request shown as applied, pending or constrained. See [UI automation](docs/automation/ui-automation.md#size-a-window-for-recording).
-- Copper zones can remove islands that touch no pad, via or track of their net (**Remove unconnected islands** in zone Properties, `remove_unconnected_islands` in zone options). Fill inspection now lists each removed island with its reason, area and bounds (#232). Normal board saves and packed exports use `pcbcraft-board/59`, even without zones. Each saved zone records the option explicitly; boards in format 43 or earlier supported formats load with it off.
+- Copper zones can remove islands that touch no pad, via or track of their net (**Remove unconnected islands** in zone Properties, `remove_unconnected_islands` in zone options). Fill inspection now lists each removed island with its reason, area and bounds (#232). Board format 59 adds this policy even for boards that have no zones. Each saved zone records the option explicitly; boards in format 43 or earlier supported formats load with it off.
 - Resolve complete pin/pad counterpart sets through the engine and the read-only `resolve_counterparts` MCP tool, including shared symbol-unit appearances, multiple lands per terminal and explicit unavailable states. Existing singular `cross_probe` responses are unchanged; exact cross-view pin/pad highlighting remains a follow-up.
 - Export a board and its component models as one STEP assembly for SolidCraft's Insert STEP: the board solid, each used model written once, and one occurrence per bound footprint at its component pose, with bottom parts turned over, not mirrored. When a move leaves the substrate unchanged, only the moved parts' placements change geometrically. Models are supplied by the caller for now; nothing is stored. See [board assembly](docs/design/geometry-kernel.md#board-assembly).
 
@@ -77,6 +77,16 @@ optional marks alongside the format 42 records, and format 59 retains those
 marks. Format 42 boards still open but reject stored marks. Releases predating
 format 43 cannot read it. Clearing the last mark omits the list without
 changing the current save format. This change does not add reports.
+
+Board drawings can store circular-arc edges, distinct from circular copper
+tracks. Only boards with curved drawings write `pcbcraft-board/76`; other
+boards keep writing their existing current format (`/62` with filled silkscreen
+polygons, `/61` with board-only footprints, `/60` with board-local pad
+overrides, or `/59` otherwise), with or without test-point marks. Only board
+clipboard selections containing curved drawings use `pcbcraft-clipboard/13`
+(retaining filled silkscreen polygons and pinned definitions). Readers predating
+those formats refuse the curved files or fragments rather than silently
+replacing arcs with straight lines.
 
 `list_commands` adds the command API version, a catalog revision and the
 optional protocol features the build offers, so an agent can tell when the

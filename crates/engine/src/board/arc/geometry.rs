@@ -52,9 +52,20 @@ impl ArcGeometry {
     /// coordinates/widths, and endpoints more than 1 nm off the start circle.
     pub fn from_track(arc: &ArcTrack) -> Result<Self, String> {
         arc.validate()?;
-        let center = (arc.center.x_nm as f64, arc.center.y_nm as f64);
-        let start = (arc.start.x_nm as f64, arc.start.y_nm as f64);
-        let end = (arc.end.x_nm as f64, arc.end.y_nm as f64);
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)
+    }
+
+    /// Derive exact unexpanded circular geometry from a validated drawing [`ArcEdge`].
+    pub(in crate::board) fn from_edge(arc: crate::board::geometry::ArcEdge) -> Result<Self, String> {
+        super::validate_arc_geometry(arc.center, arc.start, arc.end)?;
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, 0.0)
+    }
+
+    /// Build exact circular sweep geometry after endpoint and center validation.
+    fn from_validated(center_pt: Point, start_pt: Point, end_pt: Point, direction: Direction, half_width: f64) -> Result<Self, String> {
+        let center = (center_pt.x_nm as f64, center_pt.y_nm as f64);
+        let start = (start_pt.x_nm as f64, start_pt.y_nm as f64);
+        let end = (end_pt.x_nm as f64, end_pt.y_nm as f64);
         let radius = (start.0 - center.0).hypot(start.1 - center.1);
         if !(radius > 0.0 && radius.is_finite()) {
             return Err("an arc needs a nonzero finite radius".into());
@@ -64,7 +75,7 @@ impl ArcGeometry {
         let end_angle = ey.atan2(ex);
         let scale = radius / ex.hypot(ey);
         let circular_end = (center.0 + ex * scale, center.1 + ey * scale);
-        let mut sweep = match arc.direction {
+        let mut sweep = match direction {
             Direction::Clockwise => (end_angle - start_angle).rem_euclid(TAU),
             Direction::Counterclockwise => (start_angle - end_angle).rem_euclid(TAU),
         };
@@ -72,13 +83,13 @@ impl ArcGeometry {
         // Near 0 or TAU, `atan2` subtraction can round to 0 or flip order across adjacent ULPs.
         // Decide tiny sweep vs near-full circle from exact integer cross and dot products.
         if sweep <= 1e-12 || sweep >= TAU - 1e-12 {
-            let (sx, sy) = (arc.start.x_nm as i128 - arc.center.x_nm as i128, arc.start.y_nm as i128 - arc.center.y_nm as i128);
-            let (ex, ey) = (arc.end.x_nm as i128 - arc.center.x_nm as i128, arc.end.y_nm as i128 - arc.center.y_nm as i128);
+            let (sx, sy) = (start_pt.x_nm as i128 - center_pt.x_nm as i128, start_pt.y_nm as i128 - center_pt.y_nm as i128);
+            let (ex, ey) = (end_pt.x_nm as i128 - center_pt.x_nm as i128, end_pt.y_nm as i128 - center_pt.y_nm as i128);
             let cross = sx * ey - sy * ex;
             let dot = sx * ex + sy * ey;
             if dot > 0 {
                 let delta = (cross.unsigned_abs() as f64).atan2(dot as f64).max(f64::MIN_POSITIVE);
-                let is_tiny = match arc.direction {
+                let is_tiny = match direction {
                     Direction::Clockwise => cross > 0,
                     Direction::Counterclockwise => cross < 0,
                 };
@@ -93,14 +104,14 @@ impl ArcGeometry {
             start,
             end,
             circular_end,
-            start_point: arc.start,
-            end_point: arc.end,
+            start_point: start_pt,
+            end_point: end_pt,
             start_angle,
             end_angle,
             sweep,
             complement,
-            direction: arc.direction,
-            half_width: arc.width_nm as f64 / 2.0,
+            direction,
+            half_width,
         })
     }
 
