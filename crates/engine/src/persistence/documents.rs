@@ -4093,13 +4093,16 @@ mod tests {
         loop {
             let _ = take_board_record_writes();
             let done = header.step(&mut stepped, &project).unwrap();
-            assert!(take_board_record_writes() <= 1);
+            let record_writes = take_board_record_writes();
+            assert!(record_writes <= 1);
             header_steps += 1;
-            if header.phase == HEADER_GROUPS && !done {
+            // Entering the group phase need not emit a group, and the last group can exit it.
+            let written = std::str::from_utf8(&stepped).unwrap();
+            let present = group_ids.iter().filter(|id| written.contains(id.as_str())).count();
+            if present != group_steps {
                 group_steps += 1;
-                let written = std::str::from_utf8(&stepped).unwrap();
-                let present = group_ids.iter().filter(|id| written.contains(id.as_str())).count();
-                assert_eq!(present, group_steps, "each step adds exactly one group record");
+                assert_eq!(present, group_steps, "each group step adds exactly one group record");
+                assert_eq!(record_writes, 1, "a group record counts toward the step budget");
             }
             if done {
                 break;
