@@ -31,5 +31,49 @@ Callers can request 0–256 detailed changes. The report keeps the first changes
 in UUID byte order, using kind for ties, and sets `truncated` if any details
 were omitted. A limit of zero asks for counts only. Larger limits are refused.
 The engine walks the sorted authored records and serializes properties only
-for details it keeps. The comparison does not resolve geometry or connectivity,
-compare rule sets, compute copper fill or routed length, or render an overlay.
+for details it keeps. This object comparison does not resolve copper geometry.
+
+## Compare routed length and connectivity
+
+`board::diff::electrical::compare` takes the same two revisions and board
+address. It returns a separate JSON-serializable report. Like the object
+comparison, it refuses boards that store circular arc tracks or via teardrops. When a board has an
+accepted baseline, a net must have the same complete eligible terminal group
+in the current schematic before its existing registry UUID can be used for
+comparison. The baseline does not itself store a net UUID. A new board without
+an accepted baseline uses current schematic intent. Terminal evidence across
+revisions uses persistent component UUIDs and logical terminal numbers. Shared terminals and saved branch lineage can rule out
+a one-to-one match but cannot create one. The lineage check follows replaced
+intermediate branches without crossing an already shared branch. The only
+pairing key is the scoped persistent net UUID: neither display names,
+terminal-set equality, nor list positions are substitutes. Pending
+topology changes, missing identities, absent counterparts and ambiguous
+matches have explicit reasons in `unmatched`. A terminal-free schematic group
+can match another terminal-free group by persistent UUID and receive copper
+from an explicitly assigned via, without standing in for an accepted terminal group.
+
+For matched nets, the engine compares the centreline length of straight
+segments, rounded per segment to a nanometre and reported in millimetres.
+Length only includes islands attributed unambiguously by their pad contacts or
+an existing explicit via assignment. An isolated track has no net of its own.
+Copper that cannot be attributed (for example, a detached track or an island
+contacting competing nets) is listed by revision and object UUID in
+`physical_only`, with its reason and, for a track, its physical length. Use
+the object comparison to see whether that copper was added, removed or changed.
+A length delta describes the attributable subtotal, not all copper that might
+have been intended for the net.
+
+A split counts an old island whose shared pads are on more than one new
+island; a join counts the reverse. Pads must exist on both sides under the
+same component, terminal and pad token. Missing lands and added pads are not
+treated as connections that broke. These are physical changes within one
+matched intent, not inferred logical continuity through a schematic split or
+merge. Comparing a revision with itself gives no change rows; diagnostics
+can still describe unmatchable intent on each side.
+
+The electrical comparison is on demand and uses physical lands, tracks and
+through vias. It searches overlapping bounds before checking exact contacts.
+Dense overlapping bounds can still produce many candidates. It does not
+include filled zones, via-barrel length, rules or
+manufacturing checks. No file-opening command, overlay or rendering is
+provided by either engine API.

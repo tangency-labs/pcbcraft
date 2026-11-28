@@ -10,6 +10,7 @@
 use super::geometry::{inside, segment_distance};
 use super::{
     arc::{ArcTrack, geometry::ArcGeometry},
+    clearance::BoundsIndex,
     definition::PadShape,
     geometry::Contour as PadContour,
     pair_index::{Bounds as PairBounds, Hit, PairIndex, Search},
@@ -672,6 +673,25 @@ impl CopperShape {
     }
 }
 
+/// Build linear revision-comparison islands, including direct pad contact, using
+/// the same exact contact predicate as routed islands. The count measures unordered
+/// bounds overlaps before the contact test; dense envelopes can still be expensive.
+pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Vec<Vec<usize>>, usize) {
+    // This traversal supplies its own candidates; skip building the pair index.
+    let mut builder = IslandBuilder::linear(lands, tracks, vias, |_| true);
+    let index = BoundsIndex::new(builder.bounds.clone());
+    let mut candidates = 0;
+    for (i, envelope) in builder.bounds.iter().copied().enumerate() {
+        for j in index.candidates(envelope, 0.).into_iter().take_while(|&j| j < i) {
+            candidates += 1;
+            if builder.routed_contact(i, j) {
+                join(&mut builder.parent, i, j);
+            }
+        }
+    }
+    (builder.finish(lands, tracks, vias).1, candidates)
+}
+
 /// Copper items (pads, tracks, vias and arcs together) below which island contact phases enumerate
 /// neighbors directly instead of building a bounds index. Retains the original small-board
 /// threshold for contact preparation.
@@ -715,6 +735,11 @@ enum Nearby {
 impl IslandBuilder {
     /// Capture bounded linear primitive contours once, without evaluating any contact pairs.
     pub(super) fn new(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
+        Self::linear(lands, tracks, vias, compares_every_pair)
+    }
+
+    /// Capture linear copper once for normal traversal or a caller-supplied candidate index.
+    fn linear(lands: &[Land], tracks: &[Track], vias: &[Via], pairwise: impl FnOnce(usize) -> bool) -> Self {
         let shapes: Vec<_> = lands
             .iter()
             .map(|l| CopperShape::Linear(l.contour()))
@@ -728,7 +753,7 @@ impl IslandBuilder {
             .chain(tracks.iter().map(|t| Some(vec![t.layer])))
             .chain(std::iter::repeat_n(None, vias.len()))
             .collect();
-        let pairwise = compares_every_pair(shapes.len());
+        let pairwise = pairwise(shapes.len());
         Self::with_path(lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(lands)
     }
 
@@ -867,16 +892,18 @@ impl IslandBuilder {
         self.node >= end
     }
 
-    /// Test one routed pair in node order (`i > j`), with any via first. Pad-only pairs
-    /// are checked separately by callers that need direct land overlap.
+    /// Test one copper pair in node order (`i > j`), including pads when the caller
+    /// enumerates them. A through via spans every copper layer.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
+        let (Some(a), Some(b), Some(first), Some(second)) = (self.bounds.get(i), self.bounds.get(j), self.shapes.get(i), self.shapes.get(j)) else {
+            return false;
+        };
         let layers = match (self.layers.get(i).and_then(Option::as_ref), self.layers.get(j).and_then(Option::as_ref)) {
             (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
             (None, Some(b)) | (Some(b), None) => !b.is_empty(),
             (None, None) => true,
         };
-        let (a, b) = (self.bounds[i], self.bounds[j]);
-        layers && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && self.shapes[i].touches(&self.shapes[j])
+        layers && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && first.touches(second)
     }
 
     /// Resolve export-only contact groups. Start a fresh builder's traversal at the first pad

@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) mod index;
+pub(super) use index::Tree as BoundsIndex;
 mod overlay;
 mod routing;
 pub(super) use routing::{RouteFragments, RouteObstacles};
