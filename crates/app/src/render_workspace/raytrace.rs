@@ -216,20 +216,28 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
     let mut substrate = Mesh::default();
     let mut copper = Mesh::default();
     let mut bounds = Aabb3::EMPTY;
-    scene::visit(mesh, board, thickness.nm(), super::copper::RAYTRACE_OFFSET_MM, request.isolated, |material, points, normal| {
-        let output = match material {
-            Material::Substrate => &mut substrate,
-            Material::Copper => &mut copper,
-        };
-        let vertex = output.positions.len() as u32;
-        output.positions.extend(points);
-        output.normals.extend([normal; 3]);
-        output.triangles.push([vertex, vertex + 1, vertex + 2]);
-        output.tri_face.push(0);
-        for point in points {
-            bounds.add(point);
-        }
-    })?;
+    scene::visit(
+        mesh,
+        board,
+        thickness.nm(),
+        super::copper::RAYTRACE_OFFSET_MM,
+        request.visible_layers,
+        request.visibility,
+        |material, points, normal| {
+            let output = match material {
+                Material::Substrate => &mut substrate,
+                Material::Copper => &mut copper,
+            };
+            let vertex = output.positions.len() as u32;
+            output.positions.extend(points);
+            output.normals.extend([normal; 3]);
+            output.triangles.push([vertex, vertex + 1, vertex + 2]);
+            output.tri_face.push(0);
+            for point in points {
+                bounds.add(point);
+            }
+        },
+    )?;
     cancel.check().map_err(|err| err.to_string())?;
     let mut meshes = Vec::new();
     if !substrate.triangles.is_empty() {
@@ -385,7 +393,13 @@ mod tests {
         session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
         let project = session.snapshot().unwrap();
         let copy = Arc::new((*project).clone());
-        let request = Request { view: ViewId(0), target: project.board_target().unwrap(), revision: session.revision(), isolated: None };
+        let request = Request {
+            view: ViewId(0),
+            target: project.board_target().unwrap(),
+            revision: session.revision(),
+            visible_layers: 0,
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+        };
         let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
         assert!(entry.matches(request, &Arc::clone(&project)));
         assert!(!entry.matches(request, &copy));
@@ -404,7 +418,13 @@ mod tests {
             .map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sensor-node.pc"), std::path::PathBuf::from);
         println!("Board fixture: {}", path.display());
         let project = pcbcraft_storage::preview(&path).unwrap();
-        let request = Request { view: ViewId(0), target: project.boards().next().unwrap().target, revision: 0, isolated: None };
+        let request = Request {
+            view: ViewId(0),
+            target: project.boards().next().unwrap().target,
+            revision: 0,
+            visible_layers: 0,
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+        };
         let started = std::time::Instant::now();
         let scene = build_scene(&project, request, &CancelToken::default()).unwrap();
         println!("Board scene build: {:?}", started.elapsed());

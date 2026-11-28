@@ -1,30 +1,42 @@
 //! Shared presentation for the board render workspace.
 use egui::{Color32, Context, Id, Pos2, Rect, Ui};
 use solidcraft_ui_kit::view_compass::{self, Compass, ViewAxes};
-use std::{fmt::Debug, hash::Hash};
+use std::{collections::BTreeSet, fmt::Debug, hash::Hash};
 
 use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
 /// Show the assembled board and copper-layer choices in a right-anchored workspace card.
-/// Returns its bounds, a collapse toggle and any newly selected layer or assembled view.
-pub fn layers_card<K: Copy + Eq + Hash + Debug>(
+/// Returns its bounds, a collapse toggle and a layer to toggle or a return to the assembled view.
+pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
     id: Id,
     area: Rect,
     collapsed: bool,
-    selected: Option<K>,
+    selected: &BTreeSet<K>,
     layers: &[(K, &str, Color32)],
 ) -> (Rect, bool, Option<Option<K>>) {
     let mut choice = None;
     let (rect, toggle) = workspace::floating_card_aligned(ui, id, "Layers", area, collapsed, true, |ui| {
-        if view_row(ui, id.with("surfaces"), "Board surfaces", TreeIcon::Board, selected.is_none()) {
+        if view_row(ui, id.with("surfaces"), "Board surfaces", TreeIcon::Board, selected.is_empty()) {
             choice = Some(None);
         }
         for &(key, name, color) in layers {
-            let active = selected == Some(key);
-            if view_row(ui, id.with(key), name, TreeIcon::Layer { color, active, editable: false }, active) {
+            let active = selected.contains(&key);
+            let toggled = ui
+                .push_id(key, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let eye = crate::board::layer_visibility(ui, name, active).clicked();
+                            view_row(ui, id.with(key), name, TreeIcon::Layer { color, active, editable: false }, active) || eye
+                        })
+                        .inner
+                    })
+                    .inner
+                })
+                .inner;
+            if toggled {
                 choice = Some(Some(key));
             }
         }
@@ -32,7 +44,37 @@ pub fn layers_card<K: Copy + Eq + Hash + Debug>(
     (rect, toggle, choice)
 }
 
-/// Show a left-anchored Browser when the project presents more than one board.
+/// Geometry categories controlled by the 3D workspace's visibility filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Visibility {
+    pub tracks: bool,
+    pub smd: bool,
+    pub through_hole: bool,
+    pub vias: bool,
+    pub plating: bool,
+}
+
+impl Visibility {
+    pub const ALL: Self = Self { tracks: true, smd: true, through_hole: true, vias: true, plating: true };
+    pub const LAYERS: Self = Self { vias: false, plating: false, ..Self::ALL };
+}
+
+/// Render the view's category toggles in the same collapsible card as the workspace layers.
+pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility: &mut Visibility) -> (Rect, bool) {
+    workspace::floating_card_aligned(ui, id, "Visibility filters", area, collapsed, true, |ui| {
+        for (value, label) in [
+            (&mut visibility.tracks, "Tracks"),
+            (&mut visibility.smd, "Surface-mount pads"),
+            (&mut visibility.through_hole, "Through-hole pads"),
+            (&mut visibility.vias, "Vias"),
+            (&mut visibility.plating, "Plating"),
+        ] {
+            crate::controls::checkbox(ui, value, label);
+        }
+    })
+}
+
+/// Show a left-anchored Browser whenever a project has a board.
 pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     ui: &Ui,
     id: Id,
@@ -41,7 +83,7 @@ pub fn boards_card<K: Copy + Eq + Hash + Debug>(
     boards: &[(K, &str)],
     selected: Option<K>,
 ) -> (Rect, bool, Option<K>) {
-    if boards.len() < 2 {
+    if boards.is_empty() {
         return (Rect::NOTHING, false, None);
     }
     let mut choice = None;

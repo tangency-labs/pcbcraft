@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pcbcraft_board_solid::board1_xy;
+use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{
     definition::CopperBinding,
     setup::{Layer, Side, Stratum},
@@ -13,7 +14,6 @@ use pcbcraft_geometry::{
     planar::{DisplayMesh, Operation, Regions},
 };
 use solidcore_record::Vec3;
-use uuid::Uuid;
 
 const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
@@ -36,15 +36,27 @@ pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
         .collect()
 }
 
+/// A request uses bits in the captured board's stack order, one per supported copper layer.
+pub(super) fn layer_bit(index: usize) -> u64 {
+    1_u64.checked_shl(index as u32).unwrap_or_default()
+}
+
 #[derive(Clone, Copy)]
 struct Face {
     side: Side,
     z: f64,
 }
 
-/// Emit exterior copper or one isolated layer. Inspections hide standalone via lands
-/// while leaving the openings through any tracks and pads present on that layer.
-pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, isolated: Option<Uuid>, mut emit: impl FnMut([Vec3; 3])) -> Result<()> {
+/// Emit exterior copper or the selected layers in physical stack order. Per-layer views can hide
+/// standalone via lands while leaving the openings in tracks and pads.
+pub(super) fn visit(
+    board: BoardView<'_>,
+    thickness_nm: i64,
+    offset_mm: f64,
+    visible_layers: u64,
+    visibility: Visibility,
+    mut emit: impl FnMut([Vec3; 3]),
+) -> Result<()> {
     let front = Face { side: Side::Front, z: offset_mm };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
     let stack = layers(board);
@@ -52,13 +64,13 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, iso
         .iter()
         .enumerate()
         .filter_map(|(index, layer)| {
-            if isolated.is_some_and(|id| id != layer.id) {
+            if visible_layers != 0 && visible_layers & layer_bit(index) == 0 {
                 return None;
             }
             let face = match layer.side {
                 Some(Side::Front) => front,
                 Some(Side::Back) => back,
-                None if isolated.is_some() => {
+                None if visible_layers != 0 => {
                     let fraction = index as f64 / (stack.len() - 1) as f64;
                     Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction }
                 }
@@ -71,7 +83,7 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, iso
     let drills = round_drills(board, &footprints);
     let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
 
-    for track in board.tracks() {
+    for track in board.tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
         subtract_drills(&mut copper, &drills, max_drill)?;
@@ -79,12 +91,12 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, iso
     }
 
     for footprint in footprints {
-        for pad in footprint.pads {
+        for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
             let Some(contour) = pad.copper_contour() else { continue };
             let (core, radius) = contour.rounded_core();
             let sides: Vec<_> = match pad.copper_layers {
                 Some(CopperLayers::Resolved { layers, .. }) => layers.iter().filter_map(|id| faces.get(id).copied()).collect(),
-                Some(CopperLayers::Unconfigured { binding }) if isolated.is_none() => match binding {
+                Some(CopperLayers::Unconfigured { binding }) if visible_layers == 0 => match binding {
                     CopperBinding::AllCopper => vec![front, back],
                     CopperBinding::ComponentSide => vec![if footprint.bottom { back } else { front }],
                 },
@@ -106,9 +118,10 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, iso
         }
     }
 
-    if isolated.is_some() {
+    if !visibility.vias {
         return Ok(());
     }
+    let via_faces: Vec<_> = if visible_layers == 0 { vec![front, back] } else { faces.into_values().collect() };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
@@ -138,7 +151,7 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, iso
             }
             mesh
         };
-        for face in [front, back] {
+        for &face in &via_faces {
             visit_face(&mesh, face, &mut emit);
         }
     }
