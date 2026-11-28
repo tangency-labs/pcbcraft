@@ -10,8 +10,10 @@ fn steps() -> usize {
     if cfg!(debug_assertions) { 3 } else { 120 }
 }
 
-/// Median and 95th percentile in nanoseconds, with the matching frame rate.
+/// Require every step to preview, then print the median and 95th percentile in nanoseconds
+/// with the matching frame rate.
 fn report(name: &str, project: &Project, mut samples: Vec<u128>, failed: usize) {
+    assert_eq!(failed, 0, "every {name} preview step must yield a valid candidate");
     samples.sort_unstable();
     let median = samples[samples.len() / 2];
     let p95 = samples[(samples.len() * 95).div_ceil(100).saturating_sub(1)];
