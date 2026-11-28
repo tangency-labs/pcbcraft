@@ -8,6 +8,9 @@ use std::fmt;
 use std::io::BufRead;
 use std::ops::Bound::Excluded;
 
+mod conversion;
+pub use conversion::{ConversionSheet, Part, TerminalPin, read_conversion_sheet};
+
 use crate::framing::{Dialect, FrameError, Limits, Record, Records};
 use crate::values::decode_integer;
 
@@ -230,6 +233,10 @@ fn location(record: &Record) -> Result<Point, NetReadError> {
 
 /// Work from the already-rotated sheet position and direction, not the symbol's body position.
 fn pin(record: &Record) -> Result<Pin, NetReadError> {
+    pin_with_direction(record, false)
+}
+
+fn pin_with_direction(record: &Record, down: bool) -> Result<Pin, NetReadError> {
     let line = record.line();
     let (x, y) = location(record)?;
     let length = integer(record, "PINLENGTH")?;
@@ -241,6 +248,7 @@ fn pin(record: &Record) -> Result<Pin, NetReadError> {
         0 => x.checked_add(length).map(|end| (end, y)),
         1 => y.checked_add(length).map(|end| (x, end)),
         2 => x.checked_sub(length).map(|end| (end, y)),
+        3 if down => y.checked_sub(length).map(|end| (x, end)),
         _ => return Err(sheet_error(line, "pin direction is outside the verified subset")),
     };
     Ok(Pin {

@@ -3025,6 +3025,7 @@ version = "0.1.0"
 dependencies = [
  "geo-index",
  "getrandom 0.3.4",
+ "pcbcraft-altium-ascii",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-units",

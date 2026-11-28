@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcbcraft-altium-ascii = { path = "../altium-ascii" }
 pcbcraft-kicad = { workspace = true }
 pcbcraft-units = { workspace = true }
 pcbcraft-geometry = { workspace = true }

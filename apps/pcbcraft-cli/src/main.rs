@@ -19,6 +19,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli import-kicad SCHEMATIC DESTINATION
                         Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
+       pcbcraft-cli import-altium SCHEMATIC DESTINATION
+                        Import one self-contained Altium ASCII .SchDoc into a new .pc package or folder.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
             })
         }
         [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), Path::new(destination)),
+        [command, source, destination] if command == "import-altium" => import_altium(Path::new(source), Path::new(destination)),
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -96,6 +99,32 @@ fn import_kicad(source: &Path, destination: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
     let imported = pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
+/// Validate the one-file conversion before asking native storage to create a new destination.
+fn import_altium(source: &Path, destination: &Path) -> Result<(), String> {
+    use pcbcraft_engine::altium_import::{MAX_TEXT_BYTES, import};
+    use std::io::Read;
+
+    if !source.is_file() {
+        return Err("the source must be a regular ASCII schematic file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("An Altium schematic may be at most 8 MiB.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the Altium schematic is not UTF-8 text")?;
+    let name = source.file_stem().and_then(|stem| stem.to_str()).filter(|name| !name.is_empty()).unwrap_or("Imported");
+    let imported = import(text, name).map_err(|error| error.to_string())?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {

@@ -2936,6 +2936,17 @@ fn an_open_editor_neither_lists_nor_runs_the_kicad_import() {
     assert!(imported["report"].is_array(), "{imported}");
 }
 
+/// Headless MCP retains the Altium omission report even when project inspection is disabled.
+#[test]
+fn altium_headless_import_returns_report_without_inspection() {
+    use pcbcraft_engine::altium_import::IMPORT;
+    let text = include_str!("../../engine/tests/fixtures/altium-synthetic.SchDoc");
+    let mut s = server();
+    let reply = call(&mut s, "execute", json!({"command":IMPORT,"params":{"text":text},"inspect":false}));
+    let data = body(&reply);
+    assert!(data["report"].is_array(), "{data}");
+}
+
 /// A schematic at the import's 8 MiB text limit fits headless stdio's 16 MiB request line and
 /// imports. The padding is spaces, which JSON doesn't escape; the guide says that text which
 /// escapes heavily can exceed the line.
