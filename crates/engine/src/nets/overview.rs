@@ -273,7 +273,7 @@ impl SheetOverviewBasis {
     /// was collected from or one with an equal basis. With `only`, keep the nets that reach
     /// that sheet.
     pub fn overview(&self, project: &Project, only: Option<SheetTarget>) -> Result<SheetOverview, String> {
-        let graph = Graph::build_for_overview(project)?;
+        let graph = Graph::build(project)?;
         let mut active = BTreeMap::new();
         for record in self.registry.0.records.iter().filter(|record| matches!(record.state, State::Active {})) {
             if let Some(network) = graph.network(&record.primary) {

@@ -86,7 +86,10 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
         (hierarchical_label "TOP" (shape input) (at 50 45 0)))"#;
     let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
     let project = Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap());
-    let docs = crate::persistence::encode_documents(project).unwrap();
+    let docs = crate::persistence::encode_documents(project.clone()).unwrap_or_else(|error| panic!("encode sheets: {error}"));
+    let mut encoder = crate::persistence::DocumentsEncoder::new(project);
+    let incremental = (0..10_000).find_map(|_| encoder.step(1).unwrap_or_else(|error| panic!("encode sheet: {error}")));
+    assert_eq!(incremental.as_ref(), Some(&docs));
     let reopened = crate::persistence::decode_documents(&docs).unwrap();
     let block = &reopened.sheet_symbols()[0];
     let mut pins = reopened.sheet_pins(block);
@@ -112,8 +115,16 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     let points: Vec<_> = resized.sheet_pins(&resized.sheet_symbols()[0]).map(|pin| pin.at).collect();
     assert_eq!(points, [Point { x_nm: 45_000_000, y_nm: 28_230_000 }, Point { x_nm: 19_200_000, y_nm: 25_000_000 }]);
 
-    let mut invalid = docs;
     let path = format!("sheets/{}.json", target.id());
+    let other_headers: Vec<_> = docs
+        .iter()
+        .filter(|(name, _)| name.starts_with("sheets/") && *name != &path)
+        .map(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).map(|doc| doc["format"].clone()))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| panic!("decode sheet header: {error}"));
+    assert_eq!(other_headers, [serde_json::json!("pcbcraft-sheet/10")]);
+
+    let mut invalid = docs;
     let document: serde_json::Value = serde_json::from_slice(&invalid[&path]).unwrap();
     assert_eq!(document["format"], "pcbcraft-sheet/11");
     let mut downgraded = document;
