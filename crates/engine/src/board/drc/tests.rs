@@ -399,3 +399,264 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
         assert_eq!(ambiguous[0].items, ids, "({x},{y},{size}): {report:#?}");
     }
 }
+
+/// Build a 40×30 mm rounded-rectangle Board Outline with r = 3 mm corners as four straight edges
+/// and four clockwise circular arcs through the shared drawing command.
+fn rounded_rectangle_board() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let points = [
+        p(3_000_000, 0),
+        p(37_000_000, 0),
+        p(40_000_000, 3_000_000),
+        p(40_000_000, 27_000_000),
+        p(37_000_000, 30_000_000),
+        p(3_000_000, 30_000_000),
+        p(0, 27_000_000),
+        p(0, 3_000_000),
+    ];
+    let arcs = [
+        json!({"edge":1,"center":p(37_000_000, 3_000_000),"direction":"clockwise"}),
+        json!({"edge":3,"center":p(37_000_000, 27_000_000),"direction":"clockwise"}),
+        json!({"edge":5,"center":p(3_000_000, 27_000_000),"direction":"clockwise"}),
+        json!({"edge":7,"center":p(3_000_000, 3_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"arcs":arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Rounded-rectangle board (40×30 mm, r = 3 mm corners): edge-clearance DRC measures radial
+/// distance to the true circular arc, not its chord. At the default 0.3 mm edge-clearance rule
+/// built into the engine, copper 0.29 mm from the arc
+/// reports exactly one edge-clearance violation, while copper 0.31 mm from the arc passes.
+/// Save, reopen and save again produce identical bytes.
+#[test]
+fn rounded_rectangle_arc_edge_clearance_and_round_trip() {
+    use crate::persistence::{decode_documents, encode_documents};
+
+    let via_at = |s: &mut Session, radial_gap_nm: i64| {
+        // Via diameter 1.0 mm (radius 0.5 mm) placed along the 45° diagonal of the top-right
+        // r = 3 mm corner arc centered at (37, 3) mm. Both 0.29 mm and 0.31 mm gaps place the
+        // center outside the corner chord (r / sqrt(2) ≈ 2.121 mm), proving true-arc geometry.
+        let r_arc = 3_000_000_f64;
+        let r_via = 500_000_f64;
+        let center_dist = r_arc - r_via - radial_gap_nm as f64;
+        let offset = (center_dist / std::f64::consts::SQRT_2).round() as i64;
+        s.apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":37_000_000 + offset,"y_nm":3_000_000 - offset},"via_diameter_nm":1_000_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    };
+
+    let mut close = rounded_rectangle_board();
+    via_at(&mut close, 290_000);
+    let report = check(&close);
+    assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+    assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+    let expected = close.check_design(&json!({})).unwrap();
+    let mut job = close.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+
+    let saved = encode_documents(close.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let mut clear = rounded_rectangle_board();
+    via_at(&mut clear, 310_000);
+    let report = check(&clear);
+    assert_eq!(count(&report, Kind::EdgeClearance), 0, "{report:#?}");
+    assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+}
+
+/// Curved outline fill must close at shared vertices, including quantized cardinal extremities.
+#[test]
+fn curved_outline_ray_joins_preserve_parity_and_exclude_boundary() {
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for (direction, side) in [("clockwise", 1), ("counterclockwise", -1)] {
+        for delta in [-1, 0, 1] {
+            for two_arcs in [true, false] {
+                let mut s = Session::default();
+                s.apply("project.new", &json!({"create_board":true})).unwrap();
+                let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+                let (a, b) = (p(0, -R), p(0, R + delta));
+                let center = p(0, 0);
+                let mut points = vec![a, b];
+                let mut arcs = vec![json!({"edge":0,"center":center,"direction":direction})];
+                if two_arcs {
+                    arcs.push(json!({"edge":1,"center":center,"direction":direction}));
+                } else {
+                    points.push(p(-side * R, 0));
+                }
+                s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"arcs":arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+                let outline = view(&s).outline_edges();
+                assert!(outline.on_board(center));
+                for point in [a, b, p(side * R, 0)] {
+                    assert!(!outline.on_board(point), "curved boundary {point:?}");
+                }
+                if !two_arcs {
+                    assert!(!outline.on_board(p(-side * R / 2, -R / 2)), "straight boundary of curved contour");
+                }
+                for y in [-R - 1, -R, -R + 1, R - 1, R, R + 1] {
+                    for x in [-R / 2, R / 2] {
+                        assert!(!outline.on_board(p(x, y)), "{direction} {delta} {two_arcs}: ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Determinant-one crossings can be closer to the query than one f64 ULP at board scale.
+#[test]
+fn mixed_outline_counts_sub_ulp_line_crossings() {
+    const N: i64 = 500_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (a, b, c) = (p(0, 0), p(N - 1, N), p(0, N));
+    for (points, edge, direction) in [([a, b, c], 2, "clockwise"), ([c, b, a], 2, "counterclockwise")] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":layer,"points":points,"closed":true,"expected_revision":s.revision(),
+            "arcs":[{"edge":edge,"center":p(0,N/2),"direction":direction}]}),
+        )
+        .unwrap();
+        let outline = view(&s).outline_edges();
+        assert!(outline.on_board(p(N - 2, N - 1)), "X intersection is ahead by exactly 1/N nm");
+        assert!(!outline.on_board(p(N - 1, N - 1)), "the next integer X is outside");
+        assert!(!outline.on_board(p(0, 0)), "authored boundary is excluded");
+    }
+}
+
+/// The one-nanometer endpoint allowance is not an inter-contour proximity threshold.
+#[test]
+fn curved_outline_meeting_distinguishes_contact_from_nearness() {
+    use crate::board::arc::Direction::{Clockwise, Counterclockwise};
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = |x, r: i64, direction| ArcEdge { center: p(x, 0), start: p(x, -r), end: p(x, r), direction };
+    let right = arc(0, R, Clockwise);
+    assert!(!arcs_meet(right, arc(2 * R + 1, R, Counterclockwise)));
+    assert!(arcs_meet(right, arc(2 * R, R, Counterclockwise)), "external tangency");
+    assert!(arcs_meet(right, arc(2 * R - 1, R, Counterclockwise)), "secant");
+    assert!(!arcs_meet(right, arc(0, R - 1, Clockwise)), "one-nm concentric gap");
+    assert!(arcs_meet(right, ArcEdge { start: p(R, 0), end: p(-R, 0), ..right }), "coincident sweeps overlap in the lower right quadrant");
+    let upper_left = ArcEdge { start: p(-R, 0), end: p(-3_000_000, -4_000_000), ..right };
+    assert!(!arcs_meet(right, upper_left), "disjoint sweeps on the same circle");
+    let contour_of = |edge: ContourEdge| {
+        let mut contour = OutlineContour::straight(&[]);
+        contour.bounds = edge.bounds();
+        contour.edges = vec![edge];
+        contour
+    };
+    let right_contour = contour_of(ContourEdge::Arc(right));
+    let line_meets = |a, b| contours_meet(&contour_of(ContourEdge::Line(a, b)), &right_contour);
+    for (x, meets) in [(R + 1, false), (R, true), (R - 1, true), (-R, false)] {
+        assert_eq!(line_meets(p(x, -R), p(x, R)), meets, "line X={x}");
+    }
+    assert!(line_meets(p(0, -R), p(-R, -R)), "shared authored endpoint");
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    for r in [R, R - 1] {
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":layer,"points":[p(0,-r),p(0,r)],"closed":true,"expected_revision":s.revision(),
+            "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"},{"edge":1,"center":p(0,0),"direction":"clockwise"}]}),
+        )
+        .unwrap();
+    }
+    let outline = view(&s).outline_edges();
+    assert_eq!(outline.component_count, 2);
+    assert!(outline.ambiguous.is_empty());
+    assert!(!outline.on_board(p(0, 0)), "the one-nanometer inset remains a cut-out");
+}
+
+/// Separate outlines crossing a radial join are ambiguous even without sweep contact.
+#[test]
+fn outlines_meet_on_the_radial_join_used_for_fill() {
+    use crate::board::arc::Direction::Clockwise;
+    const R: i64 = 5_000_000;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (a, b, c) = (p(0, -R), p(R + 1, 0), p(R + 10, -10));
+    let center = p(0, 0);
+    let arc = ArcEdge { start: a, end: b, center, direction: Clockwise };
+    let triangle = [p(R, -1), p(R + 1, 1), p(R + 2, 2)];
+    assert!(segment_meets_arc(triangle[0], triangle[1], arc), "horizontal join at X=R+1/2");
+    assert!(segment_meets_arc(triangle[2], triangle[0], arc), "horizontal join at X=R+2/3");
+    assert!(!segment_meets_arc(p(R + 2, -1), p(R + 2, 1), arc), "no contact past the join");
+    assert!(segment_meets_arc(p(R, 0), p(R + 1, 0), arc), "collinear join overlap");
+    assert!(!segment_meets_arc(p(R + 2, 0), p(R + 3, 0), arc), "separate collinear segment");
+    let crossing_arc = ArcEdge { start: p(R + 2, 1), end: p(R + 2, -3), center: p(R + 2, -1), direction: Clockwise };
+    assert!(arcs_meet(arc, crossing_arc) && arcs_meet(crossing_arc, arc), "another sweep crosses only the radial join");
+    let separate_arc = ArcEdge { start: p(R + 3, 1), end: p(R + 3, -3), center: p(R + 3, -1), ..crossing_arc };
+    assert!(!arcs_meet(arc, separate_arc), "leftmost X meets the join range only at another ordinate");
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[a,b,c],"closed":true,"expected_revision":s.revision(),
+        "arcs":[{"edge":0,"center":center,"direction":"clockwise"}]}),
+    )
+    .unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":triangle,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let outline = view(&s).outline_edges();
+    let mut ids: Vec<_> = view(&s).drawings().into_iter().map(|item| item.id).collect();
+    ids.sort_unstable();
+    assert_eq!(outline.component_count, 1);
+    assert_eq!(outline.ambiguous.len(), 1);
+    assert_eq!(outline.ambiguous[0].1, ids);
+}
+
+/// True-arc containment classifies copper outside a rounded corner as off-board, and a circular
+/// cut-out (two 180° arcs) nested inside a rounded-rectangle outline acts as a board hole.
+#[test]
+fn curved_outline_containment_and_circular_cut_out() {
+    let mut s = rounded_rectangle_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+
+    // Circular cut-out centered at (20, 15) mm with radius 5 mm, drawn as two semicircles.
+    let cutout_points = [p(15_000_000, 15_000_000), p(25_000_000, 15_000_000)];
+    let cutout_arcs = [
+        json!({"edge":0,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+        json!({"edge":1,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":cutout_points,"arcs":cutout_arcs,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let cutout_id = view(&s).drawings().into_iter().find(|d| d.points.len() == 2).unwrap().id;
+
+    // Via outside the top-right r = 3 mm corner (inside the 40×30 bounding box).
+    s.apply(ADD_VIA, &json!({"at":p(39_700_000, 300_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via inside the circular cut-out.
+    s.apply(ADD_VIA, &json!({"at":p(20_000_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via 0.25 mm radially outside the circular cut-out (r = 5 mm, via radius 0.2 mm -> center at 5.45 mm).
+    s.apply(ADD_VIA, &json!({"at":p(25_450_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+    // Via 0.35 mm radially outside the circular cut-out (center at 5.55 mm -> clears 0.3 mm rule).
+    s.apply(ADD_VIA, &json!({"at":p(14_450_000, 15_000_000),"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":s.revision()}))
+        .unwrap();
+
+    let report = check(&s);
+    assert_eq!(count(&report, Kind::OutsideBoard), 2, "{report:#?}");
+    assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.kind == Kind::OutsideBoard && v.message == "Copper lies inside a board cut-out" && v.items.contains(&cutout_id.to_string())),
+        "{report:#?}"
+    );
+    assert!(report.violations.iter().any(|v| v.kind == Kind::OutsideBoard && v.message == "Copper lies outside the Board Outline"), "{report:#?}");
+}

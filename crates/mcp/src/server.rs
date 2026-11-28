@@ -9,7 +9,7 @@ use std::{
 use craft_control::{Frame, read_frame, write_frame};
 
 use crate::backend::Backend;
-use pcbcraft_engine::error_codes::ErrorCode;
+use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 use crate::{
     Failure,
@@ -59,7 +59,7 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
 }
 
-/// Only the remap item needs its original JSON; ordinary transport arguments keep their existing codecs.
+/// Select the native item whose duplicate members would be lost in a normalized request.
 fn has_raw_remap_item(message: &Value) -> bool {
     let params = &message["params"];
     message.get("id").is_some()
@@ -82,7 +82,7 @@ fn has_raw_intent_edit(message: &Value) -> bool {
 
 /// Whether a message carries members that must be checked before normalization.
 fn needs_raw_check(message: &Value) -> bool {
-    has_raw_remap_item(message) || has_raw_intent_edit(message)
+    has_raw_remap_item(message) || has_raw_intent_edit(message) || has_raw_drawing_arcs(message)
 }
 
 /// Borrow the selected member's exact bytes, including any repeated keys inside it.
@@ -220,6 +220,47 @@ fn raw_remap_duplicate(mut text: &str) -> Option<&'static str> {
     duplicate_remap_keys(text, RemapMap::Item)
 }
 
+/// Drawing commands use the native arc codec even across the MCP normalization boundary.
+fn has_raw_drawing_arcs(message: &Value) -> bool {
+    let params = &message["params"];
+    message.get("id").is_some()
+        && message["method"] == "tools/call"
+        && params["name"] == "execute"
+        && matches!(params["arguments"]["command"].as_str(), Some(ADD_DRAWING | SET_DRAWING))
+        && params["arguments"]["params"].get("arcs").is_some()
+}
+
+/// Inspect only the drawing `arcs` member. The wrapper catches a repeated argument,
+/// and the same typed codec used by native storage catches repeated arc and center members.
+fn raw_drawing_arc_error(mut text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct DrawingArgs<'a> {
+        #[serde(borrow)]
+        arcs: Option<&'a RawValue>,
+    }
+    for key in ["params", "arguments", "params"] {
+        text = raw_member(text, key).ok()?;
+    }
+    let args = match serde_json::from_str::<DrawingArgs<'_>>(text) {
+        Ok(args) => args,
+        Err(error) => return Some(format!("Invalid drawing arcs: {error}")),
+    };
+    let arcs = args.arcs?;
+    // Decode one item at a time so the raw check does not build a second unbounded list.
+    struct ArcList;
+    impl<'de> Visitor<'de> for ArcList {
+        type Value = ();
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("an array of drawing arcs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<DrawingArc>()?.is_some() {}
+            Ok(())
+        }
+    }
+    serde_json::Deserializer::from_str(arcs.get()).deserialize_seq(ArcList).err().map(|error| format!("Invalid drawing arcs: {error}"))
+}
+
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         Self { backend, initialized: false }
@@ -280,17 +321,18 @@ impl Server {
         reply.map(|r| r.to_string())
     }
 
-    /// Detect duplicate remap and electrical intent keys on the wire without changing normal
-    /// request validation.
+    /// Check each command's raw wire contract without changing normal request validation.
     fn handle_raw(&mut self, msg: Value, raw: &str) -> Option<Value> {
         let raw_error = if has_raw_remap_item(&msg) {
-            raw_remap_duplicate(raw)
+            raw_remap_duplicate(raw).map(str::to_owned)
         } else if has_raw_intent_edit(&msg) {
-            raw_intent_duplicate(raw)
+            raw_intent_duplicate(raw).map(str::to_owned)
+        } else if has_raw_drawing_arcs(&msg) {
+            raw_drawing_arc_error(raw)
         } else {
             None
         };
-        self.handle_message(msg, raw_error)
+        self.handle_message(msg, raw_error.as_deref())
     }
 
     /// Handle an already-decoded message, which has no raw wire keys to inspect.
@@ -299,7 +341,7 @@ impl Server {
     }
 
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
-    fn handle_message(&mut self, msg: Value, remap_error: Option<&'static str>) -> Option<Value> {
+    fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
         let Value::Object(o) = &msg else { return Some(error(Value::Null, INVALID_REQUEST, "message must be an object")) };
         let id = o.get("id").cloned();
         let Some(method) = o.get("method").and_then(Value::as_str) else {
@@ -316,16 +358,16 @@ impl Server {
             }
             return None;
         };
-        Some(match self.request(method, &params, remap_error) {
+        Some(match self.request(method, &params, raw_error) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
         })
     }
 
-    /// Answer one JSON-RPC method. A command failure, including duplicate raw remap or
-    /// electrical intent keys inside a checked tool call, carries `isError` and a stable PCBCraft code. An unknown
-    /// method or resource, invalid tool envelope, or resource read failure is a JSON-RPC error.
-    fn request(&mut self, method: &str, params: &Value, remap_error: Option<&'static str>) -> Result<Value, (i64, String)> {
+    /// Answer one JSON-RPC method. A command failure, including malformed raw command input,
+    /// carries `isError` and a stable PCBCraft code. An unknown method or resource, invalid
+    /// tool envelope, or resource read failure is a JSON-RPC error.
+    fn request(&mut self, method: &str, params: &Value, raw_error: Option<&str>) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
@@ -346,7 +388,7 @@ impl Server {
                     Some(a) => a.clone(),
                 };
                 check_arguments(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
-                if let Some(message) = remap_error {
+                if let Some(message) = raw_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
                 Ok(call_tool(self.backend.as_mut(), name, &args))

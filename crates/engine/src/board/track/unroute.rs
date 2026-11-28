@@ -242,6 +242,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             points,
             closed: drawing.closed,
             stroke_nm: drawing.stroke_nm,
+            arcs: copy_items(&drawing.arcs).await,
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })

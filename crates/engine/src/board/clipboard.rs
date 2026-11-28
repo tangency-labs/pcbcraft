@@ -24,6 +24,7 @@ use uuid::Uuid;
 mod connectivity;
 
 const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
+const CURVED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
@@ -249,6 +250,9 @@ impl BoardPastePreview {
             for item in &mut drawings.items {
                 if self.selected.drawings.contains(&item.id) {
                     item.points = item.points.iter().map(|p| crate::clipboard::transformed(*p, self.anchor, at, turns)).collect::<Result<_, _>>()?;
+                    for arc in &mut item.arcs {
+                        arc.center = crate::clipboard::transformed(arc.center, self.anchor, at, turns)?;
+                    }
                 }
             }
         }
@@ -462,7 +466,12 @@ impl BoardFragment {
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
-        if (!matches!(envelope.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT) && envelope.format != legacy)
+        let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
+        let curved_drawing_format = envelope.format == CURVED_DRAWING_FORMAT;
+        if curved_drawing_format != has_drawing_arcs
+            || (!curved_drawing_format
+                && !matches!(envelope.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT)
+                && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
             || envelope.source_board.is_nil()
@@ -505,7 +514,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !curved_drawing_format && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -619,7 +628,12 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: circuit_format(&self.circuits)
+            format: self
+                .drawings
+                .iter()
+                .any(|drawing| !drawing.arcs.is_empty())
+                .then_some(CURVED_DRAWING_FORMAT)
+                .or_else(|| circuit_format(&self.circuits))
                 .unwrap_or_else(|| {
                     legacy_format(
                         self.vias.iter().any(|via| via.net_assignment.is_some()),
@@ -841,6 +855,9 @@ impl BoardFragment {
                     .iter()
                     .map(|p| crate::clipboard::transformed(*p, self.anchor, at, options.items.quarter_turns))
                     .collect::<Result<_, _>>()?;
+                for arc in &mut copy.arcs {
+                    arc.center = crate::clipboard::transformed(arc.center, self.anchor, at, options.items.quarter_turns)?;
+                }
                 selected.drawings.insert(copy.id);
                 data.items.push(copy);
             }

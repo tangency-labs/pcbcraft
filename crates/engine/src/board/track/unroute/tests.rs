@@ -374,6 +374,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             points: (0..8_i64).map(|p| Point { x_nm: i * 1_000_000 + p * 100_000, y_nm: -50_000_000 }).collect(),
             closed: false,
             stroke_nm: Some(150_000),
+            arcs: Vec::new(),
         })
         .collect();
     let drawing_count = drawing_items.len();

@@ -122,7 +122,10 @@ impl State {
     /// Project the selected authored category into the shared outline gesture geometry.
     fn geometry(&self, view: BoardView<'_>) -> Vec<Drawing> {
         if self.zone {
-            view.zones().iter().map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, stroke_nm: None }).collect()
+            view.zones()
+                .iter()
+                .map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, stroke_nm: None, arcs: Vec::new() })
+                .collect()
         } else {
             view.drawings()
         }
@@ -201,7 +204,10 @@ fn drag_target<'a>(
     drawings: &'a [Drawing],
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
-    let handle = |drawing: &'a Drawing| Some((drawing, Some(canvas.handle(pointer, path(drawing))?)));
+    let handle = |drawing: &'a Drawing| {
+        let handle = canvas.handle(pointer, path(drawing))?;
+        Some((drawing, drawing.arcs.is_empty().then_some(handle)))
+    };
     selected
         .and_then(handle)
         .or_else(|| drawings.iter().rev().find_map(handle))
@@ -223,6 +229,9 @@ pub(super) fn vertex_menu(
         .geometry(view)
         .into_iter()
         .find(|drawing| state.selected.as_deref() == Some(drawing.id.to_string().as_str()) && !hidden.contains(&drawing.layer.to_string()))?;
+    if !drawing.arcs.is_empty() {
+        return None;
+    }
     let action = VertexAction::at(Canvas { camera, rect }, pointer, path(&drawing), pcbcraft_engine::board::zones::MAX_POINTS, |points| {
         !state.zone || pcbcraft_engine::board::zones::validate_outline(points).is_ok()
     })?;
@@ -270,7 +279,11 @@ fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> Command {
     if zone {
         command(source, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":drawing.id,"points":drawing.points}))
     } else {
-        command(source, pcbcraft_engine::SET_DRAWING, json!({"drawing":drawing.id,"points":drawing.points,"closed":drawing.closed}))
+        let mut params = json!({"drawing":drawing.id,"points":drawing.points,"closed":drawing.closed});
+        if !drawing.arcs.is_empty() {
+            params["arcs"] = json!(drawing.arcs);
+        }
+        command(source, pcbcraft_engine::SET_DRAWING, params)
     }
 }
 
@@ -483,8 +496,18 @@ pub(super) fn interact(
         if completed {
             if response.contains_pointer() {
                 let mut candidate = edit.drawing.clone();
+                if !candidate.arcs.is_empty()
+                    && let Some((from, to)) = candidate.points.first().zip(edit.drag.points.first())
+                {
+                    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+                    for arc in &mut candidate.arcs {
+                        arc.center.x_nm = arc.center.x_nm.saturating_add(dx);
+                        arc.center.y_nm = arc.center.y_nm.saturating_add(dy);
+                    }
+                }
                 candidate.points.clone_from(&edit.drag.points);
-                if !candidate.closed && candidate.points.len() > 3 && candidate.points.first() == candidate.points.last() {
+                if candidate.arcs.is_empty() && !candidate.closed && candidate.points.len() > 3 && candidate.points.first() == candidate.points.last()
+                {
                     candidate.points.pop();
                     candidate.closed = true;
                 }

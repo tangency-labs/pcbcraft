@@ -116,6 +116,8 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
+/// The current vocabulary plus circular-arc drawing edges, required only for boards with such edges.
+pub(super) const CURVED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1084,27 +1086,41 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     };
 
-    // Current boards use one record vocabulary. The older headers still require or forbid
+    // Current boards share the record vocabulary apart from marks and drawing arcs.
+    // The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let has_island_policy = board.format == CURRENT_BOARD_FORMAT;
+    let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
+    let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
+    if curved_drawings != has_drawing_arcs {
+        return Err(format!("board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, which requires at least one drawing arc"));
+    }
+    let has_island_policy = curved_drawings || board.format == CURRENT_BOARD_FORMAT;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err(format!("board.json: test-point marks require format 43 or {CURRENT_BOARD_FORMAT} and a nonempty array."));
+        return Err(format!(
+            "board.json: test-point marks require format 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT} and a nonempty array."
+        ));
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59 or 62 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: arcs require format 26 or 35 and a nonempty array; format 26 requires arcs, as does format 35.".into());
+        return Err(
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59 or 62 and a nonempty array; format 26 requires arcs, as does format 35."
+                .into(),
+        );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
-        return Err("board.json: footprint locks require board format 34 or 35; each requires an authored footprint lock.".into());
+        return Err(
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59 or 62; each of formats 34 and 35 requires an authored footprint lock."
+                .into(),
+        );
     }
     let extended_board_format = current || grouped || curved || footprint_locks || with_teardrops;
     let reported = board.format == REPORT_BOARD_FORMAT;
@@ -1112,7 +1128,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(format!(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT}; format 24 requires an assignment."
         ));
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
@@ -1121,7 +1137,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(format!(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT}. Format 22 requires at least one profile."
         ));
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
@@ -1133,7 +1149,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(format!(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT}, and format 21 requires a placement origin."
         ));
     }
     if let Some(origin) = &board.placement_origin {
@@ -1145,7 +1161,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(format!(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
         ));
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
@@ -1390,7 +1406,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59 or 62.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -1398,8 +1414,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (CURVED_DRAWING_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => {
+            Some(decode_setup(&value, false)?)
+        }
+        (CURVED_DRAWING_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1462,18 +1480,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
-        return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
+        return Err("board.json: named layer groups require board format 41, 42, 43, 59 or 62; format 41 requires at least one group.".into());
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(format!(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT}; format 25 requires at least one of them."
         ));
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(format!(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, {CURRENT_BOARD_FORMAT} or {CURVED_DRAWING_BOARD_FORMAT}; format 23 requires at least one of them."
         ));
     }
     let mut definitions = Vec::new();
@@ -1738,7 +1756,7 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Re
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} and {CURVED_DRAWING_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
@@ -1841,7 +1859,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    const NEWEST: &'static str = CURVED_DRAWING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2757,6 +2775,19 @@ fn board_placements_header(project: &Project) -> &'static [u8] {
     if project.board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" }
 }
 
+impl Project {
+    /// The native board header Save writes for this snapshot, if it has a board document.
+    /// Shared with the app's persistence adapter, not part of the command API.
+    #[doc(hidden)]
+    pub fn board_write_format(&self) -> &'static str {
+        if self.board.drawings.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty())) {
+            CURVED_DRAWING_BOARD_FORMAT
+        } else {
+            CURRENT_BOARD_FORMAT
+        }
+    }
+}
+
 /// Emit the same current header for folder saves, packed saves and board size preflight.
 /// Optional authored records are omitted when absent.
 fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
@@ -2764,7 +2795,8 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::arc::validate(project, &project.board.arcs)?;
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
-    write!(bytes, "{{\n  \"format\": \"{CURRENT_BOARD_FORMAT}\",\n").map_err(|error| error.to_string())?;
+    let format = project.board_write_format();
+    write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
         if !setup.materials().is_empty() {

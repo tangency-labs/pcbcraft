@@ -413,7 +413,9 @@ readers refuse unknown footprint versions.
 Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively. With device supply ranges in the same fragment, they use `/10`
-and `/11`. These checks follow the actual slot geometry in the pinned definition.
+and `/11` if the board has no copied drawing arcs. A board fragment that
+also contains curved drawings uses `/13`; the schematic formats are unchanged.
+These checks follow the actual slot geometry in the pinned definition.
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their
 own version and compatibility review.
