@@ -386,6 +386,148 @@ fn large_pair_chooser_reuses_capture_and_bounds_filter_frames() {
     );
 }
 
+/// Build a legal multi-sheet native snapshot with 1,000 distinct `AnchorKind::Label` named nets
+/// (`SIG_0000`..`SIG_0999`) across five sheets (200 local labels per sheet, within `MAX_LABELS`),
+/// then warm `named_graph` while leaving `overview_interfaces` cold so the chooser must warm the
+/// shared interface index incrementally rather than linearly scanning `graph.interfaces`.
+fn large_warm_labeled_chooser_project() -> Arc<Project> {
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents};
+    let mut app = PcbApp::default();
+    app.start_new_project_in(crate::Workspace::Board);
+    for sheet_num in 2..=5 {
+        app.run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": app.session.revision()}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 5);
+    for (sheet_idx, target) in sheets.iter().enumerate() {
+        let name = format!("SIG_{:04}", sheet_idx * 200);
+        app.run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet": target.id(), "name": name, "style": "local", "x_nm": 0, "y_nm": 0, "expected_revision": app.session.revision()}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let mut docs = bytes(&app).unwrap();
+    let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    for (sheet_idx, target) in sheets.iter().enumerate() {
+        let sheet_path = format!("sheets/{}.json", target.id());
+        let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
+        let seed_label = sheet["net_labels"][0].clone();
+        let seed_label_id = seed_label["id"].as_u64().unwrap();
+        let seed_record = root["net_registry"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["primary"]["object"].as_u64() == Some(seed_label_id))
+            .unwrap()
+            .clone();
+        assert_eq!(seed_record["primary"]["kind"], "label");
+        for local_idx in 1_u64..200 {
+            let global_idx = (sheet_idx as u64) * 200 + local_idx;
+            let label_id = 20_000 + global_idx;
+            let mut label = seed_label.clone();
+            label["id"] = json!(label_id);
+            label["name"] = json!(format!("SIG_{global_idx:04}"));
+            label["at"] = json!({
+                "x_nm": i64::try_from(local_idx % 20).unwrap() * 25_400_000,
+                "y_nm": i64::try_from(local_idx / 20 + 1).unwrap() * 25_400_000,
+            });
+            sheet["net_labels"].as_array_mut().unwrap().push(label);
+            let mut identity = seed_record.clone();
+            identity["id"] = json!(Uuid::from_u128(u128::from(global_idx) + 1));
+            identity["generated_number"] = json!(global_idx + 100);
+            identity["primary"]["object"] = json!(label_id);
+            identity["fallbacks"] = json!([]);
+            root["net_registry"]["records"].as_array_mut().unwrap().push(identity);
+        }
+        docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+    }
+    root["net_registry"]["records"].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    root["numeric_id_high_water"] = json!(20_000 + 1_000);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&root).unwrap());
+    let project = decode_documents(&docs).unwrap();
+    let _ = project.electrical_connectivity();
+    project
+}
+
+/// Opening the pair chooser on a warm 1,000-named-net snapshot warms `overview_interfaces`
+/// incrementally within `BROWSER_BATCH` frames, resolves authored `AnchorKind::Label` display
+/// names accurately without nested linear `graph.interfaces` scans, and reuses the cached
+/// interface index on subsequent opens of the same snapshot.
+#[test]
+fn large_warm_labeled_pair_chooser_indexes_interfaces_without_linear_scan() {
+    use crate::board_drc::jobs::Work;
+    let project = large_warm_labeled_chooser_project();
+    assert_eq!(project.pair_chooser_identity_count(), 1000);
+    assert!(project.pair_chooser_identity_needs_interface_index(0));
+
+    let (mut h, _) = fixture().unwrap();
+    let app = h.state_mut();
+    app.session.open_snapshot(project);
+    app.views.active.bind_opened_project(&app.session);
+    h.run();
+    let snapshot = h.state().session.snapshot().unwrap();
+    assert!(snapshot.pair_chooser_identity_needs_interface_index(0));
+
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().begin_pairs_from(source).unwrap();
+    let Dialog::Pairs(edit) = &mut h.state_mut().dialog else { panic!("expected editor modal") };
+    assert_eq!(edit.choices.progress().unwrap().completed, 0);
+    assert!(edit.index.is_none());
+
+    let batch = <choices::Job as Work>::BROWSER_BATCH;
+    let mut progress = 0;
+    let mut capture_frames = 0;
+    while edit.index.is_none() && capture_frames < 96 {
+        edit.poll_choices(true);
+        if let Some(work) = edit.choices.progress() {
+            assert!(work.completed - progress <= batch);
+            progress = work.completed;
+        }
+        capture_frames += 1;
+    }
+    assert_eq!(progress, 2_000 / batch * batch);
+    assert_eq!(capture_frames, 2_000 / batch + 1);
+    let index = edit.index.clone().unwrap();
+    assert_eq!(index.active_unpaired, 1000);
+    for (id, name) in [(Uuid::from_u128(2), "SIG_0001"), (Uuid::from_u128(501), "SIG_0500"), (Uuid::from_u128(1000), "SIG_0999")] {
+        assert_eq!(index.label(id), Some(choice_label(name, id).as_str()));
+    }
+
+    edit.search = "SIG_0999".into();
+    let mut filter_frames = 0;
+    while filter_frames < 64 {
+        edit.poll_choices(true);
+        filter_frames += 1;
+        if !edit.choices.busy() {
+            break;
+        }
+    }
+    let positive = &edit.pages.as_ref().unwrap().positive;
+    assert_eq!(positive.len(), 1);
+    assert_eq!(positive[0].0, Uuid::from_u128(1000));
+    assert_eq!(positive[0].1.as_ref(), choice_label("SIG_0999", Uuid::from_u128(1000)));
+
+    // Re-opening the chooser on the same warm snapshot reuses the cached interface index.
+    assert!(!snapshot.pair_chooser_identity_needs_interface_index(0));
+    h.state_mut().begin_pairs_from(source).unwrap();
+    let Dialog::Pairs(reopened) = &mut h.state_mut().dialog else { panic!("expected editor modal") };
+    let mut second_progress = 0;
+    let mut second_capture_frames = 0;
+    while reopened.index.is_none() && second_capture_frames < 64 {
+        reopened.poll_choices(true);
+        if let Some(work) = reopened.choices.progress() {
+            assert!(work.completed - second_progress <= batch);
+            second_progress = work.completed;
+        }
+        second_capture_frames += 1;
+    }
+    assert_eq!(second_progress, 1_000 / batch * batch);
+    assert_eq!(second_capture_frames, 1_000 / batch + 1);
+    assert_eq!(reopened.index.as_ref().unwrap().label(Uuid::from_u128(1000)), Some(choice_label("SIG_0999", Uuid::from_u128(1000)).as_str()));
+}
+
 /// An existing pair adds controls at the top; a short host can still scroll to edit the
 /// lower picker or discard the draft while the fixed footer stays visible.
 #[test]

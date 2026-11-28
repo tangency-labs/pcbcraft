@@ -2,7 +2,7 @@
 
 use super::choice_label;
 use crate::board_drc::jobs::Work;
-use pcbcraft_engine::{Project, board::drc::CheckProgress};
+use pcbcraft_engine::{Project, board::drc::CheckProgress, nets::PairChooserInterfaceIndex};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 use uuid::Uuid;
 
@@ -66,6 +66,7 @@ enum Phase {
         project: Arc<Project>,
         index: Box<Index>,
         claims: BTreeMap<Uuid, Uuid>,
+        interfaces: Option<PairChooserInterfaceIndex>,
         row: usize,
     },
     Filter {
@@ -88,8 +89,13 @@ pub(super) struct Job {
 }
 
 impl Job {
+    /// Capture pairs and net identities incrementally without running a graph builder.
     pub(super) fn capture(project: Arc<Project>) -> Self {
-        Self { phase: Some(Phase::Capture { project, index: Box::default(), claims: BTreeMap::new(), row: 0 }), output: None, visited: 0 }
+        Self {
+            phase: Some(Phase::Capture { project, index: Box::default(), claims: BTreeMap::new(), interfaces: None, row: 0 }),
+            output: None,
+            visited: 0,
+        }
     }
 
     /// Canonicalize the search once. Unchanged key and selection reuse the completed pages.
@@ -120,35 +126,61 @@ impl Work for Job {
         CheckProgress { stage: "Preparing pair choices", completed: self.visited, total: self.visited + usize::from(self.phase.is_some()) }
     }
 
-    /// Charge one identity, pair, or query candidate per iteration. Ordered insertion builds
-    /// display order incrementally without a final monolithic sort.
+    /// Charge one interface-index entry, identity, pair, or query candidate per unit of
+    /// `budget`. When a warm snapshot needs its shared interface map for label or port names,
+    /// warm that map incrementally within the same frame budget before reading the record.
+    /// Ordered insertion builds display order incrementally without a final monolithic sort.
     fn step(&mut self, budget: usize) -> bool {
         let Some(phase) = self.phase.as_mut() else { return true };
-        for _ in 0..budget {
-            self.visited += 1;
+        let mut remaining = budget;
+        while remaining > 0 {
             match phase {
-                Phase::Capture { project, index, claims, row } => {
+                Phase::Capture { project, index, claims, interfaces, row } => {
+                    if let Some(builder) = interfaces.as_mut() {
+                        let (used, ready) = project.step_pair_chooser_interface_index(builder, remaining);
+                        self.visited += used;
+                        remaining -= used;
+                        if ready {
+                            *interfaces = None;
+                            continue;
+                        }
+                        break;
+                    }
                     let pairs = project.differential_pairs();
                     if let Some(pair) = pairs.get(*row) {
+                        self.visited += 1;
+                        remaining -= 1;
                         let entry = Row::new(pair.id, &pair.name, false, None);
                         index.pairs.insert(entry.entry.1.clone(), entry);
                         claims.insert(pair.positive, pair.id);
                         claims.insert(pair.negative, pair.id);
-                    } else if let Some((id, active, label)) = project.pair_chooser_identity(*row - pairs.len()) {
-                        let owner = claims.get(&id).copied();
-                        if active || owner.is_some() {
-                            let entry = Row::new(id, &label, active, owner);
-                            index.active_unpaired += usize::from(active && owner.is_none());
-                            index.members.insert(id, (active, entry.entry.1.clone()));
-                            index.nets.insert(entry.entry.1.clone(), entry);
-                        }
+                        *row += 1;
                     } else {
-                        self.output = Some(Output::Index(Arc::from(std::mem::take(index))));
-                        break;
+                        let record_index = *row - pairs.len();
+                        if project.pair_chooser_identity_needs_interface_index(record_index) {
+                            *interfaces = Some(PairChooserInterfaceIndex::default());
+                            continue;
+                        }
+                        self.visited += 1;
+                        remaining -= 1;
+                        if let Some((id, active, label)) = project.pair_chooser_identity(record_index) {
+                            let owner = claims.get(&id).copied();
+                            if active || owner.is_some() {
+                                let entry = Row::new(id, &label, active, owner);
+                                index.active_unpaired += usize::from(active && owner.is_none());
+                                index.members.insert(id, (active, entry.entry.1.clone()));
+                                index.nets.insert(entry.entry.1.clone(), entry);
+                            }
+                            *row += 1;
+                        } else {
+                            self.output = Some(Output::Index(Arc::from(std::mem::take(index))));
+                            break;
+                        }
                     }
-                    *row += 1;
                 }
                 Phase::Filter { index, query, selected, retained, cursor, in_nets, pages } => {
+                    self.visited += 1;
+                    remaining -= 1;
                     let window_full = if *in_nets {
                         pages.positive.len() == PAGE_WINDOW && pages.negative.len() == PAGE_WINDOW
                     } else {

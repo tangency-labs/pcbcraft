@@ -549,6 +549,13 @@ impl Registry {
     }
 }
 
+/// Incremental state for warming the warm connectivity graph's shared interface index before
+/// [`Project::pair_chooser_identity`] resolves label or port display names within a frame budget.
+#[derive(Default)]
+pub struct PairChooserInterfaceIndex {
+    builder: crate::schematic::wiring::OverviewIndexBuilder,
+}
+
 impl Project {
     /// Re-key an existing proof after a checked voltage-only replacement. The caller changes
     /// only validated authored intent and, for a class, its revision; anchors, lineage, class
@@ -579,8 +586,10 @@ impl Project {
     }
 
     /// Read one persisted identity for the pair chooser without building a graph. Use the
-    /// existing display name when connectivity has been prepared; the stable ID and assigned
-    /// presentation number remain usable on snapshots whose disposable name cache is cold.
+    /// existing display name when connectivity has been prepared, resolving label and port
+    /// anchors through the indexed interface map rather than scanning every interface group;
+    /// the stable ID and assigned presentation number remain usable on snapshots whose
+    /// disposable name cache is cold.
     pub fn pair_chooser_identity(&self, index: usize) -> Option<(uuid::Uuid, bool, String)> {
         let record = self.net_registry.records.get(index)?;
         let active = matches!(record.state, State::Active {});
@@ -589,7 +598,7 @@ impl Project {
                 .get()
                 .and_then(|graph| {
                     let endpoint = self.anchor_endpoint(&record.primary)?;
-                    let index = graph.net_index_for_endpoint(endpoint)?;
+                    let index = graph.overview_net_index(endpoint)?;
                     graph.borrowed_net_name(index)
                 })
                 .map_or_else(|| record.generated_number.map_or_else(|| "Active net".into(), |n| format!("Net-{n:04}")), str::to_owned)
@@ -597,6 +606,26 @@ impl Project {
             "Retained net".into()
         };
         Some((record.id, active, name))
+    }
+
+    /// Report whether reading [`Self::pair_chooser_identity`] at `index` needs the warm
+    /// connectivity graph's shared interface index populated first so frame-bounded choosers
+    /// can warm it incrementally via [`Self::step_pair_chooser_interface_index`].
+    pub fn pair_chooser_identity_needs_interface_index(&self, index: usize) -> bool {
+        let Some(record) = self.net_registry.records.get(index) else { return false };
+        if !matches!(record.state, State::Active {}) || !matches!(record.primary.kind, AnchorKind::Label | AnchorKind::Port) {
+            return false;
+        }
+        self.named_graph.get().is_some_and(|graph| !graph.has_overview_index())
+    }
+
+    /// Advance incremental construction of the warm connectivity graph's shared interface index
+    /// by at most `budget` endpoints or empty groups. Returns `(used, ready)` where `ready` is
+    /// `true` once [`Self::pair_chooser_identity`] can resolve label and port anchors without
+    /// populating the index synchronously.
+    pub fn step_pair_chooser_interface_index(&self, index: &mut PairChooserInterfaceIndex, budget: usize) -> (usize, bool) {
+        let Some(graph) = self.named_graph.get() else { return (0, true) };
+        graph.step_overview_index(&mut index.builder, budget)
     }
 
     /// Inspect persistent and revision-derived addresses without promotion, allocation or edits.
@@ -836,5 +865,109 @@ mod tests {
             }
         }
         while !validation.step(&project.net_registry, &project).unwrap() {}
+    }
+
+    /// Warm-graph [`Project::pair_chooser_identity`] lookups for `AnchorKind::Label` and
+    /// `AnchorKind::Port` report when the shared interface index is cold, populate it within a
+    /// strict per-step budget via [`Project::step_pair_chooser_interface_index`], and match
+    /// `Connectivity::net_index_for_endpoint` display names across terminal, label and port nets.
+    #[test]
+    fn pair_chooser_identity_indexes_warm_label_and_port_anchors_incrementally() {
+        let mut session = Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let root = session.project().unwrap().sheet_target();
+        let mut pins = Vec::new();
+        for index in 0..2 {
+            let revision = session.revision();
+            session
+                .apply(crate::PLACE_RESISTOR, &serde_json::json!({"x_nm": index as i64 * 25_400_000, "y_nm": 0, "expected_revision": revision}))
+                .unwrap();
+            let id = session.project().unwrap().symbols().last().unwrap().id();
+            pins.push(serde_json::json!({"symbol": id, "terminal": "1"}));
+        }
+        let revision = session.revision();
+        session.apply(crate::CONNECT_PINS, &serde_json::json!({"from": pins[0], "to": pins[1], "expected_revision": revision})).unwrap();
+        let revision = session.revision();
+        session.apply(crate::nets::PROMOTE, &serde_json::json!({"anchor": pins[0], "expected_revision": revision})).unwrap();
+
+        let revision = session.revision();
+        session
+            .apply(
+                crate::net_labels::ADD,
+                &serde_json::json!({"sheet": root.id(), "name": "SIG_LBL", "style": "local", "x_nm": 0, "y_nm": 25_400_000, "expected_revision": revision}),
+            )
+            .unwrap();
+
+        let revision = session.revision();
+        session
+            .apply(
+                crate::hierarchy::CREATE_CHILD,
+                &serde_json::json!({"sheet": root.id(), "name": "Child", "x_nm": 50_800_000, "y_nm": 25_400_000, "expected_revision": revision}),
+            )
+            .unwrap();
+        let child = session.project().unwrap().sheets().nth(1).unwrap().target;
+        let revision = session.revision();
+        session
+            .apply(
+                crate::hierarchy::ADD_LABEL,
+                &serde_json::json!({"sheet": child.id(), "name": "SIG_PORT", "direction": "input", "x_nm": 0, "y_nm": 0, "expected_revision": revision}),
+            )
+            .unwrap();
+        let port_id = session.project().unwrap().sheets[1].labels[0].id;
+        let revision = session.revision();
+        session
+            .apply(
+                crate::nets::PROMOTE,
+                &serde_json::json!({"sheet": child.id(), "anchor": {"label": format!("label-{port_id}")}, "expected_revision": revision}),
+            )
+            .unwrap();
+
+        let base = (*session.snapshot().unwrap()).clone();
+        let terminal_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Terminal).unwrap();
+        let label_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Label).unwrap();
+        let port_idx = base.net_registry.records.iter().position(|r| r.primary.kind == AnchorKind::Port).unwrap();
+
+        // Cold named_graph never needs or steps the interface index.
+        let mut cold = base.clone();
+        cold.named_graph = Arc::default();
+        for index in 0..cold.pair_chooser_identity_count() {
+            assert!(!cold.pair_chooser_identity_needs_interface_index(index));
+        }
+        assert_eq!(cold.step_pair_chooser_interface_index(&mut PairChooserInterfaceIndex::default(), 1), (0, true));
+
+        // Warm named_graph with cold overview_interfaces needs incremental indexing only for
+        // Label/Port records, respects budget = 1 per step, and resolves exact display names.
+        let mut warm = base;
+        warm.named_graph = Arc::default();
+        let _ = warm.electrical_connectivity();
+        assert!(!warm.pair_chooser_identity_needs_interface_index(terminal_idx));
+        assert!(warm.pair_chooser_identity_needs_interface_index(label_idx));
+        assert!(warm.pair_chooser_identity_needs_interface_index(port_idx));
+
+        let mut builder = PairChooserInterfaceIndex::default();
+        let mut steps = 0;
+        loop {
+            let (used, ready) = warm.step_pair_chooser_interface_index(&mut builder, 1);
+            assert!(used <= 1);
+            steps += 1;
+            if ready {
+                break;
+            }
+            assert!(steps < 64, "interface indexing did not converge within bound");
+        }
+        assert!(steps >= 2);
+        assert!(!warm.pair_chooser_identity_needs_interface_index(label_idx));
+        assert!(!warm.pair_chooser_identity_needs_interface_index(port_idx));
+        assert_eq!(warm.step_pair_chooser_interface_index(&mut PairChooserInterfaceIndex::default(), 1), (0, true));
+
+        assert_eq!(warm.pair_chooser_identity(label_idx).unwrap().2, "SIG_LBL");
+        assert_eq!(warm.pair_chooser_identity(port_idx).unwrap().2, "SIG_PORT");
+        let graph = warm.named_graph.get().unwrap();
+        for (index, record) in warm.net_registry.records.iter().enumerate() {
+            let endpoint = warm.anchor_endpoint(&record.primary).unwrap();
+            let linear_row = graph.net_index_for_endpoint(endpoint).unwrap();
+            assert_eq!(graph.overview_net_index(endpoint), Some(linear_row));
+            assert_eq!(warm.pair_chooser_identity(index).unwrap().2, graph.borrowed_net_name(linear_row).unwrap());
+        }
     }
 }
