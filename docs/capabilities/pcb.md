@@ -74,10 +74,16 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
-- `pcb.calculate_impedance` inspects the board stackup and pinned dielectric reports without editing
-  the project. It returns `unresolved` with the missing or ambiguous inputs when Dk or thickness
-  cannot be determined. With complete inputs it currently returns `unsupported`: this interface
-  does not yet ship a solver. Both outcomes include input provenance and no impedance number.
+- `pcb.calculate_impedance` inspects the board stackup without editing it. Supply `selector.report_index`
+  or report conditions such as `selector.frequency_hz` to select one pinned Dk report explicitly, even
+  when only one report contains Dk. Omit unused criteria rather than setting them to `null`; frequency
+  must be a positive integer in Hz. Missing or ambiguous inputs return `unresolved`, with no number.
+  Surface microstrip requires an outer signal layer; stripline references must bracket the signal.
+  Each reference must be separated from the signal by exactly one dielectric gap and no copper.
+  Stripline provenance identifies each reference and gap by physical side, with separate heights;
+  symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
+  the other side's dielectric model) do not reach a solver. Even with complete supported inputs,
+  the command currently returns `unsupported`: this interface does not yet ship a numeric solver.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

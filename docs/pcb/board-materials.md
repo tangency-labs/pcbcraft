@@ -41,7 +41,8 @@ and creates a distinct revision; choosing that revision for a dielectric is expl
 Saving a material only stages it in the form. Apply commits the entire board draft
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
-Impedance calculations and manufacturing-profile/rule editors remain follow-up work.
+The [read-only impedance command](../capabilities/pcb.md) can resolve inputs from pinned
+reports but does not yet calculate a number. Manufacturing-profile/rule editors remain follow-up work.
 Portable manufacturer/process profiles are a separate planned resource; see
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
@@ -150,9 +151,9 @@ Isola's published [I-Speed datasheet](https://www.isola-group.com/wp-content/upl
 reports Dk/Df at several frequencies and identifies measurement methods. This
 supports retaining the conditions alongside each value instead of storing one
 unqualified constant. The tests use original synthetic data, not that product's
-values. The model does not select reports, interpolate frequencies, combine
-different plies into an effective Dk or calculate impedance. Those operations
-need an explicit model and applicability checks.
+values. The material record does not select reports, interpolate frequencies or combine
+plies. An impedance request must select a report explicitly (by index or matching conditions);
+it does not interpolate or combine mixed plies into an effective Dk.
 
 ### Thermal and insulation reports
 

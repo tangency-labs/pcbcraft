@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 struct StackFixture {
     session: Session,
@@ -23,9 +23,7 @@ struct StackFixture {
 
 /// Build a 2-layer board with initialized stackup through shared engine commands.
 fn base_stack_fixture() -> StackFixture {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"name":"Impedance fixture","create_board":true})).unwrap();
-    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let session = initialized_stack(2);
     let project = session.project().unwrap();
     let board = project.board_target().unwrap().board;
     let setup = project.board_setup().unwrap();
@@ -42,6 +40,14 @@ fn base_stack_fixture() -> StackFixture {
         _ => panic!("expected back copper stratum"),
     };
     StackFixture { session, board, top, bottom, gap }
+}
+
+/// Create an in-memory stack using the same commands as the editor.
+fn initialized_stack(copper_layers: u64) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Impedance fixture","create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers,"expected_revision":session.revision()})).unwrap();
+    session
 }
 
 /// Apply a modified setup through shared `pcb.set_board_setup` with revision check.
@@ -155,6 +161,19 @@ fn missing_dk_returns_unresolved_with_no_number() {
     assert!(imp_df.get("z0_ohm").is_none());
     assert_eq!(imp_df["unresolved"][0]["kind"], "missing_dk_value");
     assert_eq!(imp_df["unresolved"][0]["material"], json!(df_ref));
+
+    let unselected = fixture
+        .session
+        .execute(
+            CALCULATE_IMPEDANCE,
+            &json!({
+                "signal_layer": fixture.top, "reference_layers": [fixture.bottom],
+                "topology": "surface_microstrip", "mode": "forward", "width_nm": 300_000,
+            }),
+        )
+        .unwrap();
+    assert_eq!(unselected["impedance"]["unresolved"][0]["kind"], "missing_dk_value");
+    assert!(unselected["impedance"].get("z0_ohm").is_none());
 }
 
 /// Missing dielectric thickness, missing copper thickness and mixed-ply prepreg gaps with no
@@ -282,7 +301,8 @@ impl ImpedanceSolver for StubRangeSolver {
 
     fn solve(&self, inputs: &ResolvedStackInputs) -> ImpedanceResult {
         let width = inputs.width_nm.unwrap_or(0);
-        let in_range = width * 2 >= inputs.dielectric_thickness_nm && width <= inputs.dielectric_thickness_nm * 5;
+        let height = inputs.reference_spans.first().map_or(0, |span| span.dielectric_thickness_nm);
+        let in_range = height > 0 && width * 2 >= height && width <= height * 5;
         if !in_range {
             return ImpedanceResult {
                 status: CalculationStatus::Unsupported,
@@ -366,4 +386,210 @@ fn pluggable_solver_interface_supports_ok_and_out_of_range_unsupported() {
     assert_eq!(unsupported.z0_ohm, None);
     assert_eq!(unsupported.range.in_range, Some(false));
     assert!(unsupported.unsupported_reason.is_some());
+}
+
+/// Record exactly what the numerically capable stub sees, including any unexpected dispatch.
+#[derive(Default)]
+struct RecordingSolver(RefCell<Vec<Vec<ResolvedReferenceSpan>>>);
+
+impl ImpedanceSolver for RecordingSolver {
+    fn name(&self) -> &'static str {
+        StubRangeSolver.name()
+    }
+
+    fn validity_range(&self) -> ValidityRange {
+        StubRangeSolver.validity_range()
+    }
+
+    fn accuracy_claim(&self) -> Option<AccuracyClaim> {
+        StubRangeSolver.accuracy_claim()
+    }
+
+    fn solve(&self, inputs: &ResolvedStackInputs) -> ImpedanceResult {
+        self.0.borrow_mut().push(inputs.reference_spans.clone());
+        StubRangeSolver.solve(inputs)
+    }
+}
+
+/// Give each gap a different finished height and one pinned synthetic Dk report.
+fn complete_stack(copper_layers: u64) -> Session {
+    let mut session = initialized_stack(copper_layers);
+    let material = material_with_reports("Synthetic laminate", vec![dielectric_report(Some(4_200_000), None, Some(1_000_000_000))]);
+    let reference = material.reference();
+    let mut setup = serde_json::to_value(session.project().unwrap().board_setup().unwrap()).unwrap();
+    setup["materials"] = json!([material]);
+    for (index, stratum) in setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().enumerate() {
+        if stratum["kind"] == "copper" {
+            stratum["thickness_nm"] = json!(35_000);
+        } else {
+            stratum["thickness_nm"] = json!(120_000 + index / 2 * 80_000);
+            stratum["construction"] = json!(Construction::Core { material: Some(reference), glass_construction: None });
+        }
+    }
+    apply_setup(&mut session, setup);
+    session
+}
+
+/// Read copper layer IDs in physical order from the initialized stack.
+fn copper_layers(setup: &BoardSetup) -> Vec<Uuid> {
+    setup
+        .stackup()
+        .strata
+        .iter()
+        .filter_map(|stratum| match stratum {
+            Stratum::Copper { layer, .. } => Some(*layer),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Build a complete forward request, varying only geometry or selector in each test.
+fn forward_request(signal_layer: Uuid, reference_layers: Vec<Uuid>, topology: Topology) -> ImpedanceRequest {
+    ImpedanceRequest {
+        signal_layer,
+        reference_layers,
+        topology,
+        mode: CalculationMode::Forward,
+        width_nm: Some(300_000),
+        gap_nm: topology.is_differential().then_some(150_000),
+        target_z0_milliohm: None,
+        target_zdiff_milliohm: None,
+        selector: DielectricSelector { report_index: Some(0), ..Default::default() },
+        model: None,
+    }
+}
+
+/// Inner surface signals, crossed copper, non-bracketing stripline references and geometries
+/// this interface cannot represent never reach the numeric solver, even with complete materials.
+#[test]
+fn invalid_reference_geometry_never_reaches_numeric_solver() {
+    let session = complete_stack(4);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(setup);
+    let solver = RecordingSolver::default();
+    for (topology, signal, references, reason) in [
+        (Topology::SurfaceMicrostrip, 0, vec![3], UnresolvedReason::UnsupportedReferenceSpan),
+        (Topology::SurfaceMicrostrip, 1, vec![0], UnresolvedReason::InvalidLayerOrder),
+        (Topology::EdgeCoupledMicrostrip, 1, vec![0], UnresolvedReason::InvalidLayerOrder),
+        (Topology::AsymmetricStripline, 1, vec![0, 3], UnresolvedReason::UnsupportedReferenceSpan),
+        (Topology::AsymmetricStripline, 0, vec![1, 2], UnresolvedReason::InvalidLayerOrder),
+        (Topology::EmbeddedMicrostrip, 1, vec![0], UnresolvedReason::UnsupportedTopologyGeometry),
+        (Topology::SymmetricStripline, 1, vec![0, 2], UnresolvedReason::UnsupportedTopologyGeometry),
+    ] {
+        let request = forward_request(layers[signal], references.into_iter().map(|i| layers[i]).collect(), topology);
+        let reply = calculate_impedance(Some(setup), &request, &solver).unwrap();
+        assert_eq!(reply.status, CalculationStatus::Unresolved, "{topology:?}");
+        assert_eq!(reply.z0_ohm, None);
+        assert_eq!(reply.zdiff_ohm, None);
+        assert!(reply.unresolved.iter().any(|entry| entry.kind == reason), "{reply:?}");
+    }
+    assert!(solver.0.borrow().is_empty());
+
+    // The same stack supports surface microstrip on its back face with the adjacent reference.
+    let back_surface = forward_request(layers[3], vec![layers[2]], Topology::SurfaceMicrostrip);
+    let valid = calculate_impedance(Some(setup), &back_surface, &solver).unwrap();
+    assert_eq!(valid.z0_ohm, Some(50.0));
+    assert_eq!(solver.0.borrow()[0][0].side, ReferenceSide::Front);
+}
+
+/// Reverse caller order and verify that the solver receives the physical side, gap ID and
+/// independent height for each stripline reference, not a sum or caller-order mapping.
+#[test]
+fn stripline_keeps_the_height_and_gap_for_each_physical_side() {
+    let session = complete_stack(4);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(setup);
+    let strata = &setup.stackup().strata;
+    let (Stratum::Dielectric { id: front_gap, .. }, Stratum::Dielectric { id: back_gap, .. }) = (&strata[1], &strata[3]) else {
+        panic!("expected front and back dielectric gaps");
+    };
+    let request = forward_request(layers[1], vec![layers[2], layers[0]], Topology::AsymmetricStripline);
+    let solver = RecordingSolver::default();
+    let result = calculate_impedance(Some(setup), &request, &solver).unwrap();
+    assert_eq!(result.status, CalculationStatus::Ok);
+    assert_eq!(
+        solver.0.into_inner(),
+        vec![vec![
+            ResolvedReferenceSpan {
+                reference_layer: layers[0],
+                side: ReferenceSide::Front,
+                dielectric_stratum: *front_gap,
+                dielectric_thickness_nm: 120_000
+            },
+            ResolvedReferenceSpan {
+                reference_layer: layers[2],
+                side: ReferenceSide::Back,
+                dielectric_stratum: *back_gap,
+                dielectric_thickness_nm: 200_000
+            },
+        ]]
+    );
+    let gaps = &result.inputs.dielectric_gaps;
+    assert_eq!((gaps[0].side, gaps[0].reference_layer, gaps[0].stratum_id), (ReferenceSide::Front, layers[0], *front_gap));
+    assert_eq!((gaps[1].side, gaps[1].reference_layer, gaps[1].stratum_id), (ReferenceSide::Back, layers[2], *back_gap));
+}
+
+/// Neither omission nor an empty selector picks the sole Dk; an explicit report index or
+/// unique condition on the same complete setup makes it available to the solver.
+#[test]
+fn one_dk_report_still_requires_an_explicit_selector() {
+    let mut session = complete_stack(2);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(setup);
+    let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    let solver = RecordingSolver::default();
+    request.selector = DielectricSelector::default();
+    let unselected = calculate_impedance(Some(setup), &request, &solver).unwrap();
+    assert_eq!(unselected.status, CalculationStatus::Unresolved);
+    assert_eq!(unselected.unresolved[0].kind, UnresolvedReason::DielectricSelectorRequired);
+    assert_eq!(unselected.z0_ohm, None);
+    assert!(solver.0.borrow().is_empty());
+
+    for selector in [
+        DielectricSelector { report_index: Some(0), ..Default::default() },
+        DielectricSelector { frequency_hz: Some(1_000_000_000), ..Default::default() },
+    ] {
+        request.selector = selector;
+        let explicit = calculate_impedance(Some(setup), &request, &solver).unwrap();
+        assert_eq!(explicit.z0_ohm, Some(50.0));
+        assert_eq!(explicit.inputs.dielectric_gaps[0].report_index, Some(0));
+        assert_eq!(explicit.inputs.dk_millionths, Some(4_200_000));
+    }
+    assert_eq!(solver.0.borrow().len(), 2);
+    let mut params = serde_json::to_value(request).unwrap();
+    params.as_object_mut().unwrap().remove("selector");
+    let omitted = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(omitted["impedance"]["unresolved"][0]["kind"], "dielectric_selector_required");
+}
+
+/// Reject zero Hz on the typed route, and reject zero and explicitly null criteria at the
+/// catalog and command boundaries. Minimum positive Hz and zero-based index remain valid.
+#[test]
+fn selector_rejects_zero_frequency_and_explicit_null_members() {
+    let mut session = complete_stack(2);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(setup);
+    let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    request.selector.frequency_hz = Some(0);
+    assert!(matches!(calculate_impedance(Some(setup), &request, &StubRangeSolver), Err(CommandError::InvalidParams(_))));
+    let mut params = serde_json::to_value(request).unwrap();
+    for bad in [
+        json!({"frequency_hz": 0}),
+        json!({"frequency_hz": null}),
+        json!({"axis": null}),
+        json!({"value_kind": null}),
+        json!({"method": null}),
+        json!({"basis": null}),
+        json!({"report_index": null}),
+    ] {
+        assert!(matches!(serde_json::from_value::<DielectricSelector>(bad.clone()), Err(error) if error.is_data()), "{bad}");
+        params["selector"] = bad;
+        assert!(matches!(session.execute(CALCULATE_IMPEDANCE, &params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    params["selector"] = json!({"frequency_hz": 1, "report_index": 0, "axis": "z"});
+    let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(reply["impedance"]["unresolved"][0]["kind"], "missing_dielectric_report");
+    params["selector"]["frequency_hz"] = json!(1_000_000_000);
+    let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(reply["impedance"]["status"], "unsupported");
 }

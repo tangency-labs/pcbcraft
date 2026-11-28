@@ -5,7 +5,9 @@
 //! dielectric reports without inventing defaults, interpolating frequencies or combining mixed
 //! dielectric plies without a stated rule.
 
-use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -78,22 +80,32 @@ pub enum ResultTrust {
 }
 
 /// Explicit criteria for choosing one authored [`DielectricReport`] on a pinned material.
-/// Leaving criteria empty succeeds only when a single Dk report exists on that material.
+/// Omitted criteria do not filter reports, but at least one criterion is needed to select a Dk.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DielectricSelector {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "positive_frequency")]
     pub frequency_hz: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub value_kind: Option<DielectricValueKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub axis: Option<MeasurementAxis>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub method: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub basis: Option<ReportBasis>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub report_index: Option<usize>,
+}
+
+/// Deserialize a supplied selector value as its declared type, not as nullable.
+fn present_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(value: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
+}
+
+/// Deserialize a supplied frequency only if it is a positive integer.
+fn positive_frequency<'de, D: Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    NonZeroU64::deserialize(value).map(|frequency| Some(frequency.get()))
 }
 
 /// Pure impedance query inputs independent of any mutable session state.
@@ -136,10 +148,20 @@ pub struct AccuracyClaim {
     pub page: Option<String>,
 }
 
+/// The reference's direction from the signal, in physical front-to-back stack order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceSide {
+    Front,
+    Back,
+}
+
 /// Provenance recorded for one dielectric stratum inspected between signal and reference copper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedDielectricGap {
     pub stratum_id: Uuid,
+    pub reference_layer: Uuid,
+    pub side: ReferenceSide,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_nm: Option<i64>,
     pub material_refs: Vec<MaterialRef>,
@@ -184,12 +206,15 @@ pub enum UnresolvedReason {
     MissingBoardSetup,
     UnknownCopperLayer,
     InvalidLayerOrder,
+    UnsupportedReferenceSpan,
+    UnsupportedTopologyGeometry,
     MissingCopperThickness,
     MissingDielectricThickness,
     MissingDielectricConstruction,
     MissingMaterialReference,
     MissingDielectricReport,
     MissingDkValue,
+    DielectricSelectorRequired,
     AmbiguousDielectricReport,
     MixedPlyNoCombiningRule,
 }
@@ -233,6 +258,15 @@ pub struct ImpedanceResult {
     pub unsupported_reason: Option<String>,
 }
 
+/// One fully resolved signal-to-reference gap. Stripline heights are not summed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedReferenceSpan {
+    pub reference_layer: Uuid,
+    pub side: ReferenceSide,
+    pub dielectric_stratum: Uuid,
+    pub dielectric_thickness_nm: i64,
+}
+
 /// Fully resolved, unambiguous stackup inputs passed to a pluggable [`ImpedanceSolver`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedStackInputs {
@@ -243,7 +277,8 @@ pub struct ResolvedStackInputs {
     pub target_z0_milliohm: Option<u64>,
     pub target_zdiff_milliohm: Option<u64>,
     pub signal_copper_thickness_nm: i64,
-    pub dielectric_thickness_nm: i64,
+    /// Front-side reference first when both sides are present, regardless of request order.
+    pub reference_spans: Vec<ResolvedReferenceSpan>,
     pub dk_millionths: u32,
     pub provenance: ProvenanceInputs,
 }
@@ -306,6 +341,9 @@ impl ImpedanceSolver for UnimplementedModelSolver {
 
 /// Validate request parameters that are independent of board stackup state.
 fn validate_request(request: &ImpedanceRequest) -> Result<(), CommandError> {
+    if request.selector.frequency_hz == Some(0) {
+        return Err(CommandError::InvalidParams("selector.frequency_hz must be positive".into()));
+    }
     if request.signal_layer.is_nil() {
         return Err(CommandError::InvalidParams("signal_layer must be a non-nil layer UUID".into()));
     }
@@ -436,7 +474,16 @@ fn resolve_material_dk<'a>(
         });
         return None;
     }
-    Some(with_dk[0])
+    if *selector == DielectricSelector::default() {
+        unresolved.push(UnresolvedInput {
+            kind: UnresolvedReason::DielectricSelectorRequired,
+            stratum_id: Some(stratum_id),
+            material: Some(mat_ref),
+            detail: format!("select a dielectric report or specify a report condition for material '{}'", material.name),
+        });
+        return None;
+    }
+    with_dk.first().copied()
 }
 
 /// Locate the physical stratum index of a copper layer in the stackup.
@@ -444,8 +491,14 @@ fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
     setup.stackup().strata.iter().position(|stratum| matches!(stratum, Stratum::Copper { layer, .. } if *layer == layer_id))
 }
 
-/// Find the dielectric stratum indices between the signal copper layer and reference layer(s).
-fn dielectric_indices_for_request(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> Vec<usize> {
+struct ReferenceSpan {
+    gap_index: usize,
+    reference_layer: Uuid,
+    side: ReferenceSide,
+}
+
+/// Resolve each adjacent reference gap without crossing a copper stratum or discarding stack geometry.
+fn reference_spans_for_request(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> Vec<ReferenceSpan> {
     let Some(signal_idx) = copper_stratum_index(setup, request.signal_layer) else {
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::UnknownCopperLayer,
@@ -458,7 +511,7 @@ fn dielectric_indices_for_request(setup: &BoardSetup, request: &ImpedanceRequest
     let mut ref_indices = Vec::with_capacity(request.reference_layers.len());
     for &reference in &request.reference_layers {
         match copper_stratum_index(setup, reference) {
-            Some(index) => ref_indices.push(index),
+            Some(index) => ref_indices.push((index, reference)),
             None => unresolved.push(UnresolvedInput {
                 kind: UnresolvedReason::UnknownCopperLayer,
                 stratum_id: Some(reference),
@@ -470,35 +523,65 @@ fn dielectric_indices_for_request(setup: &BoardSetup, request: &ImpedanceRequest
     if ref_indices.len() != request.reference_layers.len() {
         return Vec::new();
     }
-    if request.topology.requires_two_references() {
-        let low = ref_indices[0].min(ref_indices[1]);
-        let high = ref_indices[0].max(ref_indices[1]);
-        if !(low < signal_idx && signal_idx < high) {
-            unresolved.push(UnresolvedInput {
-                kind: UnresolvedReason::InvalidLayerOrder,
-                stratum_id: Some(request.signal_layer),
-                material: None,
-                detail: "stripline signal_layer must sit strictly between the two reference layers in physical stack order".to_owned(),
-            });
-            return Vec::new();
+    ref_indices.sort_unstable_by_key(|&(index, _)| index);
+    let strata = &setup.stackup().strata;
+    let on_surface = signal_idx == 0 || signal_idx + 1 == strata.len();
+    let invalid_order = match request.topology {
+        Topology::SurfaceMicrostrip | Topology::EdgeCoupledMicrostrip if !on_surface => {
+            Some("surface microstrip signal_layer must be an outer copper layer")
         }
-        (low + 1..high).filter(|index| matches!(setup.stackup().strata[*index], Stratum::Dielectric { .. })).collect()
-    } else {
-        let ref_idx = ref_indices[0];
-        let low = signal_idx.min(ref_idx);
-        let high = signal_idx.max(ref_idx);
-        (low + 1..high).filter(|index| matches!(setup.stackup().strata[*index], Stratum::Dielectric { .. })).collect()
+        Topology::EmbeddedMicrostrip if on_surface => Some("embedded microstrip signal_layer must be an inner copper layer"),
+        topology if topology.requires_two_references() && !(ref_indices[0].0 < signal_idx && signal_idx < ref_indices[1].0) => {
+            Some("stripline signal_layer must sit strictly between the two reference layers in physical stack order")
+        }
+        _ => None,
+    };
+    if let Some(detail) = invalid_order {
+        unresolved.push(UnresolvedInput {
+            kind: UnresolvedReason::InvalidLayerOrder,
+            stratum_id: Some(request.signal_layer),
+            material: None,
+            detail: detail.to_owned(),
+        });
+        return Vec::new();
     }
+    if request.topology == Topology::EmbeddedMicrostrip {
+        unresolved.push(UnresolvedInput {
+            kind: UnresolvedReason::UnsupportedTopologyGeometry,
+            stratum_id: Some(request.signal_layer),
+            material: None,
+            detail: "embedded microstrip requires modelling the dielectric on the non-reference side of the signal".to_owned(),
+        });
+        return Vec::new();
+    }
+
+    let mut spans = Vec::with_capacity(ref_indices.len());
+    for (index, reference_layer) in ref_indices {
+        let low = signal_idx.min(index);
+        let high = signal_idx.max(index);
+        if let [Stratum::Dielectric { .. }] = &strata[low + 1..high] {
+            let side = if index < signal_idx { ReferenceSide::Front } else { ReferenceSide::Back };
+            spans.push(ReferenceSpan { gap_index: low + 1, reference_layer, side });
+        } else {
+            unresolved.push(UnresolvedInput {
+                kind: UnresolvedReason::UnsupportedReferenceSpan,
+                stratum_id: Some(reference_layer),
+                material: None,
+                detail: "a reference span must contain exactly one dielectric gap and no intervening copper".to_owned(),
+            });
+        }
+    }
+    spans
 }
 
 /// Inspect one dielectric stratum for thickness, pinned material reference and explicit Dk report.
 fn inspect_dielectric_gap(
     setup: &BoardSetup,
-    stratum_index: usize,
+    span: ReferenceSpan,
     selector: &DielectricSelector,
     unresolved: &mut Vec<UnresolvedInput>,
 ) -> Option<ResolvedDielectricGap> {
-    let Stratum::Dielectric { id, construction, thickness_nm, .. } = &setup.stackup().strata[stratum_index] else {
+    let Stratum::Dielectric { id, construction, thickness_nm, .. } = &setup.stackup().strata[span.gap_index] else {
         return None;
     };
     if thickness_nm.is_none() {
@@ -586,6 +669,8 @@ fn inspect_dielectric_gap(
 
     Some(ResolvedDielectricGap {
         stratum_id: *id,
+        reference_layer: span.reference_layer,
+        side: span.side,
         thickness_nm: *thickness_nm,
         material_refs,
         report_index: selected.map(|(index, _)| index),
@@ -670,24 +755,32 @@ pub fn calculate_impedance(
         });
     }
 
-    let gap_indices = dielectric_indices_for_request(setup, request, &mut unresolved);
+    let spans = reference_spans_for_request(setup, request, &mut unresolved);
     let mut strata_ids = vec![request.signal_layer];
     strata_ids.extend_from_slice(&request.reference_layers);
-    let mut dielectric_gaps = Vec::with_capacity(gap_indices.len());
-    for index in gap_indices {
-        if let Some(gap) = inspect_dielectric_gap(setup, index, &request.selector, &mut unresolved) {
+    let mut dielectric_gaps = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(gap) = inspect_dielectric_gap(setup, span, &request.selector, &mut unresolved) {
             strata_ids.push(gap.stratum_id);
             dielectric_gaps.push(gap);
         }
     }
 
+    if request.topology == Topology::SymmetricStripline
+        && let [front, back] = dielectric_gaps.as_slice()
+        && let (Some(front_nm), Some(back_nm)) = (front.thickness_nm, back.thickness_nm)
+        && front_nm != back_nm
+    {
+        unresolved.push(UnresolvedInput {
+            kind: UnresolvedReason::UnsupportedTopologyGeometry,
+            stratum_id: Some(request.signal_layer),
+            material: None,
+            detail: "symmetric stripline requires equal signal-to-reference heights; use asymmetric_stripline for unequal heights".to_owned(),
+        });
+    }
+
     let mut resolved_dk: Option<u32> = None;
-    let mut total_dielectric_nm: Option<i64> = Some(0);
     for gap in &dielectric_gaps {
-        total_dielectric_nm = match (total_dielectric_nm, gap.thickness_nm) {
-            (Some(acc), Some(t)) => acc.checked_add(t),
-            _ => None,
-        };
         if let Some(dk) = gap.dk_millionths {
             match resolved_dk {
                 None => resolved_dk = Some(dk),
@@ -722,7 +815,19 @@ pub fn calculate_impedance(
         return Ok(unresolved_result(request, solver, provenance, unresolved));
     }
 
-    let (Some(copper_t), Some(dielectric_h), Some(dk_millionths)) = (signal_copper_thickness_nm, total_dielectric_nm, effective_dk) else {
+    let reference_spans: Option<Vec<_>> = provenance
+        .dielectric_gaps
+        .iter()
+        .map(|gap| {
+            Some(ResolvedReferenceSpan {
+                reference_layer: gap.reference_layer,
+                side: gap.side,
+                dielectric_stratum: gap.stratum_id,
+                dielectric_thickness_nm: gap.thickness_nm?,
+            })
+        })
+        .collect();
+    let (Some(copper_t), Some(reference_spans), Some(dk_millionths)) = (signal_copper_thickness_nm, reference_spans, effective_dk) else {
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingDielectricReport,
             stratum_id: None,
@@ -740,7 +845,7 @@ pub fn calculate_impedance(
         target_z0_milliohm: request.target_z0_milliohm,
         target_zdiff_milliohm: request.target_zdiff_milliohm,
         signal_copper_thickness_nm: copper_t,
-        dielectric_thickness_nm: dielectric_h,
+        reference_spans,
         dk_millionths,
         provenance,
     };
