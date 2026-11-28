@@ -441,8 +441,9 @@ fn route_and_automatic_vias_inherit_assigned_island_without_pads() {
 /// Add an authored zone outline for `target` on `layer`, returning the zone's persistent net.
 fn zone(s: &mut Session, target: &Value, layer: Uuid, points: &[(i64, i64)]) -> Uuid {
     let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x_nm":x,"y_nm":y})).collect();
+    let before: BTreeSet<_> = view(s).zones().iter().map(|zone| zone.id).collect();
     run(s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":points})).unwrap();
-    view(s).zones().last().unwrap().net
+    view(s).zones().iter().find(|zone| !before.contains(&zone.id)).unwrap().net
 }
 
 /// The registry's display name for a persistent net, as error messages show it.
