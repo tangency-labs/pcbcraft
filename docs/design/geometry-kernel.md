@@ -24,20 +24,16 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
 They come from `https://github.com/tangency-labs/solidcraft.git` at
-`73bdb6cdd39efc3899fb54e7217289a630a89efe`, the revision the workspace already
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`, the revision the workspace already
 pins for the Craft UI crates. `solidcore` is developed in that repository's
 `solidcore/` folder; `tangency-labs/solidcore` is a read-only mirror of it.
 Taking the crates from the mirror would put a second copy of the kernel in the
 build with types that do not match, and would need another `allow-git` entry in
 `deny.toml`.
 
-The workspace applies a narrow local `solidcore-ops` backport for STEP transform
-composition, described in [its patch record](../../vendor/solidcore-ops/PATCH.md).
-The three matrix products follow the already-merged upstream correction while
-the remaining kernel and toolkit sources stay at the qualified revision. Only
-geometry's dependency closure uses this ops layer; it introduces no UI change or second
-kernel copy. The non-conformant transformation-item detection from the upstream
-PR is outside this backport.
+STEP transform composition uses the upstream correction from
+[SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
+pinned revision includes; the earlier local `solidcore-ops` backport has been removed.
 
 The pin moves only with the workspace's SolidCraft revision. A bump is its own
 change that re-runs the qualification below and lists the kernel changes since
@@ -114,6 +110,31 @@ no document, undo history, file format, viewport or STEP output changes. On a
 build without the optional browser kernel, valid substrate inputs return
 `kernel_unavailable`.
 
+### Board assembly
+
+`pcbcraft_board_solid::assembly::BoardAssembly::build` writes the board solid
+and component models as one AP242 STEP assembly, which SolidCraft's Insert STEP
+opens as a component per part. The caller supplies the models and binds each to
+a placed footprint with an alignment in the model frame. The board is one
+product at the identity, each used model one product written once, and each bound
+footprint one occurrence named `component:<footprint>` at the component pose
+in the board/1 frame:
+
+```text
+P = T(x, −y, 0) · Rz(r) · S · A
+S = I                         on the top side
+S = T(0, 0, −t) · Ry(180°)    on the bottom side
+```
+
+A bottom part is turned over about Y, not mirrored. The assembly needs a
+declared finished thickness; no nominal value stands in for it. A footprint
+without a binding is listed and gets no body. Unused models are ignored. The
+same input gives the same bytes. If a move leaves the substrate geometry
+unchanged, only the moved model occurrences change geometrically. Moving a
+footprint with drills can also move its openings in the substrate. Nothing is
+stored: the bound-model record, the Craft bridge exchange file and refreshing a
+linked board in place in SolidCraft are later work.
+
 ### Later integrations
 
 This crate takes bytes, dimensions and transforms; it does not open an external
@@ -139,6 +160,7 @@ Current operations:
 | `Body::bounding_box()` | The exact box of the body's curves and surfaces, in nanometres |
 | `read_step(bytes)` | Every solid and surface model of a file in its stated units, and each solid item refused with its entity number and reason |
 | `write_step(part_name, bodies)` | One AP242 part; the same bodies always give the same bytes (no time stamp) |
+| `write_step_assembly(name, parts, occurrences)` | One AP242 assembly: each part written once, placed by each rigid occurrence; the same input always gives the same bytes |
 | `Body::transformed(transform)` | A moved copy; the body itself is unchanged |
 | `StepRead::placements` | Every use of a body in the file's world frame: one entry for each body placed by an assembly occurrence (a single-body part used twice is one body placed twice), and each otherwise-unplaced body placed once where it is |
 | `StepRead::placed_bodies()`, `StepRead::bounding_box()` | The placed bodies, and their box in the world frame, each body measured after it is moved |
@@ -301,8 +323,9 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
   gives around 11 GB. This is not a measured limit or a scaling law for other
   files; shared geometry and body complexity change the cost.
 - **Writing assemblies.** `write_step` writes one part. A placed read is written
-  as one body per placement, so a part used twice is written twice; writing the
-  product structure back is left to STEP assembly export.
+  as one body per placement, so a part used twice is written twice.
+  `write_step_assembly` writes a product structure one level deep; nested
+  sub-assemblies are not written.
 - **Qualification set.** The fixtures cover planes, cylinders, holes, assemblies
   and three units. Cones, spheres, tori, B-spline surfaces, mapped items and
   bodies with voids are read by the kernel but not in the set yet.
@@ -326,8 +349,8 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
   native release binary for a full kernel round trip. The browser size is not
   measured; the kernel should load there only when a 3D view or STEP action
   needs it.
-- **Distance and assemblies.** Body distance, assembly export and a 3D view
-  are not implemented here. The substrate tessellation supplies geometry only.
+- **Distance and viewing.** Body distance and a 3D view are not implemented
+  here. The substrate tessellation supplies geometry only.
 
 ## Planar adapter for zone fill
 

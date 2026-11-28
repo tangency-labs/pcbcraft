@@ -173,6 +173,30 @@ fn package_completion_report_survives_inspect_false() {
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A bulk component edit returns its change list with inspection suppressed, as a dry run and
+/// when applied as one undo step.
+#[test]
+fn component_field_changes_survive_inspect_false() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let part = session.inspect()["project"]["components"][0].clone();
+    let changes = json!([{"component":part["id"],"reference":part["reference"],"field":"value","old":part["value"],"new":"10k"}]);
+    for (dry_run, after) in [(true, revision), (false, revision + 1)] {
+        let result = crate::backend::call_session(
+            &mut session,
+            "engine.execute",
+            &json!({
+                "command":pcbcraft_engine::part_instances::SET_FIELDS,"inspect":false,
+                "params":{"edits":[{"component":part["id"],"value":"10k"}],"dry_run":dry_run,"expected_revision":revision}
+            }),
+        )
+        .unwrap();
+        assert_eq!(result, json!({"revision":after,"changes":changes}));
+    }
+}
+
 /// Annotation previews stay identical with inspection omitted; their distinct session-local
 /// tokens authorize only the originating session and apply one edit on either dispatcher.
 #[cfg(not(target_arch = "wasm32"))]
@@ -910,6 +934,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.preview_adoption",
         "library.preview_footprint_revision",
         "library.preview_pin_remap",
+        "library.preview_pin_table",
         "library.remove_source",
         "library.resolve_part",
         "library.search",
@@ -1073,16 +1098,28 @@ fn list_commands_filters() {
 }
 
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
-/// with or without a filter, and equal to `catalog_revision` of the unfiltered list) and the
-/// capabilities. `describe_command` and the catalog resource agree with the list, and the listed
-/// contracts match the committed snapshot.
+/// with or without a filter, and equal to `catalog_revision` of the unfiltered detailed list) and the
+/// capabilities. `describe_command` and the catalog resource agree with the detailed list, the
+/// listed contracts match the committed snapshot, and the opt-in compact list keeps each
+/// command's id and first summary sentence.
 #[test]
 fn discovery_reports_the_api_version_and_catalog_revision() {
     use pcbcraft_engine::command_api::{CAPABILITIES, COMMAND_API_VERSION, catalog_revision, check_snapshot};
     let mut s = server();
     body(&call(&mut s, "execute", json!({"command": "project.new"})));
     let listed = call(&mut s, "list_commands", json!({}));
+    assert_eq!(listed, call(&mut s, "list_commands", json!({"detail": true})));
     let commands = body(&listed);
+    let compact = call(&mut s, "list_commands", json!({"detail": false}));
+    assert_eq!(compact["structuredContent"], listed["structuredContent"]);
+    let compact = body(&compact);
+    assert_eq!(compact.as_array().unwrap().len(), commands.as_array().unwrap().len());
+    for (brief, full) in compact.as_array().unwrap().iter().zip(commands.as_array().unwrap()) {
+        let summary = brief["summary"].as_str().unwrap();
+        assert_eq!((&brief["id"], &brief["scope"]), (&full["id"], &full["scope"]));
+        assert!(brief.get("params").is_none() && brief.get("title").is_none(), "{brief}");
+        assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+    }
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(about, listed["structuredContent"]);
     let revision = catalog_revision(commands.as_array().unwrap());
@@ -1119,7 +1156,7 @@ fn net_appearance_commands_are_version_one_catalog_additions() {
 
     assert_eq!(COMMAND_API_VERSION, 1);
     let mut s = server();
-    let listed = call(&mut s, "list_commands", json!({}));
+    let listed = call(&mut s, "list_commands", json!({"detail": true}));
     assert_eq!(listed["structuredContent"]["command_api_version"], json!(COMMAND_API_VERSION));
     let commands = body(&listed);
     let commands = commands.as_array().unwrap();
@@ -1149,7 +1186,7 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     let mut editor = Session::default();
     editor.apply("project.new", &json!({"name":"Review fixture"})).unwrap();
     let mut s = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
-    let listed = call(&mut s, "list_commands", json!({"filter":"project.rename"}));
+    let listed = call(&mut s, "list_commands", json!({"filter":"project.rename","detail":true}));
     assert_eq!(listed["structuredContent"]["scope"], "read_only");
     let described = call(&mut s, "describe_command", json!({"command":"project.rename"}));
     assert_eq!(body(&described), body(&listed)[0]);
@@ -1175,6 +1212,34 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     assert_eq!(query["revision"], before["revision"]);
     assert!(query["netlist"].is_object());
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
+/// A read-only headless session admits the assembly orientation check in both return modes,
+/// with the same report as an editing session, and leaves the project, revision and undo and
+/// redo history unchanged.
+#[test]
+fn headless_read_only_runs_the_assembly_check_without_changing_anything() {
+    use pcbcraft_engine::{CHECK_ASSEMBLY, SessionScope};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Review fixture","create_board":true})).unwrap();
+    let mut control = Server::new(Box::new(Headless::with_scope(SessionScope::Edit, editor.snapshot())));
+    let mut s = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, editor.snapshot())));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(before["scope"], "read_only");
+    assert_eq!(before["can_undo"], false);
+    assert_eq!(before["can_redo"], false);
+    let board = before["project"]["boards"][0]["id"].clone();
+    assert!(board.is_string(), "{before}");
+    for (params, inspect) in [(json!({}), false), (json!({"board":board}), false), (json!({"board":board}), true)] {
+        let args = json!({"command":CHECK_ASSEMBLY,"params":params,"inspect":inspect});
+        let response = call(&mut s, "execute", args.clone());
+        assert_ne!(response["isError"], true, "{response}");
+        let result = body(&response);
+        assert_eq!(result["revision"], before["revision"]);
+        assert_eq!(result["assembly_check"]["board"], json!({"project":before["project"]["id"],"board":board}));
+        assert_eq!(result["assembly_check"], body(&call(&mut control, "execute", args))["assembly_check"]);
+        assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+    }
 }
 
 /// A read-only headless session runs the layer-group query without changing the revision,
@@ -1534,6 +1599,30 @@ fn execute_can_return_only_the_new_revision() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], "Lean");
 }
 
+/// Catalog, template and parameter queries answer with their own data when inspection is
+/// suppressed, exactly as they do with the default inspection. Cancelling a board-update
+/// preview is also a read command, but it still answers with only the revision.
+#[test]
+fn queries_keep_their_results_when_inspection_is_suppressed() {
+    let mut server = server();
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true},"inspect":false})));
+    for (command, params) in [
+        ("library.list_sources", json!({})),
+        ("library.search", json!({"kind":"footprint","query":"sot23"})),
+        ("template.list", json!({})),
+        ("parameter.list", json!({"scope":"project"})),
+        ("parameter.resolve", json!({"text":"Sheet ${#}"})),
+    ] {
+        let inspected = body(&call(&mut server, "execute", json!({"command":command,"params":params})));
+        let lean = body(&call(&mut server, "execute", json!({"command":command,"params":params,"inspect":false})));
+        assert_eq!(lean, inspected, "{command} lost its result with inspect:false");
+    }
+    let preview = body(&call(&mut server, "execute", json!({"command":"pcb.preview_update","params":{"expected_revision":1}})));
+    let token = preview["board_update_preview"]["plan_token"].clone();
+    let cancelled = body(&call(&mut server, "execute", json!({"command":"pcb.cancel_update","params":{"plan_token":token},"inspect":false})));
+    assert_eq!(cancelled, json!({"revision":1}));
+}
+
 /// Cross-probing follows the saved pin mapping in either direction.
 #[test]
 fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
@@ -1885,6 +1974,47 @@ fn mcp_slices_wires_and_deletes_segments() {
     assert_eq!(refused["isError"], true);
 }
 
+/// MCP discovers the crossing join through the shared catalog. A dry run with inspection off
+/// keeps its report and edits nothing, Apply joins the two wires at their crossing as one undo
+/// step, and a stale preview revision is refused.
+#[test]
+fn mcp_joins_crossing_wires_after_a_preview() {
+    let mut server = server();
+    let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::JOIN_WIRES})));
+    assert_eq!(described["params"]["required"], json!(["wire", "other", "expected_revision"]));
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"demo-join"}})));
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut state = Value::Null;
+    for (from, to) in [(point(-8, 0), point(8, 0)), (point(0, -8), point(0, 8)), (point(4, -8), point(4, 8))] {
+        let revision = if state.is_null() { json!(1) } else { state["revision"].clone() };
+        state = body(&call(
+            &mut server,
+            "execute",
+            json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{"from":from,"to":to,"bends":[],"expected_revision":revision}}),
+        ));
+    }
+    let wires: Vec<_> = state["project"]["schematic"]["wires"].as_array().unwrap().iter().map(|wire| wire["id"].clone()).collect();
+    let nets = |state: &Value| state["project"]["schematic"]["netlist"]["nets"].as_array().unwrap().len();
+    let params = json!({"wire":wires[0],"other":wires[1],"expected_revision":state["revision"]});
+    let mut preview_params = params.clone();
+    preview_params["dry_run"] = json!(true);
+    let preview = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"inspect":false,"params":preview_params})));
+    assert_eq!(preview["at"], point(0, 0));
+    assert_eq!(preview["revision"], state["revision"]);
+    let unchanged = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(unchanged["project"], state["project"], "a preview edits nothing");
+    let applied = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"inspect":false,"params":params})));
+    assert_eq!(applied["at"], preview["at"]);
+    assert_eq!(applied["junction"]["junction"].as_str().map(|id| id.starts_with("junction-")), Some(true));
+    let joined = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(nets(&joined), nets(&state) - 1, "only the chosen pair joins; the other crossing stays separate");
+    let stale = call(&mut server, "execute", json!({"command":pcbcraft_engine::JOIN_WIRES,"params":params}));
+    assert_eq!(stale["isError"], true);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["schematic"]["netlist"], state["project"]["schematic"]["netlist"]);
+    assert_eq!(undone["project"]["schematic"]["wires"], state["project"]["schematic"]["wires"]);
+}
+
 /// Agents reshape wires with the same three commands the canvas drags use: slide a segment,
 /// move a corner and move a free end. Each keeps the wire's endpoints and its net.
 #[test]
@@ -2203,6 +2333,37 @@ fn design_check_report_survives_suppressed_project_inspection() {
     let result = body(&response);
     assert_eq!(result["revision"], created["revision"]);
     assert_eq!(result["design_check"]["rules"]["clearance_nm"], 250_000);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// The read-only assembly orientation report also survives suppressed project inspection.
+#[test]
+fn assembly_check_report_survives_suppressed_project_inspection() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::CHECK_ASSEMBLY,"params":{},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["revision"], created["revision"]);
+    assert_eq!(result["assembly_check"]["findings"], json!([]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// An explicit unknown board returns the published error code instead of falling back.
+#[test]
+fn assembly_check_unknown_board_keeps_typed_error() {
+    let mut server = server();
+    let _ = call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let response = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::CHECK_ASSEMBLY,"params":{"board":"00000000-0000-0000-0000-000000000000"},"inspect":false}),
+    );
+    assert_eq!(response["isError"], true, "{response}");
+    assert_eq!(response["structuredContent"]["error"]["code"], "not_found");
+    assert_eq!(response["structuredContent"]["error"]["message"], "unknown board ID");
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
@@ -2785,4 +2946,96 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
     assert_eq!(error["structuredContent"]["error"]["code"], "stale_revision");
     assert_eq!(error["structuredContent"]["error"]["details"], json!({"current_revision":before["revision"]}));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
+
+/// The KiCad import is headless-only: an open editor leaves it out of its catalog and refuses
+/// it before any work, so the project and its revision stay as they were.
+#[test]
+fn an_open_editor_neither_lists_nor_runs_the_kicad_import() {
+    use crate::{
+        Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::kicad_import::IMPORT;
+
+    // An editor that would refuse everything for a state reason, such as an open dialog: the
+    // headless-only answer comes first, since no change of state lets the import run here.
+    struct BusyEditor(Session);
+    impl Editor for BusyEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            Some("Finish the current dialog".to_owned())
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut editor = BusyEditor(Session::default());
+    editor.0.apply("project.new", &json!({})).unwrap();
+    let before = editor.0.inspect();
+    let catalog = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    let ids: Vec<&str> = catalog.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+    assert!(ids.contains(&"project.new") && !ids.contains(&IMPORT));
+    for method in ["engine.execute", "engine.execute_versioned"] {
+        let mut request = json!({"method":method,"params":{"command":IMPORT,"params":{"text":DIVIDER},"version":pcbcraft_engine::command_api::COMMAND_API_VERSION}});
+        crate::live::normalize_request(&mut request).unwrap();
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert!(error.message().contains("headless"), "{error}");
+    }
+    assert_eq!(editor.0.inspect(), before);
+
+    // The same request imports in a session of its own.
+    let mut s = server();
+    let imported = body(&call(&mut s, "execute", json!({"command":IMPORT,"params":{"text":DIVIDER},"inspect":false})));
+    assert!(imported["report"].is_array(), "{imported}");
+}
+
+/// A schematic at the import's 8 MiB text limit fits headless stdio's 16 MiB request line and
+/// imports. The padding is spaces, which JSON doesn't escape; the guide says that text which
+/// escapes heavily can exceed the line.
+#[test]
+fn a_kicad_schematic_at_the_text_limit_imports_through_headless_stdio() {
+    use pcbcraft_engine::kicad_import::{IMPORT, MAX_TEXT_BYTES};
+
+    let open = DIVIDER.trim_end().strip_suffix(')').unwrap();
+    let text = format!("{open}{})", " ".repeat(MAX_TEXT_BYTES - open.len() - 1));
+    assert_eq!(text.len(), MAX_TEXT_BYTES);
+    let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{
+        "command":IMPORT,"params":{"text":text},"inspect":false}}})
+    .to_string();
+    let mut output = Vec::new();
+    server().serve(Cursor::new(format!("{line}\n")), &mut output).unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(body(&reply["result"])["report"].is_array(), "{reply}");
+}
+
+/// The client in front of an open editor refuses a headless-only command itself, with the
+/// editor's answer, instead of sending a request the live transport would drop unanswered.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn the_live_client_refuses_the_kicad_import_without_connecting() {
+    use crate::Backend;
+
+    // Nothing listens on this port; a request that reached the network would fail to connect.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut remote = crate::live::Remote::new(port, &"a".repeat(64)).unwrap();
+    let request = json!({"command":pcbcraft_engine::kicad_import::IMPORT,"params":{"text":DIVIDER.repeat(64)}});
+    let refused = remote.execute(request).unwrap_err();
+    assert_eq!(refused.code(), "unavailable", "{refused}");
+    assert!(refused.message().contains("headless"), "{refused}");
 }

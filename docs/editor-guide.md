@@ -79,12 +79,16 @@ schematic bindings with their focus and selection conditions; the
 [board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) page does the same for
 the PCB editor, whose keys deliberately reuse several letters differently. The
 [library editor keyboard shortcuts](libraries/library-editor-keyboard-shortcuts.md) page
-covers the Symbol Editor, Footprint Editor and Parts Library workspaces, which
-dispatch their own small set of chords rather than the project-workspace
-bindings.
+covers the Symbol Editor, Footprint Editor and Parts Library. Parts Library
+shows the open project name and uses the project File menu. The definition
+editors show the item name and keep file operations under File and authoring
+actions under Library.
 Every workspace, including Home, the Parts Library and the symbol and footprint editors, ends the app bar with the
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
+
+[![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
+
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
@@ -127,6 +131,14 @@ one chosen is kept with your preferences, not in the project. Schematic and PCB 
 remember their spacing separately, so changing the board grid does not replace the
 schematic's startup choice (and the reverse). Schematic panes start at 50 mil and PCB panes
 at 10 mil until changed; a saved choice, including an explicit 50 mil board grid, is kept.
+**Snap to grid**, the first row of the Grid menu, turns snapping off and on for the focused
+pane. With it off, the button reads *Grid 50 mil · snap off*, and placing, moving and pasting
+parts, drawing wires, net labels, tracks, vias and board outlines land at the pointer's exact
+position; pins, pads, track ends and vias still attract as they do with the grid. Held **Ctrl**
+then changes nothing, since there is no grid to bypass. Hiding the grid only changes the
+drawing; snapping stays on until this row turns it off. Like the spacing, the setting belongs to
+each pane through focus changes, splits, detaching and docking, schematic and PCB panes remember
+it separately, and changing it never edits the project, its revision or Undo and Redo.
 Search finds any setting; changes show at once, and **Cancel** puts them back. The house button beside the brand opens
 **Home**, with New Project, Open, Save, Preferences and About in its rail. Press
 **Esc** or choose **Back to** the project to return to the schematic, which stays
@@ -211,6 +223,8 @@ Hover a symbol and press **G**, or choose **Grab (keep connected)** from its con
 menu, to move it without holding a mouse button. Attached wires follow the symbol;
 press **R** to rotate the preview and click to finish, or use **Esc** or right-click
 to cancel. Ordinary symbol dragging keeps the same connected movement and supports **R**.
+
+[![Grabbing D1 in the flasher schematic moves the symbol preview while the wires bend to follow its pins.](book/images/grab-symbol.png)](book/images/grab-symbol.png)
 
 Press **M** with a symbol selected, or hover a symbol with no selection, to pick
 it up while leaving its wiring in place. Click to place it elsewhere, or press
@@ -301,6 +315,23 @@ and **Delete Wire** the whole route. Hovering a row previews what it changes. An
 point where three or more wires meet shows a dot, and two wires meeting end to end read as one
 line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
+
+To connect two wires where they cross, select both (click one, Shift-click the other),
+right-click their crossing and choose **Join at Crossing**. The row's tooltip names the nets
+that would join and counts their pins on every sheet, including pins reached through global
+labels and sheet ports; hovering it highlights both wires and shows the junction dot. Clicking joins
+them there as one undo step: both routes keep their shape, the crossing gets a junction dot,
+and other wires at nearby crossings stay separate. Pressing **Esc** closes the menu without a
+change. The row is disabled, with the reason in its tooltip, when the right-click is not on
+exactly one crossing (zoom in where two crossings sit close together), when the wires do not
+cross at an
+ordinary point (each passes straight through the inside of one of its legs), when another wire
+or pin also touches that point, or when both wires are on nets with different authored names.
+An edit made after the menu opened makes the join fail with a message instead of changing the
+project. Agents use `schematic.join_wires` with `wire`, `other`, `expected_revision` and, when
+the wires cross more than once, the crossing point `at`. `dry_run` returns the same report
+without editing: the point, both wires, whether they are already connected, and each wire's
+net with its authored names and terminal count. Applying also returns the new junction.
 `schematic.move_wire_segment` takes `wire`, `at`, `to` and `expected_revision`;
 `to` moves the point at `at` in both axes for a detached straight wire, or perpendicular
 to the segment when its ends are anchored. It uses the same
@@ -456,12 +487,16 @@ right and **Y** flips it top to bottom. The same actions are in the symbol's
 right-click menu and in **Capture → Mirror X**/**Mirror Y**. Mirroring composes
 with the current rotation, rotating afterwards turns the mirrored drawing, and
 applying the same axis twice restores the original pose. Attached wires stay on
-their terminals, and reference/value text remains upright and editable. With
+their terminals, and reference/value text remains upright and editable. Net
+labels stay where they are; a rotation or mirror that would leave a label on
+another pin of the part is refused with a message naming the label and the pin. With
 several items selected, for example by a box selection, **X**, **Y** and the
 ribbon buttons mirror the whole selection as one undo step about its center.
 The center is snapped so pins and wire corners stay on the grid; symbols
 mirror as above, wires and net labels are reflected, and wires to unselected
-parts stay on their pins. With a
+parts stay on their pins. A move, rotation or mirror that would run such a
+following wire through a net label or power symbol of another net is refused
+with a message instead of joining the two nets; reroute that wire first. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it
 with its wires. Right-click a symbol for the same actions, and press **Esc** to
 clear the selection.
@@ -510,8 +545,12 @@ pins; inspecting them does not change the project. Each ribbon group's caption, 
 
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
-Deleting a sheet removes its symbols, wires and associated board footprints in
-one undo step, and the project always retains at least one sheet. Each pane keeps
+Deleting a sheet removes its symbols and wires in one undo step. Parts with
+symbols on other sheets keep their footprints. When a part loses its last
+placed symbol, its footprint is removed immediately if it is outside the
+board’s accepted state. Accepted footprints stay until you review and apply
+[Update PCB](pcb/single-board-update.md#initializing-accepted-state).
+The project always retains at least one sheet. Each pane keeps
 its sheet target, camera and selection independently.
 
 New sheets use A4 landscape paper with the Default frame. With nothing selected,
@@ -544,6 +583,8 @@ stay in place and target that view. The large Parts Catalog captures its opening
 view/revision; compact placement captures the current view when the gesture starts.
 A stale drag or modal choice cannot edit a different view or newer project state. Selecting a sheet in Browser or
 switching workspace changes that pane without adding document tabs.
+
+[![Workspace picker with actions to switch to PCB Layout, open it beside the schematic, or open it in another window.](book/images/workspace-picker.png)](book/images/workspace-picker.png)
 
 On the desktop, **View → New window** opens another view without moving an
 existing one. Multiple native windows and splits can coexist, and each detached
@@ -806,7 +847,8 @@ To route copper, select a copper layer such as **Top** and press **X** or use
 (0.25 mm by default). The crosshair follows the pointer, while a dot marks where a
 click will land in free space or a ring marks a nearby copper connection. Free
 points snap when the grid point is close to the cursor. Hold **Ctrl** to bypass
-the grid while pads, track ends and vias still snap to their exact positions.
+the grid while pads, track ends and vias still snap to their exact positions; with
+**Snap to grid** off in the Grid menu, free points are exact without Ctrl.
 Click to start a route or fix the current target. The preview uses clearance-aware
 45° walkaround around fixed copper, with a wider release radius for magnetic contacts.
 Clicked targets wait for full-path validation; blocked or incomplete searches fix no
@@ -1083,6 +1125,9 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+
+[![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.
 PCBcraft saves and verifies the archive, switches to it, and keeps the original

@@ -786,6 +786,51 @@ fn detach_close_and_dock_preserve_views_without_copying_the_project() {
     }
 }
 
+/// Detaching a view into its own window and docking it back keeps its snapping, and the view
+/// left behind keeps its own; neither move touches the project.
+#[test]
+fn detach_and_dock_keep_each_views_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().set_view_snap(ViewId(1), false);
+    h.run();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let snap = |h: &Harness<'_, PcbApp>| [0, 1].map(|id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled());
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 1})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(1)), Some(HostId(1)));
+    assert_eq!(snap(&h), [true, false]);
+    h.state_mut().run_window_command(&ctx, "view.dock", &json!({"view": 1, "beside": 0})).unwrap();
+    h.run();
+    assert!(h.state().views.detached_hosts().is_empty());
+    assert_eq!(snap(&h), [true, false]);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Detaching the only visible pane after collapsing a split brings back the parked pane with
+/// its own snapping, not the detached pane's.
+#[test]
+fn detaching_after_a_collapse_keeps_the_parked_panes_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().views.bind(ViewId(0));
+    h.state_mut().set_view_snap(ViewId(0), false);
+    h.run();
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    let snap = |h: &Harness<'_, PcbApp>, id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled();
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 0})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(0)), Some(HostId(1)));
+    assert_eq!(h.state().views.active.id(), ViewId(1), "the parked pane takes the root's place");
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
+}
+
 /// Child input edits the shared session exactly once; root Delete cannot act on a highlight,
 /// while undo/redo from either window restore the same immutable project snapshots.
 #[test]
@@ -2263,4 +2308,56 @@ fn library_main_does_not_claim_detached_rule_pages() {
     child_click_at(&mut h, &peer, at);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Check whether a viewport pass requested native focus for the main window.
+fn requests_root_focus(output: &egui::FullOutput) -> bool {
+    output.viewport_output.get(&ViewportId::ROOT).is_some_and(|root| root.commands.contains(&ViewportCommand::Focus))
+}
+
+/// Clicking Home in detached Parts Library requests focus where Home is displayed.
+#[test]
+fn detached_parts_home_focuses_main_window() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    assert!(!h.state().home);
+
+    let pos = child_rect(&peer, "Home").center();
+    peer.borrow_mut().events.push(Event::PointerMoved(pos));
+    h.run();
+    let mut requested_focus = false;
+    for pressed in [true, false] {
+        peer.borrow_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+        requested_focus |= requests_root_focus(h.output()) || requests_root_focus(&peer.borrow().output);
+    }
+    assert!(h.state().home);
+    assert!(requested_focus, "Home opened without a focus request for the main window");
+}
+
+/// Save As from a detached Parts Library opens in the main host and requests focus there.
+#[test]
+fn detached_parts_save_as_focuses_project_dialog_owner() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    peer.borrow_mut().events.push(Event::Key {
+        key: Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    });
+    let mut requested_focus = false;
+    for _ in 0..4 {
+        h.step();
+        requested_focus |= requests_root_focus(h.output()) || requests_root_focus(&peer.borrow().output);
+    }
+    assert!(matches!(h.state().dialog, Dialog::SaveEncoding));
+    assert!(requested_focus, "Save As is open in the main window without a focus request");
+    h.step();
+    assert!(!requests_root_focus(h.output()) && !requests_root_focus(&peer.borrow().output), "an open dialog should not keep requesting focus");
 }

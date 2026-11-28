@@ -189,7 +189,7 @@ pub(super) struct SchematicState {
     pub(super) clipboard: crate::clipboard::State,
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
-    pub(super) selected_sheet_symbol: Option<u64>,
+    pub(super) selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
     pub(super) selected_leg: Option<LegTarget>,
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
@@ -211,6 +211,7 @@ pub(super) struct BoardState {
     pub(super) footprints: crate::board_canvas::FootprintCache,
     pub(super) clipboard: crate::board_clipboard::State,
     pub(super) movement: crate::board_move::State,
+    pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
@@ -433,8 +434,19 @@ impl EditorView {
         self.parked_camera.set_snap_nm(parked);
     }
 
+    /// Seed the active and parked workspace cameras' snapping from the remembered choices, as
+    /// [`Self::set_grid_defaults`] does for the spacing.
+    pub(super) fn set_snap_defaults(&mut self, schematic: bool, board: bool) {
+        let (active, parked) = match self.workspace {
+            Workspace::Schematic => (schematic, board),
+            Workspace::Board => (board, schematic),
+        };
+        self.camera.set_snap_enabled(active);
+        self.parked_camera.set_snap_enabled(parked);
+    }
+
     /// Start a successfully opened project's default document in this workspace. Runtime identity,
-    /// each workspace's snap spacing and selection-filter choices survive, while old document
+    /// each workspace's snap spacing and snapping, and selection-filter choices survive, while old document
     /// addresses, navigation and edit authority expire.
     /// Saved arrangements are restored separately afterward and still validate explicit targets.
     /// Definition panes retain their document while refreshing the parked project presentation.
@@ -443,14 +455,14 @@ impl EditorView {
         let library = self.library.take();
         let manufacturing = self.manufacturing.take();
         let workspace = self.workspace;
-        let (snap_nm, parked_snap_nm) = (self.camera.snap_nm(), self.parked_camera.snap_nm());
+        let (camera, parked_camera) = (self.camera.clone(), self.parked_camera.clone());
         let filters = (self.filters, self.filters_collapsed, self.filters_open);
         let panels = self.panels.clone();
         *self = Self::new_in_workspace(self.id, workspace);
         (self.filters, self.filters_collapsed, self.filters_open) = filters;
         self.panels = panels;
-        self.camera.set_snap_nm(snap_nm);
-        self.parked_camera.set_snap_nm(parked_snap_nm);
+        self.camera.keep_grid(&camera);
+        self.parked_camera.keep_grid(&parked_camera);
         self.sync(session);
         self.definition = definition;
         self.library = library;
@@ -581,6 +593,14 @@ impl EditorView {
         view.board.router_settings_collapsed = state.router_settings_collapsed;
         view.panels = state.panels.restore();
         view
+    }
+
+    /// Copy the live camera's grid into the retained record of an unavailable view, which
+    /// rebuilds the camera when its document returns; available views have no such record.
+    pub(super) fn retain_grid(&mut self) {
+        if let Some(state) = &mut self.unavailable {
+            state.camera.keep_grid(&self.camera);
+        }
     }
 
     /// Unavailable saved documents occupy a closeable view but never become an editing target.
@@ -778,6 +798,7 @@ impl EditorView {
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
+        self.board.nudge = Default::default();
         self.board.drawing.cancel();
         self.board.zones.cancel();
         self.board.tracks.cancel();
@@ -874,7 +895,7 @@ impl EditorView {
         let binding = Binding::current(session, self.workspace, board_target, self.sheet);
         let changed = self.binding != binding;
         if changed {
-            let (snap_nm, parked_snap_nm) = (self.camera.snap_nm(), self.parked_camera.snap_nm());
+            let (camera, parked_camera) = (self.camera.clone(), self.parked_camera.clone());
             let workspace = self.workspace;
             let sheet = self.sheet;
             let filters = (self.filters, self.filters_collapsed, self.filters_open);
@@ -883,8 +904,8 @@ impl EditorView {
             (self.filters, self.filters_collapsed, self.filters_open) = filters;
             self.panels = panels;
             self.sheet = sheet;
-            self.camera.set_snap_nm(snap_nm);
-            self.parked_camera.set_snap_nm(parked_snap_nm);
+            self.camera.keep_grid(&camera);
+            self.parked_camera.keep_grid(&parked_camera);
             self.binding = binding;
         }
         self.board.target = board_target;
@@ -934,11 +955,10 @@ impl EditorView {
         if let Some(project) = session.project() {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
-                self.schematic.selected_sheet_symbol =
-                    self.schematic.selected_sheet_symbol.filter(|id| sheet.sheet_symbols().iter().any(|s| s.id == *id));
+                self.schematic.selected_hierarchy = self.schematic.selected_hierarchy.filter(|(kind, id)| kind.exists(sheet, *id));
             } else {
                 self.schematic.selection = Selection::default();
-                self.schematic.selected_sheet_symbol = None;
+                self.schematic.selected_hierarchy = None;
             }
             let placed: std::collections::BTreeSet<_> =
                 self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
