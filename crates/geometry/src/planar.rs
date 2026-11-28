@@ -211,6 +211,41 @@ impl Regions {
         })
     }
 
+    /// Project each connected face onto the axis from `origin_nm` to `toward_nm`.
+    /// Returns signed distances in nanometres from the origin. A connected face
+    /// projects to one interval; holes cannot change its extrema. Only line and
+    /// circular-arc boundaries are supported, so a curve hull never stands in
+    /// for an actual projected extent.
+    pub fn projected_spans_nm(&self, origin_nm: [i64; 2], toward_nm: [i64; 2]) -> Result<Vec<[f64; 2]>> {
+        let origin = point_mm(origin_nm)?;
+        let delta = point_mm(toward_nm)? - origin;
+        if origin_nm == toward_nm {
+            return Err(invalid("a projection needs two distinct points"));
+        }
+        let angle = delta.y.atan2(delta.x);
+        let (sin, cos) = angle.sin_cos();
+        let local = |point: Vec2| {
+            let point = point - origin;
+            Vec2::new(cos * point.x + sin * point.y, cos * point.y - sin * point.x)
+        };
+        use solidcore_record::Seg2;
+        self.regions
+            .iter()
+            .map(|face| {
+                let mut span = bounds::empty();
+                for edge in &face.outer.segs {
+                    let rotated = match *edge {
+                        Seg2::Line { a, b } => Seg2::Line { a: local(a), b: local(b) },
+                        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: local(center), radius, start: start - angle, sweep },
+                        _ => return Err(invalid("projection needs line or circular-arc boundaries")),
+                    };
+                    span = bounds::join(span, bounds::segment(&rotated));
+                }
+                Ok([span[0] * NM_PER_MM as f64, span[2] * NM_PER_MM as f64])
+            })
+            .collect()
+    }
+
     /// Place a local line/arc profile on the board without recomputing its curves.
     /// Bounds and closure are checked in the new frame. Unsupported curves or a
     /// translation outside the model range can use the caller's absolute construction.

@@ -81,6 +81,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::class_rules::ROUTE_RULES
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
+            | board::reference_coverage::INSPECT
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION

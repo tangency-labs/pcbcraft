@@ -119,8 +119,29 @@ stable UUID, name, target, and optional layer details as described in the
 editing. Apply replaces the catalog in one undo step; passing `[]` removes it.
 Inspect the addressed board's `impedance_profiles` for authored records. A layer
 row may bind `reference_above_net` or `reference_below_net` to a current net's
-UUID from the project's net registry; renaming the net keeps the binding. No
-calculation, routing rule, return-path check, or electrical qualification is performed.
+UUID from the project's net registry; renaming the net keeps the binding.
+Setting the profile itself does not run an analysis or change routing rules.
+
+### Geometric reference coverage
+
+After pouring copper, call `pcb.inspect_reference_coverage` with `board`,
+`track` (one straight track UUID) and `profile` (the selected impedance profile
+UUID). The command checks each reference side declared for the track's signal
+layer independently. It subtracts actual retained zone material on the expected
+layer **and** net from the conductor footprint. A gap covers the lengths where
+any of the track width lacks that material; a wrong-net pour does not fill the
+gap. Measurements are projected along the centerline between the track endpoints
+(excluding length beyond them) and rounded to nanometres. Each gap has a start
+offset, length and start/end coordinates in board space.
+
+The reply includes the board revision and an `evaluated` result with the per-side
+reports, or an `unavailable` result if there is no current fill or usable mapping.
+A declared side with no bound active reference net or an over-budget geometry
+query is individually `unavailable`, not a pass. A `measured` side with no gaps
+has geometric coverage only: even copper on the expected net may be a disconnected
+island. This command does not qualify connectivity to a return network, numerical
+impedance, edge margin, or layer transitions. It does not start a refill, edit
+native files, or change undo history.
 
 ## Saved board defaults
 

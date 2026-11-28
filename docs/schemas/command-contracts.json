@@ -6165,6 +6165,30 @@
         "type": "object"
       }
     },
+    "pcb.inspect_reference_coverage": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "profile": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "track": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile",
+          "track"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.inspect_zone_fill": {
       "params": {
         "additionalProperties": false,

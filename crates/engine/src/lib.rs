@@ -185,6 +185,7 @@ enum ParamKind {
     PreviousRoute,
     TrackWidth,
     TrackIds,
+    ReferenceCoverageId,
     LayerChanges,
     TrackEnds,
     ArcTracks,
@@ -346,7 +347,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
             Self::DrawingPoints => board::drawing::geometry_schema(),
-            Self::DrawingId => json!({"type":"string","format":"uuid"}),
+            Self::DrawingId | Self::ReferenceCoverageId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::TeardropEdits => board::teardrop::schema(),
@@ -656,7 +657,9 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::ReferenceCoverageId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => {
+                Ok(())
+            }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -833,6 +836,7 @@ impl ParamKind {
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 2–256 bounded vertices"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
+            Self::ReferenceCoverageId => Err("must identify a straight track or impedance profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -2745,6 +2749,16 @@ const CATALOG: &[Command] = &[
         params: &[BOARD],
     },
     Command {
+        id: board::reference_coverage::INSPECT,
+        title: "Inspect Reference Coverage",
+        summary: "Measure geometric gaps in current reference copper under one straight track. This read-only query does not refill zones or verify electrical return paths.",
+        params: &[
+            BOARD,
+            Param { name: "profile", required: true, summary: "Impedance profile UUID from board inspection", kind: ParamKind::ReferenceCoverageId },
+            Param { name: "track", required: true, summary: "Straight track UUID from board inspection", kind: ParamKind::ReferenceCoverageId },
+        ],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
@@ -3958,6 +3972,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::reference_coverage::INSPECT
             | board::class_rules::ROUTE_RULES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
@@ -4251,6 +4266,10 @@ impl Session {
             let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return self.zone_fill_status(target);
         }
+        if id == board::reference_coverage::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.reference_coverage(params);
+        }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
             return self.net_class_query(id, params);
@@ -4457,6 +4476,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::reference_coverage::INSPECT
                 | board::class_rules::ROUTE_RULES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
@@ -4820,6 +4840,9 @@ impl Session {
             board::fill::INSPECT_FILL => {
                 let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
                 self.zone_fill_status(target)?;
+            }
+            board::reference_coverage::INSPECT => {
+                self.reference_coverage(params)?;
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;

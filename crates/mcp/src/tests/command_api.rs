@@ -169,6 +169,43 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
     assert_eq!(execute(&mut editor, pcbcraft_engine::REFILL_ZONES, COMMAND_API_VERSION).unwrap()["zone_fill"]["result"]["state"], "pending");
     assert_eq!(execute(&mut editor, pcbcraft_engine::UNFILL_ZONES, COMMAND_API_VERSION).unwrap_err().code(), "invalid_params");
     assert_eq!(editor.ran, ["ui.inspect", "view.fit", pcbcraft_engine::REFILL_ZONES, pcbcraft_engine::UNFILL_ZONES]);
+
+    // The coverage query must still return its result when project inspection is suppressed.
+    // Neither the live nor the headless path should start a pour on this fixture.
+    use pcbcraft_engine::{
+        ADD_TRACKS, INITIALIZE_BOARD_SETUP,
+        board::{impedance, reference_coverage},
+    };
+    let session = &mut editor.session;
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":copper[0],"points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let profile = "00000000-0000-0000-0000-000000000005";
+    session
+        .apply(
+            impedance::SET,
+            &json!({"expected_revision":session.revision(),"profiles":[{
+                "id":profile,"name":"Reference test","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+                "layers":[{"signal":copper[0],"reference_below":copper[1]}]
+            }]}),
+        )
+        .unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let track = project.board_view(target).unwrap().tracks()[0].id;
+    let request = json!({"command":reference_coverage::INSPECT,"inspect":false,"params":{"board":target.board,"track":track,"profile":profile}});
+    let before = session.inspect();
+    let headless = crate::backend::call_session(session, "engine.execute", &request).unwrap();
+    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    assert_eq!(live, headless);
+    assert_eq!(live["reference_coverage"]["result"]["state"], "unavailable");
+    assert_eq!(editor.session.inspect(), before);
 }
 
 /// Remote pins stay guarded across old peers, and metadata and warnings belong to the peer.
