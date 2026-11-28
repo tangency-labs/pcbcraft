@@ -967,8 +967,11 @@ mapping; Windows Shift+Delete remains Cut.
 
 With a configured board, at least one closed Board Outline loop and a resolvable
 placement origin, **Manufacture → Fabrication → Outputs** generates one ZIP without
-editing the design. The Gerber profile uses only the closed outline loops. The embedded
-`manifest.json` lists Gerber and drill member byte sizes and SHA-256. If the board has
+editing the design. The Gerber profile uses only the closed outline loops and
+plots curved edges as native circular arcs. The Manufacturing workspace's
+**Open ZIP** and **Last export** reject packages with circular Gerber strokes;
+use an arc-capable Gerber viewer to inspect them. The embedded `manifest.json`
+lists Gerber and drill member byte sizes and SHA-256. If the board has
 circular non-plated holes, the ZIP includes `-NPTH.drl` separately from the plated
 `-PTH.drl` file.
 Desktop can replace the same ZIP on re-export; cancellation, a busy output worker or

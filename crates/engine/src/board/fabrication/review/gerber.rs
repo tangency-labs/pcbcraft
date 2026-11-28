@@ -89,6 +89,7 @@ impl Plot {
             "%MOMM*%" => self.metric = true,
             "%LPD*%" => self.dark = true,
             "G01*" => self.linear = true,
+            "G75*" | "G02*" | "G03*" => return Err("Manufacturing review cannot display circular Gerber strokes".into()),
             r if r.starts_with("%TF.SameCoordinates,") && self.frame.is_none() => {
                 let value = r.strip_prefix("%TF.SameCoordinates,").and_then(|s| s.strip_suffix("*%")).ok_or("Invalid Gerber coordinate frame")?;
                 self.frame = Some(CoordinateFrame::parse(value)?);

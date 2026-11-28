@@ -5,6 +5,8 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod outline_arcs;
+
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&[(shape, width, height, pad_rotation); 2], rotation, bottom)
@@ -536,11 +538,23 @@ struct ReadAperture {
     function: Option<&'static str>,
 }
 
+/// One decoded Gerber arc in the file's Y-up frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadArc {
+    start: Point,
+    end: Point,
+    center: Point,
+    clockwise: bool,
+    width: i64,
+    function: Option<&'static str>,
+}
+
 #[derive(Debug, Default)]
 struct ReadGerber {
     apertures: BTreeMap<usize, ReadAperture>,
     flashes: Vec<(Point, ReadAperture)>,
     strokes: Vec<(Point, Point, ReadAperture)>,
+    arcs: Vec<ReadArc>,
     regions: Vec<Vec<Point>>,
     region_functions: Vec<&'static str>,
     rounded: BTreeMap<usize, ReadRounded>,
@@ -697,8 +711,8 @@ fn board_zero_frame_id() -> String {
 
 /// Read the fixture subset: file identity, modes, standard and rounded apertures,
 /// the writer's per-definition/region TA/TD pairs and object attribute lifetimes,
-/// operation order and contour closure.
-/// This is not a general Gerber parser or a CAM validity check.
+/// operation order and contour closure. Reconstruct circular centers from the current point
+/// and signed I/J. This is not a general Gerber parser or a CAM validity check.
 fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str) -> Result<ReadGerber, &'static str> {
     if text.contains('\r') || !text.ends_with('\n') {
         return Err("invalid line endings");
@@ -750,10 +764,15 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             return Err("unsupported coordinate mode");
         }
     }
+    let multi_quadrant = lines.clone().next() == Some("G75*");
+    if multi_quadrant {
+        lines.next();
+    }
+    let mut clockwise = None;
     let mut read = ReadGerber::default();
     let mut macros = BTreeMap::new();
     let mut selected = None;
-    let mut position = None;
+    let mut position: Option<Point> = None;
     let mut region: Option<Vec<Point>> = None;
     let mut body = false;
     let mut pending_function = None;
@@ -861,7 +880,17 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                 return Err("undefined aperture");
             }
             selected = Some(code);
+        } else if line == "G01*" {
+            clockwise = None;
+        } else if matches!(line, "G02*" | "G03*") {
+            if !multi_quadrant || region.is_some() {
+                return Err("circular mode without G75 or inside region");
+            }
+            clockwise = Some(line == "G02*");
         } else if line == "G36*" {
+            if clockwise.is_some() {
+                return Err("region in circular mode");
+            }
             if region.replace(Vec::new()).is_some() {
                 return Err("nested region");
             }
@@ -879,9 +908,23 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
         } else if let Some(coordinates) = line.strip_prefix('X') {
             let (x, rest) = coordinates.split_once('Y').ok_or("invalid coordinate")?;
-            let (y, operation) = rest.split_once('D').ok_or("invalid coordinate")?;
+            let (yij, operation) = rest.split_once('D').ok_or("invalid coordinate")?;
+            let (y, offsets) = match yij.split_once('I') {
+                Some((y, ij)) => (y, Some(ij.split_once('J').ok_or("missing center offset")?)),
+                None => (yij, None),
+            };
             let point = Point { x_nm: read_coordinate(x)?, y_nm: read_coordinate(y)? };
-            if let Some(points) = region.as_mut() {
+            if let Some((i, j)) = offsets {
+                let clockwise = clockwise.ok_or("arc outside circular mode")?;
+                let start = position.ok_or("arc without position")?;
+                let aperture = *read.apertures.get(&selected.ok_or("undefined aperture")?).ok_or("unsupported stroke aperture")?;
+                if operation != "01*" || aperture.kind != 'C' || start == point {
+                    return Err("invalid circular stroke");
+                }
+                let center = Point { x_nm: start.x_nm + read_coordinate(i)?, y_nm: start.y_nm + read_coordinate(j)? };
+                read.arcs.push(ReadArc { start, end: point, center, clockwise, width: aperture.width, function: aperture.function });
+                read.objects.push((aperture.function, object.clone()));
+            } else if let Some(points) = region.as_mut() {
                 if operation != if points.is_empty() { "02*" } else { "01*" } {
                     return Err("invalid region operation");
                 }
@@ -900,6 +943,9 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                         read.objects.push((function, object.clone()));
                     }
                     "01*" => {
+                        if clockwise.is_some() {
+                            return Err("missing center offset");
+                        }
                         let aperture = *read.apertures.get(&selected.ok_or("undefined aperture")?).ok_or("unsupported stroke aperture")?;
                         if aperture.kind != 'C' {
                             return Err("unsupported stroke aperture");

@@ -826,8 +826,11 @@ uses the same sweeps and closes quantized joins with a radial step of at most
 1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
 currently displays, hit-tests and fits curved drawings using their straight
 chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
+centers. Fabrication export plots curved closed outlines and cut-outs, mask,
+paste and silkscreen as native Gerber arcs (`G02`/`G03` with `G75*`). Open
+outline paths and documentation-only layers are not exported. Manufacturing ZIP
+review cannot display these circular Gerber strokes. Exact and display 3D
+substrate generation refuse curved **Board Outline** drawings only;
 curved artwork elsewhere does not block a valid straight substrate.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
@@ -946,8 +949,11 @@ The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
-viewer supports PCBcraft’s bare-board exports, including round drill hits, with
-a 64 MiB ZIP limit. Use PCB Layout’s DRC to check design rules.
+viewer supports PCBcraft’s bare-board exports without circular Gerber strokes,
+including round drill hits, with a 64 MiB ZIP limit. **Open ZIP** and **Last
+export** reject ZIPs that contain circular Gerber strokes instead of loading a
+partial package. Use an arc-capable Gerber viewer to inspect those exports and
+PCB Layout’s DRC to check design rules.
 
 Gerber X2 `.AperFunction` distinguishes copper-defined surface-mount pad flashes,
 through-hole pad flashes, via pads and tracks, even when their apertures have the

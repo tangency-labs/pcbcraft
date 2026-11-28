@@ -17,14 +17,17 @@
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
-//! Track and Board Outline strokes remain linear. Export refuses boards with copper zones.
+//! Curved board drawings use native Gerber arcs; copper tracks remain linear. Export refuses
+//! boards with circular copper tracks or copper zones.
 mod drill_chart;
 mod object_attributes;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 use super::{
+    arc::Direction,
     definition::{GraphicPurpose, PadShape},
+    drawing::Drawing,
     geometry::Contour,
     origin::{Frame, Resolved},
     setup::{LayerPurpose, Side, Stratum},
@@ -51,6 +54,8 @@ pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
+/// Conservative minimum endpoint separation for Gerber arcs (Ucamco Gerber 2026.05 §4.7.2).
+const MIN_ARC_CHORD_NM: i64 = 2_000;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
 const ROUNDED_DIAMETER_TOLERANCE_NM: u64 = 2;
 /// Two coordinates can move toward each other by 1 µm under Gerber §4.14.2.
@@ -227,11 +232,12 @@ struct Gerber {
     body: String,
     current: Option<usize>,
     frame: Frame,
+    has_arcs: bool,
 }
 
 impl Gerber {
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame }
+        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false }
     }
 
     /// Select an aperture by shape, size and function. Untagged geometry does not share
@@ -267,6 +273,69 @@ impl Gerber {
         for point in &points[1..] {
             let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
         }
+    }
+
+    /// Emit one validated circular arc from the current point `start` to `end` around `center`
+    /// in board coordinates (X right, Y down), splitting sweeps over 270° at the start antipode
+    /// and returning to linear mode (`G01*`). Refuses segments whose plotted endpoints are less
+    /// than 2 µm apart (Ucamco Gerber 2026.05 §4.7.2).
+    fn arc_segments(&mut self, center: Point, start: Point, end: Point, direction: Direction, item_label: &str) -> Result<(), String> {
+        self.has_arcs = true;
+        let mut cur = self.frame.to_output(start);
+        let center_out = self.frame.to_output(center);
+        // Board clockwise from +X goes toward board +Y, i.e. toward Gerber -Y (still clockwise).
+        let mode = match direction {
+            Direction::Clockwise => "G02",
+            Direction::Counterclockwise => "G03",
+        };
+        let _ = writeln!(self.body, "{mode}*");
+        for endpoint in near_full_arc_split(center, start, end, direction).into_iter().chain(std::iter::once(end)) {
+            let next = self.frame.to_output(endpoint);
+            let (dx, dy) = (i128::from(next.x_nm - cur.x_nm), i128::from(next.y_nm - cur.y_nm));
+            if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
+                return Err(format!("Cannot export {item_label}: plot endpoints are less than 2 µm apart."));
+            }
+            let (i, j) = (center_out.x_nm - cur.x_nm, center_out.y_nm - cur.y_nm);
+            let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", next.x_nm, next.y_nm);
+            cur = next;
+        }
+        self.body.push_str("G01*\n");
+        Ok(())
+    }
+
+    /// Stroke a board drawing, preserving straight-only bytes verbatim and emitting native
+    /// `G02`/`G03` circular segments for any curved edges.
+    fn stroke_drawing(&mut self, drawing: &Drawing, default_width_nm: i64, function: Option<ApertureFunction>) -> Result<(), String> {
+        let width_nm = drawing.stroke_nm.unwrap_or(default_width_nm);
+        if drawing.arcs.is_empty() {
+            let mut points = drawing.points.clone();
+            if drawing.closed
+                && let Some(first) = points.first().copied()
+            {
+                points.push(first);
+            }
+            self.stroke(&points, width_nm, function);
+            return Ok(());
+        }
+        self.aperture(Aperture::Circle(width_nm.max(1)), function);
+        let Some(&first) = drawing.points.first() else { return Ok(()) };
+        if drawing.points.len() == 1 {
+            let _ = writeln!(self.body, "{}D03*", xy(self.frame, first));
+            return Ok(());
+        }
+        let _ = writeln!(self.body, "{}D02*", xy(self.frame, first));
+        let edge_count = if drawing.closed { drawing.points.len() } else { drawing.points.len() - 1 };
+        let label = format!("curved drawing {}", drawing.id);
+        for edge in 0..edge_count {
+            let start = drawing.points[edge];
+            let end = drawing.points[(edge + 1) % drawing.points.len()];
+            if let Some(arc) = drawing.arcs.iter().find(|arc| arc.edge == edge) {
+                self.arc_segments(arc.center, start, end, arc.direction, &label)?;
+            } else {
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, end));
+            }
+        }
+        Ok(())
     }
 
     /// Emit a closed region path. A collapsed pad can produce a retraced, zero-area path.
@@ -374,6 +443,7 @@ impl Gerber {
     /// Wrap one layer in a Gerber header and footer. Only a coordinated export supplies a frame
     /// identity (§5.6.5). Tagged AD commands capture the current dictionary entry, then TD clears
     /// it so later untagged apertures stay untagged (§§5.3, 5.5).
+    /// Enable multi-quadrant mode only for files that contain circular strokes.
     fn finish_in_frame(self, function: &str, polarity: &str, same_coordinates: Option<&str>) -> String {
         let mut text = String::new();
         let _ = writeln!(text, "G04 PCBcraft fabrication output*");
@@ -384,6 +454,9 @@ impl Gerber {
         let _ = writeln!(text, "%TF.FileFunction,{function}*%");
         let _ = writeln!(text, "%TF.FilePolarity,{polarity}*%");
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
+        if self.has_arcs {
+            text.push_str("G75*\n");
+        }
         for ((aperture, aperture_function), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
             if let Aperture::Rounded { diameter, core, fill } = *aperture {
@@ -505,6 +578,20 @@ fn strips_cover_core(points: &[MacroPoint; 4], diameter: i64) -> bool {
         })
 }
 
+/// Split a directed sweep greater than 270° at the exact start antipode. The resulting sweeps
+/// are at most 180°, avoiding near-full instability (Ucamco Gerber 2026.05 §4.7.2).
+fn near_full_arc_split(center: Point, start: Point, end: Point, direction: Direction) -> Option<Point> {
+    let radial = |point: Point| (i128::from(point.x_nm - center.x_nm), i128::from(point.y_nm - center.y_nm));
+    let ((sx, sy), (ex, ey)) = (radial(start), radial(end));
+    let cross = sx * ey - sy * ex;
+    // In board coordinates a positive cross product turns toward +Y (clockwise).
+    let major = match direction {
+        Direction::Clockwise => cross < 0,
+        Direction::Counterclockwise => cross > 0,
+    };
+    (major && sx * ex + sy * ey > 0).then(|| Point { x_nm: 2 * center.x_nm - start.x_nm, y_nm: 2 * center.y_nm - start.y_nm })
+}
+
 /// Resolve global X/Y sizes of a nondegenerate ordered axis-aligned rectangle. Opposite corners
 /// share a midpoint and adjacent edges use different axes. Untransformed R/O apertures use these
 /// axes with strictly positive sizes (Ucamco Gerber 2026.05 section 4.4).
@@ -575,21 +662,16 @@ fn rounded(corners: &[Point; 4], radius: i64) -> Vec<Point> {
 
 /// Add explicit board artwork to its manufacturing surface. Documentation-only layers
 /// stay in the native board; copper is already represented by validated conductive tracks.
-fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>) {
+fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>) -> Result<(), String> {
     let layers = view.layers();
     for drawing in view
         .drawings()
         .into_iter()
         .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side))
     {
-        let mut points = drawing.points;
-        if drawing.closed
-            && let Some(first) = points.first().copied()
-        {
-            points.push(first);
-        }
-        gerber.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Material));
+        gerber.stroke_drawing(&drawing, OUTLINE_NM, Some(ApertureFunction::Material))?;
     }
+    Ok(())
 }
 
 /// Keep file names portable: ASCII letters, digits and `-` are kept, and every other
@@ -632,7 +714,8 @@ impl BoardView<'_> {
     /// Refuses circular copper and copper zones before generating any output files.
     /// Outputs include an independent non-plated drill file only when the board has such holes.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
-    /// Refuses boards containing curved drawings until native arc Gerber output is supported.
+    /// Emitted curved drawings use native Gerber arcs. A plotted arc shorter than the minimum
+    /// endpoint separation is refused without returning partial outputs.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
@@ -645,9 +728,6 @@ impl BoardView<'_> {
         let board = &self.project().board;
         if board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots()) {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
-        }
-        if self.drawings().iter().any(|drawing| !drawing.arcs.is_empty()) {
-            return Err("Fabrication output does not yet support curved drawings; no manufacturing files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -743,7 +823,7 @@ impl BoardView<'_> {
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(if side == "Top" { Side::Front } else { Side::Back }));
+            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(if side == "Top" { Side::Front } else { Side::Back }))?;
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
@@ -751,7 +831,7 @@ impl BoardView<'_> {
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole && layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(if side == "Top" { Side::Front } else { Side::Back }));
+            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(if side == "Top" { Side::Front } else { Side::Back }))?;
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
         }
 
@@ -766,16 +846,14 @@ impl BoardView<'_> {
                     silk.stroke(&points, graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM), Some(ApertureFunction::Material));
                 }
             }
-            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side));
+            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side))?;
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: silk.finish(&format!("Legend,{position}"), "Positive", &frame_id) });
         }
 
         // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
         let mut profile = Gerber::new(frame);
         for drawing in closed_outline {
-            let mut points = drawing.points;
-            points.push(points[0]);
-            profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
+            profile.stroke_drawing(&drawing, OUTLINE_NM, Some(ApertureFunction::Profile))?;
         }
         files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
 

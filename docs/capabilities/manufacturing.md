@@ -4,7 +4,8 @@
 
 - [Read-only fabrication ZIP review](../editor-guide.md#pcb-layout) in an independent workspace, with
   manifest verification, Gerber layer visibility, plated and non-plated round drill tool counts, and
-  basic file-presence and outline checks through shared GUI and live MCP.
+  basic file-presence and outline checks through shared GUI and live MCP. ZIPs
+  containing circular Gerber strokes require an arc-capable external viewer.
 
 - **Manufacture › Fabrication › Outputs** exports Gerber X2 copper, mask, paste, silkscreen and
   outline layers with aperture functions. The deterministic archive contains plated and, when
@@ -25,9 +26,9 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting, release
-  comparison and assembly review are outside this slice. Placement file export and a profile
-  management UI remain open.
+- The manifest does not identify a board revision. Circular Gerber stroke rendering, third-party
+  archives, slot plotting, release comparison and assembly review are outside this slice.
+  Placement file export and a profile management UI remain open.
 
 ## Implementation notes
 
@@ -38,7 +39,8 @@ artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
 The Gerber profile plots each closed Board Outline path as a separate loop,
-including cutouts. Export omits open outline paths.
+including cutouts. Export omits open outline paths and plots curved edges as
+native Gerber arcs, which Manufacturing ZIP review does not display.
 For exported pads, Gerber retains C flashes for round pads. R/O flashes require individually quarter-turn library and placement rotations
 and nondegenerate resolved axis rectangles; R also requires a midpoint at the integer pad
 center, and O requires matching width/height parity for integral capsule endpoints. Other
