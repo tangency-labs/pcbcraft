@@ -1420,6 +1420,20 @@ pub(crate) fn segment_width(value: &Value) -> Option<i64> {
     (width.fract() == 0. && (MIN_WIDTH_NM as f64..=MAX_WIDTH_NM as f64).contains(&width)).then_some(width as i64)
 }
 
+/// JSON Schema has no array-length reference. Enumerate native path lengths under the
+/// caller's optional-width guard; uniform submissions retain the original path schema.
+pub(crate) fn segment_width_arity_schema() -> Value {
+    let lengths: Vec<_> = (2..=MAX_PATH_POINTS)
+        .map(|points| {
+            json!({"properties": {
+                "points": {"minItems": points, "maxItems": points},
+                "segment_widths_nm": {"minItems": points - 1, "maxItems": points - 1},
+            }})
+        })
+        .collect();
+    json!({"anyOf": lengths})
+}
+
 /// Parse a route's ordered points and layer changes, counting even a final-vertex via
 /// before defaults or source geometry are queried.
 fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, CommandError> {

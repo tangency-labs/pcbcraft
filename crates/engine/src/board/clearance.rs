@@ -17,7 +17,9 @@ use uuid::Uuid;
 pub(super) mod index;
 mod overlay;
 mod routing;
-pub(super) use routing::{RouteFragments, RouteObstacles};
+#[cfg(test)]
+pub(super) use routing::ROUTE_VISITS;
+pub(super) use routing::{RouteBatch, RouteFragments, RouteObstacles};
 pub(crate) mod preparation;
 pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
@@ -496,10 +498,7 @@ impl ClearanceQuery {
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
-                let required = self.membership_clearance(&connected, &item.intended_nets);
-                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
-                let decision = decision(None, index, gap, &connected, &item.intended_nets, false, required);
-                if item.mechanical { decision.mechanical_clearance() } else { decision }
+                probe_decision(contour, index, item, gap, &connected, self.membership_clearance(&connected, &item.intended_nets))
             })
             .collect();
         Ok(Results { authority: self.authority.clone(), decisions, probe_rules: self.probe_policy(&connected)? })
@@ -838,6 +837,13 @@ impl Decision {
         self.conflicting_nets = false;
         self
     }
+}
+
+/// Finalize one disposable probe decision for either a synchronous or resumable caller.
+fn probe_decision(contour: &Contour, index: usize, item: &Object, gap: f64, connected: &[usize], clearance: i64) -> Decision {
+    let gap = contour.clearance_gap(&item.contour, gap, clearance as f64);
+    let result = decision(None, index, gap, connected, &item.intended_nets, false, clearance);
+    if item.mechanical { result.mechanical_clearance() } else { result }
 }
 
 /// Unknown membership never proves same-net clearance exemption. Conflicted islands retain all

@@ -18,7 +18,7 @@ use super::{
 use crate::{
     CommandError,
     board::{
-        clearance::RouteObstacles,
+        clearance::{RouteBatch, RouteObstacles},
         drc,
         geometry::{Contour, continues_straight},
         track::MAX_PATH_POINTS,
@@ -419,11 +419,9 @@ impl<'a> Walker<'a> {
         self.probes += 1;
         self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
         let contour = Contour::capsule(a, b, self.half);
-        let results = match &self.path_membership {
-            Some(nets) => self.query.probe_membership(&contour, &self.layers, nets, None),
-            None => self.query.probe_membership(&contour, &self.layers, &self.route_nets, self.intended_from),
-        }
-        .map_err(Stop::Failed)?;
+        let mut batch = RouteBatch::default();
+        let (nets, excluded) = self.path_membership.as_deref().map_or((self.route_nets.as_slice(), self.intended_from), |nets| (nets, None));
+        let results = self.query.probe_membership_batched(&contour, &self.layers, nets, excluded, &mut batch).await.map_err(Stop::Failed)?;
         let objects = self.query;
         let mut legal = self.displacement_side.is_none_or(|(start, end, side)| {
             [a, b].iter().all(|p| {
@@ -433,7 +431,8 @@ impl<'a> Walker<'a> {
             })
         });
         let mut blockers = Vec::new();
-        for decision in &results.decisions {
+        for decision in results.decisions {
+            batch.visit().await;
             let object = &objects[decision.second];
             // Only the starting contact's resolved net grants a clearance exemption. A probe combines
             // contacted nets for short/class checks; that union cannot assign this route a

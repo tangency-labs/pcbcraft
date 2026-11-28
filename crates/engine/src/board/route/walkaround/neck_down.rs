@@ -72,25 +72,30 @@ impl Walker<'_> {
     async fn certify_gap(&mut self, request: &Request, points: Vec<Point>) -> Result<Option<Plan>, Stop> {
         let baseline = self.query.authority().rules().values;
         let mut widths = [request.width_nm, baseline.min_track_width_nm.max(MIN_WIDTH_NM), request.width_nm];
-        let mut nets = self.route_nets.iter().copied().collect::<BTreeSet<_>>();
+        if self.route_nets.len() > 1 {
+            return Ok(None);
+        }
+        super::super::search::yield_unit().await;
+        let mut batch = RouteBatch::default();
+        let mut net = self.route_nets.first().copied();
         for (leg, width) in points.windows(2).zip(widths) {
-            super::super::search::yield_unit().await;
             let contour = Contour::capsule(leg[0], leg[1], width as f64 / 2.);
-            for index in self.query.candidates(&contour, &self.layers).map_err(Stop::Failed)? {
+            for index in self.query.candidates_batched(&contour, &self.layers, &mut batch).await.map_err(Stop::Failed)? {
+                batch.visit().await;
                 let item = &self.query[index];
                 if !item.mechanical && item.contour.gap(&contour) <= 0. {
-                    nets.extend(item.intended_nets.iter().copied());
+                    match item.intended_nets.as_slice() {
+                        [] => (),
+                        [contact] if net.is_none_or(|prior| prior == *contact) => net = Some(*contact),
+                        _ => return Ok(None),
+                    }
                 }
             }
         }
-        if nets.len() > 1 {
-            return Ok(None);
-        }
-        let nets: Vec<_> = nets.into_iter().collect();
-        let contour = Contour::capsule(points[1], points[2], widths[1] as f64 / 2.);
-        super::super::search::yield_unit().await;
-        let checked = self.query.probe_membership(&contour, &self.layers, &nets, None).map_err(Stop::Failed)?;
-        let rules = checked.probe_rules.as_ref().map_or(baseline, |policy| policy.hard_values(baseline));
+        // The pass above already includes every electrical contact of the provisional
+        // middle leg. No second full candidate scan is needed just to resolve its rules.
+        let nets: Vec<_> = net.into_iter().collect();
+        let rules = self.query.route_rules(&nets).map_err(Stop::Failed)?;
         widths[1] = widths[1].max(rules.min_track_width_nm);
         if widths[1] >= request.width_nm {
             return Ok(None);

@@ -1169,6 +1169,10 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == ADD_TRACKS {
+            schema["if"] = json!({"required":["segment_widths_nm"]});
+            schema["then"] = board::track::segment_width_arity_schema();
+        }
         json!({
             "id": self.id,
             "title": self.title,
@@ -2630,7 +2634,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "segment_widths_nm",
                 required: false,
-                summary: "Optional width per consecutive point pair, overriding the uniform width",
+                summary: "Exactly one width per consecutive point pair when present, overriding the uniform width",
                 kind: ParamKind::TrackSegmentWidths,
             },
             Param {

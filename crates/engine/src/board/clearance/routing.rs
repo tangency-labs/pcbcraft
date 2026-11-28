@@ -1,6 +1,33 @@
 //! Append-only route fragments over a shared, indexed obstacle projection.
 use super::*;
 
+/// Account for each visited broad-phase node, exact candidate, and decision with the
+/// same quota across phases. The host can drop the private future at a yield boundary.
+#[derive(Default)]
+pub(in crate::board) struct RouteBatch {
+    visits: usize,
+}
+
+const VISITS_PER_UNIT: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::board) static ROUTE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl RouteBatch {
+    /// Before doing one record's work, suspend if this unit has already spent its quota.
+    pub(in crate::board) async fn visit(&mut self) {
+        if self.visits == VISITS_PER_UNIT {
+            self.visits = 0;
+            crate::board::work::yield_unit().await;
+        }
+        self.visits += 1;
+        #[cfg(test)]
+        ROUTE_VISITS.update(|visits| visits + 1);
+    }
+}
+
 /// Seal a bounded block at a time. Completed blocks are never rebuilt during a cascade.
 const BLOCK_SIZE: usize = 128;
 
@@ -118,14 +145,81 @@ impl<'a> RouteObstacles<'a> {
         Ok(ids)
     }
 
-    /// Use the same membership union and exact predicates as captured board queries.
-    pub(in crate::board) fn probe_membership(
+    /// Resolve hard route dimensions after the caller has already collected electrical contacts.
+    pub(in crate::board) fn route_rules(&self, nets: &[usize]) -> Result<super::super::rules::Values, CommandError> {
+        let baseline = self.authority().rules().values;
+        Ok(self.base.probe_policy(nets)?.map_or(baseline, |policy| policy.hard_values(baseline)))
+    }
+
+    /// Enumerate the immutable base index without a bulk search or sort. The narrow-gap
+    /// attempt uses base copper only; overlay walks retain their ordinary fragment path.
+    pub(in crate::board) async fn candidates_batched(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        batch: &mut RouteBatch,
+    ) -> Result<BTreeSet<usize>, CommandError> {
+        self.base.validate_layers(layers)?;
+        debug_assert!(self.fragments.is_none());
+        Ok(self
+            .base
+            .geometry
+            .index()
+            .route_candidates(contour.bounds(), self.authority().clearance_nm as f64, layers, batch, self.base.objects())
+            .await)
+    }
+
+    /// Base route probes use stable-order resumable lookup, gap checks and decisions. The
+    /// original source is excluded before contact memberships are combined, as in `probe`.
+    pub(in crate::board) async fn probe_membership_batched(
         &self,
         contour: &Contour,
         layers: &[Uuid],
         nets: &[usize],
         excluded: Option<usize>,
+        batch: &mut RouteBatch,
     ) -> Result<Results, CommandError> {
+        if self.fragments.is_some() {
+            return self.probe_membership(contour, layers, nets, excluded);
+        }
+        let ids = self.candidates_batched(contour, layers, batch).await?;
+        let mut gaps = Vec::new();
+        let mut connected = BTreeSet::new();
+        for &net in nets {
+            batch.visit().await;
+            connected.insert(net);
+        }
+        for index in ids.into_iter().filter(|i| Some(*i) != excluded) {
+            batch.visit().await;
+            let item = &self[index];
+            let gap = contour.gap(&item.contour);
+            if gap <= 0. {
+                for &net in &item.intended_nets {
+                    batch.visit().await;
+                    connected.insert(net);
+                }
+            }
+            gaps.push((index, gap));
+        }
+        let mut members = Vec::new();
+        let mut probe_clearance = self.authority().rules.values.clearance_nm;
+        for net in connected {
+            batch.visit().await;
+            members.push(net);
+            probe_clearance = probe_clearance.max(self.base.membership_clearance(&[net], &[]));
+        }
+        let mut decisions = Vec::new();
+        for (index, gap) in gaps {
+            batch.visit().await;
+            let item = &self[index];
+            let clearance = probe_clearance.max(self.base.membership_clearance(&[], &item.intended_nets));
+            decisions.push(probe_decision(contour, index, item, gap, &members, clearance));
+        }
+        Ok(Results { authority: self.authority().clone(), decisions, probe_rules: self.base.probe_policy(&members)? })
+    }
+
+    /// Use the same membership union and exact predicates as captured board queries.
+    fn probe_membership(&self, contour: &Contour, layers: &[Uuid], nets: &[usize], excluded: Option<usize>) -> Result<Results, CommandError> {
         let objects = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != excluded).map(|i| (i, &self[i]));
         self.base.evaluate_probe(contour, nets, objects)
     }

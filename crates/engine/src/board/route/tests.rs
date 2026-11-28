@@ -82,6 +82,80 @@ fn cached_planning_skips_cold_queries_and_resumes_exactly() {
     assert!(s.prepare_route_plan(&context, request, DEFAULT_BUDGET).is_err());
 }
 
+/// A diagonal encloses all same-layer tracks in its XY bounds without passing near
+/// their copper. Count the warm job's work rather than imposing a wall-clock CI limit.
+#[test]
+fn dense_warm_neck_down_probe_yields_and_can_be_superseded() {
+    use crate::board::{clearance::ROUTE_VISITS, track::Track};
+    use std::{sync::Arc, time::Instant};
+
+    for count in [10_000, 65_536] {
+        let mut s = Session::default();
+        add(&mut s, "project.new", json!({"create_board":true}));
+        add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let layer = copper_layers(&s)[0];
+        let mut project = s.project().unwrap().clone();
+        Arc::make_mut(&mut project.board).tracks = (0..count)
+            .map(|i| {
+                let x = 35_000_000 + i64::from(i % 256) * 100_000;
+                let y = 5_000_000 + i64::from(i / 256) * 100_000;
+                Track { id: Uuid::from_u128(1 + u128::from(i as u32)), locked: false, layer, width_nm: 10_000, start: p(x, y), end: p(x + 25_000, y) }
+            })
+            .collect();
+        s.open_snapshot(Arc::new(project));
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let mut diagonal = request(&s, p(0, 0), p(70_000_000, 70_000_000));
+        diagonal.width_nm = 300_000;
+        let short = request(&s, p(0, 0), p(3_000_000, 0));
+        let contour = Contour::capsule(diagonal.head, diagonal.target, 150_000.);
+        assert_eq!(query(&s).candidates(&contour, &[layer]).unwrap().len(), count as usize);
+
+        let context = s.route_planning(view(&s).target).unwrap();
+        let mut prepare = s.prepare_route_plan(&context, short.clone(), DEFAULT_BUDGET).unwrap();
+        for _ in 0..100_000 {
+            if prepare.step(256) {
+                break;
+            }
+        }
+        let expected = prepare.take_result().unwrap().unwrap();
+        assert_eq!(expected.outcome, Outcome::Reached);
+        let mut warm = context.try_prepare_cached(diagonal, DEFAULT_BUDGET).unwrap().unwrap();
+        ROUTE_VISITS.set(0);
+        let started = Instant::now();
+        assert!(!warm.step(8), "dense warm lookup must stay resumable on the inline path");
+        let elapsed = started.elapsed();
+        let first_visits = ROUTE_VISITS.get();
+        assert!((1..=8 * 32).contains(&first_visits));
+        assert_eq!(warm.progress().completed, 1, "the first speculative query is still in flight");
+        assert!(warm.take_result().unwrap().is_none());
+        for _ in 0..8 {
+            let before_slice = ROUTE_VISITS.get();
+            assert!(!warm.step(8), "browser/native job slices must also suspend");
+            assert!((1..=8 * 32).contains(&(ROUTE_VISITS.get() - before_slice)));
+        }
+        let canceled_at = ROUTE_VISITS.get();
+        assert!(canceled_at < count as usize);
+        drop(warm);
+        assert_eq!(ROUTE_VISITS.get(), canceled_at, "cancellation cannot drain the remaining traversal");
+        let mut replacement = context.try_prepare_cached(short, DEFAULT_BUDGET).unwrap().unwrap();
+        for _ in 0..100 {
+            if replacement.step(8) {
+                break;
+            }
+        }
+        assert_eq!(replacement.take_result().unwrap().unwrap(), expected);
+        assert!(ROUTE_VISITS.get() - canceled_at < 256, "the replacement must not replay the canceled search");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(revision, s.revision());
+        assert!(s.apply("edit.undo", &Value::Null).is_err());
+        eprintln!(
+            "tracks={count} operation=warm_step_8 first_visits={first_visits} canceled_at={canceled_at} elapsed_us={:.3}",
+            elapsed.as_secs_f64() * 1e6
+        );
+    }
+}
+
 fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
@@ -818,6 +892,67 @@ fn command_refuses_invalid_segment_widths_without_an_edit() {
     s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000.0,300_000],"expected_revision":revision}))
         .unwrap();
     assert!(view(&s).tracks().iter().any(|track| track.width_nm == 200_000));
+}
+
+/// Shared cases used by the Draft 2020-12 validator and the real edit command.
+#[test]
+fn command_segment_width_arity_matches_schema_cases() {
+    let cases: Value = serde_json::from_str(include_str!("../../../../../scripts/add_tracks_width_cases.json")).unwrap();
+    let fixture = neck_down_board(200_000, 25_000);
+    for case in cases.as_array().unwrap() {
+        let mut s = Session::default();
+        s.open_snapshot(fixture.snapshot().unwrap());
+        let revision = s.revision();
+        let layer = copper_layers(&s)[0];
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let points: Vec<_> = (0..case["points"].as_i64().unwrap()).map(|i| p(i * 1_000_000, 10_000_000)).collect();
+        let mut params = json!({"layer":layer,"points":points,"expected_revision":revision});
+        if let Some(count) = case["widths"].as_u64() {
+            params["segment_widths_nm"] = Value::Array(vec![case.get("width").cloned().unwrap_or(json!(200_000)); count as usize]);
+        }
+        if case["omit_revision"] == true {
+            params.as_object_mut().unwrap().remove("expected_revision");
+        }
+        let result = s.execute(ADD_TRACKS, &params);
+        if case["valid"] == true {
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(view(&s).tracks().len(), points.len() - 1);
+            assert_eq!(s.revision(), revision + 1);
+            s.apply("edit.undo", &Value::Null).unwrap();
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(_))), "{case}: {result:?}");
+            assert_eq!(s.revision(), revision);
+            assert!(s.apply("edit.undo", &Value::Null).is_err());
+        }
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Planner certification and a fresh revision on an ordinary raw edit are distinct.
+#[test]
+fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
+    let fixture = neck_down_board(200_000, 25_001);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [p(0, -3_000_000), p(0, -684_351), p(0, 684_351), p(0, 3_000_000)];
+    let planned = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":points[0],"to":points[3],"width_nm":300_000,"expected_revision":rev})).unwrap();
+    assert!(planned["route_plan"].get("narrowed").is_none());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000,300_000],"expected_revision":rev})).unwrap();
+    let board = view(&s);
+    let middle = board.tracks().iter().find(|track| track.width_nm == 200_000).unwrap().id.to_string();
+    let drc = board.check_design(board.effective_rules().values);
+    assert!(drc.violations.iter().any(|v| v.kind == Kind::Clearance && v.items.contains(&middle)));
+    assert!(!drc.violations.iter().any(|v| v.kind == Kind::Short && v.items.contains(&middle)));
+    assert_eq!(s.revision(), rev + 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.
