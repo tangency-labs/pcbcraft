@@ -41,3 +41,33 @@ A record cut off at the end of the file, a property without `=`, an empty
 property name and a record over a limit are reported as errors carrying the byte
 offset and line where the record or property starts. Completed records are
 yielded before errors in later records. Parsing stops at the first error.
+
+## Values
+
+`values` decodes a property's raw value on request without floating-point
+arithmetic. Lengths retain the exact source value in native units; angles
+round once after checking the exact input range.
+
+| Written as | Example | Decoded to |
+| --- | --- | --- |
+| Length in mil, exact to four decimal places | `5940.942mil` | whole internal units of 1/10,000 mil (2.54 nm) |
+| Raw internal units, exact to six decimal places | `37548426.765643` | millionths of an internal unit |
+| Angle in degrees, plain or with exponent | `2.70000000000000E+0002` | whole microdegrees, rounded once |
+| Flag | `TRUE`, `FALSE` | `bool`, ignoring ASCII case |
+| Word from a fixed list | `Manual` | the paired value, ignoring ASCII case |
+| Whole number, optional sign followed by digits | `72` | `i64` |
+| Text, or a list of character codes | `65,66` | UTF-8 text |
+
+For both length encodings, additional decimal places are accepted only when
+all excess digits are zero, and the entire number may contain at most 36 digits.
+Conversion to nanometres rounds once to the nearest nanometre, halves away from
+zero; a length that is a multiple of 0.005 mil converts exactly. The length
+limit is the largest representable native-unit value not beyond the engine's
+1 km limit on either side of zero. Angles must be within ±360° before rounding
+to the nearest microdegree, halves away from zero. Angle exponents may range
+from −64 to +64, including on zero. Whole numbers do not accept a decimal point
+or exponent. Decoding failures include malformed, overly precise and
+out-of-range numbers, unrecognized words, invalid UTF-8 and invalid character
+codes. Each error identifies the record's kind, byte offset and line, and the
+property name. It quotes up to 64 source bytes of the value, replacing invalid
+UTF-8 with the replacement character.
