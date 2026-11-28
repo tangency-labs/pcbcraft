@@ -13,6 +13,7 @@ pub(crate) struct RecordEncoding {
 }
 
 impl RecordEncoding {
+    /// Return whether no fragments of the next record have been emitted yet.
     pub(crate) fn at_start(&self) -> bool {
         self.phase == 0
     }

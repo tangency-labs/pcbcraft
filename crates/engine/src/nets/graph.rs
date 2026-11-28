@@ -91,13 +91,12 @@ impl Project {
     }
 }
 
-/// Incremental builder for [`Graph`] so native Save validation yields between sheets,
-/// symbols, labels, ports, sheet symbols and network anchor indexing. Phase 0 warms
-/// the borrowed connectivity and its shared interface index on first use, without cloning either;
-/// phase 3 sorts the derived networks vector in one step; all other phases
-/// advance one sheet item or one network anchor entry per step. A new connected group starts
-/// without names; the following steps copy its connectivity names one per step before any
-/// other work.
+/// Incremental builder for [`Graph`] used by native Save validation. Phase 0 warms the
+/// borrowed electrical connectivity without cloning it. The shared interface index is
+/// initialized lazily on the first label or port lookup in phase 1 if not already cached.
+/// Phase 3 sorts the derived networks in one step; other phases advance one sheet item
+/// or network anchor entry per step. After creating a connected group, the builder copies
+/// its connectivity names one per step before resuming the current phase.
 #[derive(Default)]
 pub(super) struct GraphBuilder {
     phase: u8,
@@ -115,6 +114,9 @@ pub(super) struct GraphBuilder {
 }
 
 impl GraphBuilder {
+    /// Validate and index the anchor by sheet and endpoint. Use the connected group when
+    /// the endpoint belongs to a net, otherwise use an isolated group for this anchor.
+    /// Queue a new connected group's connectivity names for later steps.
     fn add_anchor(
         &mut self,
         graph: &Connectivity,
