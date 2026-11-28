@@ -2541,6 +2541,10 @@ mod tests {
         let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
         h.run();
         crate::tests::click(&mut h, "Select courtyard");
+        assert!(
+            h.get_by_label("Minimum height (mm)").rect().min.y < h.get_by_label("Maximum height (mm)").rect().min.y,
+            "Minimum height must render above Maximum height in Properties"
+        );
         for (label, text) in [("Minimum height (mm)", "0.2"), ("Maximum height (mm)", "0.8")] {
             h.get_by_label(label).click();
             h.run();
@@ -2685,5 +2689,80 @@ mod tests {
         let Dialog::LibraryCourtyard(dialog) = &h.state().dialog else { panic!("expected courtyard dialog") };
         assert_eq!(dialog.error.as_deref(), Some(range_message));
         assert_eq!(doc_state(h.state(), id), before);
+    }
+
+    /// Courtyard Outline rectangles and non-polygon courtyard Artwork rendered through the
+    /// generic Properties form (`Draft::show`) must place Minimum height above Maximum height,
+    /// matching `show_courtyard_heights` on polygon courtyards.
+    #[test]
+    fn courtyard_properties_render_minimum_height_above_maximum_height() {
+        use pcbcraft_engine::{
+            authoring::Primitive,
+            board::definition::{Artwork, GraphicPurpose},
+            library_graphics::{Fill, Geometry, Graphic},
+        };
+
+        let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/footprints/resistor-0402.json"));
+        let definition = serde_json::from_slice(bytes).unwrap();
+        let fork = Item::from_footprint(&definition).unwrap();
+
+        let mut app = PcbApp::default();
+        let id = app.library_editors.open(fork, false).unwrap();
+        let rev = app.library_editors.documents[&id].session.revision();
+        app.library_editors
+            .edit(
+                id,
+                rev,
+                Action::Insert {
+                    primitive: Primitive::Artwork {
+                        artwork: Artwork {
+                            purpose: GraphicPurpose::Courtyard,
+                            graphic: Graphic {
+                                geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 },
+                                stroke_nm: courtyard::DEFAULT_STROKE_NM,
+                                fill: Fill::None,
+                            },
+                            height_min_nm: None,
+                            height_max_nm: None,
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let snap = app.library_editors.documents[&id].session.snapshot();
+        let outline_id = *snap
+            .objects
+            .iter()
+            .find(|(_, primitive)| matches!(primitive, Primitive::Outline { graphic } if graphic.purpose == GraphicPurpose::Courtyard))
+            .unwrap()
+            .0;
+        let circle_id = *snap
+            .objects
+            .iter()
+            .find(|(_, primitive)| {
+                matches!(
+                    primitive,
+                    Primitive::Artwork { artwork }
+                        if artwork.purpose == GraphicPurpose::Courtyard && matches!(artwork.graphic.geometry, Geometry::Circle { .. })
+                )
+            })
+            .unwrap()
+            .0;
+
+        app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+
+        for (label, object_id) in [("courtyard Outline rectangle", outline_id), ("non-polygon courtyard Artwork circle", circle_id)] {
+            h.state_mut().library_editors.documents.get_mut(&id).unwrap().select(Some(object_id)).unwrap();
+            h.run();
+            let purpose_rect = h.get_by_label("Purpose").rect();
+            let min_rect = h.get_by_label("Minimum height (mm)").rect();
+            let max_rect = h.get_by_label("Maximum height (mm)").rect();
+            assert!(
+                purpose_rect.min.y < min_rect.min.y && min_rect.min.y < max_rect.min.y,
+                "{label} expected Purpose < Minimum height < Maximum height, got purpose={purpose_rect:?}, min={min_rect:?}, max={max_rect:?}"
+            );
+        }
     }
 }

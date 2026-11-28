@@ -357,9 +357,12 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
             id: format!("footprint-{id}"),
             bottom: false,
             bounds: all,
+            height: HeightBand::default(),
+            height_explicit: false,
             polygons,
             unsupported: None,
             unsupported_height: HeightBand::default(),
+            unsupported_height_explicit: false,
         }
     };
     let (mut reported, mut clear) = (0, 0);

@@ -492,8 +492,13 @@ fn priority(key: &str) -> usize {
         "copper",
         "drill_nm",
         "rotation",
+        "graphic",
+        "purpose",
+        "height_min_nm",
+        "height_max_nm",
         "reference_prefix",
         "default_value",
+        "courtyard_required",
         "license",
         "source",
     ]
