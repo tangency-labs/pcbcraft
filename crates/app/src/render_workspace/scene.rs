@@ -4,22 +4,44 @@ use std::collections::BTreeSet;
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::{setup::Side, view::BoardView};
+use pcbcraft_engine::board::{
+    setup::{Layer, LayerPurpose, Side},
+    view::BoardView,
+};
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Material {
     Substrate,
     Copper,
+    Mask,
+    Silkscreen,
+}
+
+/// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
+pub(super) fn layers(board: BoardView<'_>) -> Vec<Layer> {
+    super::copper::layers(board)
+        .into_iter()
+        .cloned()
+        .chain(board.layers().into_iter().filter(|layer| matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Silkscreen)))
+        .collect()
+}
+
+/// Board setup supports at most 128 layer records, including non-renderable layers.
+pub(super) fn layer_bit(index: usize) -> u128 {
+    1_u128.checked_shl(index as u32).unwrap_or_default()
 }
 
 impl Material {
+    pub(super) const ALL: [Self; 4] = [Self::Substrate, Self::Copper, Self::Mask, Self::Silkscreen];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
-            Self::Substrate => [48, 147, 105, 255],
+            Self::Substrate => [179, 145, 95, 255],
+            Self::Mask => [30, 106, 73, 255],
+            Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [231, 178, 103, 255],
         }
     }
@@ -32,7 +54,7 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
-    visible_layers: u64,
+    visible_layers: u128,
     visibility: Visibility,
     mut emit: impl FnMut(Material, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
@@ -61,8 +83,7 @@ pub(super) fn visit(
         let plated = visibility.plating.then(|| PlatedDrills::collect(board, visibility));
         let layers = super::copper::layers(board);
         let face_visible = |side| {
-            layers.is_empty()
-                || layers.iter().enumerate().any(|(index, layer)| layer.side == Some(side) && visible_layers & super::copper::layer_bit(index) != 0)
+            layers.is_empty() || layers.iter().enumerate().any(|(index, layer)| layer.side == Some(side) && visible_layers & layer_bit(index) != 0)
         };
         let front = face_visible(Side::Front);
         let back = face_visible(Side::Back);
@@ -90,6 +111,8 @@ pub(super) fn visit(
         }
     }
     super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
+        .map_err(|err| err.to_string())?;
+    super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, points| append(material, points, None))
         .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }

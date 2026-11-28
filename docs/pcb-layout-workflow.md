@@ -145,13 +145,15 @@ and supported round through holes. It uses the declared finished stackup
 thickness or displays a nominal 1.6 mm when no thickness is specified.
 The board faces show straight exterior tracks, footprint pads and through-via
 rings. Round plated pad and via holes show copper on their inner walls.
-Toggle **Board substrate** or any copper layer independently in **Layers** below
-the compass. Hide the substrate to see inner copper at evenly spaced preview
-depths. **Visibility filters** controls tracks, surface-mount pads, through-hole
+Toggle the **Board substrate**, copper, solder mask and silkscreen layers independently in
+**Layers** below the compass. The front and back solder mask show pad openings and authored
+mask artwork. Silkscreen shows footprint references, footprint artwork and board drawings on
+their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
+spaced preview depths. **Visibility filters** controls tracks, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
 camera in place.
 
-Silkscreen, component models and STEP export are tracked in
+Component models and STEP export are tracked in
 [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
 Blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
 

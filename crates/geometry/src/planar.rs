@@ -97,6 +97,24 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Convert the substrate's validated, nested outline into planar material.
+    pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
+        let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
+            let points = points.into_iter().map(|point| point_mm(point.0)).collect::<Result<Vec<_>>>()?;
+            oriented_loop(&Loop2::polygon(&points), positive)?.ok_or_else(|| invalid("board outline has zero area"))
+        };
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                Ok(Region2 {
+                    outer: contour(region.outer, true)?,
+                    holes: region.holes.into_iter().map(|points| contour(points, false)).collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        checked_assembled(regions)
+    }
+
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {

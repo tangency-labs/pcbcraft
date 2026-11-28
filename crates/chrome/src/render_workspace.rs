@@ -7,7 +7,7 @@ use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
-/// Show independent substrate and copper-layer visibility in a right-anchored workspace card.
+/// Show independent substrate and layer visibility in a right-anchored workspace card.
 /// Returns its bounds, a collapse toggle and the row to toggle. An empty row key refers to the substrate.
 pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
@@ -33,7 +33,7 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     (rect, toggle, choice)
 }
 
-/// Use the same visibility eye and row interaction for the substrate and each copper layer.
+/// Use the same visibility eye and row interaction for the substrate and each layer.
 fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> bool {
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {

@@ -222,8 +222,7 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
     cancel.check().map_err(|err| err.to_string())?;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
-    let mut substrate = Mesh::default();
-    let mut copper = Mesh::default();
+    let mut surfaces = Material::ALL.map(|_| Mesh::default());
     let mut bounds = Aabb3::EMPTY;
     scene::visit(
         mesh,
@@ -233,10 +232,7 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
         request.visible_layers,
         request.visibility,
         |material, points, normals| {
-            let output = match material {
-                Material::Substrate => &mut substrate,
-                Material::Copper => &mut copper,
-            };
+            let output = &mut surfaces[material as usize];
             let vertex = output.positions.len() as u32;
             output.positions.extend(points);
             output.normals.extend(normals);
@@ -248,13 +244,12 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
         },
     )?;
     cancel.check().map_err(|err| err.to_string())?;
-    let mut meshes = Vec::new();
-    if !substrate.triangles.is_empty() {
-        meshes.push(material_mesh(Material::Substrate, substrate)?);
-    }
-    if !copper.triangles.is_empty() {
-        meshes.push(material_mesh(Material::Copper, copper)?);
-    }
+    let meshes = Material::ALL
+        .into_iter()
+        .zip(surfaces)
+        .filter(|(_, mesh)| !mesh.triangles.is_empty())
+        .map(|(material, mesh)| material_mesh(material, mesh))
+        .collect::<Result<_, _>>()?;
     Ok(ProductScene { bounds, meshes })
 }
 
@@ -307,7 +302,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     ])
     .map_err(|error| error.to_string())?;
     let options = JobOptions {
-        samples: if grazing { 16 } else { 12 },
+        samples: if grazing { 32 } else { 24 },
         exposure_ev: 0.65,
         max_depth: 3,
         lighting: Some(StudioLighting {
@@ -316,7 +311,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
             ..StudioLighting::default()
         }),
         denoise: true,
-        denoise_settings: DenoiseSettings { passes: 1, strength: 0.35, firefly_suppression: true, ..DenoiseSettings::default() },
+        denoise_settings: DenoiseSettings { passes: 3, strength: 1.0, firefly_suppression: true, ..DenoiseSettings::default() },
         ..JobOptions::default()
     };
     // The selected ImageHost supplies the compute integrator. The per-request CPU raytrace
@@ -368,6 +363,8 @@ fn material_mesh(material: Material, mesh: Mesh) -> Result<ProductMesh, String> 
     let (name, metallic, roughness) = match material {
         Material::Substrate => ("Board substrate", 0.0, 0.72),
         Material::Copper => ("Copper", 1.0, 0.28),
+        Material::Mask => ("Solder mask", 0.0, 0.57),
+        Material::Silkscreen => ("Silkscreen", 0.0, 0.85),
     };
     let [r, g, b, _] = material.rgba();
     let [x, y, z] = [r, g, b].map(srgb8_to_linear);
@@ -407,7 +404,7 @@ mod tests {
             view: ViewId(0),
             target: project.board_target().unwrap(),
             revision: session.revision(),
-            visible_layers: u64::MAX,
+            visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
@@ -428,11 +425,13 @@ mod tests {
             .map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc"), std::path::PathBuf::from);
         println!("Board fixture: {}", path.display());
         let project = pcbcraft_storage::preview(&path).unwrap();
+        let board = project.boards().next().unwrap();
+        let copper_layers = (1_u128 << super::super::copper::layers(board).len()) - 1;
         let request = Request {
             view: ViewId(0),
-            target: project.boards().next().unwrap().target,
+            target: board.target,
             revision: 0,
-            visible_layers: u64::MAX,
+            visible_layers: copper_layers,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();
@@ -481,6 +480,19 @@ mod tests {
             }
         }
 
+        let finished = build_scene(&project, Request { visible_layers: u128::MAX, ..request }, &CancelToken::default()).unwrap();
+        for name in ["Solder mask", "Silkscreen"] {
+            let mesh = &finished.meshes.iter().find(|mesh| mesh.name == name).unwrap().mesh;
+            assert!(mesh.normals.iter().any(|normal| normal.z > 0.9));
+            if name == "Solder mask" {
+                assert!(mesh.normals.iter().any(|normal| normal.z < -0.9));
+            }
+        }
+        if capture {
+            let frame = Frame { scene: finished, pose: overview, environment: Some(studio.clone()) };
+            let image = render(&host, serial + 1, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            save_capture("finished-board.png", &image);
+        }
         if capture {
             let visibility = pcbcraft_chrome::render_workspace::Visibility { substrate: false, ..request.visibility };
             let scene = build_scene(&project, Request { visibility, ..request }, &CancelToken::default()).unwrap();
@@ -490,7 +502,7 @@ mod tests {
             let camera = Camera { target, distance: 4.0, ..Camera::default() };
             let pose = Pose { camera, ..overview };
             let frame = Frame { scene, pose, environment: Some(studio) };
-            let image = render(&host, serial + 1, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            let image = render(&host, serial + 2, 0, frame, CancelToken::default(), |_| {}).unwrap();
             save_capture("plated-hole.png", &image);
         }
 
@@ -527,7 +539,7 @@ mod tests {
     }
 
     fn assert_has_copper_and_substrate(image: &ColorImage) {
-        assert!(image.pixels.iter().filter(|pixel| pixel.g() > pixel.r().saturating_add(12)).count() > 40);
+        assert!(image.pixels.iter().filter(|pixel| pixel.r() > pixel.g().saturating_add(8) && pixel.g() > pixel.b().saturating_add(12)).count() > 40);
         assert!(image.pixels.iter().any(|pixel| pixel.r() > pixel.g().saturating_add(6)));
         let dark = image.pixels.iter().filter(|pixel| pixel.a() > 0 && pixel.r() < 4 && pixel.g() < 4 && pixel.b() < 4).count();
         assert!(dark < image.pixels.len() / 100, "unexpected black emitter covering the view: {dark} pixels");

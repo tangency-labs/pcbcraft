@@ -25,19 +25,15 @@ pub(super) fn scene(
     mesh: BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
-    visible_layers: u64,
+    visible_layers: u128,
     visibility: Visibility,
 ) -> Result<(Bounds, GpuScene), String> {
     use super::scene::{self, Material};
     let mut gpu = GpuScene::default();
-    let substrate = gpu.color(Material::Substrate.rgba());
-    let copper = gpu.color(Material::Copper.rgba());
+    let colors = Material::ALL.map(|material| gpu.color(material.rgba()));
     let bounds =
         scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, visible_layers, visibility, |material, points, normals| {
-            let color = match material {
-                Material::Substrate => substrate,
-                Material::Copper => copper,
-            };
+            let color = colors[material as usize];
             for (p, normal) in points.into_iter().zip(normals) {
                 gpu.tri(vector(p), vector(normal), color);
             }

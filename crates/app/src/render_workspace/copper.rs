@@ -15,7 +15,7 @@ use pcbcraft_geometry::{
 };
 use solidcore_record::Vec3;
 
-const MM_PER_NM: f64 = 1e-6;
+pub(super) const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
@@ -36,11 +36,6 @@ pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
         .collect()
 }
 
-/// A request uses bits in the captured board's stack order, one per supported copper layer.
-pub(super) fn layer_bit(index: usize) -> u64 {
-    1_u64.checked_shl(index as u32).unwrap_or_default()
-}
-
 #[derive(Clone, Copy)]
 struct Face {
     side: Side,
@@ -52,7 +47,7 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     offset_mm: f64,
-    visible_layers: u64,
+    visible_layers: u128,
     visibility: Visibility,
     mut emit: impl FnMut([Vec3; 3]),
 ) -> Result<()> {
@@ -63,7 +58,7 @@ pub(super) fn visit(
         .iter()
         .enumerate()
         .filter_map(|(index, layer)| {
-            if visible_layers & layer_bit(index) == 0 {
+            if visible_layers & super::scene::layer_bit(index) == 0 {
                 return None;
             }
             let face = match layer.side {
@@ -157,7 +152,7 @@ pub(super) fn visit(
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.
-fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
+pub(super) fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
     let vias = board.vias().iter().map(|via| (board1_xy(via.at), via.drill_nm));
     let footprint_drills = footprints.iter().flat_map(|footprint| {
         let pads = footprint.pads.iter().filter_map(|pad| Some((board1_xy(pad.center), pad.drill_nm?)));

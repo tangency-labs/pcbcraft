@@ -24,7 +24,7 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
-    pub(super) visible_layers: u64,
+    pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
 }
 
@@ -68,6 +68,7 @@ struct Mesh {
 pub(crate) struct State {
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
+    surface_layers: BTreeSet<Uuid>,
     visibility: Visibility,
     filters_collapsed: bool,
     layers_collapsed: bool,
@@ -135,6 +136,7 @@ impl State {
         Self {
             target: self.target,
             layers: self.layers.clone(),
+            surface_layers: self.surface_layers.clone(),
             visibility: self.visibility,
             filters_collapsed: self.filters_collapsed,
             layers_collapsed: self.layers_collapsed,
@@ -150,6 +152,7 @@ impl State {
         if self.target != Some(target) {
             self.target = Some(target);
             self.layers = None;
+            self.surface_layers.clear();
             self.visibility = Visibility::default();
             self.request = None;
             self.mesh = None;
@@ -192,8 +195,9 @@ impl State {
     pub(crate) fn inspect(&self) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
-            "isolated_layer": self.layers.as_ref().filter(|layers| !self.visibility.substrate && layers.len() == 1).and_then(BTreeSet::first),
-            "visible_copper_layers": self.layers,
+            "isolated_layer": self.layers.as_ref().filter(|layers| !self.visibility.substrate && layers.len() == 1).and_then(BTreeSet::first).filter(|id| !self.surface_layers.contains(id)),
+            "visible_copper_layers": self.layers.as_ref().map(|layers| layers.difference(&self.surface_layers).collect::<Vec<_>>()),
+            "visible_surface_layers": self.layers.as_ref().map(|layers| layers.intersection(&self.surface_layers).collect::<Vec<_>>()),
             "visibility": self.visibility,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
@@ -562,11 +566,13 @@ impl PcbApp {
             ui.ctx().request_repaint();
         }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
-        let catalog = board.map_or_else(Vec::new, copper::layers);
+        let catalog = board.map_or_else(Vec::new, super::scene::layers);
         let layers = board.map_or_else(Vec::new, |board| {
             catalog.iter().map(|layer| (layer.id, layer.name.as_str(), self.board_appearance.color(board, layer))).collect()
         });
         if board.is_some() {
+            state.surface_layers =
+                catalog.iter().filter(|layer| layer.purpose != pcbcraft_engine::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
             state
                 .layers
                 .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
@@ -584,7 +590,9 @@ impl PcbApp {
             panel_area.min.y = navigator.bottom();
             let available_height = panel_area.height().max(0.);
             let mut layer_area = panel_area;
-            layer_area.max.y = layer_area.min.y + (available_height * 0.55).max(49.).min(available_height);
+            // Leave room for the filter card, then let the longer layer list use the rest.
+            let filters_height = (available_height * 0.38).clamp(49., 166.);
+            layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
             let selected = state.layers.get_or_insert_default();
             let (rect, toggle, choice) =
                 chrome::layers_card(ui, panel_id.with("layers"), layer_area, state.layers_collapsed, selected, &layers, state.visibility.substrate);
@@ -609,7 +617,7 @@ impl PcbApp {
             }
         }
         let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
-            if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | copper::layer_bit(index) } else { visible }
+            if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
         let current =
             state.target.map(|target| Request { view: id, target, revision: self.session.revision(), visible_layers, visibility: state.visibility });
@@ -835,7 +843,11 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
         {
             break;
         }
-        assert!(Instant::now() < until, "3D preview did not settle");
+        assert!(
+            Instant::now() < until,
+            "3D preview did not settle: {:?}",
+            app.views.active.render.as_ref().map(|state| (state.request, &state.error)),
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -847,9 +859,13 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         Session,
-        board::{drawing::ADD_DRAWING, setup::LayerPurpose},
+        board::{
+            drawing::ADD_DRAWING,
+            setup::{LayerPurpose, Side},
+        },
     };
     use serde_json::json;
+    use solidcore_record::Vec3;
 
     /// Add an outline contour through the same revision-checked command used by the PCB editor.
     fn outline(session: &mut Session, points: [[i64; 2]; 4]) {
@@ -908,7 +924,7 @@ mod tests {
     #[test]
     fn copper_layers_isolate_pads_and_tracks_without_refitting() {
         let mut h = harness();
-        h.set_size(egui::vec2(1024., 760.));
+        h.set_size(egui::vec2(1024., 900.));
         resistor_with_board_at_origin(&mut h);
         let session = &mut h.state_mut().session;
         session.apply("pcb.initialize_board_setup", &json!({"copper_layers":4,"expected_revision":session.revision()})).unwrap();
@@ -928,12 +944,63 @@ mod tests {
             "pcb.add_via",
             &json!({"at":{"x_nm":4_000_000,"y_nm":-2_000_000},"via_diameter_nm":650_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
         ).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let mask = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
+        let silk = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Back)).unwrap().id;
+        for (layer, y_nm) in [(mask, 3_000_000), (silk, -3_000_000)] {
+            session
+                .apply(
+                    ADD_DRAWING,
+                    &json!({
+                        "layer":layer, "points":[{"x_nm":-4_000_000,"y_nm":y_nm},{"x_nm":4_000_000,"y_nm":y_nm}],
+                        "closed":false, "stroke_nm":300_000, "expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+        }
+        let board = session.project().unwrap().boards().next().unwrap();
+        let pad = board.footprints().next().unwrap().pads[0].center;
+        let mut result = Vec::new();
+        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, u128::MAX, |material, triangle| {
+            result.push((material, triangle));
+        })
+        .unwrap();
+        let covers = |material, x, y, front| {
+            result.iter().any(|&(kind, [a, b, c])| {
+                let cross = |p: Vec3, q: Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+                kind == material
+                    && (a.z > 0.0) == front
+                    && [cross(a, b), cross(b, c), cross(c, a)].into_iter().all(|cross| if front { cross >= 0.0 } else { cross <= 0.0 })
+            })
+        };
+        use super::super::scene::Material;
+        let [pad_x, pad_y] = pcbcraft_board_solid::board1_xy(pad).map(|nm| nm as f64 * 1e-6);
+        assert!(!covers(Material::Mask, pad_x, pad_y, true));
+        assert!(covers(Material::Mask, pad_x, pad_y, false));
+        assert!(!covers(Material::Mask, 0.0, -3.0, true));
+        assert!(covers(Material::Mask, 0.0, -3.0, false));
+        assert!(covers(Material::Silkscreen, 0.0, 3.0, false));
+        assert!(!covers(Material::Silkscreen, 0.0, 3.0, true));
         h.run();
         let before = h.state().session.inspect();
         click(&mut h, "Choose workspace");
         queue_click(&mut h, "3D render");
         wait_for_preview(&mut h);
         let camera = h.state().views.active.render.as_ref().unwrap().camera;
+        let artwork: Vec<_> = super::super::scene::layers(h.state().session.project().unwrap().boards().next().unwrap())
+            .into_iter()
+            .enumerate()
+            .skip(4)
+            .map(|(index, layer)| (super::super::scene::layer_bit(index), layer.name))
+            .collect();
+        assert_eq!(artwork.len(), 4);
+        let mut mask = artwork.iter().fold(9, |mask, (bit, _)| mask | bit);
+        assert_eq!(h.state().views.active.render.as_ref().unwrap().request.unwrap().visible_layers, mask);
+        for (bit, name) in artwork {
+            queue_click(&mut h, &name);
+            mask ^= bit;
+            wait_for_preview_matching(&mut h, |request| request.visible_layers == mask);
+        }
 
         let browser = h.get_by_label("Collapse Browser").rect();
         assert!(browser.center().x < h.ctx.content_rect().center().x);
@@ -1066,7 +1133,7 @@ mod tests {
             board,
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
-            u64::MAX,
+            3,
             Visibility { substrate: false, ..Visibility::ALL },
             |material, points, normals| {
                 assert!(matches!(material, super::super::scene::Material::Copper));
