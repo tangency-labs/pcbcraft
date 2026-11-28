@@ -66,6 +66,8 @@ struct Mesh {
 pub(crate) struct State {
     target: Option<BoardTarget>,
     isolated: Option<Uuid>,
+    layers_collapsed: bool,
+    browser_collapsed: bool,
     request: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
     empty: bool,
@@ -126,7 +128,15 @@ impl std::fmt::Debug for State {
 impl State {
     /// Copy the board and camera into another pane with independent input and GPU resources.
     pub(crate) fn fork(&self) -> Self {
-        Self { target: self.target, isolated: self.isolated, camera: self.camera, fit: self.fit, ..Self::default() }
+        Self {
+            target: self.target,
+            isolated: self.isolated,
+            layers_collapsed: self.layers_collapsed,
+            browser_collapsed: self.browser_collapsed,
+            camera: self.camera,
+            fit: self.fit,
+            ..Self::default()
+        }
     }
 
     /// Retarget only this view. Clear displayed geometry until the new target is ready.
@@ -462,10 +472,6 @@ impl PcbApp {
         let id = self.views.active.id();
         let Some(state) = self.views.active.render.as_ref() else { return };
         let selected = state.target;
-        let isolated = state.isolated;
-        let layers: Vec<_> = selected
-            .and_then(|target| self.session.project()?.board_view(target))
-            .map_or_else(Vec::new, |board| copper::layers(board).into_iter().map(|layer| (layer.id, layer.name.as_str())).collect());
         let available = self.render_worker.raytrace.available();
         let enabled = state.trace.enabled;
         let toggle = RibbonTool {
@@ -482,26 +488,12 @@ impl PcbApp {
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
             tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
             toggle,
-            RibbonTool { active: isolated.is_some(), ..tool(ToolIcon::Track, "Layers", "Choose the copper layer to inspect", !layers.is_empty()) },
         ];
         let mut action = None;
-        let mut layer_action = None;
-        let mut layer_popup = None;
         let response =
             workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group_with_popups(ui, "Board", &tools, &[], |_, index, trigger| {
-                    if index == 3 {
-                        layer_popup = Some((egui::Popup::default_response_id(trigger), trigger.clicked()));
-                        layer_action = chrome::layer_menu(trigger, isolated, &layers);
-                    }
-                });
+                action = workspace::ribbon_group(ui, "Board", &tools)
             });
-        if let Some(layer) = layer_action
-            && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
-        {
-            state.set_layer(layer);
-            self.repaint_editors(ui.ctx());
-        }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         }
@@ -522,12 +514,6 @@ impl PcbApp {
                     state.trace.error = Some(error);
                 }
             }
-            Some(3) => {
-                if let Some((popup, false)) = layer_popup {
-                    egui::Popup::open_id(ui.ctx(), popup);
-                    ui.ctx().request_repaint();
-                }
-            }
             _ => {}
         }
     }
@@ -543,11 +529,35 @@ impl PcbApp {
         {
             state.set_target(target);
         }
+        let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        if !canvas.is_positive() {
+            return;
+        }
+        let panel_id = ui.make_persistent_id(("3d_panels", host, id));
+        let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
+        let (browser, toggle, board_choice) =
+            chrome::boards_card(ui, panel_id.with("browser"), canvas, state.browser_collapsed, &boards, state.target);
+        state.browser_collapsed ^= toggle;
+        if let Some(target) = board_choice {
+            state.set_target(target);
+            ui.ctx().request_repaint();
+        }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
-        let layer_name =
-            state.isolated.and_then(|id| copper::layers(board?).into_iter().find(|layer| layer.id == id)).map(|layer| layer.name.as_str());
-        if layer_name.is_none() {
+        let layers = board.map_or_else(Vec::new, |board| {
+            copper::layers(board).into_iter().map(|layer| (layer.id, layer.name.as_str(), self.board_appearance.color(board, layer))).collect()
+        });
+        if state.isolated.is_some_and(|id| !layers.iter().any(|(layer, _, _)| *layer == id)) {
             state.set_layer(None);
+        }
+        let mut layers_panel = Rect::NOTHING;
+        if board.is_some() {
+            let (rect, toggle, choice) = chrome::layers_card(ui, panel_id.with("layers"), canvas, state.layers_collapsed, state.isolated, &layers);
+            layers_panel = rect;
+            state.layers_collapsed ^= toggle;
+            if let Some(layer) = choice {
+                state.set_layer(layer);
+                ui.ctx().request_repaint();
+            }
         }
         let current = state.target.map(|target| Request { view: id, target, revision: self.session.revision(), isolated: state.isolated });
         if let (Some(request), Some(project)) = (current, snapshot.as_ref())
@@ -566,17 +576,20 @@ impl PcbApp {
             }
         }
         let tokens = Tokens::get();
-        let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas);
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas);
-        if !canvas.is_positive() {
-            return;
-        }
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
-            let navigator = chrome::compass_rect(canvas);
-            let dragging = navigate(ui, canvas, navigator, &mut state.camera);
+            let mut controls = canvas;
+            if browser.is_positive() {
+                controls.min.x = browser.right();
+            }
+            if layers_panel.is_positive() {
+                controls.max.x = layers_panel.left();
+            }
+            let navigator = chrome::compass_rect(controls);
+            let dragging = navigate(ui, canvas, [browser, layers_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
@@ -613,15 +626,7 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
             if let Some(board) = board {
-                workspace::canvas_heading(
-                    &painter,
-                    canvas,
-                    Rect::NOTHING,
-                    navigator,
-                    board.name(),
-                    layer_name.unwrap_or(""),
-                    [tokens.text, tokens.text_dim],
-                );
+                workspace::canvas_heading(&painter, canvas, browser, layers_panel.union(navigator), board.name(), "", [tokens.text, tokens.text_dim]);
             }
             if *thickness == Thickness::NominalFallback {
                 painter.text(
@@ -707,7 +712,7 @@ fn update_trace(
 }
 
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
-fn navigate(ui: &Ui, canvas: Rect, navigator: Rect, camera: &mut Camera) -> bool {
+fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 3], camera: &mut Camera) -> bool {
     if !ui.is_enabled() {
         return false;
     }
@@ -720,7 +725,9 @@ fn navigate(ui: &Ui, canvas: Rect, navigator: Rect, camera: &mut Camera) -> bool
             input.pointer.primary_down() || input.pointer.middle_down(),
         )
     });
-    if origin.is_some_and(|p| !navigator.contains(p)) {
+    let over_controls = |point| controls.iter().any(|rect| rect.contains(point));
+    let canvas_gesture = origin.is_some_and(|point| !over_controls(point));
+    if canvas_gesture {
         let d = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Primary) {
             camera.orbit(f64::from(d.x), f64::from(d.y));
@@ -728,10 +735,10 @@ fn navigate(ui: &Ui, canvas: Rect, navigator: Rect, camera: &mut Camera) -> bool
             camera.pan(f64::from(d.x), f64::from(d.y), f64::from(canvas.height()));
         }
     }
-    if response.contains_pointer() && hovered.is_some_and(|p| !navigator.contains(p)) && scroll != 0.0 {
+    if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
-    button_held && response.is_pointer_button_down_on() && origin.is_some_and(|point| !navigator.contains(point))
+    button_held && response.is_pointer_button_down_on() && canvas_gesture
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
@@ -859,7 +866,6 @@ mod tests {
         let camera = h.state().views.active.render.as_ref().unwrap().camera;
 
         for (choice, expected_empty) in [(front, false), (inner, false), (empty, true)] {
-            click(&mut h, "Choose the copper layer to inspect");
             queue_click(&mut h, &choice.1);
             wait_for_preview(&mut h);
             let state = h.state().views.active.render.as_ref().unwrap();
@@ -869,13 +875,40 @@ mod tests {
             assert_eq!(state.empty, expected_empty);
             assert_eq!(state.camera, camera);
         }
-        click(&mut h, "Choose the copper layer to inspect");
+        assert!(h.query_by_label("Collapse Browser").is_none());
+        let panel = h.get_by_label("Collapse Layers").rect();
+        assert!(panel.center().x > h.ctx.content_rect().center().x);
+        click(&mut h, "Collapse Layers");
+        assert!(h.query_by_label("Board surfaces").is_none());
+        assert!(h.state().views.active.render.as_ref().unwrap().fork().layers_collapsed);
+        click(&mut h, "Expand Layers");
         queue_click(&mut h, "Board surfaces");
         wait_for_preview(&mut h);
         let state = h.state().views.active.render.as_ref().unwrap();
         assert_eq!(state.request.unwrap().isolated, None);
         assert!(!state.empty);
         assert_eq!(h.state().session.inspect(), before);
+    }
+
+    /// Check the left Browser's board choices independently of the current single-board engine.
+    #[test]
+    fn board_browser_shows_multiple_boards_on_the_left() {
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, selected| {
+                let bounds = ui.available_rect_before_wrap();
+                let (rect, _, choice) =
+                    chrome::boards_card(ui, ui.scope_id().with("browser"), bounds, false, &[(1, "Board A"), (2, "Board B")], Some(*selected));
+                assert!(rect.right() < bounds.center().x);
+                if let Some(board) = choice {
+                    *selected = board;
+                }
+            },
+            1,
+        );
+        h.run();
+        h.get_by_label("Board B").click();
+        h.run();
+        assert_eq!(*h.state(), 2);
     }
 
     /// Build an offset board with a cutout and a drill, then exercise opening, Browse and undo.

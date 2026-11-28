@@ -1,32 +1,70 @@
 //! Shared presentation for the board render workspace.
-use egui::{Context, Pos2, Rect, Response, Ui};
+use egui::{Color32, Context, Id, Pos2, Rect, Ui};
 use solidcraft_ui_kit::view_compass::{self, Compass, ViewAxes};
-use std::hash::Hash;
+use std::{fmt::Debug, hash::Hash};
 
-use crate::workspace::{TreeIcon, TreeRow, tree_row};
+use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
-/// Show the board and layer choices in the standard ribbon menu. An explicit click
-/// on the current choice still closes the popup through the shared menu row.
-pub fn layer_menu<K: Copy + Eq>(trigger: &Response, selected: Option<K>, layers: &[(K, &str)]) -> Option<Option<K>> {
-    egui::Popup::menu(trigger)
-        .frame(crate::menu::frame())
-        .show(|ui| {
-            ui.set_min_width(crate::Tokens::get().control_height * 8.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut choice = crate::MenuItem::new("Board surfaces").choice(selected.is_none()).show(ui).then_some(None);
-            crate::menu::separator(ui);
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for &(id, name) in layers {
-                    if crate::MenuItem::new(name).choice(selected == Some(id)).show(ui) {
-                        choice = Some(Some(id));
-                    }
-                }
-            });
-            choice
-        })
-        .and_then(|response| response.inner)
+/// Show the assembled board and copper-layer choices in a right-anchored workspace card.
+/// Returns its bounds, a collapse toggle and any newly selected layer or assembled view.
+pub fn layers_card<K: Copy + Eq + Hash + Debug>(
+    ui: &Ui,
+    id: Id,
+    area: Rect,
+    collapsed: bool,
+    selected: Option<K>,
+    layers: &[(K, &str, Color32)],
+) -> (Rect, bool, Option<Option<K>>) {
+    let mut choice = None;
+    let (rect, toggle) = workspace::floating_card_aligned(ui, id, "Layers", area, collapsed, true, |ui| {
+        if view_row(ui, id.with("surfaces"), "Board surfaces", TreeIcon::Board, selected.is_none()) {
+            choice = Some(None);
+        }
+        for &(key, name, color) in layers {
+            let active = selected == Some(key);
+            if view_row(ui, id.with(key), name, TreeIcon::Layer { color, active, editable: false }, active) {
+                choice = Some(Some(key));
+            }
+        }
+    });
+    (rect, toggle, choice)
+}
+
+/// Show a left-anchored Browser when the project presents more than one board.
+pub fn boards_card<K: Copy + Eq + Hash + Debug>(
+    ui: &Ui,
+    id: Id,
+    area: Rect,
+    collapsed: bool,
+    boards: &[(K, &str)],
+    selected: Option<K>,
+) -> (Rect, bool, Option<K>) {
+    if boards.len() < 2 {
+        return (Rect::NOTHING, false, None);
+    }
+    let mut choice = None;
+    let (rect, toggle) = workspace::floating_card_with_id(ui, id, "Browser", area, collapsed, |ui| {
+        choice = board_rows(ui, boards, selected);
+    });
+    (rect, toggle, choice)
+}
+
+/// Render one selectable workspace row with a stable identity.
+fn view_row(ui: &mut Ui, id: Id, label: &str, icon: TreeIcon, selected: bool) -> bool {
+    tree_row(ui, id, &TreeRow { depth: 0, fold: None, icon: Some(icon), label, accessibility_label: Some(label), tip: label, selected }).clicked
+}
+
+/// Share the board glyph and selection behavior between the Browser and Browse dialog.
+fn board_rows<K: Copy + Eq + Hash + Debug>(ui: &mut Ui, boards: &[(K, &str)], selected: Option<K>) -> Option<K> {
+    let mut choice = None;
+    for &(id, name) in boards {
+        if view_row(ui, ui.make_persistent_id(("render_board", id)), name, TreeIcon::Board, Some(id) == selected) {
+            choice = Some(id);
+        }
+    }
+    choice
 }
 
 /// Draw and handle the shared compass, keeping its dragging separate from canvas input.
@@ -55,31 +93,16 @@ pub fn compass(ui: &mut Ui, rect: Rect, axes: [[f64; 3]; 3], drag: &mut Drag) ->
 }
 
 /// Draw the normal Browser's board glyphs and rows inside the shared form surface.
-pub fn browse_boards<K: Copy + Eq + Hash + std::fmt::Debug>(
-    ctx: &Context,
-    boards: &[(K, &str)],
-    selected: &mut Option<K>,
-) -> crate::catalog::FormAction {
+pub fn browse_boards<K: Copy + Eq + Hash + Debug>(ctx: &Context, boards: &[(K, &str)], selected: &mut Option<K>) -> crate::catalog::FormAction {
     let can_open = boards.iter().any(|(id, _)| Some(*id) == *selected);
     crate::catalog::property_form_enabled(ctx, "browse_render_board", "Browse Boards", 360.0, "Open", can_open, |ui| {
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             if boards.is_empty() {
                 ui.label("This project has no PCB.");
             }
-            for &(id, name) in boards {
-                let row = TreeRow {
-                    depth: 0,
-                    fold: None,
-                    icon: Some(TreeIcon::Board),
-                    label: name,
-                    accessibility_label: Some(name),
-                    tip: "",
-                    selected: Some(id) == *selected,
-                };
-                if tree_row(ui, ui.make_persistent_id(("render_board", id)), &row).clicked {
-                    *selected = Some(id);
-                    ctx.request_repaint();
-                }
+            if let Some(choice) = board_rows(ui, boards, *selected) {
+                *selected = Some(choice);
+                ctx.request_repaint();
             }
         });
     })

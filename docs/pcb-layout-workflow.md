@@ -123,10 +123,11 @@ silkscreen, the board outline and drill hits.
 ## Preview the board in 3D
 
 On desktop, choose **3D render** from the workspace picker. Open it beside
-PCB Layout to watch outline and hole changes as you edit or undo. **Browse…**
-chooses another board in the open project without switching the layout pane.
+PCB Layout to watch outline and hole changes as you edit or undo. The left
+**Browser** appears when a project offers multiple boards, so you can change
+the 3D board while keeping the layout pane on its current board.
 
-[![The 3D render workspace showing the LED flasher's assembled board, drilled pads and surface copper, with Layers in the View ribbon.](book/images/board-3d.png)](book/images/board-3d.png)
+[![The 3D render workspace showing the LED flasher's assembled board, drilled pads and surface copper beside the right-hand Layers panel.](book/images/board-3d.png)](book/images/board-3d.png)
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
 along a board axis or return to the isometric view. **Fit** frames the board in
@@ -143,7 +144,7 @@ The preview shows the substrate from a closed Board Outline, including cutouts
 and supported round through holes. It uses the declared finished stackup
 thickness or displays a nominal 1.6 mm when no thickness is specified.
 The board faces show straight exterior tracks, footprint pads and through-via rings.
-Open **View → Layers** and choose a copper layer to inspect its tracks and
+Choose a copper layer in the right-hand **Layers** panel to inspect its tracks and
 pads by themselves. The substrate and standalone via rings are hidden in
 this view, while round holes still cut through the copper. Inner layers use
 an evenly spaced preview depth. Choose **Board surfaces** to restore the
