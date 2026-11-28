@@ -22,7 +22,8 @@ synchronous command. It needs no open project, runs in a `--read-only` session
 and changes nothing. The same checker is available through **Check library** for
 registered native folders in the desktop Parts Library. A malformed or
 unresolvable capture is `invalid_params`, never a clean report. The schema
-checks path shape; the command enforces the underlying UTF-8 byte limits. See
+checks path shape and requires `library.json` for nonempty document maps. Use
+`"documents": {}` for drafts alone. The command enforces UTF-8 byte limits. See
 [check library items](../libraries/native-library-sources.md#check-library-items).
 
 `schematic.place_symbol` accepts an optional `unit` for a new part, while

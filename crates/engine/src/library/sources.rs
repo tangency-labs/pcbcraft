@@ -326,7 +326,7 @@ pub(crate) const COMMANDS: [Command; 16] = [
         params: &[
             Param {
                 name: "documents",
-                summary: "Native relative paths to document text, including library.json. UTF-8 limits: 128 bytes per filename, 1 MiB per file, 32 MiB total.",
+                summary: "Native relative paths to document text. Nonempty maps require library.json; use an empty map for drafts alone. UTF-8 limits: 128 bytes per filename, 1 MiB per file, 32 MiB total.",
                 required: true,
                 kind: ParamKind::CheckDocuments,
             },

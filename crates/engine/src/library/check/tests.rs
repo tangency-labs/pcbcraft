@@ -894,6 +894,66 @@ fn command_rejects_bad_paths_and_runtime_byte_bounds_without_edits() {
     assert_eq!(session.inspect(), before);
 }
 
+/// Discovery and both command paths require a manifest for native documents, not for drafts.
+#[test]
+fn command_document_schema_requires_manifest_only_for_nonempty_maps() {
+    let mut session = Session::default();
+    let item = footprint_editor().snapshot();
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", &item.license).unwrap();
+    let (_, path, text) = publish(&mut session, &item, &manifest, None);
+
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 10_000_000] {
+        let revision = session.revision();
+        session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+    }
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.inspect();
+    assert_eq!(before["can_undo"], true);
+    assert_eq!(before["can_redo"], true);
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let history_lengths = (session.undo.len(), session.redo.len());
+
+    let discovery = crate::command(CHECK).unwrap().to_json();
+    let contract = crate::command_api::contract_of(&discovery);
+    let published: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let schema = &contract["params"]["properties"]["documents"];
+    assert_eq!(schema, &published["commands"][CHECK]["params"]["properties"]["documents"]);
+    assert_eq!(schema["if"], json!({"minProperties":1}));
+    assert_eq!(schema["then"], json!({"required":["library.json"]}));
+    assert!(schema.get("required").is_none());
+    assert!(schema.get("minProperties").is_none());
+
+    for (case, params, accepted) in [
+        ("draft only", json!({"documents":{},"item":item.as_ref()}), true),
+        ("manifest only", json!({"documents":{"library.json":manifest}}), true),
+        ("footprint without manifest", json!({"documents":{(path):text}}), false),
+        ("same footprint with manifest", json!({"documents":{"library.json":manifest,(path):text}}), true),
+        ("category without manifest", json!({"documents":{"categories/a.json":"{}"}}), false),
+        ("same category with manifest", json!({"documents":{"library.json":manifest,"categories/a.json":"{}"}}), true),
+    ] {
+        if accepted {
+            assert_eq!(session.execute(CHECK, &params).unwrap()["findings"], json!([]), "execute: {case}");
+            assert_eq!(session.apply(CHECK, &params).unwrap(), revision, "apply: {case}");
+        } else {
+            let missing_manifest = |message: &str| message.contains("library.json is required to bind document identity");
+            assert!(
+                matches!(session.execute(CHECK, &params), Err(CommandError::InvalidParams(message)) if missing_manifest(&message)),
+                "execute: {case}"
+            );
+            assert!(
+                matches!(session.apply(CHECK, &params), Err(CommandError::InvalidParams(message)) if missing_manifest(&message)),
+                "apply: {case}"
+            );
+        }
+        assert_eq!(session.revision(), revision, "{case}");
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()), "{case}");
+        assert_eq!((session.undo.len(), session.redo.len()), history_lengths, "{case}");
+        assert_eq!(session.inspect(), before, "{case}");
+    }
+}
+
 /// The editor job shares the command result and refuses cancellation without reporting clean.
 #[test]
 fn snapshot_job_matches_command_and_refuses_cancellation() {

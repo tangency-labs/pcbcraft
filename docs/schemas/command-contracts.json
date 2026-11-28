@@ -409,6 +409,9 @@
               "maxLength": 1048576,
               "type": "string"
             },
+            "if": {
+              "minProperties": 1
+            },
             "maxProperties": 8192,
             "propertyNames": {
               "anyOf": [
@@ -421,6 +424,11 @@
                   },
                   "pattern": "^(symbols|footprints|categories|parts|manufacturer-parts)/[^./\\\\][^/\\\\]{0,122}\\.json$"
                 }
+              ]
+            },
+            "then": {
+              "required": [
+                "library.json"
               ]
             },
             "type": "object"

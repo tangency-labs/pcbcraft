@@ -327,6 +327,8 @@ impl ParamKind {
             Self::CheckDocuments => json!({
                 "type":"object",
                 "maxProperties":library::sources::MAX_FILES,
+                "if":{"minProperties":1},
+                "then":{"required":["library.json"]},
                 "propertyNames":{"anyOf":[{"const":"library.json"},{
                     "pattern":r"^(symbols|footprints|categories|parts|manufacturer-parts)/[^./\\][^/\\]{0,122}\.json$",
                     "not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}

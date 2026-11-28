@@ -355,7 +355,10 @@ Paths in the command are `library.json` or one flat `.json` file in `symbols`,
 path separators in filenames, and control characters are not allowed. The
 schema expresses the path shape and character limits; the command also checks
 UTF-8 bytes (128 per filename and 1 MiB per file) and the 32 MiB aggregate
-input limit. An item document needs its manifest to bind its library identity.
+input limit. The schema requires `library.json` for every nonempty `documents`
+map, including maps whose only item files are categories or manufacturer
+parts. The manifest binds item documents to a library identity. Use
+`"documents": {}` when checking only drafts.
 
 The check reads `library.json` and decodes footprint, symbol and part
 files structurally, so it can explain defects that strict loading rejects.
