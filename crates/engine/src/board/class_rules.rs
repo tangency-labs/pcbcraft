@@ -249,9 +249,19 @@ impl NetRules {
     /// Unclassified snapshots skip graph/policy construction. Accepted physical membership
     /// remains authoritative while pending schematic changes retain their current class intent.
     pub(crate) fn new(view: BoardView<'_>, baseline: rules::Effective) -> Result<Option<Self>, CommandError> {
+        Self::with_via_assignments(view, baseline, view.vias().iter().filter_map(|via| via.net_assignment))
+    }
+
+    /// Prepare rules from the assigned vias already enumerated by a resumable caller.
+    pub(super) fn with_via_assignments(
+        view: BoardView<'_>,
+        baseline: rules::Effective,
+        assigned: impl Iterator<Item = NetAddress>,
+    ) -> Result<Option<Self>, CommandError> {
         let project = view.project();
         let terminals = project.classified_terminals()?;
-        if terminals.is_empty() && !view.vias().iter().any(|v| v.net_assignment.is_some()) {
+        let mut assigned = assigned.peekable();
+        if terminals.is_empty() && assigned.peek().is_none() {
             return Ok(None);
         }
         let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
@@ -268,8 +278,8 @@ impl NetRules {
             }
         }
         let intent = project.board_intent_memberships();
-        for via in view.vias() {
-            if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) == "active")
+        for address in assigned {
+            if project.via_net_state(address) == "active"
                 && let Some(member) = intent.ids.get(&address.net)
             {
                 by_membership.entry(*member).or_default().insert(address.net);
@@ -290,6 +300,12 @@ impl NetRules {
     /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
     pub(crate) fn clearance(&self, members: &[usize]) -> i64 {
         members.iter().filter_map(|member| self.clearances.get(member).copied()).fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    }
+
+    /// The stricter of board clearance and every captured membership's hard spacing.
+    /// Combining memberships cannot increase this bound: pair clearance uses the maximum.
+    pub(super) fn max_clearance(&self) -> i64 {
+        self.clearances.values().copied().fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
     }
 
     /// Class sources follow stable terminal membership, including unions on conflicting copper

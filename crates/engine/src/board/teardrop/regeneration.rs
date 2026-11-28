@@ -1,0 +1,357 @@
+//! Resumable validation of straight-via intent over an already reconciled private candidate.
+use super::{
+    Error as ShapeError, Record,
+    command::{check_edge, contour},
+    edit::{self, Addition, Rule, RuleBlock},
+    spatial::{Hit, Index, Search},
+};
+use crate::{
+    CommandError, Project,
+    board::{class_rules::NetRules, clearance::BoardGeometry, drc::Outline, geometry::Contour, view::BoardView, work::Source},
+    nets::NetAddress,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+/// Work counters count visited nodes (not just returned matches) and completed setup and prune records.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Work {
+    pub indexed: usize,
+    pub visited: usize,
+    pub checked: usize,
+    pub kept: usize,
+    pub swapped: bool,
+}
+
+#[cfg(test)]
+thread_local! { static WORK: std::cell::RefCell<Work> = Default::default(); }
+
+#[cfg(test)]
+pub(super) fn take_work() -> Work {
+    WORK.with(|count| count.take())
+}
+
+struct Probe {
+    source: usize,
+    island: usize,
+    shape: Contour,
+    search: Option<Search>,
+    contacted: BTreeSet<usize>,
+    members: Vec<usize>,
+    clearance: i64,
+    // Geometry order, followed by approved intent ID order; preserve the stable first
+    // contact/spacing report independently of the spatial tree's traversal order.
+    obstacles: BTreeMap<usize, f64>,
+    spacing: Option<RuleBlock>,
+}
+
+/// Stages approved contours only, so a later taper is never checked against a future edit.
+/// No reference to the candidate board survives independently of the private project.
+pub(in crate::board) struct Regeneration {
+    project: Project,
+    source: Source,
+    geometry: Arc<BoardGeometry>,
+    records: usize,
+    derive_next: usize,
+    sites: BTreeSet<(Uuid, Uuid)>,
+    retained: Vec<Addition>,
+    kept: Vec<Record>,
+    indexed: usize,
+    index: Index,
+    assigned: Vec<NetAddress>,
+    rules: Option<NetRules>,
+    outline: Option<Outline>,
+    clearance: i64,
+    check_next: usize,
+    probe: Option<Probe>,
+}
+
+impl Regeneration {
+    /// Start without walking the board: derive intent and insert base envelopes in separate units.
+    pub(in crate::board) fn new(project: Project, source: Source, geometry: Arc<BoardGeometry>) -> Self {
+        let records = project.board.teardrops.len();
+        let capacity = records.min(edit::MAX_INTENTS);
+        let clearance = source.effective.values.clearance_nm;
+        Self {
+            project,
+            source,
+            geometry,
+            records,
+            derive_next: 0,
+            sites: BTreeSet::new(),
+            retained: Vec::with_capacity(capacity),
+            kept: Vec::with_capacity(capacity),
+            indexed: 0,
+            index: Index::new(),
+            assigned: Vec::new(),
+            rules: None,
+            outline: None,
+            clearance,
+            check_next: 0,
+            probe: None,
+        }
+    }
+
+    /// Count completed records and keep progress monotone while a local probe is in flight.
+    pub(in crate::board) fn progress(&self) -> (usize, usize) {
+        let total = self.records.saturating_mul(2).saturating_add(self.geometry.items.len()).saturating_add(2);
+        let pruned = self.derive_next.saturating_sub(self.retained.len());
+        let completed = self
+            .derive_next
+            .saturating_add(self.indexed)
+            .saturating_add(usize::from(self.outline.is_some()))
+            .saturating_add(self.check_next)
+            .saturating_add(pruned);
+        (completed.min(total), total)
+    }
+
+    /// The base geometry projects pads, then tracks in board order, then vias. Use the sorted
+    /// authored IDs instead of building a second map from every formatted geometry name.
+    fn track_source(&self, board: BoardView<'_>, id: Uuid) -> Result<usize, CommandError> {
+        let track = board
+            .tracks()
+            .binary_search_by_key(&id, |track| track.id)
+            .map_err(|_| CommandError::NotFound("teardrop track is absent from the clearance query".into()))?;
+        Ok(self.geometry.lands.len() + track)
+    }
+
+    /// Advance bounded construction and probe batches, then swap in the already-built record list.
+    pub(in crate::board) fn step(&mut self, budget: usize) -> Result<bool, CommandError> {
+        for _ in 0..budget {
+            if self.unit()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A unit derives or indexes one item, or visits at most 16 probe nodes/decisions.
+    fn unit(&mut self) -> Result<bool, CommandError> {
+        let board = self.project.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
+        if self.derive_next < self.records {
+            if self.derive_next == 0 {
+                if self.records > edit::MAX_INTENTS {
+                    return Err(CommandError::InvalidParams("too many or non-unique teardrop identities".into()));
+                }
+                if !self.project.board.arcs.is_empty() {
+                    return Err(CommandError::InvalidParams("teardrop checking does not support boards with circular copper arcs".into()));
+                }
+                if board.setup().is_none() {
+                    return Err(CommandError::InvalidParams("teardrops require a copper board setup".into()));
+                }
+            }
+            // Derive from the board, then update only the disjoint continuation fields.
+            let record = *board.teardrops().get(self.derive_next).ok_or_else(|| CommandError::Unavailable("teardrop record disappeared".into()))?;
+            let result = record.on(self.source.target).derive(board);
+            let duplicate_id = board.tracks().binary_search_by_key(&record.id, |track| track.id).is_ok()
+                || board.vias().binary_search_by_key(&record.id, |via| via.id).is_ok();
+            self.retain(record, result, duplicate_id)?;
+            self.derive_next += 1;
+            return Ok(false);
+        }
+        if self.retained.is_empty() || self.check_next == self.retained.len() {
+            if self.kept.len() != self.records {
+                // The candidate board is already an owned copper edit; no clearance query holds a clone.
+                Arc::make_mut(&mut self.project.board).teardrops = std::mem::take(&mut self.kept);
+                #[cfg(test)]
+                WORK.with_borrow_mut(|work| work.swapped = true);
+            }
+            return Ok(true);
+        }
+        if let Some(item) = self.geometry.items.get(self.indexed) {
+            self.index.insert(&item.contour, &item.layers, self.indexed);
+            let via_offset = self.geometry.lands.len() + board.tracks().len();
+            if let Some(address) = self.indexed.checked_sub(via_offset).and_then(|i| board.vias().get(i)).and_then(|via| via.net_assignment) {
+                self.assigned.push(address);
+            }
+            self.indexed += 1;
+            #[cfg(test)]
+            WORK.with_borrow_mut(|work| work.indexed += 1);
+            return Ok(false);
+        }
+        let Some(outline) = self.outline.as_ref() else {
+            self.rules = NetRules::with_via_assignments(board, self.source.effective.clone(), self.assigned.drain(..))?;
+            if let Some(rules) = &self.rules {
+                self.clearance = rules.max_clearance();
+            }
+            let outline = board.outline_edges();
+            if outline.polygons.is_empty() {
+                return Err(CommandError::Unavailable("teardrops require a closed Board Outline".into()));
+            }
+            self.outline = Some(outline);
+            return Ok(false);
+        };
+        let addition = self.retained.get(self.check_next).ok_or_else(|| CommandError::Unavailable("teardrop addition disappeared".into()))?;
+        let mut probe = match self.probe.take() {
+            Some(probe) => probe,
+            None => {
+                let source = self.track_source(board, addition.intent.track)?;
+                let item = self.geometry.items.get(source).ok_or_else(|| CommandError::Unavailable("missing teardrop clearance source".into()))?;
+                let shape = contour(addition);
+                let search = Search::new(&self.index, &shape, addition.copper.layer, self.clearance as f64);
+                Probe {
+                    source,
+                    island: item.island,
+                    shape,
+                    search: Some(search),
+                    clearance: self.clearance,
+                    contacted: item.intended_nets.iter().copied().collect(),
+                    members: Vec::new(),
+                    obstacles: BTreeMap::new(),
+                    spacing: None,
+                }
+            }
+        };
+        match self.probe_unit(board, &mut probe)? {
+            false => self.probe = Some(probe),
+            true => {
+                if let Some(block) = probe.spacing {
+                    return Err(blocked(addition.intent.id, block));
+                }
+                let policy = self.rules.as_ref().map(|rules| rules.resolve(&self.project, &probe.members)).transpose()?.flatten();
+                if let Some(block) = check_edge(board, outline, &probe.shape, policy.as_ref())? {
+                    return Err(blocked(addition.intent.id, block));
+                }
+                let layer = addition.copper.layer;
+                self.index.insert(&probe.shape, std::slice::from_ref(&layer), self.geometry.items.len() + self.check_next);
+                self.check_next += 1;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Recover an indexed obstacle's identity and intended membership without duplicating the
+    /// board's item table. Added copper inherits its source track's island and intended nets.
+    fn obstacle(&self, board: BoardView<'_>, position: usize) -> Result<Obstacle<'_>, CommandError> {
+        if let Some(item) = self.geometry.items.get(position) {
+            return Ok(Obstacle { source: position, layer: &item.layers, shape: item.contour.clone(), added: None });
+        }
+        let added_idx =
+            position.checked_sub(self.geometry.items.len()).ok_or_else(|| CommandError::Unavailable("teardrop obstacle out of range".into()))?;
+        let addition = self.retained.get(added_idx).ok_or_else(|| CommandError::Unavailable("teardrop obstacle disappeared".into()))?;
+        Ok(Obstacle {
+            source: self.track_source(board, addition.intent.track)?,
+            layer: std::slice::from_ref(&addition.copper.layer),
+            shape: contour(addition),
+            added: Some(addition.intent.id),
+        })
+    }
+
+    /// Collect all exact contacts before applying spacing. Then consume candidate decisions in
+    /// identity order; physical island joins take precedence over any earlier spacing report.
+    fn probe_unit(&self, board: BoardView<'_>, probe: &mut Probe) -> Result<bool, CommandError> {
+        let addition = self.retained.get(self.check_next).ok_or_else(|| CommandError::Unavailable("teardrop addition disappeared".into()))?;
+        let layer = addition.copper.layer;
+        for _ in 0..16 {
+            if let Some(search) = &mut probe.search {
+                #[cfg(test)]
+                WORK.with_borrow_mut(|work| work.visited += 1);
+                match search.next(&self.index)? {
+                    Hit::Pending => (),
+                    Hit::Candidate(position) if position != probe.source => {
+                        let obstacle = self.obstacle(board, position)?;
+                        if obstacle.layer.contains(&layer) {
+                            let item = self
+                                .geometry
+                                .items
+                                .get(obstacle.source)
+                                .ok_or_else(|| CommandError::Unavailable("missing teardrop obstacle source".into()))?;
+                            let gap = probe.shape.gap(&obstacle.shape);
+                            if gap <= 0. {
+                                probe.contacted.extend(item.intended_nets.iter().copied());
+                            }
+                            if item.island != probe.island {
+                                probe.obstacles.insert(position, gap);
+                            }
+                        }
+                    }
+                    Hit::Candidate(_) => (),
+                    Hit::Done => {
+                        probe.search = None;
+                        probe.members = std::mem::take(&mut probe.contacted).into_iter().collect();
+                        if let Some(rules) = &self.rules {
+                            probe.clearance = rules.clearance(&probe.members);
+                        }
+                    }
+                }
+            } else if let Some((position, gap)) = probe.obstacles.pop_first() {
+                #[cfg(test)]
+                WORK.with_borrow_mut(|work| work.checked += 1);
+                let obstacle = self.obstacle(board, position)?;
+                let item =
+                    self.geometry.items.get(obstacle.source).ok_or_else(|| CommandError::Unavailable("missing teardrop obstacle source".into()))?;
+                let required_nm = self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(&item.intended_nets)));
+                let block = |rule| RuleBlock {
+                    rule,
+                    other_object: obstacle.added.map_or_else(|| item.name.clone(), |id| id.to_string()),
+                    required_nm,
+                    actual_nm: gap,
+                };
+                if gap <= 0. {
+                    return Err(blocked(addition.intent.id, block(Rule::ConflictingContact)));
+                }
+                let same_net = probe.members.len() == 1 && probe.members == item.intended_nets;
+                if !same_net && gap < required_nm as f64 && probe.spacing.is_none() {
+                    probe.spacing = Some(block(Rule::CopperClearance));
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Save a surviving record during derivation, not in a concentrated final rebuild.
+    fn retain(&mut self, record: Record, result: Result<super::StraightCopper, ShapeError>, duplicate_id: bool) -> Result<(), CommandError> {
+        let intent = record.on(self.source.target);
+        match result {
+            Ok(copper) => {
+                if self.kept.last().is_some_and(|previous| previous.id >= record.id) {
+                    return Err(CommandError::InvalidParams("too many or non-unique teardrop identities".into()));
+                }
+                if duplicate_id || !self.sites.insert((record.via, record.track)) {
+                    return Err(CommandError::InvalidParams("duplicate teardrop attachment or copper identity".into()));
+                }
+                self.retained.push(Addition { intent, copper });
+                self.kept.push(record);
+                #[cfg(test)]
+                WORK.with_borrow_mut(|work| work.kept += 1);
+            }
+            Err(
+                ShapeError::MissingTrack
+                | ShapeError::MissingVia
+                | ShapeError::NotCentered
+                | ShapeError::TrackTooShort
+                | ShapeError::NoTaper
+                | ShapeError::WidthLimit
+                | ShapeError::UnrepresentableContour,
+            ) => (),
+            Err(error) => return Err(CommandError::InvalidParams(format!("invalid teardrop {}: {error:?}", intent.id))),
+        }
+        Ok(())
+    }
+
+    /// Consume the validated candidate project only after the final unit completes.
+    pub(in crate::board) fn finish(self) -> Project {
+        self.project
+    }
+}
+
+struct Obstacle<'a> {
+    source: usize,
+    layer: &'a [Uuid],
+    shape: Contour,
+    added: Option<Uuid>,
+}
+
+/// Report the stable blocking object without publishing any candidate copper.
+fn blocked(id: Uuid, block: RuleBlock) -> CommandError {
+    CommandError::InvalidParams(format!(
+        "teardrop {id} blocked by {:?} at {} (gap {} nm; required {} nm)",
+        block.rule, block.other_object, block.actual_nm, block.required_nm
+    ))
+}

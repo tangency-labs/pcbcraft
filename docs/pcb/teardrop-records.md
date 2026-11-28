@@ -47,9 +47,15 @@ an attachment whose requested taper no longer fits also loses its intent.
 Undo restores the copper edit and any removed intents in one step.
 
 Copper preparation checks surviving polygons against the new copper and
-outline using the same rules as an addition. If a surviving taper fails,
-the edit is refused with the intent, obstacle and rule. Publication adopts
-the checked candidate only if its source snapshot still matches.
+outline using the same rules as an addition. The native worker builds a
+private per-layer and spanning spatial index in batches. Each taper queries
+the base copper and previously approved tapers, in intent ID order, without
+rescanning the entire list of earlier tapers. Crowded queries can yield
+between groups of spatial visits and clearance decisions. If a surviving taper
+fails, the edit is refused with the intent, obstacle and rule. Publication
+adopts the checked candidate only if its source snapshot still matches.
+Canceling before publication discards both the candidate copper and any pruned
+intents.
 
 On boards with active intents, additions need explicit track width and, for
 any new vias, explicit diameter and drill. A via with an explicit net target

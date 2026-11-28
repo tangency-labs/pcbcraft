@@ -325,6 +325,97 @@ mod regeneration {
         assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
     }
 
+    /// Two surviving teardrops whose vias and tracks stay clear of each other must still
+    /// enforce clearance against earlier staged tapers in ID order through the spatial index,
+    /// leaving snapshot, revision, Undo and Redo unchanged when blocked.
+    #[test]
+    fn staged_teardrop_clearance_block_uses_indexed_prior_tapers_without_publishing() {
+        let layer_setup = {
+            let (mut session, _) = checked_site();
+            session
+        };
+        let copper_layer = super::super::track::tests::copper_layers(&layer_setup)[0];
+        let mut session = super::super::track::tests::routed_fixture();
+        let board = view(&session).target.board;
+        let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let corners = [point(-5_000_000, -5_000_000), point(25_000_000, -5_000_000), point(25_000_000, 45_000_000), point(-5_000_000, 45_000_000)];
+        session
+            .apply(ADD_DRAWING, &json!({"board":board,"layer":outline_layer,"points":corners,"closed":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let rules = Values { clearance_nm: 35_000, ..Values::default() };
+        session.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":session.revision()})).unwrap();
+
+        // Site 1: via at (0, 20_000_000), track +Y to (0, 20_360_000).
+        session
+            .apply(
+                ADD_VIA,
+                &json!({"at":point(0, 20_000_000),"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({"layer":copper_layer,"width_nm":100_000,"points":[point(0, 20_000_000),point(0, 20_360_000)],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        // Site 2 starts 1 mm further right (well clear), track -Y from (1_340_000, 20_420_000) to (1_340_000, 20_060_000).
+        session
+            .apply(
+                ADD_VIA,
+                &json!({"at":point(1_340_000, 20_420_000),"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({"layer":copper_layer,"width_nm":100_000,"points":[point(1_340_000, 20_420_000),point(1_340_000, 20_060_000)],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+
+        let target = view(&session).target;
+        let via1 = view(&session).vias().iter().find(|v| v.at == point(0, 20_000_000)).unwrap().id;
+        let track1 = view(&session).tracks().iter().find(|t| t.start == point(0, 20_000_000)).unwrap().id;
+        let via2 = view(&session).vias().iter().find(|v| v.at == point(1_340_000, 20_420_000)).unwrap().id;
+        let track2 = view(&session).tracks().iter().find(|t| t.start == point(1_340_000, 20_420_000)).unwrap().id;
+        let intent1 = ViaTeardrop { id: Uuid::from_u128(1), board: target, via: via1, track: track1, parameters: PARAMS };
+        let intent2 = ViaTeardrop { id: Uuid::from_u128(2), board: target, via: via2, track: track2, parameters: PARAMS };
+        session
+            .execute(
+                EDIT_TEARDROPS,
+                &json!({"board":board,"expected_revision":session.revision(),"edits":{"add":[Record::from(intent1), Record::from(intent2)],"remove":[]}}),
+            )
+            .unwrap();
+        session.apply("project.rename", &json!({"name":"Redo marker"})).unwrap();
+        session.apply("edit.undo", &Value::Null).unwrap();
+
+        let before = session.snapshot().unwrap();
+        let before_bytes = encode_documents(before.clone()).unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        assert!(history.0 > 0 && history.1 > 0);
+
+        // Moving site 2 left by 1_000_000 nm leaves all vias and tracks >= 40_400 nm apart,
+        // but brings taper 2 within 24_000 nm (< 35_000 nm) of earlier staged taper 1.
+        let params = json!({"tracks":[track2],"vias":[via2],"dx_nm":-1_000_000,"dy_nm":0,"expected_revision":revision});
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        for _ in 0..1_000 {
+            if job.step(16) {
+                break;
+            }
+        }
+        assert!(matches!(
+            job.take_result(),
+            Err(CommandError::InvalidParams(message))
+                if message.contains("CopperClearance")
+                    && message.contains(&intent2.id.to_string())
+                    && message.contains(&intent1.id.to_string())
+        ));
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+
     /// Run the live-style prepare/commit split on a board with over 1,000 tracks. Bound
     /// worker steps and ensure neither stage falls back to the synchronous geometry builder.
     #[test]
@@ -555,6 +646,7 @@ mod regeneration {
     /// mid-pass cancellation leaves project, revision and Undo unchanged.
     #[test]
     fn regeneration_final_step_is_bounded_at_max_intents_and_cancel_leaves_session_unchanged() {
+        use crate::board::teardrop::regeneration::take_work;
         use crate::board::track::{
             Track, Via,
             tests::{copper_layers, routed_fixture},
@@ -616,6 +708,8 @@ mod regeneration {
         let saved = encode_documents(Arc::new(project)).unwrap();
         session.open_snapshot(decode_documents(&saved).unwrap());
         session.apply("project.rename", &json!({"name":"Max teardrop board"})).unwrap();
+        session.apply("project.rename", &json!({"name":"Redo sentinel"})).unwrap();
+        session.apply("edit.undo", &Value::Null).unwrap();
 
         let first = first_record.unwrap().on(view(&session).target);
         let original = first.derive(view(&session)).unwrap();
@@ -624,7 +718,7 @@ mod regeneration {
         let revision = session.revision();
         let history = (session.undo.len(), session.redo.len());
         assert_eq!(view(&session).teardrops().len(), 8_192);
-        assert!(history.0 > 0);
+        assert!(history.0 > 0 && history.1 > 0);
 
         let (dx, dy) = (200_000, 200_000);
         let params = json!({"tracks":[first.track],"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
@@ -652,28 +746,57 @@ mod regeneration {
 
         // Drain a fresh job at 8,192 teardrops and count work on every regeneration and
         // board-size-check step, using step(1) across the regeneration transition and final step.
+        // PCB_TEARDROP_STEP_ONE=1 runs every phase at budget 1 and reports the largest step per phase.
+        let step_one = std::env::var_os("PCB_TEARDROP_STEP_ONE").is_some();
+        let job_timer = std::time::Instant::now();
         let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
-        for _ in 0..50_000 {
+        let mut pre_largest = std::time::Duration::ZERO;
+        let mut pre_calls = 0usize;
+        for _ in 0..2_000_000 {
             if job.progress().stage == "Regenerating teardrops" {
                 break;
             }
-            assert!(!job.step(256));
+            let started = std::time::Instant::now();
+            assert!(!job.step(if step_one { 1 } else { 256 }));
+            pre_largest = pre_largest.max(started.elapsed());
+            pre_calls += 1;
         }
         assert_eq!(job.progress().stage, "Regenerating teardrops");
 
         let mut transitioned_on_step_one = false;
-        for _ in 0..50_000 {
+        let timer = std::time::Instant::now();
+        let mut largest = std::time::Duration::ZERO;
+        let mut calls = 0usize;
+        let mut indexed = 0usize;
+        let mut visited = 0usize;
+        let mut checked = 0usize;
+        let mut kept = 0usize;
+        let _ = take_work();
+        for _ in 0..1_000_000 {
             let progress = job.progress();
             if progress.stage != "Regenerating teardrops" {
                 break;
             }
-            let budget = if progress.total.saturating_sub(progress.completed) <= 4 { 1 } else { 256 };
+            // Every counted item needs at least one unit, so a budget below the remaining count
+            // cannot reach the final swap: the transition always happens on a budget-1 step.
+            let remaining = progress.total.saturating_sub(progress.completed);
+            let budget = if step_one { 1 } else { remaining.saturating_sub(1).clamp(1, 256) };
             let _ = (take_derive_calls(), take_board_record_writes());
+            let started = std::time::Instant::now();
             let done = job.step(budget);
+            largest = largest.max(started.elapsed());
+            calls += 1;
             let derives = take_derive_calls();
             let records = take_board_record_writes();
+            let work = take_work();
+            indexed += work.indexed;
+            visited += work.visited;
+            checked += work.checked;
+            kept += work.kept;
+            assert!(derives + work.indexed <= budget);
+            assert!(work.visited + work.checked <= budget * 16);
+            assert!(work.kept <= derives && !work.swapped);
             assert!(!done);
-            assert!(derives <= budget);
             assert_eq!(records, 0);
             if job.progress().stage == "Checking board size" {
                 assert_eq!(budget, 1);
@@ -682,8 +805,19 @@ mod regeneration {
                 break;
             }
         }
+        eprintln!(
+            "regeneration tracks={} vias={} intents={COUNT} calls={calls} largest_us={} elapsed_us={}",
+            view(&session).tracks().len(),
+            view(&session).vias().len(),
+            largest.as_micros(),
+            timer.elapsed().as_micros()
+        );
         assert!(transitioned_on_step_one);
         assert_eq!(job.progress().stage, "Checking board size");
+        assert!(indexed >= COUNT * 2);
+        assert_eq!(kept, COUNT);
+        assert!((COUNT..COUNT * 256).contains(&visited), "sparse index traversal visited {visited} nodes");
+        eprintln!("regeneration_index indexed={indexed} visited={visited} checked={checked} kept={kept}");
 
         // First header unit (validated opening, zero teardrop re-derivation).
         let _ = (take_derive_calls(), take_board_record_writes());
@@ -696,14 +830,17 @@ mod regeneration {
         let mut final_step_budget = 0usize;
         let mut final_step_derives = usize::MAX;
         let mut final_step_records = usize::MAX;
-        for _ in 0..50_000 {
+        let mut size_largest = std::time::Duration::ZERO;
+        for _ in 0..2_000_000 {
             let progress = job.progress();
             // Batches of at most 256 stop exactly 8 units short of the total, so the final
             // steps always run at budget 1 whatever the header and footprint unit counts are.
             let remaining = progress.total.saturating_sub(progress.completed);
-            let budget = if remaining <= 8 { 1 } else { (remaining - 8).min(256) };
+            let budget = if step_one || remaining <= 8 { 1 } else { (remaining - 8).min(256) };
             let _ = (take_derive_calls(), take_board_record_writes());
+            let started = std::time::Instant::now();
             let done = job.step(budget);
+            size_largest = size_largest.max(started.elapsed());
             let derives = take_derive_calls();
             let records = take_board_record_writes();
             assert_eq!(derives, 0);
@@ -718,6 +855,15 @@ mod regeneration {
             size_check_yields += 1;
         }
         assert!(finished);
+        if step_one {
+            eprintln!(
+                "teardrop_step_one_measure intents={COUNT} pre_calls={pre_calls} pre_largest_us={} regen_calls={calls} regen_largest_us={} size_calls={size_check_yields} size_largest_us={} job_elapsed_us={}",
+                pre_largest.as_micros(),
+                largest.as_micros(),
+                size_largest.as_micros(),
+                job_timer.elapsed().as_micros()
+            );
+        }
         assert_eq!(final_step_budget, 1);
         assert_eq!(final_step_derives, 0);
         assert!(final_step_records <= 1);
@@ -725,9 +871,42 @@ mod regeneration {
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), revision);
 
+        // Detach only the first via. Cancel after the O(1) private record swap, while the
+        // save-size check is still pending and Undo/Redo both contain an entry.
+        let detach = json!({"tracks":[],"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &detach).unwrap();
+        let mut retained = 0usize;
+        let mut swapped = false;
+        let _ = take_work();
+        for _ in 0..1_000_000 {
+            let progress = canceled.progress();
+            let remaining = progress.total.saturating_sub(progress.completed);
+            let budget = if progress.stage == "Regenerating teardrops" { remaining.saturating_sub(1).clamp(1, 256) } else { 256 };
+            assert!(!canceled.step(budget));
+            let work = take_work();
+            retained += work.kept;
+            if work.swapped {
+                assert_eq!(budget, 1);
+                assert_eq!((work.kept, work.indexed, work.visited, work.checked), (0, 0, 0, 0));
+                swapped = true;
+                break;
+            }
+        }
+        assert!(swapped);
+        assert_eq!(retained, COUNT - 1);
+        assert_eq!(canceled.progress().stage, "Checking board size");
+        assert!(canceled.take_result().unwrap().is_none());
+        drop(canceled);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+
         let prepared = job.take_result().unwrap().unwrap();
         session.commit_copper_edit(prepared).unwrap();
         assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.undo.len(), history.0 + 1);
+        assert!(session.redo.is_empty());
         assert_eq!(view(&session).teardrops().len(), COUNT);
         assert_eq!(first.derive(view(&session)).unwrap().vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
         session.apply("edit.undo", &Value::Null).unwrap();
