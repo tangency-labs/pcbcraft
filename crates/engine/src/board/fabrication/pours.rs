@@ -170,10 +170,11 @@ impl Pours {
     }
 }
 
-/// The board cut-outs, grown by the edge clearance: closed Board Outline drawings that lie
-/// inside the other closed drawings. DRC and the profile treat such a drawing as a hole, but the
-/// fill unites every closed outline drawing and pours across it, so export refuses any island
-/// that reaches one rather than write copper the profile removes.
+/// The board cut-outs, grown by the edge clearance. Closed Board Outline drawings nest by
+/// even-odd parity, as in DRC and the profile: a drawing inside an odd number of others is a
+/// cut-out, and one inside a cut-out is board again. The fill unites every closed drawing and
+/// pours across the cut-outs, so export refuses any island that reaches one rather than write
+/// copper the profile removes.
 fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
     let layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
     let polygons = view
@@ -182,19 +183,32 @@ fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
         .filter(|drawing| drawing.closed && layers.contains(&drawing.layer))
         .map(|drawing| Regions::polygon(&drawing.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let edge = view.effective_rules().values.edge_clearance_nm;
-    let mut cut_outs = Vec::new();
+    let mut nested = Vec::with_capacity(polygons.len());
     for (index, polygon) in polygons.iter().enumerate() {
-        let others: Vec<_> = polygons.iter().enumerate().filter(|(other, _)| *other != index).map(|(_, other)| other.clone()).collect();
-        if others.is_empty() {
-            continue;
+        let mut depth = 0;
+        for (other, around) in polygons.iter().enumerate() {
+            if other != index && polygon.boolean(around, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
+                depth += 1;
+            }
         }
-        let rest = Regions::union_all(&others).map_err(|error| error.to_string())?;
-        if polygon.boolean(&rest, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
-            cut_outs.push(polygon.offset(edge).map_err(|error| error.to_string())?);
-        }
+        nested.push((depth, polygon));
     }
-    Ok(cut_outs)
+    if nested.iter().all(|(depth, _)| depth % 2 == 0) {
+        return Ok(Vec::new());
+    }
+    // Shallowest first, so each drawing adds board or removes it inside the ones around it.
+    nested.sort_by_key(|(depth, _)| *depth);
+    let mut board = Regions::union_all(&[]).map_err(|error| error.to_string())?;
+    for (depth, polygon) in &nested {
+        let operation = if depth % 2 == 0 { Operation::Union } else { Operation::Difference };
+        board = board.boolean(polygon, operation).map_err(|error| error.to_string())?;
+    }
+    let holes = Regions::union_all(&polygons)
+        .map_err(|error| error.to_string())?
+        .boolean(&board, Operation::Difference)
+        .map_err(|error| error.to_string())?;
+    let edge = view.effective_rules().values.edge_clearance_nm;
+    Ok(vec![holes.offset(edge).map_err(|error| error.to_string())?])
 }
 
 /// Round half up, so equal fractions round alike everywhere in the output frame.

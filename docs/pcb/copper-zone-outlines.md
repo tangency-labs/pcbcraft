@@ -144,7 +144,8 @@ without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
 The fill treats every closed Board Outline drawing as board, while DRC and the
-profile file treat a closed drawing inside another as a cut-out. A zone whose
+profile file nest them by even-odd parity: a closed drawing inside another is a
+cut-out, and one inside a cut-out is board again. A zone whose
 fill reaches a cut-out, or comes closer to it than the edge clearance, is refused
 before any file is written, with a message naming the zone's net and layer; keep
 the zone outline that far away from the cut-out.

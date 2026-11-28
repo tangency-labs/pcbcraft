@@ -493,6 +493,28 @@ fn clearance_read_back_from_the_files_matches_drc() {
     }
 }
 
+/// Outline drawings nest by even-odd parity, as in DRC and the profile: a closed drawing inside a
+/// cut-out is board again. A pour wholly inside that innermost board exports, while pours that
+/// also cover the cut-out ring around it are still refused.
+#[test]
+fn a_pour_on_the_board_inside_a_cut_out_exports() {
+    let mut s = notched_board();
+    for (x0, y0, x1, y1) in [(16, 26, 23, 33), (18, 28, 21, 31)] {
+        let square = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| at(x * MM, y * MM));
+        add_fabrication_drawing(&mut s, LayerPurpose::Outline, &square, true);
+    }
+    let front = copper_layers(&s)[0];
+    let inner = [(18_600, 28_600), (20_400, 28_600), (20_400, 30_400), (18_600, 30_400)].map(|(x, y)| at(x * 1_000, y * 1_000));
+    let target = pad_target(&s, true);
+    s.apply(ADD_ZONE, &json!({"target":target,"layer":front,"points":inner,"options":Options::default(),"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let outputs = s.export_fabrication(&json!({})).unwrap();
+    assert!(file(&outputs, "-Top.gbr").contains("G36*"), "the inner board's pour is written");
+
+    add_pours(&mut s, Connection::Solid, true);
+    assert!(format!("{:?}", s.export_fabrication(&json!({})).unwrap_err()).contains("cut-out"));
+}
+
 /// Two narrow foreign tracks 2 µm apart in Y under a 20 µm clearance rule: the horizontal
 /// cut-in from the first track's clearance lands 2 µm from a quarter point of the second one,
 /// where a split leaves an arc piece too short to keep. Written as its chord, that piece would
