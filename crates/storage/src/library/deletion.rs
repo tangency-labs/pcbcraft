@@ -102,6 +102,8 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
     {
         return Err("Library changed while preparing recovery; no records were moved.".into());
     }
+    // Windows refuses to move or remove a directory while any handle to it is open.
+    drop(captured_archive);
     let mut manifest = archive.create("library.json").map_err(|e| e.to_string())?;
     manifest.write_all(plan.documents["library.json"].as_bytes()).and_then(|_| manifest.sync_all()).map_err(|e| e.to_string())?;
     drop(manifest);
@@ -115,12 +117,13 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
             let source = plan.directory.child(parent, false).map_err(|e| e.to_string())?.ok_or("Native item directory disappeared.")?;
             let target = archive.child(parent, true).map_err(|e| e.to_string())?.ok_or("Could not create the recovery record directory.")?;
             source.rename(name, &target, name).map_err(|e| e.to_string())?;
-            moved.push(Moved { source, archive: target.clone(), parent: parent.into(), name: name.into() });
+            moved.push(Moved { source, parent: parent.into(), name: name.into() });
             let expected = plan.documents.get(path).ok_or("Missing reviewed native bytes.")?;
             target.confirm_file(name, expected.as_bytes()).map_err(|e| e.to_string())?;
         }
         for moved in &moved {
-            moved.source.sync().and_then(|_| moved.archive.sync()).map_err(|e| e.to_string())?;
+            let target = archive.child(&moved.parent, false).map_err(|e| e.to_string())?.ok_or("Recovery record directory disappeared.")?;
+            moved.source.sync().and_then(|_| target.sync()).map_err(|e| e.to_string())?;
         }
         archive.sync().and_then(|_| plan.directory.sync()).map_err(|e| e.to_string())?;
         if !plan.directory.matches_path(root).map_err(|e| e.to_string())? {
@@ -129,39 +132,43 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
         Ok::<_, String>(())
     })();
     if let Err(error) = staged {
-        return Err(restore(&archive, &moved, &recovery, error));
+        return Err(restore(archive, &moved, &recovery, error));
     }
-    // Windows handles prohibit deleting their captured directories; Unix is the qualified path.
+    // No handle inside the recovery folder may stay open, or Windows refuses to move it.
     drop(archive);
     if let Err(error) = trash(&recovery) {
         return match Directory::open(&recovery) {
-            Ok(archive) => Err(restore(&archive, &moved, &recovery, error)),
+            Ok(archive) => Err(restore(archive, &moved, &recovery, error)),
             Err(_) => Err(format!("Trash completion is uncertain: {error}. Refresh the library before retrying.")),
         };
     }
     if recovery.exists() {
         let archive = Directory::open(&recovery).map_err(|e| e.to_string())?;
-        return Err(restore(&archive, &moved, &recovery, "System trash did not remove the recovery folder".into()));
+        return Err(restore(archive, &moved, &recovery, "System trash did not remove the recovery folder".into()));
     }
     super::load(root).map_err(|e| format!("Part records were moved to trash, but refreshing the library failed: {e}"))
 }
 /// Never overwrite a new source file during rollback. A failed restore preserves the private
 /// recovery directory for inspection instead of allowing a TempDir destructor to remove data.
+/// Only the source parent stays open; the recovery side is reopened by name so that no handle
+/// inside the recovery folder outlives staging (Windows can't move a folder with open handles).
 struct Moved {
     source: Directory,
-    archive: Directory,
     parent: String,
     name: String,
 }
 /// Restore only unused source names, keeping raced-in replacements and durable recovery copies.
 /// Cleanup failures name the retained folder even after all reviewed records were restored.
-fn restore(archive: &Directory, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
+/// Takes the recovery handle by value and closes it before removing the emptied folder.
+fn restore(archive: Directory, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
     let mut retained = false;
     for moved in moved.iter().rev() {
-        if moved.archive.publish_new(&moved.name, &moved.source, &moved.name).is_err()
-            || moved.source.sync().is_err()
-            || moved.archive.remove_file(&moved.name).is_err()
-        {
+        let restored = archive.child(&moved.parent, false).ok().flatten().is_some_and(|target| {
+            target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
+                && moved.source.sync().is_ok()
+                && target.remove_file(&moved.name).is_ok()
+        });
+        if !restored {
             retained = true;
         }
     }
@@ -174,6 +181,7 @@ fn restore(archive: &Directory, moved: &[Moved], recovery: &PathBuf, error: Stri
         }
         if !retained {
             let manifest_cleanup = archive.remove_file("library.json");
+            drop(archive);
             let folder_cleanup = std::fs::remove_dir(recovery);
             retained = manifest_cleanup.is_err() || folder_cleanup.is_err();
         }
@@ -185,7 +193,7 @@ fn restore(archive: &Directory, moved: &[Moved], recovery: &PathBuf, error: Stri
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use pcbcraft_engine::{
@@ -376,6 +384,31 @@ mod tests {
             .clone();
         assert!(catalog.item_removal("bundled-basic-components", &asset).is_err());
         assert!(super::super::load(&root).unwrap().item_removal(&asset).is_err());
+    }
+    /// Exercise the real Windows Recycle Bin (#630, #707). Reached through a UNC path, the
+    /// library has no Recycle Bin: deletion fails with a clear error and every record is restored
+    /// in place. Through the local path the reviewed records go to the Recycle Bin as one native
+    /// recovery library. Run on demand:
+    /// `cargo test -p pcbcraft-storage -- --ignored windows_recycle_bin`. Needs `\\localhost\C$`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
+    fn windows_recycle_bin_or_restored_records() {
+        let (_temp, root, key) = fixture();
+        let before = super::super::read_documents(&root).unwrap().0;
+        let local = root.to_str().unwrap();
+        let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let plan = prepare(&unc, &key).unwrap();
+        let error = execute(&unc, &plan).unwrap_err();
+        assert!(error.contains("Recycle Bin") && error.contains("restored"), "{error}");
+        assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+        assert!(super::super::load(&root).unwrap().problems().is_empty());
+        let plan = prepare(&root, &key).unwrap();
+        let after = execute(&root, &plan).unwrap();
+        assert_eq!(after.items().len(), 1);
+        for path in &plan.removal.files {
+            assert!(!root.join(path).exists());
+        }
     }
     /// Exercise the real Linux trash adapter using only a test-owned isolated XDG trash folder.
     #[cfg(target_os = "linux")]

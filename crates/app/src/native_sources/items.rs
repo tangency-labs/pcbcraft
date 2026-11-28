@@ -45,7 +45,7 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !cfg!(unix) {
+            if !cfg!(any(unix, windows)) {
                 return Err("Safe per-part deletion is not available on this platform.".into());
             }
             if self.library_sources.busy() || self.library_mutation_busy() {
@@ -192,7 +192,7 @@ impl PcbApp {
     }
 }
 
-#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+#[cfg(all(test, any(unix, windows), not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use pcbcraft_engine::{

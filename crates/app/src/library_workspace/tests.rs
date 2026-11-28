@@ -1049,3 +1049,17 @@ fn parts_library_file_menu_matches_the_project_state() {
         assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
     }
 }
+
+/// Delete part names why it is unavailable in its tooltip and enables only for an idle,
+/// writable, non-conflicting part selection in Browse (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_part_tooltip_names_the_refusal() {
+    let (_temp, mut app, _key) = crate::native_sources::items::tests::fixture();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert!(app.delete_part_refusal(false, true).unwrap().contains("Wait"));
+    assert!(app.delete_part_refusal(true, false).unwrap().contains("writable folder library"));
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
+}

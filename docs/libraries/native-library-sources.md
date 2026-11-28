@@ -94,8 +94,11 @@ folder. Source loading also reports any pending recovery folder, including after
 an interrupted process, and blocks further publication/deletion until it is
 explicitly restored or moved out of the library. This reports recoverable state;
 it does not perform automatic crash recovery. There is no permanent-delete fallback. The library refreshes after the
-operation, including failure. This per-part path currently requires a Unix
-desktop; Windows and browser per-part deletion remain unavailable. A folder
+operation, including failure. Per-part deletion works on the Linux, macOS and
+Windows desktop apps (#707); on Windows the root is bound by its volume serial
+number and file index, and a library on a drive without a Recycle Bin keeps its
+records with an error. The browser does not offer it. When the tool is disabled,
+its tooltip says why. A folder
 restored from trash contains the original manifest and deleted native records;
 there is no in-app undelete or project-Undo operation for library deletion.
 
