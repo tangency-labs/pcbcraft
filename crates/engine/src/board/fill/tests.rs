@@ -800,7 +800,12 @@ fn local_thermal_calculation_matches_the_whole_plane_boolean() {
         .collect();
     let expected = clip(&body, &Regions::union_all(&accepted).unwrap(), Operation::Union).unwrap();
     let mut keepouts = cuts::Cuts::new(foreign);
-    let remaining = cuts::thermal_gaps(Some(&stock), &keepouts, gaps, spokes.into_iter().map(Ok), None).unwrap();
+    // Spokes 0..3 and 4..6 belong to the pad at (5, 5) mm; spoke 3 belongs to the pad at (2.6, 5) mm.
+    let bodies = [rect(4_800_000, 4_800_000, 5_200_000, 5_200_000), rect(2_400_000, 4_800_000, 2_800_000, 5_200_000)];
+    let candidates = spokes.into_iter().zip([0, 0, 0, 1, 0, 0]).map(|(spoke, pad)| (pad, Ok(spoke)));
+    let (remaining, reached) = cuts::thermal_gaps(Some(&stock), &keepouts, gaps, &bodies, candidates, None).unwrap();
+    // West and north spokes leave the first gap; east ends inside it; the two extra spokes are blocked or severed by foreign copper.
+    assert_eq!(reached, vec![2, 1]);
     keepouts.shapes.extend(remaining);
     let found = Cuts::new(keepouts.shapes).subtract(stock, None).unwrap();
     for (a, b) in [(&expected, &found), (&found, &expected)] {
@@ -1102,4 +1107,84 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// Track segments that block the north and south spokes of the first same-net pad.
+fn thermal_spoke_blocks(s: &Session) -> (String, Point, [[Point; 2]; 2]) {
+    let (pad, [x0, y0, x1, y1]) = {
+        let v = view(s);
+        let geometry = BoardGeometry::new(v);
+        let pad = obstacles(v, &geometry).unwrap().into_iter().find(|o| o.pad && o.net == Some(v.zones()[0].net)).unwrap();
+        (pad.object.name.clone(), pad.object.contour.bounds())
+    };
+    let (cx, cy) = (((x0 + x1) / 2.) as i64, ((y0 + y1) / 2.) as i64);
+    // A 0.5 mm track 0.25 mm beyond the pad edge, so its 0.2 mm clearance covers the
+    // spoke's whole length outside the gap while the track itself stays clear of the pad.
+    let reach = ((y1 - y0) / 2.) as i64 + 500_000;
+    let blocks = [cy + reach, cy - reach].map(|y_nm| [cx - 500_000, cx + 500_000].map(|x_nm| Point { x_nm, y_nm }));
+    (pad, Point { x_nm: cx, y_nm: cy }, blocks)
+}
+
+/// Add a clearance obstacle on the thermal zone's layer through the production edit.
+fn block_thermal_spoke(s: &mut Session, points: [Point; 2]) {
+    let layer = copper_layers(s)[0];
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":points,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Other-net copper hems in one same-net pad until only one spoke reaches the fill. The
+/// pad's copper still joins the zone, and the design check names it with both counts.
+#[test]
+fn a_pad_reached_by_one_spoke_is_reported_with_found_and_required_counts() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, at, [north, south]) = thermal_spoke_blocks(&s);
+    let thermal = |s: &Session| {
+        let v = view(s);
+        let report = v.check_design(v.effective_rules().values);
+        let found: Vec<_> = report.violations.into_iter().filter(|violation| violation.kind == Kind::ThermalSpokes).collect();
+        assert_eq!(report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0), found.len());
+        let airwires = v.ratsnest_with_copper(&compute(v).unwrap().copper).unwrap().lines.len();
+        (found, airwires)
+    };
+
+    // The neighboring pad of the same part already blocks one spoke. Three remain, then
+    // two once the first track is added: both meet the minimum.
+    assert!(thermal(&s).0.is_empty());
+    block_thermal_spoke(&mut s, north);
+    let (found, airwires) = thermal(&s);
+    assert!(found.is_empty(), "{found:?}");
+
+    block_thermal_spoke(&mut s, south);
+    let (found, hemmed_airwires) = thermal(&s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(&found[0].items[1..], std::slice::from_ref(&pad));
+    assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
+    assert_eq!(found[0].at, at);
+    assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the pad");
+}
+
+#[test]
+fn a_pad_is_not_credited_when_its_only_spoke_lands_on_a_removed_island() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, _, blocks) = thermal_spoke_blocks(&s);
+    for points in blocks {
+        block_thermal_spoke(&mut s, points);
+    }
+    let v = view(&s);
+    let report = v.check_design(v.effective_rules().values);
+    assert!(report.violations.iter().any(|v| v.kind == Kind::ThermalSpokes && v.items.contains(&pad)));
+
+    // This minimum exceeds the fixture's entire outline area. Its one usable spoke
+    // used to get credit even though all zone copper, including its island, was removed.
+    let zone = v.zones()[0].id;
+    let options = Options { min_island_area_nm2: 5_000_000_000_000_000, ..v.zones()[0].options };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    assert!(fill.zones[0].islands.is_empty() && fill.zones[0].dropped > 0);
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), v.ratsnest().unwrap().lines.len());
+    let report = v.check_design(v.effective_rules().values);
+    assert!(report.violations.iter().any(|v| v.kind == Kind::ZoneDisconnected && v.items.contains(&pad)));
+    assert_eq!(report.counts.get(&Kind::ThermalSpokes).copied().unwrap_or(0), 0);
 }

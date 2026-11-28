@@ -43,6 +43,10 @@ pub const REFILL_ZONES: &str = "pcb.refill_zones";
 pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 /// Inspect the current source's pending/ready/unavailable fill without scheduling work.
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
+/// Spokes a thermal-relief pad needs to reach its zone's fill. With two, losing one
+/// spoke does not isolate the pad. A pad reached by at least one but fewer spokes is still
+/// joined by its copper, and is reported as a finding.
+pub const MIN_THERMAL_SPOKES: usize = 2;
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -52,6 +56,8 @@ pub enum ProblemKind {
     Unavailable,
     Clearance,
     BoardEdge,
+    /// A thermal-relief pad reaches the fill with fewer than [`MIN_THERMAL_SPOKES`] spokes.
+    ThermalSpokes,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -289,6 +295,7 @@ fn zone_fill(
         cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
     }
     check_cancel(canceled)?;
+    let mut thermal_diagnostics = None;
     let cuts = if zone.options.connection == Connection::Solid {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
@@ -296,24 +303,28 @@ fn zone_fill(
             zone.options.thermal_gap_nm.max(if zone.options.connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
         let pads: Vec<_> = objects
             .iter()
-            .filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && o.pad)
-            .filter(|o| {
+            .enumerate()
+            .filter(|(_, o)| o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && o.pad)
+            .filter_map(|(index, o)| {
                 let b = o.object.contour.bounds();
                 let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + zone.options.spoke_width_nm) as f64;
-                bounds.is_some_and(|stock| near(stock, b, reach))
+                bounds.is_some_and(|stock| near(stock, b, reach)).then_some(index)
             })
             .collect();
         if zone.options.connection == Connection::Thermal {
             let mut thermals = Vec::with_capacity(pads.len());
-            for pad in pads {
+            for &pad in &pads {
                 check_cancel(canceled)?;
-                thermals.push(Thermal::new(&pad.object, zone.options.spoke_width_nm, zone.options.thermal_gap_nm, memo)?);
+                thermals.push(Thermal::new(&objects[pad].object, zone.options.spoke_width_nm, zone.options.thermal_gap_nm, memo)?);
             }
-            templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
+            let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
+            let thermals = (zone.options.min_island_area_nm2 > 0).then_some(thermals);
+            thermal_diagnostics = Some((pads, thermals, spokes));
+            cuts
         } else {
             for pad in pads {
                 check_cancel(canceled)?;
-                cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
+                cuts.push(Keepout::physical(&objects[pad].object.contour, gap, memo)?);
             }
             Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
         }
@@ -321,6 +332,7 @@ fn zone_fill(
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut removed_pad_contacts = BTreeSet::new();
     for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
@@ -345,7 +357,16 @@ fn zone_fill(
         if area_nm2 < zone.options.min_island_area_nm2 as f64 {
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::MinimumArea, area_nm2, bounds_nm: bounds });
-            let items: Vec<_> = contacts.iter().filter_map(|i| objects.get(*i).filter(|o| o.pad).map(|o| o.object.name.clone())).collect();
+            let items: Vec<_> = contacts
+                .into_iter()
+                .filter_map(|index| {
+                    let object = objects.get(index).filter(|o| o.pad)?;
+                    if thermal_diagnostics.is_some() {
+                        removed_pad_contacts.insert(index);
+                    }
+                    Some(object.object.name.clone())
+                })
+                .collect();
             if !items.is_empty() {
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
@@ -364,7 +385,29 @@ fn zone_fill(
             result.islands.push(Island { region: island, mesh, contacts });
         }
     }
+    if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+        if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
+            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &result.islands, canceled)?;
+        }
+        starved_thermals(zone, pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
+    }
     Ok(result)
+}
+
+/// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
+/// copper from this zone, so the ratsnest, not this check, shows whether it is connected.
+fn starved_thermals<'a>(zone: &Zone, pads: impl IntoIterator<Item = (&'a Obstacle, usize)>, fill: &mut Fill) {
+    for (pad, found) in pads {
+        if (1..MIN_THERMAL_SPOKES).contains(&found) {
+            fill.problems.push(Problem {
+                kind: ProblemKind::ThermalSpokes,
+                zone: zone.id,
+                message: format!("Pad {} reaches the zone with {found} of {MIN_THERMAL_SPOKES} required thermal spokes.", pad.object.name),
+                at: pad.object.at,
+                items: vec![pad.object.name.clone()],
+            });
+        }
+    }
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;

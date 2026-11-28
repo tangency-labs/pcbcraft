@@ -48,6 +48,9 @@ pub enum Kind {
     ZoneNetUnavailable,
     /// Minimum-area removal detached pads from a filled island.
     ZoneDisconnected,
+    /// A thermal-relief pad reaches its zone's fill with fewer spokes than the required
+    /// minimum. Its copper still joins the zone; the message gives both counts.
+    ThermalSpokes,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
     /// Applicable hard requirements contradict, so the affected checking result is incomplete.
@@ -270,6 +273,7 @@ impl BoardView<'_> {
             let kind = match problem.kind {
                 ProblemKind::NetUnavailable => Kind::ZoneNetUnavailable,
                 ProblemKind::RemovedIslandPads => Kind::ZoneDisconnected,
+                ProblemKind::ThermalSpokes => Kind::ThermalSpokes,
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,

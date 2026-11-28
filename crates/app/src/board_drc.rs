@@ -67,6 +67,7 @@ fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
+        Kind::ThermalSpokes => "Too few thermal spokes",
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
         Kind::NetClassConflict => "Conflicting net-class rules",
         Kind::ViaNetUnresolved => "Unresolved via net",
