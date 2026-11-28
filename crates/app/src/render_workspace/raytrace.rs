@@ -223,14 +223,14 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
         super::copper::RAYTRACE_OFFSET_MM,
         request.visible_layers,
         request.visibility,
-        |material, points, normal| {
+        |material, points, normals| {
             let output = match material {
                 Material::Substrate => &mut substrate,
                 Material::Copper => &mut copper,
             };
             let vertex = output.positions.len() as u32;
             output.positions.extend(points);
-            output.normals.extend([normal; 3]);
+            output.normals.extend(normals);
             output.triangles.push([vertex, vertex + 1, vertex + 2]);
             output.tri_face.push(0);
             for point in points {
@@ -397,7 +397,7 @@ mod tests {
             view: ViewId(0),
             target: project.board_target().unwrap(),
             revision: session.revision(),
-            visible_layers: 0,
+            visible_layers: u64::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
@@ -422,7 +422,7 @@ mod tests {
             view: ViewId(0),
             target: project.boards().next().unwrap().target,
             revision: 0,
-            visible_layers: 0,
+            visible_layers: u64::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();

@@ -67,8 +67,8 @@ struct Mesh {
 #[derive(Default)]
 pub(crate) struct State {
     target: Option<BoardTarget>,
-    layers: BTreeSet<Uuid>,
-    visibility: ViewVisibility,
+    layers: Option<BTreeSet<Uuid>>,
+    visibility: Visibility,
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
@@ -82,31 +82,6 @@ pub(crate) struct State {
     fit: bool,
     compass_drag: Drag,
     trace: LiveTrace,
-}
-
-#[derive(Clone, Copy)]
-struct ViewVisibility {
-    surfaces: Visibility,
-    layers: Visibility,
-}
-
-impl Default for ViewVisibility {
-    /// Start with the assembled board and use tracks and pads as the layer-view default.
-    fn default() -> Self {
-        Self { surfaces: Visibility::ALL, layers: Visibility::LAYERS }
-    }
-}
-
-impl ViewVisibility {
-    /// Read the active view settings independently of the other mode's settings.
-    fn current(&self, surfaces: bool) -> Visibility {
-        if surfaces { self.surfaces } else { self.layers }
-    }
-
-    /// Update the active mode from the shared visibility card.
-    fn edit(&mut self, surfaces: bool) -> &mut Visibility {
-        if surfaces { &mut self.surfaces } else { &mut self.layers }
-    }
 }
 
 #[derive(Default)]
@@ -174,8 +149,8 @@ impl State {
     fn set_target(&mut self, target: BoardTarget) {
         if self.target != Some(target) {
             self.target = Some(target);
-            self.layers.clear();
-            self.visibility = ViewVisibility::default();
+            self.layers = None;
+            self.visibility = Visibility::default();
             self.request = None;
             self.mesh = None;
             self.error = None;
@@ -187,16 +162,15 @@ impl State {
         }
     }
 
-    /// Toggle one copper layer or return to the assembled view, keeping the camera.
+    /// Toggle one row without changing another layer, the filters, or the camera.
     fn toggle_layer(&mut self, layer: Option<Uuid>) {
         if let Some(layer) = layer {
-            if !self.layers.remove(&layer) {
-                self.layers.insert(layer);
+            let layers = self.layers.get_or_insert_default();
+            if !layers.remove(&layer) {
+                layers.insert(layer);
             }
-        } else if self.layers.is_empty() {
-            return;
         } else {
-            self.layers.clear();
+            self.visibility.substrate = !self.visibility.substrate;
         }
         self.invalidate_scene();
     }
@@ -218,9 +192,9 @@ impl State {
     pub(crate) fn inspect(&self) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
-            "isolated_layer": if self.layers.len() == 1 { self.layers.first() } else { None },
+            "isolated_layer": self.layers.as_ref().filter(|layers| !self.visibility.substrate && layers.len() == 1).and_then(BTreeSet::first),
             "visible_copper_layers": self.layers,
-            "visibility": self.visibility.current(self.layers.is_empty()),
+            "visibility": self.visibility,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -588,10 +562,16 @@ impl PcbApp {
             ui.ctx().request_repaint();
         }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
+        let catalog = board.map_or_else(Vec::new, copper::layers);
         let layers = board.map_or_else(Vec::new, |board| {
-            copper::layers(board).into_iter().map(|layer| (layer.id, layer.name.as_str(), self.board_appearance.color(board, layer))).collect()
+            catalog.iter().map(|layer| (layer.id, layer.name.as_str(), self.board_appearance.color(board, layer))).collect()
         });
-        state.layers.retain(|id| layers.iter().any(|(layer, _, _)| layer == id));
+        if board.is_some() {
+            state
+                .layers
+                .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
+                .retain(|id| catalog.iter().any(|layer| layer.id == *id));
+        }
         let mut navigation_area = canvas;
         if browser.is_positive() {
             navigation_area.min.x = browser.right();
@@ -605,7 +585,9 @@ impl PcbApp {
             let available_height = panel_area.height().max(0.);
             let mut layer_area = panel_area;
             layer_area.max.y = layer_area.min.y + (available_height * 0.55).max(49.).min(available_height);
-            let (rect, toggle, choice) = chrome::layers_card(ui, panel_id.with("layers"), layer_area, state.layers_collapsed, &state.layers, &layers);
+            let selected = state.layers.get_or_insert_default();
+            let (rect, toggle, choice) =
+                chrome::layers_card(ui, panel_id.with("layers"), layer_area, state.layers_collapsed, selected, &layers, state.visibility.substrate);
             layers_panel = rect;
             state.layers_collapsed ^= toggle;
             if let Some(layer) = choice {
@@ -616,7 +598,7 @@ impl PcbApp {
             if layers_panel.is_positive() {
                 panel_area.min.y = layers_panel.bottom();
             }
-            let filters = state.visibility.edit(state.layers.is_empty());
+            let filters = &mut state.visibility;
             let previous = *filters;
             let (rect, toggle) = chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters);
             filters_panel = rect;
@@ -626,19 +608,11 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
         }
-        let visible_layers = layers.iter().enumerate().fold(
-            0,
-            |visible, (index, (id, _, _))| {
-                if state.layers.contains(id) { visible | copper::layer_bit(index) } else { visible }
-            },
-        );
-        let current = state.target.map(|target| Request {
-            view: id,
-            target,
-            revision: self.session.revision(),
-            visible_layers,
-            visibility: state.visibility.current(visible_layers == 0),
+        let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
+            if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | copper::layer_bit(index) } else { visible }
         });
+        let current =
+            state.target.map(|target| Request { view: id, target, revision: self.session.revision(), visible_layers, visibility: state.visibility });
         if let (Some(request), Some(project)) = (current, snapshot.as_ref())
             && state.request != current
         {
@@ -656,7 +630,7 @@ impl PcbApp {
         }
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
-        solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas);
+        solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
@@ -732,7 +706,7 @@ impl PcbApp {
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, project, now);
             }
             if state.empty {
-                chrome::render_notice(ui, canvas, "No visible copper on the selected layers.", false);
+                chrome::render_notice(ui, canvas, "No visible board geometry.", false);
             } else if let Some(error) = &trace.error {
                 chrome::render_notice(ui, canvas, error, false);
             } else if trace.pending
@@ -939,8 +913,8 @@ mod tests {
             &json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
         ).unwrap();
         let project = session.project().unwrap();
-        let [front, inner, empty, _] = copper::layers(project.boards().next().unwrap())[..] else { panic!("expected four copper layers") };
-        let [front, inner, empty] = [front, inner, empty].map(|layer| (layer.id, layer.name.clone()));
+        let [front, inner, empty, back] = copper::layers(project.boards().next().unwrap())[..] else { panic!("expected four copper layers") };
+        let [front, inner, empty, back] = [front, inner, empty, back].map(|layer| (layer.id, layer.name.clone()));
         session.apply(
             "pcb.add_tracks",
             &json!({"layer":inner.0,"width_nm":350_000,"points":[{"x_nm":-4_000_000,"y_nm":2_000_000},{"x_nm":4_000_000,"y_nm":2_000_000}],"expected_revision":session.revision()}),
@@ -958,18 +932,26 @@ mod tests {
 
         let browser = h.get_by_label("Collapse Browser").rect();
         assert!(browser.center().x < h.ctx.content_rect().center().x);
+        queue_click(&mut h, "Board substrate");
+        wait_for_preview_matching(&mut h, |request| !request.visibility.substrate);
+        assert_eq!(h.state().views.active.render.as_ref().unwrap().request.unwrap().visible_layers, 9);
+        queue_click(&mut h, "Vias");
+        wait_for_preview_matching(&mut h, |request| !request.visibility.vias);
         for (name, expected_mask, expected_ids, expected_empty) in [
-            (&front.1, 1, BTreeSet::from([front.0]), false),
+            (&back.1, 1, BTreeSet::from([front.0]), false),
             (&inner.1, 3, BTreeSet::from([front.0, inner.0]), false),
             (&front.1, 2, BTreeSet::from([inner.0]), false),
-            (&inner.1, 0, BTreeSet::new(), false),
+            (&inner.1, 0, BTreeSet::new(), true),
             (&empty.1, 4, BTreeSet::from([empty.0]), true),
         ] {
             queue_click(&mut h, name);
             wait_for_preview_matching(&mut h, |request| request.visible_layers == expected_mask);
             let state = h.state().views.active.render.as_ref().unwrap();
-            assert_eq!(state.request.unwrap().visible_layers, expected_mask);
-            assert_eq!(state.fork().layers, expected_ids);
+            let request = state.request.unwrap();
+            assert_eq!(request.visible_layers, expected_mask);
+            assert!(!request.visibility.substrate);
+            assert!(!request.visibility.vias);
+            assert_eq!(state.fork().layers, Some(expected_ids));
             assert!(state.error.is_none(), "{:?}", state.error);
             assert_eq!(state.empty, expected_empty);
             assert_eq!(state.camera, camera);
@@ -983,18 +965,21 @@ mod tests {
         assert!(state.request.unwrap().visibility.vias);
         assert!(!state.empty);
         click(&mut h, "Collapse Layers");
-        assert!(h.query_by_label("Board surfaces").is_none());
+        assert!(h.query_by_label("Board substrate").is_none());
         assert!(h.state().views.active.render.as_ref().unwrap().fork().layers_collapsed);
         click(&mut h, "Expand Layers");
-        queue_click(&mut h, "Board surfaces");
-        wait_for_preview_matching(&mut h, |request| request.visible_layers == 0);
+        queue_click(&mut h, "Board substrate");
+        wait_for_preview_matching(&mut h, |request| request.visibility.substrate);
         let state = h.state().views.active.render.as_ref().unwrap();
-        assert_eq!(state.request.unwrap().visible_layers, 0);
+        assert_eq!(state.request.unwrap().visible_layers, 4);
         assert!(!state.empty);
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility::LAYERS, |points| depths.push(points[0].z)).unwrap();
+        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility { vias: false, ..Visibility::ALL }, |points| {
+            depths.push(points[0].z)
+        })
+        .unwrap();
         assert!(depths.iter().any(|&z| (z - copper::RASTER_OFFSET_MM).abs() < 1e-8));
         assert!(depths.iter().any(|&z| (z + 1.6 / 3.).abs() < 1e-8));
     }
@@ -1069,8 +1054,9 @@ mod tests {
         let board = h.state().session.project().unwrap().board_view(target).unwrap();
         let (mesh, thickness) = display_board(board, copper::CHORD_NM).unwrap();
         let mut plated_wall_faces = 0;
-        super::super::scene::visit(mesh, board, thickness.nm(), copper::RASTER_OFFSET_MM, 0, Visibility::ALL, |material, _, normal| {
-            if matches!(material, super::super::scene::Material::Copper) && normal.z.abs() < 0.01 {
+        super::super::scene::visit(mesh, board, thickness.nm(), copper::RASTER_OFFSET_MM, 0, Visibility::ALL, |material, _, normals| {
+            if matches!(material, super::super::scene::Material::Copper) && normals.iter().all(|normal| normal.z.abs() < 0.01) {
+                assert!(normals[0] != normals[1] || normals[0] != normals[2]);
                 plated_wall_faces += 1;
             }
         })

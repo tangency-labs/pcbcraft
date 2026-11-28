@@ -7,8 +7,8 @@ use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
-/// Show the assembled board and copper-layer choices in a right-anchored workspace card.
-/// Returns its bounds, a collapse toggle and a layer to toggle or a return to the assembled view.
+/// Show independent substrate and copper-layer visibility in a right-anchored workspace card.
+/// Returns its bounds, a collapse toggle and the row to toggle. An empty row key refers to the substrate.
 pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
     id: Id,
@@ -16,27 +16,16 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     collapsed: bool,
     selected: &BTreeSet<K>,
     layers: &[(K, &str, Color32)],
+    substrate_visible: bool,
 ) -> (Rect, bool, Option<Option<K>>) {
     let mut choice = None;
     let (rect, toggle) = workspace::floating_card_aligned(ui, id, "Layers", area, collapsed, true, |ui| {
-        if view_row(ui, id.with("surfaces"), "Board surfaces", TreeIcon::Board, selected.is_empty()) {
+        if layer_row(ui, id.with("substrate"), "Board substrate", TreeIcon::Board, substrate_visible) {
             choice = Some(None);
         }
         for &(key, name, color) in layers {
-            let active = selected.contains(&key);
-            let toggled = ui
-                .push_id(key, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let eye = crate::board::layer_visibility(ui, name, active).clicked();
-                            view_row(ui, id.with(key), name, TreeIcon::Layer { color, active, editable: false }, active) || eye
-                        })
-                        .inner
-                    })
-                    .inner
-                })
-                .inner;
-            if toggled {
+            let visible = selected.contains(&key);
+            if layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: visible, editable: false }, visible) {
                 choice = Some(Some(key));
             }
         }
@@ -44,9 +33,25 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     (rect, toggle, choice)
 }
 
+/// Use the same visibility eye and row interaction for the substrate and each copper layer.
+fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> bool {
+    ui.push_id(id, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let eye = crate::board::layer_visibility(ui, name, visible).clicked();
+                view_row(ui, id, name, icon, visible) || eye
+            })
+            .inner
+        })
+        .inner
+    })
+    .inner
+}
+
 /// Geometry categories controlled by the 3D workspace's visibility filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Visibility {
+    pub substrate: bool,
     pub tracks: bool,
     pub smd: bool,
     pub through_hole: bool,
@@ -55,8 +60,14 @@ pub struct Visibility {
 }
 
 impl Visibility {
-    pub const ALL: Self = Self { tracks: true, smd: true, through_hole: true, vias: true, plating: true };
-    pub const LAYERS: Self = Self { vias: false, plating: false, ..Self::ALL };
+    pub const ALL: Self = Self { substrate: true, tracks: true, smd: true, through_hole: true, vias: true, plating: true };
+}
+
+impl Default for Visibility {
+    /// Show the assembled board and all geometry categories on open.
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 /// Render the view's category toggles in the same collapsible card as the workspace layers.

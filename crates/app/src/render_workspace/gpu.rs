@@ -32,15 +32,16 @@ pub(super) fn scene(
     let mut gpu = GpuScene::default();
     let substrate = gpu.color(Material::Substrate.rgba());
     let copper = gpu.color(Material::Copper.rgba());
-    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, visible_layers, visibility, |material, points, normal| {
-        let color = match material {
-            Material::Substrate => substrate,
-            Material::Copper => copper,
-        };
-        for p in points {
-            gpu.tri(vector(p), vector(normal), color);
-        }
-    })?;
+    let bounds =
+        scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, visible_layers, visibility, |material, points, normals| {
+            let color = match material {
+                Material::Substrate => substrate,
+                Material::Copper => copper,
+            };
+            for (p, normal) in points.into_iter().zip(normals) {
+                gpu.tri(vector(p), vector(normal), color);
+            }
+        })?;
     Ok((bounds, gpu))
 }
 
@@ -89,7 +90,8 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: 
         ao_samples: 0,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         occlusion: false,
-        ssaa: 1.0,
+        // The shared viewport falls back to native resolution when the target budget is exceeded.
+        ssaa: 2.0,
         hover_tint: [0.0; 3],
         selection_tint: [0.0; 3],
         hatch: Default::default(),

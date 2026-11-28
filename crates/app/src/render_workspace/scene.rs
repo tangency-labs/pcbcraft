@@ -19,8 +19,8 @@ impl Material {
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
-            Self::Substrate => [36, 134, 88, 255],
-            Self::Copper => [198, 140, 61, 255],
+            Self::Substrate => [48, 147, 105, 255],
+            Self::Copper => [231, 178, 103, 255],
         }
     }
 }
@@ -34,7 +34,7 @@ pub(super) fn visit(
     copper_offset_mm: f64,
     visible_layers: u64,
     visibility: Visibility,
-    mut emit: impl FnMut(Material, [Vec3; 3], Vec3),
+    mut emit: impl FnMut(Material, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
     let mut bounds = Bounds::EMPTY;
@@ -42,26 +42,32 @@ pub(super) fn visit(
         bounds.add(p);
     }
     let center = bounds.center();
-    let mut append = |material, points: [Vec3; 3]| {
+    let mut append = |material, points: [Vec3; 3], drill: Option<[i64; 2]>| {
         let [a, b, c] = points.map(|p| p - center);
         if let Some(normal) = (b - a).cross(c - a).normalized() {
-            emit(material, [a, b, c], normal);
+            let normals = if let Some([x, y]) = drill {
+                let drill = Vec3::new(x as f64 * 1e-6, y as f64 * 1e-6, 0.);
+                points.map(|p| Vec3::new(drill.x - p.x, drill.y - p.y, 0.).normalized().unwrap_or(normal))
+            } else {
+                [normal; 3]
+            };
+            emit(material, [a, b, c], normals);
         }
     };
     if mesh.triangles.is_empty() {
         return Err("The Board Outline produced no renderable faces.".into());
     }
-    if visible_layers == 0 || visibility.plating {
+    if visibility.substrate || visibility.plating {
         let plated = visibility.plating.then(|| PlatedDrills::collect(board, visibility));
         for triangle in mesh.triangles {
-            let on_barrel = plated.as_ref().is_some_and(|plated| plated.is_barrel(triangle.map(|i| mesh.positions_nm[i as usize])));
-            if on_barrel || visible_layers == 0 {
-                let material = if on_barrel { Material::Copper } else { Material::Substrate };
-                append(material, triangle.map(|i| positions[i as usize]));
+            let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize])));
+            if drill.is_some() || visibility.substrate {
+                let material = if drill.is_some() { Material::Copper } else { Material::Substrate };
+                append(material, triangle.map(|i| positions[i as usize]), drill);
             }
         }
     }
-    super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points))
+    super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
         .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }
@@ -86,21 +92,21 @@ impl PlatedDrills {
 
     /// Identify a round plated wall on the existing mesh so its copper finish shares the
     /// substrate's exact render edge. A radial midpoint check rejects unrelated outline chords.
-    fn is_barrel(&self, points: [[i64; 3]; 3]) -> bool {
+    fn barrel_center(&self, points: [[i64; 3]; 3]) -> Option<[i64; 2]> {
         const ROUNDING_NM: i64 = 4;
         let [[x, y, z], b, c] = points;
         if b[2] == z && c[2] == z {
-            return false;
+            return None;
         }
         let extent = self.max_radius + ROUNDING_NM;
-        self.holes.range(([x - extent, i64::MIN], i64::MIN)..=([x + extent, i64::MAX], i64::MAX)).any(|&([cx, cy], diameter)| {
+        self.holes.range(([x - extent, i64::MIN], i64::MIN)..=([x + extent, i64::MAX], i64::MAX)).find_map(|&([cx, cy], diameter)| {
             let radius = diameter as f64 * 0.5;
             let distance = |px: f64, py: f64| (px - cx as f64).hypot(py - cy as f64);
             let on_rim = |[px, py, _]: [i64; 3]| (distance(px as f64, py as f64) - radius).abs() <= ROUNDING_NM as f64;
             let within_chord = |[px, py, _]: [i64; 3]| {
                 (distance((x + px) as f64 * 0.5, (y + py) as f64 * 0.5) - radius).abs() <= (super::copper::CHORD_NM + ROUNDING_NM) as f64
             };
-            points.into_iter().all(on_rim) && within_chord(b) && within_chord(c)
+            (points.into_iter().all(on_rim) && within_chord(b) && within_chord(c)).then_some([cx, cy])
         })
     }
 }

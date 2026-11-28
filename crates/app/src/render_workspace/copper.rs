@@ -20,7 +20,7 @@ const MM_PER_NM: f64 = 1e-6;
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
 /// Maximum chord error for round details in both the laminate and copper.
-pub(super) const CHORD_NM: i64 = 1_000;
+pub(super) const CHORD_NM: i64 = 500;
 
 /// Named copper records in physical order, including layers without copper objects.
 pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
@@ -47,8 +47,7 @@ struct Face {
     z: f64,
 }
 
-/// Emit exterior copper or the selected layers in physical stack order. Per-layer views can hide
-/// standalone via lands while leaving the openings in tracks and pads.
+/// Emit selected layers in physical stack order. Hiding via lands does not close drill openings.
 pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
@@ -64,17 +63,16 @@ pub(super) fn visit(
         .iter()
         .enumerate()
         .filter_map(|(index, layer)| {
-            if visible_layers != 0 && visible_layers & layer_bit(index) == 0 {
+            if visible_layers & layer_bit(index) == 0 {
                 return None;
             }
             let face = match layer.side {
                 Some(Side::Front) => front,
                 Some(Side::Back) => back,
-                None if visible_layers != 0 => {
+                None => {
                     let fraction = index as f64 / (stack.len() - 1) as f64;
                     Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction }
                 }
-                None => return None,
             };
             Some((layer.id, face))
         })
@@ -96,7 +94,7 @@ pub(super) fn visit(
             let (core, radius) = contour.rounded_core();
             let sides: Vec<_> = match pad.copper_layers {
                 Some(CopperLayers::Resolved { layers, .. }) => layers.iter().filter_map(|id| faces.get(id).copied()).collect(),
-                Some(CopperLayers::Unconfigured { binding }) if visible_layers == 0 => match binding {
+                Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => match binding {
                     CopperBinding::AllCopper => vec![front, back],
                     CopperBinding::ComponentSide => vec![if footprint.bottom { back } else { front }],
                 },
@@ -121,7 +119,7 @@ pub(super) fn visit(
     if !visibility.vias {
         return Ok(());
     }
-    let via_faces: Vec<_> = if visible_layers == 0 { vec![front, back] } else { faces.into_values().collect() };
+    let via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.into_values().collect() };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
