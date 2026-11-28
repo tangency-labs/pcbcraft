@@ -402,8 +402,9 @@ finding's subject text and pad occurrences. Because the work budget is derived
 from the 32 MiB source limit, any library that loads natively fits in one check,
 including desktop **Check library** on a registered folder. In release builds,
 full 32 MiB libraries used at most 18.74 work units per byte (packages mapping
-each of 1,024 terminals to its own pad), took at most 3.2 seconds to check and
-peaked at 1.3 GB resident memory. Exceeding either
+each of 1,024 terminals to its own pad), took at most 3.6 seconds to check and
+added at most 1.2 GB of resident memory beyond the library text already loaded.
+Exceeding either
 budget—for example, a folder whose findings exceed 4 MiB or a request that pulls
 thousands of large footprints from the loaded catalog—returns `invalid_params`
 with a size error and no partial report. In MCP, you can supply a smaller set of
