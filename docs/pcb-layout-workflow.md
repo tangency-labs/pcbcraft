@@ -135,7 +135,8 @@ the current orientation.
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
 When the camera has been still for 650 ms, the viewer starts a new ray-traced
-frame at the pane’s pixel resolution, within a size limit for large panes. The
+frame at the pane’s pixel resolution up to a 4K image budget. Smaller panes
+use supersampling to smooth fine edges when the GPU can accommodate it. The
 canvas shows progress while the renderer prepares shaders, builds the board
 scene, or traces the frame. Ray tracing needs a compatible hardware Vulkan or
 Metal adapter.

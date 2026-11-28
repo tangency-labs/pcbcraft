@@ -13,7 +13,8 @@ use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_render::{
     ProductMesh, ProductScene,
     job::{
-        CancelToken, DenoiseSettings, DirectionalLightOptions, DirectionalLights, ImageHost, ImageRequest, JobId, JobOptions, Phase, StudioLighting,
+        CancelToken, DenoiseSettings, DirectionalLightOptions, DirectionalLights, ErrorCode, ImageHost, ImageRequest, JobId, JobOptions, Phase,
+        StudioLighting, finishing::Finishing,
     },
     lighting::environment::EnvironmentSource,
 };
@@ -204,17 +205,21 @@ fn compatible(adapter: &wgpu::Adapter) -> bool {
     supports(&adapter.get_info()) && adapter.limits().max_storage_buffers_per_shader_stage >= 6
 }
 
+const SUPERSAMPLED_OUTPUT_PIXELS: u32 = 3_000_000;
+
 impl Pose {
-    /// Include the pane's physical pixel size in frame identity and bound large renders.
+    /// Request the pane's physical pixel size up to a 4K image budget.
     pub(super) fn for_viewport(camera: Camera, pixels: egui::Vec2) -> Self {
-        const MAX_EDGE: f64 = 2560.0;
-        const MAX_PIXELS: f64 = 3_000_000.0;
-        let width = f64::from(pixels.x).max(1.0);
-        let height = f64::from(pixels.y).max(1.0);
-        let scale = 1.0_f64.min(MAX_EDGE / width.max(height)).min((MAX_PIXELS / (width * height)).sqrt());
-        let size = [width, height].map(|edge| (edge * scale).floor().max(1.0) as u32);
-        Self { camera, size }
+        Self { camera, size: fit_image(pixels, 3840.0, 3840 * 2160) }
     }
+}
+
+/// Scale both dimensions together, keeping portrait and panoramic panes in proportion.
+fn fit_image(pixels: egui::Vec2, max_edge: f64, max_pixels: u32) -> [u32; 2] {
+    let width = f64::from(pixels.x).max(1.0);
+    let height = f64::from(pixels.y).max(1.0);
+    let scale = 1.0_f64.min(max_edge / width.max(height)).min((f64::from(max_pixels) / (width * height)).sqrt());
+    [width, height].map(|edge| (edge * scale).floor().max(1.0) as u32)
 }
 
 /// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
@@ -262,7 +267,7 @@ fn studio_environment() -> Result<Arc<EnvironmentSource>, String> {
         let elevation = FRAC_PI_2 - PI * (row as f64 + 0.5) / HEIGHT as f64;
         for column in 0..WIDTH {
             let azimuth = TAU * (column as f64 + 0.5) / WIDTH as f64;
-            let radiance = 0.38
+            let radiance = 0.30
                 + 0.18 * elevation.sin().max(0.0)
                 + 1.8 * softbox(azimuth, elevation, [75.0, 30.0], [37.0, 8.0])
                 + 2.8 * softbox(azimuth, elevation, [132.0, 57.0], [51.0, 27.0])
@@ -297,13 +302,17 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     let [width, height] = pose.size;
     // Directional lights illuminate both sides without putting emitter geometry in the camera view.
     let directional_lights = DirectionalLights::new(&[
-        DirectionalLightOptions { direction: [0.24, -0.4, 1.0], color: [1.0, 0.94, 0.86], intensity: 1.2 },
-        DirectionalLightOptions { direction: [-0.24, -0.4, -1.0], color: [1.0, 0.94, 0.86], intensity: 1.2 },
+        DirectionalLightOptions { direction: [0.38, -0.52, 1.0], color: [1.0, 0.98, 0.94], intensity: 1.05 },
+        DirectionalLightOptions { direction: [-0.38, -0.52, -1.0], color: [1.0, 0.98, 0.94], intensity: 1.05 },
     ])
     .map_err(|error| error.to_string())?;
+    let supersampling = if width * height <= SUPERSAMPLED_OUTPUT_PIXELS { 2 } else { 1 };
+    let samples = if grazing { 32 } else { 24 };
     let options = JobOptions {
-        samples: if grazing { 32 } else { 24 },
-        exposure_ev: 0.65,
+        samples: samples / supersampling,
+        supersampling,
+        exposure_ev: 0.30,
+        finishing: Finishing { contrast: 1.12, saturation: 1.10, ..Finishing::default() },
         max_depth: 3,
         lighting: Some(StudioLighting {
             environment: [if environment.is_some() { 0.0 } else { 0.55 }; 3],
@@ -311,7 +320,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
             ..StudioLighting::default()
         }),
         denoise: true,
-        denoise_settings: DenoiseSettings { passes: 3, strength: 1.0, firefly_suppression: true, ..DenoiseSettings::default() },
+        denoise_settings: DenoiseSettings { passes: 3, strength: 0.92, firefly_suppression: true, ..DenoiseSettings::default() },
         ..JobOptions::default()
     };
     // The selected ImageHost supplies the compute integrator. The per-request CPU raytrace
@@ -334,7 +343,18 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     let job_id = JobId { session: 1, serial, generation };
     // Carry navigation cancellation through CPU scene preparation as well as GPU execution.
     progress("Preparing ray-traced frame…");
-    let prepared = host.prepare_submission(scene, input, options, None, cancel.clone()).map_err(|error| error.to_string())?;
+    let prepared = match host.prepare_submission(scene.clone(), input.clone(), options, None, cancel.clone()) {
+        Err(error) if error.code == ErrorCode::LimitExceeded => {
+            // Preserve a usable preview if the adapter cannot admit the higher-resolution grid.
+            let [width, height] = fit_image(egui::vec2(width as f32, height as f32), 2560.0, SUPERSAMPLED_OUTPUT_PIXELS);
+            let fallback = ImageRequest { width, height, ..input };
+            let options = JobOptions { supersampling: 1, samples, ..options };
+            cancel.check().map_err(|error| error.to_string())?;
+            host.prepare_submission(scene, fallback, options, None, cancel.clone())
+        }
+        result => result,
+    }
+    .map_err(|error| error.to_string())?;
     let job = host.submit_prepared(job_id, generation, prepared).map_err(|error| error.to_string())?;
     progress("Ray tracing…");
     loop {
@@ -357,8 +377,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
     }
 }
 
-/// Declare green substrate and exposed conductor separately so the renderer resolves their
-/// roughness and metallic reflection using its native material model.
+/// Keep laminate, exposed copper, solder mask and legend distinct in the material model.
 fn material_mesh(material: Material, mesh: Mesh) -> Result<ProductMesh, String> {
     let (name, metallic, roughness) = match material {
         Material::Substrate => ("Board substrate", 0.0, 0.72),
@@ -385,6 +404,16 @@ fn material_mesh(material: Material, mesh: Mesh) -> Result<ProductMesh, String> 
 mod tests {
     use super::*;
     use crate::ViewId;
+
+    #[test]
+    fn ray_tracing_keeps_native_resolution_up_to_a_4k_image() {
+        let camera = Camera::default();
+        for (pane, expected) in
+            [([1728.0, 1152.0], [1728, 1152]), ([3840.0, 2160.0], [3840, 2160]), ([2160.0, 3840.0], [2160, 3840]), ([7680.0, 4320.0], [3840, 2160])]
+        {
+            assert_eq!(Pose::for_viewport(camera, pane.into()).size, expected);
+        }
+    }
 
     #[test]
     fn software_adapters_do_not_enable_ray_tracing() {
@@ -447,8 +476,6 @@ mod tests {
         let grazing = Pose { camera, ..overview };
         let camera = Camera { distance: scene.bounds.diagonal() * 0.035, ..Camera::default() };
         let close_up = Pose { camera, ..overview };
-        let mut coated = scene.clone();
-        coat_board(&mut coated).unwrap();
         let studio = studio_environment().unwrap();
         let capture = std::env::var_os("PCBCRAFT_RAYTRACE_CAPTURE_DIR").is_some();
         let mut serial = 0;
@@ -456,28 +483,17 @@ mod tests {
             if view == "close-up" && !capture {
                 continue;
             }
-            let stages = [("current", &scene, None), ("studio", &scene, Some(&studio)), ("coated", &coated, Some(&studio))];
-            let mut previous = None;
-            for (look, scene, environment) in stages {
-                if look != "studio" && !capture {
-                    continue;
-                }
-                let started = std::time::Instant::now();
-                serial += 1;
-                let frame = Frame { scene: scene.clone(), pose, environment: environment.cloned() };
-                let image = render(&host, serial, 0, frame, CancelToken::default(), |_| {}).unwrap();
-                println!("{view} / {look}: {:?}", started.elapsed());
-                assert_eq!(image.size, [1728, 1152]);
-                if view != "close-up" {
-                    assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
-                    assert_has_copper_and_substrate(&image);
-                }
-                if let Some(previous) = previous {
-                    assert_ne!(image.pixels, previous);
-                }
-                save_capture(&format!("{view}-{look}.png"), &image);
-                previous = Some(image.pixels);
+            let started = std::time::Instant::now();
+            serial += 1;
+            let frame = Frame { scene: scene.clone(), pose, environment: Some(studio.clone()) };
+            let image = render(&host, serial, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            println!("{view}: {:?}", started.elapsed());
+            assert_eq!(image.size, [1728, 1152]);
+            if view != "close-up" {
+                assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
+                assert_has_copper_and_substrate(&image);
             }
+            save_capture(&format!("{view}-studio.png"), &image);
         }
 
         let finished = build_scene(&project, Request { visible_layers: u128::MAX, ..request }, &CancelToken::default()).unwrap();
@@ -488,10 +504,22 @@ mod tests {
                 assert!(mesh.normals.iter().any(|normal| normal.z < -0.9));
             }
         }
+        let started = std::time::Instant::now();
+        let frame = Frame { scene: finished.clone(), pose: overview, environment: Some(studio.clone()) };
+        let image = render(&host, serial + 1, 0, frame, CancelToken::default(), |_| {}).unwrap();
+        println!("finished board: {:?}", started.elapsed());
+        assert!(image.pixels.iter().filter(|pixel| (1..=254).contains(&pixel.a())).count() > 200);
+        save_capture("finished-board.png", &image);
         if capture {
-            let frame = Frame { scene: finished, pose: overview, environment: Some(studio.clone()) };
-            let image = render(&host, serial + 1, 0, frame, CancelToken::default(), |_| {}).unwrap();
-            save_capture("finished-board.png", &image);
+            let started = std::time::Instant::now();
+            let camera =
+                Camera { yaw: -8_f64.to_radians(), pitch: 70_f64.to_radians(), distance: overview.camera.distance * 0.68, ..overview.camera };
+            let pose = Pose::for_viewport(camera, egui::vec2(3840.0, 2160.0));
+            let frame = Frame { scene: finished, pose, environment: Some(studio.clone()) };
+            let image = render(&host, serial + 2, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            println!("4K finished board: {:?}", started.elapsed());
+            assert_eq!(image.size, [3840, 2160]);
+            save_capture("finished-board-4k.png", &image);
         }
         if capture {
             let visibility = pcbcraft_chrome::render_workspace::Visibility { substrate: false, ..request.visibility };
@@ -502,7 +530,7 @@ mod tests {
             let camera = Camera { target, distance: 4.0, ..Camera::default() };
             let pose = Pose { camera, ..overview };
             let frame = Frame { scene, pose, environment: Some(studio) };
-            let image = render(&host, serial + 2, 0, frame, CancelToken::default(), |_| {}).unwrap();
+            let image = render(&host, serial + 3, 0, frame, CancelToken::default(), |_| {}).unwrap();
             save_capture("plated-hole.png", &image);
         }
 
@@ -518,16 +546,6 @@ mod tests {
         let (copper_bottom, copper_top) = copper_z(1_usize);
         assert!(((copper_top - base_top) - super::super::copper::RAYTRACE_OFFSET_MM).abs() < 1e-9);
         assert!(((base_bottom - copper_bottom) - super::super::copper::RAYTRACE_OFFSET_MM).abs() < 1e-9);
-    }
-
-    /// Apply a thin clear coat over the green face material without changing the copper.
-    fn coat_board(scene: &mut ProductScene) -> Result<(), String> {
-        let board = scene.meshes.first_mut().ok_or("Missing board material.")?;
-        let [r, g, b] = board.color.map(srgb8_to_linear);
-        let coat = solidcraft_viewport::clear_coat::ClearCoat::new(0.65, 0.27, 1.49).map_err(|error| error.to_string())?;
-        let body = OpaqueSurface::new(Vec3::new(r, g, b), 0.0, 0.92, 1.0).map_err(|error| error.to_string())?;
-        board.surface = Some(body.with_clear_coat(coat));
-        Ok(())
     }
 
     fn save_capture(name: &str, image: &ColorImage) {

@@ -1,7 +1,7 @@
 use super::{copper, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
-use egui::{Context, Rect, Ui};
+use egui::{Context, Rect, Ui, emath::GuiRounding};
 use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::{
     Tokens,
@@ -647,7 +647,9 @@ impl PcbApp {
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
             let aspect = canvas.width() / canvas.height();
-            let pixels = canvas.size() * ui.ctx().pixels_per_point();
+            let pixels_per_point = ui.ctx().pixels_per_point();
+            let image_rect = canvas.round_to_pixels(pixels_per_point);
+            let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 state.camera.fit_aspect(bounds, f64::from(aspect));
             }
@@ -656,7 +658,7 @@ impl PcbApp {
                 && state.trace.submitted == Some(pose)
                 && let Some(texture) = &state.trace.texture
             {
-                painter.image(texture.id(), canvas, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
             } else {
                 gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
             }

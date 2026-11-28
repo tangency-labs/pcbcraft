@@ -39,10 +39,10 @@ impl Material {
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
-            Self::Substrate => [179, 145, 95, 255],
-            Self::Mask => [30, 106, 73, 255],
+            Self::Substrate => [152, 117, 75, 255],
+            Self::Mask => [20, 103, 55, 255],
             Self::Silkscreen => [234, 235, 224, 255],
-            Self::Copper => [231, 178, 103, 255],
+            Self::Copper => [226, 159, 78, 255],
         }
     }
 }
