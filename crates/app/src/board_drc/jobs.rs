@@ -312,6 +312,7 @@ enum Running<J: Work> {
 }
 #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
 impl<J: Work> Running<J> {
+    /// Returns the selected backend's captured source, or `None` after the incremental request is consumed.
     fn source(&self) -> Option<&J::Source> {
         match self {
             Self::Incremental(running) => running.source(),
@@ -336,6 +337,7 @@ impl<J: Work> Running<J> {
             Self::Native(running) => running.progress(),
         }
     }
+    /// Polls the selected backend, returning `None` while pending or the terminal completion when ready.
     fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
         match self {
             Self::Incremental(running) => running.poll(),
