@@ -233,8 +233,7 @@ impl<'de> Deserialize<'de> for ConnectionKind {
 }
 
 /// Severity assigned to one cell of the pin-type conflict table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConflictSeverity {
     /// Connection is allowed and produces no ERC finding.
     Ok,
@@ -274,6 +273,19 @@ impl ConflictSeverity {
             Self::Warning => Self::Error,
             Self::Error => Self::Ok,
         }
+    }
+}
+
+impl Serialize for ConflictSeverity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ConflictSeverity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom(format!("unknown ERC conflict severity `{text}`")))
     }
 }
 

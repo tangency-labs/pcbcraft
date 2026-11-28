@@ -44,6 +44,9 @@ Every cell holds one of three severities:
 - `W` (`warning`) — suspicious connection that warrants review.
 - `E` (`error`) — invalid electrical connection or direct contention risk.
 
+The severity type encodes and decodes only the exact JSON strings `"ok"`,
+`"warning"`, and `"error"`. Object forms such as `{"warning":null}` are invalid.
+
 The table is strictly symmetric (`get(a, b) == get(b, a)`). Canonical cell keys
 use `<first>:<second>` with `first <= second` in the table order below. Resetting
 to defaults restores this exact matrix.

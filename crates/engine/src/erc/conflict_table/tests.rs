@@ -264,15 +264,19 @@ fn parsing_accepts_all_canonical_keys_and_refuses_invalid_inputs() {
         assert!(err.contains("unknown ERC connection kind"), "unexpected error for `{bad}`: {err}");
     }
 
-    for severity in ConflictSeverity::ALL {
+    for (severity, canonical_json) in
+        [(ConflictSeverity::Ok, r#""ok""#), (ConflictSeverity::Warning, r#""warning""#), (ConflictSeverity::Error, r#""error""#)]
+    {
         assert_eq!(ConflictSeverity::parse(severity.as_str()), Some(severity));
-        let encoded = serde_json::to_string(&severity).unwrap();
-        assert_eq!(serde_json::from_str::<ConflictSeverity>(&encoded).unwrap(), severity);
+        assert_eq!(serde_json::from_str::<ConflictSeverity>(canonical_json).unwrap(), severity);
+        assert_eq!(serde_json::to_string(&severity).unwrap(), canonical_json);
     }
     for bad in ["", "Ok", "warn", "fatal", "error "] {
         assert_eq!(ConflictSeverity::parse(bad), None, "unexpectedly accepted `{bad}`");
-        let err = serde_json::from_str::<ConflictSeverity>(&json!(bad).to_string()).unwrap_err().to_string();
-        assert!(err.contains("unknown variant"), "unexpected error for `{bad}`: {err}");
+        assert!(serde_json::from_str::<ConflictSeverity>(&json!(bad).to_string()).is_err(), "accepted `{bad}` as JSON");
+    }
+    for bad in [r#"{"warning":null}"#, r#"["warning"]"#, "null", "1", "true"] {
+        assert!(serde_json::from_str::<ConflictSeverity>(bad).is_err(), "accepted non-string JSON `{bad}`");
     }
 
     for pair in ConflictPair::all() {
