@@ -436,7 +436,8 @@ impl Turn {
 
 /// Join every hole to the outer contour with cut-ins all in one direction and write the short
 /// arcs with lines. The next direction is tried when one would leave a cut-in tangent to an arc,
-/// too close to its own hole, too close to another edge, or a line beyond [`MAX_DEVIATION_NM`];
+/// too close to its own hole, too close to another edge, a line beyond [`MAX_DEVIATION_NM`], or
+/// lines that enclose no copper;
 /// each candidate keeps its own measurements until it passes. Refuses with the first direction's
 /// reason when none works.
 fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, String> {
@@ -449,6 +450,10 @@ fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> R
         let mut trial = Stats::default();
         let candidate = bridge_in(turned, &mut trial).and_then(|contour| {
             let contour = straighten(contour.iter().map(|segment| turn.segment(segment, true)).collect(), &mut trial);
+            // Short arcs written as their chords can leave lines that retrace each other.
+            if area(&contour) <= 0. {
+                return Err("Once its short arcs are written as lines, the contour encloses no copper.".into());
+            }
             if trial.deviation_nm > MAX_DEVIATION_NM {
                 return Err(format!(
                     "A short arc written as lines would lie {:.0} nm from the fill, more than the {MAX_DEVIATION_NM:.0} nm tolerance.",
@@ -1196,6 +1201,22 @@ mod tests {
         let loops = [arc_loop(1, 0), arc_loop(-1, 2 * 100_005 + 2_420)];
         let error = separated(&loops, std::iter::empty()).unwrap_err();
         assert!(error.contains("1 µm"), "{error}");
+    }
+
+    /// A cap whose short arc becomes its chord would be written as two reversed lines that
+    /// enclose nothing; it is refused, while a quarter-turn cap keeps its arc and is written.
+    #[test]
+    fn a_contour_left_without_copper_by_its_short_arcs_is_refused() {
+        let cap = |end: Vertex| {
+            let mut stats = Stats::default();
+            let start = (10_100, 0);
+            let arc = shape(start, end, Some(([0., 0.], 10_100., false)), &mut stats);
+            let contour = vec![Segment { start, exact: float(start), shape: arc }, Segment { start: end, exact: float(end), shape: Shape::Line }];
+            bridge(contour, Vec::new(), &mut stats)
+        };
+        let error = cap((9_900, 2_000)).unwrap_err();
+        assert!(error.contains("no copper"), "{error}");
+        assert!(cap((0, 10_100)).is_ok());
     }
 
     /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
