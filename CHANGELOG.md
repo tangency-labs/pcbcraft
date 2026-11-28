@@ -169,6 +169,12 @@ and removed through pin context menus. A focused check reports unmarked pins and
 connected, missing or incompatible marker targets. Marker-bearing projects use
 project/19; projects without markers retain their existing low-level encoding.
 
+**Analyze → ERC** runs the no-connect rule across the schematic and shows its
+findings. `schematic.run_erc` runs the same check through MCP, and
+`schematic.erc_report` reads the editor's latest report without rerunning the
+check, even while the dialog is open. An edit, Undo or Redo marks the report
+stale until the next run. Reports are not saved with the project.
+
 DRC runs against an immutable snapshot while the editor remains interactive, with
 stage progress, cancellation and replacement by the latest rerun. Native workers
 and browser batches use the same checker. Edits, rule changes and project/view

@@ -2039,7 +2039,7 @@ fn no_connect_show_focuses_the_detached_source_window() {
     focus(&mut h, &peer, true);
     let source = h.state().views.hosts[&HostId(1)].focused;
     h.state_mut().bind_editor_host(HostId(1));
-    h.state_mut().inspect_no_connects();
+    h.state_mut().run_erc();
     h.state_mut().bind_editor_host(HostId::ROOT);
     h.run();
     focus(&mut h, &peer, false);
@@ -2051,6 +2051,66 @@ fn no_connect_show_focuses_the_detached_source_window() {
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
     assert_eq!(h.state().views.view(source).unwrap().schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Closing the source schematic leaves ERC readable, but a live PCB view cannot authorize its
+/// actions. They become available again when the surviving view switches to the schematic.
+#[test]
+fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{erc, no_connect};
+
+    let (mut h, peer) = multi_window();
+    let project = h.state().session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(no_connect::SET, &json!({"target": &target, "marked": true, "expected_revision": revision}));
+    detach(&mut h);
+    {
+        let app = h.state_mut();
+        app.views.active.switch(Workspace::Board, &app.session);
+        app.bind_editor_host(HostId(1));
+        app.run_erc();
+        app.bind_editor_host(HostId::ROOT);
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let source = inspection.source.view();
+    assert_eq!(h.state().views.owner(source), Some(HostId(1)));
+    let (shown, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert_eq!(shown.no_connect().unwrap().total_markers, 1);
+    let before = h.state().session.snapshot().unwrap();
+
+    peer.borrow_mut().close = true;
+    h.run_steps(3);
+    assert!(h.state().views.view(source).is_none());
+    assert_eq!(h.state_mut().views.all_mut().count(), 1);
+    assert!(matches!(h.state().views.active.target(), Some(DocumentTarget::Board(_))));
+    h.get_by_label("R1 pin 1 · Intentionally unconnected");
+    h.get_by_label("Open a schematic view to navigate.");
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        let button = h.get_by_label(action);
+        assert!(button.accesskit_node().is_disabled(), "{action}");
+        button.click();
+        h.run();
+    }
+    let pcb = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().set_no_connect(pcb, target.into(), false);
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), shown.revision);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+
+    let app = h.state_mut();
+    app.views.active.switch(Workspace::Schematic, &app.session);
+    h.run();
+    assert!(h.query_by_label("Open a schematic view to navigate.").is_none());
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
+    }
+    click(&mut h, "Remove marker");
+    let session = &h.state().session;
+    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
 }
 
 /// Detached PCB tools use that host's input, cancel on focus loss, and commit through the shared
