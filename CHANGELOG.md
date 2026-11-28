@@ -12,10 +12,22 @@ lifecycle document and keep their byte reuse, removing the last adopted
 assessment removes the document, and an older project header that carries it is
 refused.
 
+- Edit references, values, component fields and footprint assignments on several components in one undo step through the shared `part.set_fields` command (#83). Rows are physical components, so a multi-unit part is one row; the whole edit is validated before anything changes, fields a row does not name are kept, and `dry_run` lists every field the edit would change. See [part commands](docs/automation/part-commands.md).
+- Rotating or mirroring a schematic symbol in place no longer moves a net label onto another of its pins. Labels stay where they are, so a label on one pin could end up on another and silently join that pin's net; the edit is now refused with a message naming the label and the pin.
+- Moving, rotating or mirroring schematic symbols no longer joins two nets when a wire that follows a moved pin would run through a net label or power symbol of another net. The edit is refused with a message naming the label, so the wire can be rerouted first.
 - A multi-item schematic selection (symbols, wires and net labels) now mirrors with **X**, **Y** or the Capture ribbon's Mirror buttons as one undo step, through the shared `schematic.mirror_items` command. The group is reflected about its center, snapped so pins and wire corners stay on the grid; symbols compose the mirror with their rotation as single-symbol mirroring does, net labels flip their text direction, and wires to unselected parts stay on their pins. Mirroring twice on the same axis restores the saved project. A single selected symbol keeps using `schematic.mirror_symbol`.
+- Check for polarized packages with no readable orientation using `pcb.check_assembly`. The read-only report warns once per package revision when symmetrical lands, silkscreen and fabrication artwork leave its orientation ambiguous and no zero orientation is declared. Read-only headless sessions can run it. New footprint exports and publications use `pcbcraft-footprint/7`, which is `pcbcraft-footprint/6` plus an optional orientation statement; earlier footprint formats stay readable, refuse the statement and keep their bytes when pinned, and assembly output profiles are unchanged.
 - `pcbcraft-cli --help` reports the [oldest readable split project entry-point format](docs/formats/native-project-storage.md#compatibility-and-fixtures), `pcbcraft-project/5`.
+- Opening a project saved by a newer PCBCraft names the newer format and the newest one this version reads, for every project document and packed manifest, instead of reporting an unrelated field. See [native project storage](docs/formats/native-project-storage.md#compatibility-and-fixtures).
 - **Analyze → Rules → Working voltage** lets designers declare and inspect a working-voltage requirement (`DC` or `Peak AC`, referenced to `Earth` or a named net) on a saved net or net class, backed by the shared `electrical_intent.set` and `electrical_intent.inspect` MCP commands. Reports state the authored source, mark the requirement unverified (no ERC, DRC or solver consumes it yet), and flag `needs_review` with the reason when an owning or reference net is split, merged, left ambiguous, or deleted. Native saves use `pcbcraft-project/68` and, for registered boards, `pcbcraft-instances/12` whether or not a declaration is present. Files using the previous headers still open and migrate on save. Declarations are optional `authored_intent` fields, and the project envelope versions those fields inside the unchanged `pcbcraft-net-classes/1` catalog.
 - Add shared exact circular arc contact geometry (`board::arc::geometry::ArcGeometry`) and wire circular arcs into board copper connectivity (`copper`, `copper_nets`, `copper_with_nets`), ratsnest, via inspection and the engine `copper_shorts` primitive. Clearance queries, DRC, copper preparation, transforms, clipboard, fabrication and PCB editing keep refusing arc boards until follow-up PRs account for arcs.
+
+A self-contained KiCad 6–10 schematic can be imported as a new project, through
+`project.import_kicad_schematic` in headless MCP or `pcbcraft-cli import-kicad`.
+Symbols, units, references, values, fields, fitting and exclusion flags, power
+symbols, wires, labels and no-connects carry over; the import refuses, with
+reasons, anything that would change which pins connect, such as KiCad 10 jumper
+pin groups, and lists what it left out. See [KiCad schematic import](docs/schematic/kicad-import.md) (#60).
 
 Pane headers support explicit up/down and left/right splits, with previews and
 saved orientation. Dragging between panes moves the existing view and collapses
@@ -23,8 +35,11 @@ its old slot. Splitting a pane itself opens another view. Separate Split window
 up/down targets move the existing pane across the full window, and live commands
 expose both placement scopes.
 
+- The Net Inspector's **Across sheets** section and the read-only `nets.sheet_overview` command list every net that reaches more than one sheet, with each sheet's page, name and how the net arrives: global label, power symbol, hierarchical label, sheet pin or a shared part terminal. Drawing this flow on the root sheet remains a follow-up.
+- The built-in Assistant requests a compact MCP command catalog with `list_commands` and `detail: false`, so it can read the full list of command IDs and short summaries within its tool output limit. `list_commands` still returns full descriptors by default, and `describe_command` returns the schema for an individual command (#636).
 - Live MCP UI input (`ui.click`, `ui.drag`, `ui.key`, `ui.text`, `ui.move`, `ui.scroll`) now works in detached editor windows as well as the main window. Input needs the addressed window's focus and current layout, and is cancelled on focus loss, physical input, a resize, redocking, closing the window or a revoked connection. See [UI automation](docs/automation/ui-automation.md).
 - Live MCP can size a native window for a recording: `ui.resize` requests a client size in logical points and `ui.window` reports the measured size, scale and maximized/fullscreen state, with the request shown as applied, pending or constrained. See [UI automation](docs/automation/ui-automation.md#size-a-window-for-recording).
+- Copper zones can remove islands that touch no pad, via or track of their net (**Remove unconnected islands** in zone Properties, `remove_unconnected_islands` in zone options). Fill inspection now lists each removed island with its reason, area and bounds (#232). Normal board saves and packed exports use `pcbcraft-board/59`, even without zones. Each saved zone records the option explicitly; boards in format 43 or earlier supported formats load with it off.
 - Resolve complete pin/pad counterpart sets through the engine and the read-only `resolve_counterparts` MCP tool, including shared symbol-unit appearances, multiple lands per terminal and explicit unavailable states. Existing singular `cross_probe` responses are unchanged; exact cross-view pin/pad highlighting remains a follow-up.
 
 Pins and Pads can now be selected for inspection through their per-view filters,
@@ -35,10 +50,11 @@ project edits and reopened documents do not restore stale inspection selections.
 
 `pcb.set_test_point` marks individual placed pads and vias for assembly or
 bare-board fabrication testing. The two marks are independent, name the board
-face, and survive Undo/Redo and native save/reopen. Saved boards now use board
-format 43: the format 42 records plus optional marks. Format 42 boards still
-open and refuse marks, and earlier releases refuse format 43. Clearing the last
-mark keeps format 43. This change does not add reports.
+face, and survive Undo/Redo and native save/reopen. Board format 43 introduced
+optional marks alongside the format 42 records, and format 59 retains those
+marks. Format 42 boards still open but reject stored marks. Releases predating
+format 43 cannot read it. Clearing the last mark omits the list without
+changing the current save format. This change does not add reports.
 
 `list_commands` adds the command API version, a catalog revision and the
 optional protocol features the build offers, so an agent can tell when the

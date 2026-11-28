@@ -41,6 +41,8 @@ into its own window. **Dock Assistant** returns it to the workspace.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
 
+[![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
+
 The Assistant talks to a coding agent you already have, over the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP), as SolidCraft's agent chat does.
 PCBCraft finds installed agents by itself: Claude Code (through
@@ -162,7 +164,9 @@ The live connection runs every project command in `list_commands`, such as
 `schematic.delete_wire` or `edit.undo`, in the window's own session, so the
 editor and the agent share one undo history and the status bar names each edit
 (for example **Delete Wire through MCP**). `project.new` waits until the open
-project's unsaved changes are saved or discarded in the editor. Commands normally
+project's unsaved changes are saved or discarded in the editor. Headless-only
+commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
+live `list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
@@ -276,7 +280,7 @@ another command.
 ## Net wire appearance
 
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
-override and identity status. `nets.set_appearance` takes `expected_revision`,
+override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
 a net `target` and an `appearance` patch. Send an RGB `color` array or a
 `width_cp` integer from 50 to 800 hundredths of a point to set those channels.
 Use a nonempty `clear` array naming `color` or `width_cp` to remove individual

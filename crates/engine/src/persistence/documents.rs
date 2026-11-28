@@ -90,6 +90,7 @@ const WIRE_END_SHEET_FORMAT: &str = "pcbcraft-sheet/8";
 const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
+pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -113,9 +114,10 @@ const TEARDROP_BOARD_FORMAT: &str = "pcbcraft-board/37";
 const GROUP_BOARD_FORMAT: &str = "pcbcraft-board/41";
 /// The format 42 vocabulary without test-point marks; still read, never written.
 const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
-/// Current board write format: the format 42 vocabulary plus optional test-point marks, with an
-/// optional setup and optional authored records.
-pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/43";
+/// The format 43 vocabulary adds optional test-point marks; still read, never written.
+const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
+/// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
+pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -291,7 +293,7 @@ impl ProjectDocument {
 /// Resolve a stored project's sole physical path before bounded filesystem reads.
 /// Full decoding still validates identities, schemas and exact document ownership.
 pub fn project_board_path(entry: &[u8]) -> Result<Option<String>, String> {
-    let project: ProjectDocument = serde_json::from_slice(entry).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
     let (records, layout) = project.registry()?;
     if let Some(layout) = layout {
         Ok(layout.folder.map(|folder| {
@@ -304,20 +306,20 @@ pub fn project_board_path(entry: &[u8]) -> Result<Option<String>, String> {
 
 /// Read an explicit board identity from the typed project registry without using a path as identity.
 pub fn project_registered_board_id(entry: &[u8]) -> Result<Option<Uuid>, String> {
-    let project: ProjectDocument = serde_json::from_slice(entry).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
     Ok(project.registry()?.0.and_then(|records| records.first().map(|record| record.id)))
 }
 
 /// Read the declared storage namespace without guessing ownership from directory contents.
 pub fn project_layout_root(entry: &[u8]) -> Result<Option<String>, String> {
-    let project: ProjectDocument = serde_json::from_slice(entry).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
     Ok(project.registry()?.1.map(|layout| layout.root))
 }
 
 /// Resolve only the registered current-format instance document; older layouts own no such file.
 /// Schematic-only records are embedded in the entry point and have no separate managed path.
 pub fn project_instances_path(entry: &[u8]) -> Result<Option<String>, String> {
-    let project: ProjectDocument = serde_json::from_slice(entry).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
     if !matches!(
         project.layout_format(),
         OCCURRENCE_PROJECT_FORMAT
@@ -390,7 +392,7 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     teardrops: Option<Vec<crate::board::teardrop::Record>>,
     #[serde(default, deserialize_with = "present")]
-    zones: Option<Vec<crate::board::zones::Zone>>,
+    zones: Option<Vec<Box<serde_json::value::RawValue>>>,
     #[serde(default, deserialize_with = "present")]
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
@@ -479,7 +481,7 @@ pub fn is_document_path(path: &str) -> bool {
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
-    let mut project: ProjectDocument = parse(documents, ENTRY_POINT)?;
+    let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -746,7 +748,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
-                let instance: InstancesDocument = parse(documents, &path)?;
+                let instance: InstancesDocument = parse_versioned(documents, &path)?;
                 let registered = registrations.as_ref().and_then(|records| records.first()).map(|record| record.id);
                 let canonical_header = canonical_instances == Some(instance.format.as_str());
                 if current_format && !canonical_header && instance.net_registry.as_ref().is_some_and(crate::nets::Registry::has_authored_intent) {
@@ -863,8 +865,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut parsed_sheets = Vec::with_capacity(project.sheets.len());
     // Read all interfaces before resolving parent-side endpoint ownership.
     for reference in &project.sheets {
-        let mut sheet: SheetDocument = parse(documents, &reference.file)?;
-        let current = sheet.format == CURRENT_SHEET_FORMAT;
+        let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
+        let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
+        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
+        if explicit_pins != has_pin_positions {
+            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -874,7 +881,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -1069,7 +1076,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let board: BoardDocument = if has_board {
         let path = board_path.as_deref().ok_or("missing registered board document path")?;
         used.insert(path.to_owned());
-        parse(documents, path)?
+        parse_versioned(documents, path)?
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
@@ -1094,10 +1101,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let current = board.format == CURRENT_BOARD_FORMAT || board.format == UNMARKED_BOARD_FORMAT;
+    let has_island_policy = board.format == CURRENT_BOARD_FORMAT;
+    let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
+    let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
-    if (board.format != CURRENT_BOARD_FORMAT && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43 and a nonempty array.".into());
+    if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
+        return Err(format!("board.json: test-point marks require format 43 or {CURRENT_BOARD_FORMAT} and a nonempty array."));
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
@@ -1117,17 +1126,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let assigned_vias = board.format == ASSIGNED_VIA_BOARD_FORMAT;
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
-        return Err("board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42 or 43; format 24 requires an assignment.".into());
+        return Err(format!(
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 24 requires an assignment."
+        ));
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
     let stacked = board.format == STACK_BOARD_FORMAT;
     if (profiled && board.assembly_profiles.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
-        return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42 or 43. Format 22 requires at least one profile."
-                .into(),
-        );
+        return Err(format!(
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}. Format 22 requires at least one profile."
+        ));
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
         return Err("board.json: an empty assembly_profiles array is not allowed".into());
@@ -1137,10 +1147,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (originated && board.placement_origin.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
-        return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42 or 43, and format 21 requires a placement origin."
-                .into(),
-        );
+        return Err(format!(
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}, and format 21 requires a placement origin."
+        ));
     }
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
@@ -1150,10 +1159,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !zoned && !originated && !profiled && !stacked && board.zones.is_some())
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
-        return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42 or 43 and a nonempty array; format 20 requires zones."
-                .into(),
-        );
+        return Err(format!(
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
+        ));
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
     if (ruled && board.rules.is_none())
@@ -1405,8 +1413,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (CURRENT_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
-        (CURRENT_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
+        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1473,11 +1481,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
-        return Err("board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42 or 43; format 25 requires at least one of them.".into());
+        return Err(format!(
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 25 requires at least one of them."
+        ));
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
-        return Err("board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42 or 43; format 23 requires at least one of them.".into());
+        return Err(format!(
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 23 requires at least one of them."
+        ));
     }
     let mut definitions = Vec::new();
     let mut symbol_copies = BTreeMap::new();
@@ -1488,6 +1500,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V7)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1495,7 +1508,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             {
                 return Err(format!("{path}: saved symbol identity does not match its file name"));
             }
-            if !pin_function_format && definition.format() == crate::library::SYMBOL_FORMAT_V5 {
+            if !pin_function_format && definition.format_version >= 5 {
                 return Err(format!("{path}: alternate-capable symbol definitions are not allowed in {incoming_format}."));
             }
             symbol_copies.insert((definition.library.clone(), definition.id.clone(), definition.revision()), definition);
@@ -1519,7 +1532,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             }
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
-                let definition = crate::board::definition::read_saved(bytes).map_err(|e| format!("{path}: {e}"))?;
+                let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
+                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    Err(format!("{path}: {error}"))
+                })?;
                 if definition.key() != key {
                     return Err(format!("{path}: footprint identity does not match its file name"));
                 }
@@ -1715,12 +1731,33 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             class.authored_intent.validate_split_baselines(None, &project_data.net_registry.records)?;
         }
     }
-    let mut zones = board.zones.unwrap_or_default();
+    let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
     zones.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project_data.board).zones = zones;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
+}
+
+/// Check the stored field's presence before decoding the shared command/model record,
+/// whose default intentionally accepts omitted options from older boards and commands.
+fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Result<crate::board::zones::Zone, String> {
+    #[derive(Deserialize)]
+    struct ZonePolicy {
+        options: Policy,
+    }
+    #[derive(Deserialize)]
+    struct Policy {
+        #[serde(default, deserialize_with = "present")]
+        remove_unconnected_islands: Option<bool>,
+    }
+    let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
+    if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
+        return Err(format!(
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
+        ));
+    }
+    serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
 
 /// Version 2 retains its original field vocabulary; migration preserves labels and dimensions
@@ -1788,6 +1825,90 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> Result<T, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
+}
+
+/// A project document whose format tag names the release that wrote it.
+trait Versioned {
+    /// The newest format of this document's family that this build reads.
+    const NEWEST: &'static str;
+    /// The stored format tag.
+    fn format(&self) -> &str;
+}
+
+impl Versioned for ProjectDocument {
+    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
+impl Versioned for InstancesDocument {
+    const NEWEST: &'static str = CURRENT_INSTANCES_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
+impl Versioned for SheetDocument {
+    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
+impl Versioned for BoardDocument {
+    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
+/// Parse a required versioned document, refusing one from a newer release before any field check.
+fn parse_versioned<T: serde::de::DeserializeOwned + Versioned>(documents: &Documents, path: &str) -> Result<T, String> {
+    let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
+    read_versioned(path, bytes)
+}
+
+/// Parse versioned bytes. A newer format is refused first, so neither a later release's
+/// fields nor its rules are reported in its place. When the typed parse fails, only the tag is
+/// read again; a document that is not newer keeps its own parse error.
+fn read_versioned<T: serde::de::DeserializeOwned + Versioned>(path: &str, bytes: &[u8]) -> Result<T, String> {
+    match serde_json::from_slice::<T>(bytes) {
+        Ok(document) => refuse_newer_format(path, document.format(), T::NEWEST).map(|()| document),
+        Err(error) => {
+            refuse_newer_tag(path, bytes, T::NEWEST)?;
+            Err(format!("{path}: {error}"))
+        }
+    }
+}
+
+/// Read only the format tag of a document that failed its full parse, refusing it when newer.
+/// Unreadable JSON or a missing tag is left to the caller's own error.
+fn refuse_newer_tag(path: &str, bytes: &[u8], newest: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Tag {
+        format: String,
+    }
+    match serde_json::from_slice::<Tag>(bytes) {
+        Ok(tag) => refuse_newer_format(path, &tag.format, newest),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Refuse a format tag of the same family as `newest` with a higher number, naming both.
+/// Older, retired, foreign or malformed tags pass, so the caller's own checks report them.
+pub(super) fn refuse_newer_format(path: &str, format: &str, newest: &str) -> Result<(), String> {
+    /// Split `family/number`, or `None` when the tag has no numeric version.
+    fn split(tag: &str) -> Option<(&str, u64)> {
+        let (family, number) = tag.split_once('/')?;
+        Some((family, number.parse().ok()?))
+    }
+    match (split(format), split(newest)) {
+        (Some((family, found)), Some((known, readable))) if family == known && found > readable => {
+            Err(format!("{path}: saved by a newer PCBCraft in format {format}; this version reads formats up to {newest}."))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
@@ -2834,7 +2955,8 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
 
 /// Begin a sheet in the current format, retaining any authored paper and its parameters.
 fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> Result<(), String> {
-    write!(bytes, "{{\n  \"format\": \"{CURRENT_SHEET_FORMAT}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
+    let format = if sheet.labels.iter().any(|label| label.parent_pin.is_some()) { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+    write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {
         writeln!(bytes, "  \"page\": {},", json(&page.record())?).map_err(|e| e.to_string())?;
         write_parameters(bytes, &sheet.parameters)?;
