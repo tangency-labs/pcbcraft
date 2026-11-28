@@ -866,9 +866,11 @@ status bar shows the result, and an edit marks it out of date until **Run again*
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
 input; closing the card or leaving its view also cancels it. **Run again** keeps
-only the latest queued request. An edit, rule change or
-project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
+only the latest queued request. If the board changes while a check runs, the
+completed report still shows the revision it checked and is marked out of date.
+Stale findings stay readable but cannot be used for navigation or canvas markers.
+Reopening the project or switching boards discards in-flight results for the
+previous view. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. Both the

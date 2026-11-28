@@ -1875,11 +1875,13 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert!(h.query_by_label_contains("out of date").is_none());
-    let board = h.state().views.active.board.target;
-    assert!(!h.state().views.active.board.drc.markers(board).is_empty(), "open findings mark the canvas");
+    let app = h.state();
+    let board = app.views.active.board.target;
+    assert!(!app.views.active.board.drc.markers(&app.session, board).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
-    assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
+    let app = h.state();
+    assert!(app.views.active.board.drc.markers(&app.session, board).is_empty(), "closing the card clears its markers");
 }
 
 /// Keep a legal routed connection while accepting two independently named schematic nets.
@@ -1946,7 +1948,7 @@ fn drc_shows_and_focuses_an_existing_short() {
     h.get_by_label(&label).click();
     h.run();
     let app = h.state();
-    assert!(app.views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+    assert!(app.views.active.board.drc.markers(&app.session, Some(board)).iter().any(|(_, focused)| *focused));
     assert_eq!(app.views.active.id(), pcb);
     let project = app.session.project().unwrap();
     assert_eq!(app.views.board_highlight_for(pcb, &app.session), project.board_view(board).unwrap().footprint_ids().collect());

@@ -259,10 +259,10 @@ impl<J: Work> Queue<J> {
             .or_else(|| self.active.as_ref().and_then(Running::source))
             .is_some_and(|s| s.is_current(session))
     }
-    /// Only current captured work may continue against the displayed board.
-    pub fn current(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
+    /// A DRC snapshot can finish after an edit, but never transfers to another board or opening.
+    pub(super) fn same_open_board(&self, session: &pcbcraft_engine::Session, target: Option<pcbcraft_engine::board::view::BoardTarget>) -> bool {
         let source = self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source));
-        source.is_some_and(|s| Some(s.target()) == target && s.is_current(session))
+        source.is_some_and(|s| s.is_same_open_board(session, target))
     }
     /// The retained queue has capacity two, including the executing request.
     pub fn busy(&self) -> bool {

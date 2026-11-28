@@ -1586,7 +1586,7 @@ impl PcbApp {
                         ui.label(dim(status));
                     }
                     if !empty {
-                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                        ui.label(dim(self.views.active.board.drc.status(&self.session, self.views.active.board.target)));
                     }
                     if let Some(status) = self.views.active.board.fills.status() {
                         ui.add(egui::Label::new(dim(status)).truncate());

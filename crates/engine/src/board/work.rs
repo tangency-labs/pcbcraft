@@ -28,14 +28,21 @@ impl Source {
     pub(crate) fn fill_current(&self) -> bool {
         Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
     }
+    /// Whether this source still belongs to the displayed board in the same project opening.
+    /// This allows read-only display of stale data, not use as current results.
+    pub fn is_same_open_board(&self, session: &Session, target: Option<BoardTarget>) -> bool {
+        Some(self.target) == target
+            && Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && self.opening == session.history_root_revision()
+            && session.project().is_some_and(|p| p.board_view(self.target).is_some())
+    }
+
     /// Reject a different session, project reopening, changed rules or replaced snapshot.
     pub fn is_current(&self, session: &Session) -> bool {
         self.fill_current()
-            && Arc::ptr_eq(&self.session, &session.clearance_identity)
-            && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))
-            && self.snapshot.board_view(self.target).is_some()
+            && self.is_same_open_board(session, Some(self.target))
     }
 }
 
