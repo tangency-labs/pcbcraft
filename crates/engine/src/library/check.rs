@@ -20,7 +20,7 @@ use crate::{
 };
 use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -226,6 +226,9 @@ const ALL_STAGES: &[Stage] = &[Stage::Edit, Stage::Publish, Stage::Place];
 /// The lowest severity an override may give a required rule.
 const REQUIRED_FLOOR: Severity = Severity::Warning;
 
+/// Maximum number of severity overrides supplied to the command.
+pub(crate) const MAX_SEVERITY_OVERRIDES: usize = 64;
+
 /// One registered rule: its identity, its default severity, the stages it runs at and whether an
 /// override may lower it below [`REQUIRED_FLOOR`]. Rules are found by their text identity, so a
 /// rule set can grow without changing how overrides or reports name them.
@@ -237,6 +240,13 @@ pub struct Rule {
     pub required: bool,
 }
 
+impl Rule {
+    /// Required rules may not be overridden below the shared floor.
+    fn accepts_override(self, severity: Severity) -> bool {
+        !self.required || severity >= REQUIRED_FLOOR
+    }
+}
+
 /// The built-in rules, in report order. Strict loading and publication refuse each of these
 /// defects, so every one is a required error that runs at every stage.
 pub const RULES: &[Rule] = &[
@@ -246,6 +256,22 @@ pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PackagePadNotInFootprint, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackagePadRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
 ];
+
+/// Publish each registered rule as an optional override, with only the severities it permits.
+pub(crate) fn severity_schema() -> Value {
+    let properties: serde_json::Map<String, Value> = RULES
+        .iter()
+        .map(|rule| {
+            let allowed: Vec<_> = [Severity::Error, Severity::Warning, Severity::Info]
+                .into_iter()
+                .filter(|&severity| rule.accepts_override(severity))
+                .map(Severity::id)
+                .collect();
+            (rule.id.id().to_owned(), json!({"type":"string","enum":allowed}))
+        })
+        .collect();
+    json!({"type":"object","maxProperties":MAX_SEVERITY_OVERRIDES,"properties":properties,"additionalProperties":false})
+}
 
 /// The choices of one check run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -270,7 +296,7 @@ impl Options {
         }
         for (id, severity) in &self.severity {
             let rule = rules.iter().find(|rule| rule.id.id() == id).ok_or_else(|| CheckError::UnknownRule { rule: id.clone() })?;
-            if rule.required && *severity < REQUIRED_FLOOR {
+            if !rule.accepts_override(*severity) {
                 return Err(CheckError::BelowFloor { rule: id.clone(), floor: REQUIRED_FLOOR });
             }
         }

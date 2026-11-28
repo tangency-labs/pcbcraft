@@ -347,9 +347,7 @@ impl ParamKind {
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
-            Self::CheckSeverities => {
-                json!({"type":"object","maxProperties":64,"additionalProperties":{"type":"string","enum":["error","warning","info"]}})
-            }
+            Self::CheckSeverities => library::check::severity_schema(),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
@@ -653,7 +651,7 @@ impl ParamKind {
             Self::CheckStage if value.is_string() && serde_json::from_value::<library::check::Stage>(value.clone()).is_ok() => Ok(()),
             Self::CheckStage => Err("must be edit, publish or place"),
             Self::CheckSeverities
-                if value.as_object().is_some_and(|map| map.len() <= 64 && map.values().all(Value::is_string))
+                if value.as_object().is_some_and(|map| map.len() <= library::check::MAX_SEVERITY_OVERRIDES && map.values().all(Value::is_string))
                     && serde_json::from_value::<std::collections::BTreeMap<String, library::check::Severity>>(value.clone()).is_ok() =>
             {
                 Ok(())

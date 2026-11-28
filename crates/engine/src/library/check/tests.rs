@@ -1247,6 +1247,65 @@ fn check_override_required_floor() {
     assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains("pad.number.repeated")), "{refused}");
 }
 
+/// Discovery, its committed contract, and both read-only command paths agree on severity
+/// overrides without changing the project revision, snapshot or history.
+#[test]
+fn command_severity_schema_matches_runtime_without_edits() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 10_000_000] {
+        let revision = session.revision();
+        session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+    }
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.inspect();
+    assert_eq!(before["can_undo"], true);
+    assert_eq!(before["can_redo"], true);
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let history_lengths = (session.undo.len(), session.redo.len());
+
+    let discovery = crate::command(CHECK).unwrap().to_json();
+    let published: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let schema = &discovery["params"]["properties"]["severity"];
+    let contract = crate::command_api::contract_of(&discovery);
+    assert_eq!(contract["params"]["properties"]["severity"], published["commands"][CHECK]["params"]["properties"]["severity"]);
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(schema.get("required").is_none());
+    let properties = schema["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), RULES.len());
+
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
+    let documents = json!({"library.json":manifest});
+    let rule = "pad.number.repeated";
+    for (id, value, accepted) in [
+        ("not-a-rule", json!("warning"), false),
+        (rule, json!("info"), false),
+        (rule, json!("warning"), true),
+        (rule, json!("error"), true),
+        (rule, json!({"warning":null}), false),
+    ] {
+        // In this closed object an override is accepted only by its named string enum.
+        let admitted = properties
+            .get(id)
+            .is_some_and(|property| property["type"] == "string" && value.is_string() && property["enum"].as_array().unwrap().contains(&value));
+        assert_eq!(admitted, accepted, "discovery: {id} = {value}");
+        let params = json!({"documents":documents,"severity":{(id):value}});
+        if accepted {
+            assert_eq!(session.execute(CHECK, &params).unwrap()["findings"], json!([]));
+            assert_eq!(session.apply(CHECK, &params).unwrap(), revision);
+        } else {
+            assert!(matches!(session.execute(CHECK, &params), Err(CommandError::InvalidParams(_))), "execute: {params}");
+            assert!(matches!(session.apply(CHECK, &params), Err(CommandError::InvalidParams(_))), "apply: {params}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), history_lengths);
+        assert_eq!(session.inspect(), before);
+    }
+}
+
 /// A rule set that registers one identity twice is refused with or without overrides, so an
 /// `info` override validated against an optional edit rule cannot lower a required publish rule
 /// with the same identity. The built-in rules have unique identities.

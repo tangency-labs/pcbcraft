@@ -421,9 +421,10 @@ are required errors that run at every stage. The optional `stage` parameter
 when a finding is an error from a rule that also runs at `publish`.
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
-example `{"package.pad.repeated": "warning"}`. A required rule can be lowered to
-`warning` but not to `info`, and an unknown rule ID is refused; both are
-`invalid_params`. Overrides change only the report, never the capture digest,
+example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
+rule and its allowed override values. An unknown rule or `info` for a required
+rule returns `invalid_params`; all five current rules accept `error` or
+`warning`. Overrides change only the report, never the capture digest,
 loading or publication. Rules are registered by ID; user-written rules are not
 supported yet.
 

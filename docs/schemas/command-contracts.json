@@ -432,15 +432,45 @@
             "type": "object"
           },
           "severity": {
-            "additionalProperties": {
-              "enum": [
-                "error",
-                "warning",
-                "info"
-              ],
-              "type": "string"
-            },
+            "additionalProperties": false,
             "maxProperties": 64,
+            "properties": {
+              "package.pad.not_in_footprint": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.unaccounted": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.terminal.unmapped": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "pad.number.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              }
+            },
             "type": "object"
           },
           "stage": {
