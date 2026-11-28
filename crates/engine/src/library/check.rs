@@ -5,6 +5,7 @@
 //! in its authored order without deduplication, and reports each defect with its measured count,
 //! limit and basis. It writes no file, changes no project and records no history step.
 mod budget;
+mod listing;
 
 use super::{
     parse_manifest, parse_symbol,
@@ -19,6 +20,7 @@ use crate::{
     persistence::reject_duplicate_json_keys,
 };
 use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
+use listing::{Listing, SubjectKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -88,14 +90,16 @@ pub struct PackageCapture {
 }
 
 /// An immutable capture of everything one check reads. Its digest binds a report to it.
-/// Construction also completes and bounds the raw findings; reporting only selects and labels
-/// those findings.
+/// Construction also completes the raw findings: those that fit the report budget, in report
+/// order, and a count per rule of the rest. Reporting only selects and labels them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capture {
     footprints: Vec<FootprintCapture>,
     packages: Vec<PackageCapture>,
     digest: String,
     findings: Vec<Finding>,
+    /// Findings past the listed ones in report order, per rule.
+    omitted: BTreeMap<RuleId, usize>,
 }
 
 /// A capture that cannot be checked. There is no partial or clean report for it.
@@ -398,7 +402,9 @@ impl Finding {
     }
 }
 
-/// The findings for one exact capture, in deterministic order.
+/// The findings for one exact capture, in deterministic order. A report lists the longest
+/// prefix of its findings, in report order, whose estimated compact size fits the 4 MiB report
+/// budget; `counts`, `totals` and `blocks_publish` cover every finding, listed or not.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     capture_digest: String,
@@ -406,6 +412,12 @@ pub struct Report {
     findings: Vec<Finding>,
     counts: Counts,
     blocks_publish: bool,
+    /// True when findings past the listed ones were counted but not listed.
+    truncated: bool,
+    /// Findings counted but not listed.
+    omitted: usize,
+    /// Every finding of each rule that ran, listed or not, in rule order.
+    totals: BTreeMap<RuleId, usize>,
 }
 
 impl Report {
@@ -413,13 +425,25 @@ impl Report {
     pub fn capture_digest(&self) -> &str {
         &self.capture_digest
     }
-    /// Findings sorted by rule, subject and first occurrence.
+    /// Listed findings sorted by rule, subject and first occurrence.
     pub fn findings(&self) -> &[Finding] {
         &self.findings
     }
-    /// Clean only when no rule reports a finding; errors never produce a report.
+    /// Clean only when no rule reports a finding, listed or not; errors never produce a report.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.findings.is_empty() && self.omitted == 0
+    }
+    /// True when some findings were counted but not listed.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+    /// Findings counted but not listed, the ones after [`Report::findings`] in report order.
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+    /// Every finding per rule that ran, listed or not.
+    pub fn totals(&self) -> &BTreeMap<RuleId, usize> {
+        &self.totals
     }
     /// The stage whose rules ran.
     pub fn stage(&self) -> Stage {
@@ -688,7 +712,8 @@ impl Capture {
 
     /// Capture documents and optional drafts once. Exact references resolve in the transported
     /// documents first and then in the catalog; an unresolved reference is an error.
-    /// Refuses the whole capture if its work or unfiltered findings exceed the aggregate budgets.
+    /// Refuses the whole capture if its work exceeds the aggregate budget. Findings past the
+    /// report budget are counted, not refused.
     pub fn new(documents: &Documents, item: Option<&Item>, record: Option<&Record>, catalog: &Catalog) -> Result<Self, CheckError> {
         Self::new_bounded(documents, item, record, catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(MAX_REPORT_BYTES))
     }
@@ -773,14 +798,14 @@ impl Capture {
         let mut footprints: Vec<_> = footprints.into_values().chain(draft).collect();
         footprints.sort_by(|a, b| (&a.reference, &a.source).cmp(&(&b.reference, &b.source)));
         packages.sort_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
-        // Evaluate within the report budget before cloning symbol terminals into every package.
-        // That stops empty-mapping amplification at MAX_REPORT_BYTES instead of allocating
-        // packages * terminals copies up front, while keeping canonical capture fields identical.
-        let findings = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
+        // Evaluation charges each package's copy of its symbol terminals before checking them,
+        // so an empty-mapping flood is refused by the work budget before anything is copied,
+        // and the copies below are already paid for.
+        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
-                let terminals = symbols.get(symbol.as_ref()).map_or(&[][..], Vec::as_slice);
-                package.terminals = copy_terminals(terminals, work)?;
+                work.checkpoint()?;
+                package.terminals = symbols.get(symbol.as_ref()).cloned().unwrap_or_default();
             }
         }
         let mut hash = CaptureHash { sha: Sha256::new(), work: &*work, until_checkpoint: 0 };
@@ -788,7 +813,7 @@ impl Capture {
         work.checkpoint()?;
         encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
         let digest = format!("{:x}", hash.sha.finalize());
-        Ok(Self { footprints, packages, digest, findings })
+        Ok(Self { footprints, packages, digest, findings, omitted })
     }
 
     /// Captured footprints sorted by exact reference and source.
@@ -856,29 +881,57 @@ pub fn check_with(capture: &Capture, options: &Options, rules: &[Rule]) -> Resul
     Ok(report(capture, &rules, options.stage))
 }
 
-/// Keep the findings of rules that run at `stage`, give each its rule's severity and count them.
-/// A rule missing from `rules` reports nothing.
+/// Keep the findings of rules that run at `stage`, give each its rule's severity and count them,
+/// together with the findings counted but not listed. A rule missing from `rules` reports nothing.
 fn report(capture: &Capture, rules: &[Rule], stage: Stage) -> Report {
-    let mut counts = Counts::default();
-    let mut blocks_publish = false;
+    let ran = |id: RuleId| rules.iter().find(|rule| rule.id == id && rule.stages.contains(&stage));
+    let mut tally = Tally::default();
+    for rule in rules.iter().filter(|rule| rule.stages.contains(&stage)) {
+        tally.totals.entry(rule.id).or_insert(0);
+    }
     let findings = capture
         .findings
         .iter()
         .filter_map(|finding| {
-            let rule = rules.iter().find(|rule| rule.id == finding.rule && rule.stages.contains(&stage))?;
-            match rule.severity {
-                Severity::Error => counts.error += 1,
-                Severity::Warning => counts.warning += 1,
-                Severity::Info => counts.info += 1,
-            }
-            blocks_publish |= rule.severity == Severity::Error && rule.stages.contains(&Stage::Publish);
+            let rule = ran(finding.rule)?;
+            tally.add(rule, 1);
             Some(Finding { severity: rule.severity, ..finding.clone() })
         })
         .collect();
-    Report { capture_digest: capture.digest.clone(), stage, findings, counts, blocks_publish }
+    let mut omitted = 0usize;
+    for (&id, &count) in &capture.omitted {
+        if let Some(rule) = ran(id) {
+            tally.add(rule, count);
+            omitted = omitted.saturating_add(count);
+        }
+    }
+    let Tally { counts, blocks_publish, totals } = tally;
+    Report { capture_digest: capture.digest.clone(), stage, findings, counts, blocks_publish, truncated: omitted > 0, omitted, totals }
 }
 
-/// Every built-in rule's findings, sorted by rule, subject and first occurrence.
+/// Findings per severity and per rule, listed or not.
+#[derive(Default)]
+struct Tally {
+    counts: Counts,
+    blocks_publish: bool,
+    totals: BTreeMap<RuleId, usize>,
+}
+
+impl Tally {
+    fn add(&mut self, rule: &Rule, count: usize) {
+        let severity = match rule.severity {
+            Severity::Error => &mut self.counts.error,
+            Severity::Warning => &mut self.counts.warning,
+            Severity::Info => &mut self.counts.info,
+        };
+        *severity = severity.saturating_add(count);
+        let total = self.totals.entry(rule.id).or_insert(0);
+        *total = total.saturating_add(count);
+        self.blocks_publish |= count > 0 && rule.severity == Severity::Error && rule.stages.contains(&Stage::Publish);
+    }
+}
+
+/// Every built-in rule's listed findings, sorted by rule, subject and first occurrence.
 #[cfg(test)]
 fn evaluate(
     footprints: &[FootprintCapture],
@@ -886,28 +939,32 @@ fn evaluate(
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<Vec<Finding>, CheckError> {
-    evaluate_with_symbols(footprints, packages, None, work, output)
+    evaluate_with_symbols(footprints, packages, None, work, output).map(|(findings, _)| findings)
 }
 
-/// Evaluate every built-in rule, reading resolved symbol terminals from `symbols` when present
-/// so unmapped-terminal floods stop at the report budget before copying terminals per package.
+/// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
+/// charge each package's copy of them before checking them, so the copies made after evaluation
+/// are paid for and an unmapped-terminal flood is refused before it is copied. Return the
+/// findings that fit the report budget, in report order, and a count per rule of the rest.
 fn evaluate_with_symbols(
     footprints: &[FootprintCapture],
     packages: &[PackageCapture],
     symbols: Option<&BTreeMap<Reference, Vec<String>>>,
     work: &mut Budget,
     output: &mut Budget,
-) -> Result<Vec<Finding>, CheckError> {
-    output.envelope()?;
-    let mut findings = Vec::new();
+) -> Result<(Vec<Finding>, BTreeMap<RuleId, usize>), CheckError> {
+    let mut listing = Listing::new(output)?;
     let mut published = BTreeMap::new();
     for footprint in footprints {
         work.checkpoint()?;
         let groups = by_number(&footprint.pads, work)?;
         for (&number, occurrences) in groups.iter().filter(|(_, occurrences)| occurrences.len() > 1) {
-            output.finding(&footprint.reference, &footprint.source, None, number, occurrences.len())?;
-            let subject = Subject::Pad { footprint: footprint.reference.clone(), number: number.into(), source: footprint.source.clone() };
-            findings.push(Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone()));
+            let bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, number, occurrences.len());
+            let key = SubjectKey::Pad { footprint: &footprint.reference, number, source: &footprint.source };
+            listing.offer(RuleId::PadNumberRepeated, key, occurrences.first(), bytes, || {
+                let subject = Subject::Pad { footprint: footprint.reference.clone(), number: number.into(), source: footprint.source.clone() };
+                Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone())
+            })?;
         }
         // Package maps name published footprints, so a draft never stands in for one.
         if footprint.source != CaptureSource::Draft {
@@ -917,13 +974,24 @@ fn evaluate_with_symbols(
     let symbol_terminals: BTreeMap<&Reference, BTreeSet<&str>> = symbols
         .map(|map| map.iter().map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).collect())).collect())
         .unwrap_or_default();
+    // What one package's copy of each symbol's terminals costs, the same as `copy_terminals`.
+    let copy_cost: BTreeMap<&Reference, usize> = symbols
+        .map(|map| {
+            map.iter()
+                .map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).map(budget::text_cost).fold(0, usize::saturating_add)))
+                .collect()
+        })
+        .unwrap_or_default();
     let empty_terminals = BTreeSet::new();
     for package in packages {
         work.checkpoint()?;
         let footprint =
             published.get(&package.footprint).ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: package.footprint.clone() })?;
-        // Capture already charged this package's map entries and each resolved symbol;
-        // surviving packages also charge their materialized terminal copies right after.
+        // Capture already charged this package's map entries and each resolved symbol; the
+        // package's own copy of its symbol terminals is charged here, before they are checked.
+        if let (Some(_), Some(symbol)) = (symbols, &package.symbol) {
+            work.charge(copy_cost.get(symbol.as_ref()).copied().unwrap_or(0))?;
+        }
         let pad = |number: &str| Subject::PackagePad {
             part: Reference::clone(&package.part),
             package: package.package.clone(),
@@ -943,14 +1011,17 @@ fn evaluate_with_symbols(
             work.checkpoint()?;
             let mapped = package.mapping.get(terminal).map_or(0, Vec::len);
             if mapped == 0 {
-                output.finding(&package.part, &package.source, Some(&package.package), terminal, 0)?;
-                let subject = Subject::Terminal {
-                    part: Reference::clone(&package.part),
-                    package: package.package.clone(),
-                    terminal: terminal.into(),
-                    source: CaptureSource::clone(&package.source),
-                };
-                findings.push(Finding::new(RuleId::PackageTerminalUnmapped, subject, mapped, Vec::new()));
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), terminal, 0);
+                let key = SubjectKey::Terminal { part: &package.part, package: &package.package, terminal, source: &package.source };
+                listing.offer(RuleId::PackageTerminalUnmapped, key, None, bytes, || {
+                    let subject = Subject::Terminal {
+                        part: Reference::clone(&package.part),
+                        package: package.package.clone(),
+                        terminal: terminal.into(),
+                        source: CaptureSource::clone(&package.source),
+                    };
+                    Finding::new(RuleId::PackageTerminalUnmapped, subject, mapped, Vec::new())
+                })?;
             }
         }
         let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
@@ -963,8 +1034,10 @@ fn evaluate_with_symbols(
                 // Symbol-backed packages still evaluate each distinct pad's coverage.
                 work.text(number)?;
                 if !assigned.contains_key(number) {
-                    output.finding(&package.part, &package.source, Some(&package.package), number, occurrences.len())?;
-                    findings.push(Finding::new(RuleId::PackagePadUnaccounted, pad(number), 0, occurrences.clone()));
+                    let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, occurrences.len());
+                    listing.offer(RuleId::PackagePadUnaccounted, package_pad(package, number), occurrences.first(), bytes, || {
+                        Finding::new(RuleId::PackagePadUnaccounted, pad(number), 0, occurrences.clone())
+                    })?;
                 }
             }
         }
@@ -972,17 +1045,25 @@ fn evaluate_with_symbols(
             work.checkpoint()?;
             let occurrences = footprint.get(number).map_or(&[][..], Vec::as_slice);
             if occurrences.is_empty() {
-                output.finding(&package.part, &package.source, Some(&package.package), number, 0)?;
-                findings.push(Finding::new(RuleId::PackagePadNotInFootprint, pad(number), 0, Vec::new()));
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, 0);
+                listing.offer(RuleId::PackagePadNotInFootprint, package_pad(package, number), None, bytes, || {
+                    Finding::new(RuleId::PackagePadNotInFootprint, pad(number), 0, Vec::new())
+                })?;
             }
             if *count > 1 {
-                output.finding(&package.part, &package.source, Some(&package.package), number, occurrences.len())?;
-                findings.push(Finding::new(RuleId::PackagePadRepeated, pad(number), *count, occurrences.to_vec()));
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, occurrences.len());
+                listing.offer(RuleId::PackagePadRepeated, package_pad(package, number), occurrences.first(), bytes, || {
+                    Finding::new(RuleId::PackagePadRepeated, pad(number), *count, occurrences.to_vec())
+                })?;
             }
         }
     }
-    findings.sort_by(|a, b| (a.rule, &a.subject, a.occurrences.first()).cmp(&(b.rule, &b.subject, b.occurrences.first())));
-    Ok(findings)
+    Ok(listing.finish())
+}
+
+/// The report-order key of a package pad subject, borrowed from the package.
+fn package_pad<'a>(package: &'a PackageCapture, number: &'a str) -> SubjectKey<'a> {
+    SubjectKey::PackagePad { part: &package.part, package: &package.package, number, source: &package.source }
 }
 
 /// Immutable catalog snapshot used to run the command off the editor thread.

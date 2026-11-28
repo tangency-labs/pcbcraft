@@ -17,8 +17,9 @@ use std::sync::{
 /// `"t":["p"],` is charged `64 + 4 * 32 + 12 * (len(t) + len(p))` (the entry, the terminal
 /// twice, the pad twice), the most per byte of any element: 216 units for 10 bytes with one-byte
 /// IDs, less with longer ones; an extra or unconnected pad is charged twice, 76 units for 4 bytes.
-/// Terminals left unmapped, pads left unaccounted and repeated pads are findings, bounded by the
-/// 4 MiB report budget, so they add no unbacked work. A source is therefore charged at most
+/// Findings add no unbacked work: each package with a symbol is charged its copy of the symbol's
+/// terminals before its terminals are checked, each distinct pad checked for coverage is charged,
+/// and repeated pads come from charged pads and map entries. A source is therefore charged at most
 /// 22 units per byte (about 738 M units at 32 MiB), and `measure_native_limit_*` asserts that.
 ///
 /// Release measurements of full 32 MiB sources (the ignored `measure_native_limit_*` tests)
@@ -35,7 +36,13 @@ use std::sync::{
 /// distinct 1,024-pad catalog footprints at about 375,000 units each), which bounds catalog
 /// fan-out amplification.
 pub(super) const MAX_WORK: usize = 32 * super::super::sources::MAX_SOURCE_BYTES;
-/// Upper bound on compact report bytes, including repeated subjects and occurrence lists.
+/// Upper bound on the estimated compact bytes of the findings a report lists. It bounds the
+/// listed rows, never the check: findings past it in report order are counted per rule but not
+/// listed, and the report says how many. At the estimate's cost of about 1,000 bytes for an
+/// ordinary finding (a 1,002-byte unaccounted pad of `acme/tps62130-rgt` in
+/// `parts/tps62130-rgt.json`), 4 MiB lists about 4,000 findings: more than one review pass
+/// fixes, while keeping a headless response and the retained rows to a few megabytes however
+/// many findings a library has (a library with symbol fan-out can have millions).
 pub(super) const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct Budget {
@@ -76,7 +83,7 @@ impl Budget {
 
     /// Per-entry overhead, plus a byte-weighted charge even for unchecked input strings.
     pub(super) fn text(&mut self, text: &str) -> Result<(), CheckError> {
-        self.charge(32usize.saturating_add(text.len().saturating_mul(6)))
+        self.charge(text_cost(text))
     }
 
     /// Charge both strings of a revision-qualified reference.
@@ -93,29 +100,38 @@ impl Budget {
         Ok(())
     }
 
-    /// Account for the report envelope even when there are no findings.
+    /// Account for the report envelope even when there are no findings: the digest, stage,
+    /// counts, `blocks_publish`, `truncated`, `omitted` and one total per rule, about 560 bytes
+    /// with every number at 20 digits.
     pub(super) fn envelope(&mut self) -> Result<(), CheckError> {
-        self.charge(256)
+        self.charge(1024)
     }
 
-    /// Per finding, 512 covers fixed JSON fields, static strings, numeric fields and separators.
-    /// A pad occurrence needs at most 48 bytes including its comma (u64 index and u16 ordinal).
-    /// The only variable text is in the subject; JSON escaping takes at most 6 bytes per UTF-8
-    /// byte. Charge each copy, even when all findings refer to the same part or document.
-    pub(super) fn finding(
-        &mut self,
-        reference: &Reference,
-        source: &CaptureSource,
-        package: Option<&str>,
-        number: &str,
-        occurrences: usize,
-    ) -> Result<(), CheckError> {
-        self.charge(512usize.saturating_add(48usize.saturating_mul(occurrences)))?;
-        self.reference(reference)?;
-        self.source(source)?;
-        if let Some(package) = package {
-            self.text(package)?;
-        }
-        self.text(number)
+    /// Estimated compact bytes of one listed finding. 512 covers fixed JSON fields, static
+    /// strings, numeric fields and separators. A pad occurrence needs at most 48 bytes including
+    /// its comma (u64 index and u16 ordinal). The only variable text is in the subject; JSON
+    /// escaping takes at most 6 bytes per UTF-8 byte. Each finding pays for its own copy, even
+    /// when all findings refer to the same part or document.
+    pub(super) fn finding_bytes(reference: &Reference, source: &CaptureSource, package: Option<&str>, number: &str, occurrences: usize) -> usize {
+        let path = match source {
+            CaptureSource::Document { path } => text_cost(path),
+            CaptureSource::Draft | CaptureSource::Catalog => 0,
+        };
+        [
+            512,
+            48usize.saturating_mul(occurrences),
+            text_cost(&reference.library),
+            text_cost(&reference.id),
+            path,
+            package.map_or(0, text_cost),
+            text_cost(number),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
     }
+}
+
+/// Work units, or estimated report bytes, for one string: per-entry overhead plus six per byte.
+pub(super) fn text_cost(text: &str) -> usize {
+    32usize.saturating_add(text.len().saturating_mul(6))
 }

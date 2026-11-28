@@ -389,39 +389,50 @@ packages in one part or 1024 terminals or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
 One check also has an aggregate limit of 1,073,741,824 work units (32 work units
-per byte of the 32 MiB native source limit) and a 4 MiB budget for the estimated
-compact report size, before stage or severity settings are applied. Work units
-account for captured entries and text, counting every mapping occurrence and
-each surviving package's copy of its symbol terminals. A footprint is indexed by
-pad number once per exact capture, each resolved symbol is decoded once, and
-symbol-backed packages also account for each distinct pad they check for
-coverage. Findings are evaluated against the 4 MiB report estimate before symbol
-terminals are copied into each package, so empty-mapping floods stop at the
-report cap rather than amplifying memory. The report estimate includes every
-finding's subject text and pad occurrences. A part's identity (its reference,
-file path and symbol reference) is charged once per part, not once per package.
-The densest element, a mapping entry with one-character terminal and pad, costs
-21.6 work units per byte, so a library's own text costs at most 22 work units
-per byte, about 738 million units at 32 MiB. Any library that loads natively
-therefore fits in one check, including desktop **Check library** on a
-registered folder, with at least 335 million units left for the catalog
-definitions it references (roughly 900 distinct 1,024-pad footprints). In
-release builds, full 32 MiB libraries used at most 18.71 work units per byte
-(packages mapping each of 1,024 terminals to its own pad) and 6.61 with the
-longest IDs and file names the formats allow. Checks took at most 2.6 seconds and
-added at most 1.2 GB of resident memory beyond what the process already held
-when the check started (the library text and the process baseline).
-Exceeding either
-budget—for example, a folder whose findings exceed 4 MiB or a request that pulls
-thousands of large footprints from the loaded catalog—returns `invalid_params`
-with a size error and no partial report. In MCP, you can supply a smaller set of
-documents while keeping the manifest and referenced definitions available to
-resolve exact revisions; desktop **Check library** checks the whole selected
-folder and displays that size error directly.
+per byte of the 32 MiB native source limit). Work units account for captured
+entries and text, counting every mapping occurrence and each package's copy of
+its symbol terminals. A footprint is indexed by pad number once per exact
+capture, each resolved symbol is decoded once, and symbol-backed packages also
+account for each distinct pad they check for coverage. Each package's copy of its
+symbol terminals is charged before they are checked, so every finding is backed
+by charged work and an empty-mapping flood is refused before anything is copied.
+A part's identity (its reference, file path and symbol reference) is charged
+once per part, not once per package. The densest element, a mapping entry with
+one-character terminal and pad, costs 21.6 work units per byte, so a library's
+own text costs at most 22 work units per byte, about 738 million units at
+32 MiB. Any library that loads natively therefore fits in one check, including
+desktop **Check library** on a registered folder, with at least 335 million
+units left for the catalog definitions it references (roughly 900 distinct
+1,024-pad footprints). In release builds, full 32 MiB libraries used at most
+18.71 work units per byte (packages mapping each of 1,024 terminals to its own
+pad) and 6.61 with the longest IDs and file names the formats allow. Checks took
+at most 2.6 seconds and added at most 1.2 GB of resident memory beyond what the
+process already held when the check started (the library text and the process
+baseline). Exceeding the work budget, for example with a request that pulls
+thousands of large footprints from the loaded catalog or thousands of packages
+that each leave every terminal of a 1,024-pin symbol unmapped, returns
+`invalid_params` with a size error and no partial report. In MCP, you can supply
+a smaller set of documents while keeping the manifest and referenced definitions
+available to resolve exact revisions; desktop **Check library** checks the whole
+selected folder and displays that size error directly.
+
+Findings never refuse a check. A report lists findings up to an estimated
+4 MiB of compact JSON (about 1,000 bytes for an ordinary finding, so about
+4,000 findings), and always the first ones in report order, whatever order the
+documents were read in. Findings after them are counted but not listed:
+`truncated` is true, `omitted` gives their number, and `counts`, `totals` and
+`blocks_publish` still cover every finding. A registered folder of 5,000 parts
+that each leave one exposed pad unaccounted lists the first findings and counts
+all 5,000; desktop **Check library** shows those rows and how many more there
+are. Fix the listed findings and check again to see the next ones. The limit
+applies before `stage` and `severity` settings, which do not change which
+findings are listed.
 
 The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
-`warning`, `info`) and `blocks_publish`. An empty list is clean. Findings are sorted by rule and exact
+`warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
+number of findings of each rule that ran. A report with no findings, listed or
+omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
 `subject` (`kind` is `pad`, `terminal` or `package_pad`, with its exact
 footprint or part reference and a `source` whose `kind` is `document` with its

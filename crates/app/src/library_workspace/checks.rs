@@ -11,7 +11,14 @@ use std::{
     },
 };
 
-type ResultRows = Result<Vec<String>, String>;
+/// The formatted rows of one report and the findings it counted but did not list.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Rows {
+    rows: Vec<String>,
+    omitted: u64,
+}
+
+type ResultRows = Result<Rows, String>;
 
 #[derive(Debug)]
 struct Running {
@@ -104,11 +111,14 @@ impl Checks {
             });
         } else if let Some(report) = &self.report {
             match report {
-                Ok(rows) if rows.is_empty() => {
+                Ok(Rows { rows, omitted: 0 }) if rows.is_empty() => {
                     ui.label("No duplicate-pad or package-map findings.");
                 }
-                Ok(rows) => {
-                    ui.label(format!("Library findings: {}", rows.len()));
+                Ok(Rows { rows, omitted }) => {
+                    ui.label(format!("Library findings: {}", (rows.len() as u64).saturating_add(*omitted)));
+                    if let Some(notice) = omitted_notice(rows.len(), *omitted) {
+                        ui.label(notice);
+                    }
                     let height = ui.text_style_height(&egui::TextStyle::Body);
                     egui::ScrollArea::vertical().id_salt("library_check_rows").max_height(144.0).show_rows(ui, height, rows.len(), |ui, range| {
                         for row in &rows[range] {
@@ -134,12 +144,22 @@ fn check_folder(folder: &Path, job: Job, cancel: Arc<AtomicBool>) -> ResultRows 
     let values = documents.into_iter().map(|(path, text)| (path, Value::String(text))).collect();
     let params = Value::Object(Map::from_iter([("documents".into(), Value::Object(values))]));
     let report = job.run(&params, Arc::clone(&cancel)).map_err(|error| error.to_string())?;
-    report["findings"]
+    let rows = report["findings"]
         .as_array()
         .ok_or("Library check did not return findings")?
         .iter()
         .map(|finding| if cancel.load(Ordering::Relaxed) { Err("Library check canceled".into()) } else { Ok(finding_text(finding)) })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(Rows { rows, omitted: report["omitted"].as_u64().unwrap_or(0) })
+}
+
+/// Say that a report lists only its first findings, and why, when it counted more.
+fn omitted_notice(listed: usize, omitted: u64) -> Option<String> {
+    (omitted > 0).then(|| {
+        format!(
+            "Showing the first {listed} in rule order; {omitted} more are counted but not listed (4 MiB report limit). Fix these and check again."
+        )
+    })
 }
 
 /// Format the rule, revision-qualified subject and measured/allowed count outside the render loop.
@@ -185,7 +205,7 @@ mod tests {
             assert!(cancel.load(Ordering::Relaxed));
             assert!(checks.busy());
             assert!(checks.report.is_none());
-            send.send(Ok(vec!["old finding".into()])).unwrap();
+            send.send(Ok(Rows { rows: vec!["old finding".into()], omitted: 0 })).unwrap();
             checks.poll(&catalog);
             assert!(!checks.busy());
             let expected = if stale { "Library sources changed during the check. Run the check again." } else { "Library check canceled" };
@@ -254,12 +274,77 @@ mod tests {
         }
 
         let session = Session::default();
-        let rows = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
-        assert_eq!(rows.len(), 1);
+        let Rows { rows, omitted } = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!((rows.len(), omitted), (1, 0));
         assert!(rows[0].contains("pad.number.repeated") && rows[0].contains("bga-095") && rows[0].contains("pad A1"), "{rows:?}");
 
         fs::write(root.path().join("footprints/bga-095.json"), template.replace("bga-000", "bga-095")).unwrap();
         let clean = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
-        assert!(clean.is_empty(), "{clean:?}");
+        assert_eq!(clean, Rows::default());
+    }
+
+    /// A registered folder of 5,000 QFN-16 parts, each leaving its exposed pad 17 unaccounted,
+    /// has more findings than one 4 MiB report lists. Check library shows the first rows in rule
+    /// order and says how many more it counted, instead of only a report size error.
+    #[test]
+    fn check_folder_lists_first_findings_and_counts_the_rest() {
+        use pcbcraft_engine::{Session, authoring::publishing};
+        use serde_json::json;
+        use std::fs;
+
+        const PARTS: u64 = 5_000;
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            fs::create_dir(root.path().join(name)).unwrap();
+            root.path().join(name)
+        };
+        fs::write(root.path().join("library.json"), publishing::new_library("acme", "Acme", "MIT OR Apache-2.0").unwrap()).unwrap();
+        let terminals: Vec<Value> = (1..=16).map(|n| json!({"id": n.to_string(), "electrical_type": "passive"})).collect();
+        let pins: Vec<Value> = (1..=16).map(|n: i64| json!({"terminal": n.to_string(), "at_nm": [0, n * 2_540_000]})).collect();
+        let symbol = json!({
+            "format": "pcbcraft-symbol/4", "id": "tps62130", "revision": 1, "name": "TPS62130", "reference_prefix": "U",
+            "default_value": "TPS62130", "terminals": terminals,
+            "units": [{"id": "u1", "drawing": [{"type": "rect", "min_nm": [-2_540_000, 0], "max_nm": [2_540_000, 43_180_000]}], "pins": pins}]
+        });
+        fs::write(dir("symbols").join("tps62130.json"), symbol.to_string()).unwrap();
+        let pads: Vec<Value> = (1..=17i64)
+            .map(|n| {
+                json!({"number": n.to_string(), "center": {"x_nm": n * 500_000, "y_nm": 0}, "width_nm": 250_000, "height_nm": 250_000,
+                       "rotation": 0, "shape": "rectangle", "copper": "component_side"})
+            })
+            .collect();
+        let footprint = json!({
+            "format": "pcbcraft-footprint/7", "library": "acme", "id": "qfn16-ep", "revision": 1, "name": "QFN-16",
+            "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "qfn16-ep", "locator": "qfn16-ep"},
+            "pads": pads, "graphics": []
+        });
+        fs::write(dir("footprints").join("qfn16-ep.json"), footprint.to_string()).unwrap();
+        let mapping: serde_json::Map<String, Value> = (1..=16).map(|n| (n.to_string(), json!([n.to_string()]))).collect();
+        let parts = dir("parts");
+        for i in 0..PARTS {
+            let id = format!("tps62130-rgt-{i:04}");
+            let part = json!({
+                "format": "pcbcraft-part/2", "library": "acme", "id": id, "revision": 1, "name": id,
+                "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": id, "locator": id},
+                "symbol": {"library": "acme", "id": "tps62130", "revision": 1},
+                "packages": {"qfn": {"name": "QFN-16", "footprint": {"library": "acme", "id": "qfn16-ep", "revision": 1}, "mapping": mapping}}
+            });
+            fs::write(parts.join(format!("{id}.json")), part.to_string()).unwrap();
+        }
+
+        let session = Session::default();
+        let Rows { rows, omitted } = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(rows.len() > 4_000 && omitted > 0, "{} rows, {omitted} omitted", rows.len());
+        assert_eq!(rows.len() as u64 + omitted, PARTS);
+        assert!(
+            rows[0].contains("package.pad.unaccounted") && rows[0].contains("acme/tps62130-rgt-0000 r1") && rows[0].contains("pad 17"),
+            "{}",
+            rows[0]
+        );
+        let last = format!("acme/tps62130-rgt-{:04} r1", rows.len() - 1);
+        assert!(rows[rows.len() - 1].contains(&last), "the rows are the first findings in rule order: {}", rows[rows.len() - 1]);
+        let notice = omitted_notice(rows.len(), omitted).unwrap();
+        assert!(notice.contains(&format!("first {}", rows.len())) && notice.contains(&format!("{omitted} more")), "{notice}");
+        assert_eq!(omitted_notice(3, 0), None);
     }
 }

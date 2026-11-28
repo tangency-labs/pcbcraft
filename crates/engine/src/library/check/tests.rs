@@ -850,7 +850,7 @@ fn packages_share_one_exact_footprint_index() {
     assert_eq!(pads.len(), 1024);
     let work_units = pads.iter().map(|pad| 32 + 6 * pad.number.len()).sum();
     let mut work = Budget::work(work_units);
-    let clean = evaluate(capture.footprints(), capture.packages(), &mut work, &mut Budget::report(256)).unwrap();
+    let clean = evaluate(capture.footprints(), capture.packages(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap();
     assert!(clean.is_empty());
     assert_eq!(work.remaining, 0);
 }
@@ -982,10 +982,12 @@ fn aggregate_work_counts_repeated_assignments() -> Result<(), CheckError> {
     Ok(())
 }
 
-/// A bounded run fits one finding exactly. Another package of the same part contributes the
-/// same-sized finding; exceeding the budget refuses the entire capture, not just the extra row.
+/// A report lists the longest prefix of its findings, in report order, that fits the report
+/// budget and counts the rest; it never refuses for them. A budget that fits one finding lists
+/// it; one byte less lists none but still counts it, so the report is not clean and still blocks
+/// publication; a second package's same-sized finding is counted and the capture is unchanged.
 #[test]
-fn aggregate_report_refuses_instead_of_returning_partial_findings() -> Result<(), Box<dyn std::error::Error>> {
+fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = fixture();
     let catalog = Catalog::bundled();
     let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
@@ -994,24 +996,70 @@ fn aggregate_report_refuses_instead_of_returning_partial_findings() -> Result<()
             .map_err(|error| error.to_string())
     };
     let limit = {
-        let mut budget = Budget::report(2048);
+        let mut budget = Budget::report(4096);
         budget.envelope().map_err(|error| error.to_string())?;
-        budget.finding(&record.reference(), &CaptureSource::Draft, Some("main"), "3", 1).map_err(|error| error.to_string())?;
-        2048 - budget.remaining
+        4096 - budget.remaining + Budget::finding_bytes(&record.reference(), &CaptureSource::Draft, Some("main"), "3", 1)
     };
     let capture = from_record(&record, limit)?;
     let report = check(&capture);
     assert_eq!(rules(&report), [RuleId::PackagePadUnaccounted]);
     assert_eq!(report.findings()[0].occurrences.len(), 1);
+    assert!(!report.truncated() && report.omitted() == 0);
     assert!(serde_json::to_vec(&report)?.len() <= limit);
-    let size_error = |limit| Err(CheckError::TooLarge { what: "Library check report byte budget".into(), limit }.to_string());
-    assert_eq!(from_record(&record, limit - 1), size_error(limit - 1));
+
+    let none = check(&from_record(&record, limit - 1)?);
+    assert!(none.findings().is_empty() && none.truncated() && !none.is_clean() && none.blocks_publish());
+    assert_eq!((none.omitted(), none.counts().error, none.totals()[&RuleId::PackagePadUnaccounted]), (1, 1, 1));
+    assert_eq!(none.capture_digest(), report.capture_digest(), "the listing never changes the capture");
     let canonical = serde_json::to_vec(&(capture.footprints(), capture.packages()))?;
     assert_eq!(capture.digest(), format!("{:x}", Sha256::digest(canonical)));
+
     let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
     let other = part.packages.get("main").ok_or("missing fixture package")?.clone();
     part.packages.insert("next".into(), other);
-    assert_eq!(from_record(&record, limit), size_error(limit));
+    let two = check(&from_record(&record, limit)?);
+    assert_eq!(rules(&two), [RuleId::PackagePadUnaccounted]);
+    assert!(matches!(&two.findings()[0].subject, Subject::PackagePad { package, .. } if package == "main"));
+    let value = serde_json::to_value(&two)?;
+    assert_eq!((&value["truncated"], &value["omitted"], &value["counts"]["error"]), (&json!(true), &json!(1), &json!(2)));
+    assert_eq!(
+        value["totals"],
+        json!({"pad.number.repeated":0,"package.terminal.unmapped":0,"package.pad.unaccounted":2,"package.pad.not_in_footprint":0,"package.pad.repeated":0})
+    );
+    assert!(serde_json::to_vec(&two)?.len() <= limit);
+    Ok(())
+}
+
+/// Truncation follows report order, not evaluation order. Package `main` (evaluated first)
+/// leaves pad 3 unaccounted; package `next` (evaluated second) leaves terminal 2 unmapped, a
+/// rule that comes first in report order. With room for one finding the report lists `next`'s
+/// unmapped terminal and counts `main`'s pad, exactly the first finding of the full report.
+#[test]
+fn truncated_report_lists_findings_in_report_order_not_evaluation_order() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
+    let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
+    let next = Package {
+        name: "Next".into(),
+        footprint: fixture.footprint.clone(),
+        mapping: BTreeMap::from([("1".into(), vec!["1".into()])]),
+        unconnected_pads: vec!["2".into(), "3".into()],
+    };
+    part.packages.insert("next".into(), next);
+    let full = check(&Capture::from_part_record(&record, &fixture.documents, &catalog).map_err(|error| error.to_string())?);
+    assert_eq!(rules(&full), [RuleId::PackageTerminalUnmapped, RuleId::PackagePadUnaccounted]);
+    let limit = {
+        let mut budget = Budget::report(4096);
+        budget.envelope().map_err(|error| error.to_string())?;
+        4096 - budget.remaining + Budget::finding_bytes(&record.reference(), &CaptureSource::Draft, Some("main"), "3", 1)
+    };
+    let mut work = Budget::work(MAX_WORK);
+    let capture = Capture::new_bounded(&fixture.documents, None, Some(&record), &catalog, &mut work, &mut Budget::report(limit))
+        .map_err(|error| error.to_string())?;
+    let report = check(&capture);
+    assert_eq!(report.findings(), &full.findings()[..1]);
+    assert_eq!((report.omitted(), report.totals()[&RuleId::PackagePadUnaccounted]), (1, 1));
     Ok(())
 }
 
@@ -1638,8 +1686,8 @@ fn native_limit_bga_footprints_are_checkable_and_report_defects() {
 }
 
 /// Clean symbol-backed 1,024-pin BGA part libraries exceeding the old 33.5M budget are checkable
-/// and report missing mappings, while empty-mapping amplification stops at the 4 MiB report cap
-/// before copying symbol terminals into every package.
+/// and report missing mappings, while empty-mapping amplification is bounded by the work budget
+/// and lists only what fits the report budget.
 #[test]
 fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bounded() {
     let labels = bga_1024_labels();
@@ -1670,26 +1718,82 @@ fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bound
     let rules_found: Vec<&str> = dirty["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
     assert_eq!(rules_found, ["package.terminal.unmapped", "package.pad.unaccounted"]);
 
-    // Amplification guard: 200 parts x 64 empty-mapping packages (= 12,800 packages) referencing
-    // the 1,024-pin symbol must stop at MAX_REPORT_BYTES without cloning 13M strings. Copying the
-    // symbol's terminals into every package first would charge `copy_cost` work units (12,800
-    // packages x 51,776 = 662,732,800, still under MAX_WORK, so the refusal alone cannot tell the
-    // two orders apart); the work actually used must stay below one eighth of it (82,841,600).
-    let mut flood = Documents::from([("library.json".into(), manifest), ("symbols/sym-bga.json".into(), sym), ("footprints/fp-bga.json".into(), fp)]);
-    let empty_map = json!({});
-    let parts = 200usize;
-    for i in 0..parts {
-        let id = format!("flood-{i:03}");
-        flood.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", MAX_PACKAGES, &empty_map));
-    }
-    let copy_cost: usize = parts * MAX_PACKAGES * labels.iter().map(|label| 32 + 6 * label.len()).sum::<usize>();
-    assert!(copy_cost < MAX_WORK);
+    // Amplification: parts of 64 empty-mapping packages on the 1,024-pin symbol. Each package is
+    // charged its own copy of the symbol's terminals (51,776 units) before they are checked, so
+    // the flood is bounded by MAX_WORK; within it, the report lists a prefix and counts the rest.
+    let flood = |parts: usize| {
+        let mut flood = Documents::from([
+            ("library.json".into(), manifest.clone()),
+            ("symbols/sym-bga.json".into(), sym.clone()),
+            ("footprints/fp-bga.json".into(), fp.clone()),
+        ]);
+        for i in 0..parts {
+            let id = format!("flood-{i:03}");
+            flood.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", MAX_PACKAGES, &json!({})));
+        }
+        flood
+    };
+    let per_package: usize = labels.iter().map(|label| 32 + 6 * label.len()).sum();
+    assert_eq!(per_package, 51_776);
+    let parts = 20usize;
     let mut work = Budget::work(MAX_WORK);
-    let mut output = Budget::report(MAX_REPORT_BYTES);
-    let error = Capture::new_bounded(&flood, None, None, &Catalog::default(), &mut work, &mut output).unwrap_err();
-    assert_eq!(error, CheckError::TooLarge { what: "Library check report byte budget".into(), limit: MAX_REPORT_BYTES });
-    let used = MAX_WORK - work.remaining;
-    assert!(used < copy_cost / 8, "flood used {used} work units; copying terminals per package costs {copy_cost}");
+    let capture = Capture::new_bounded(&flood(parts), None, None, &Catalog::default(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap();
+    assert!(MAX_WORK - work.remaining >= parts * MAX_PACKAGES * per_package, "every package pays for its terminal copy");
+    let report = check(&capture);
+    // Every package also leaves each of its 1,024 pads unaccounted.
+    let unmapped = parts * MAX_PACKAGES * MAX_PADS;
+    assert_eq!(report.totals()[&RuleId::PackageTerminalUnmapped], unmapped);
+    assert_eq!(report.totals()[&RuleId::PackagePadUnaccounted], unmapped);
+    assert_eq!((report.counts().error, report.findings().len() + report.omitted()), (2 * unmapped, 2 * unmapped));
+    assert!(report.truncated() && report.findings().len() > 4_000, "{} listed", report.findings().len());
+    assert!(serde_json::to_vec(&report).unwrap().len() <= MAX_REPORT_BYTES);
+    let Subject::Terminal { part, package, terminal, .. } = &report.findings()[0].subject else { panic!("terminal finding expected") };
+    assert_eq!((part.id.as_str(), package.as_str(), terminal.as_str()), ("flood-000", "p0", "A1"));
+    // One part more than MAX_WORK pays for refuses on the work budget, before any copy is made.
+    let over = MAX_WORK / (MAX_PACKAGES * per_package) + 1;
+    let mut work = Budget::work(MAX_WORK);
+    let error = Capture::new_bounded(&flood(over), None, None, &Catalog::default(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap_err();
+    assert_eq!(error, CheckError::TooLarge { what: "Library check work units".into(), limit: MAX_WORK });
+}
+
+/// An ordinary registered folder with more findings than one report lists: 5,000 symbol-backed
+/// QFN-16 parts whose exposed pad 17 is neither mapped nor unconnected (each about 1,000 report
+/// bytes, so about 4,200 fit in 4 MiB). The desktop Check library job and headless
+/// `library.check` both list the first findings in report order and count all 5,000. Before,
+/// the 4,186th finding refused the whole check with only a report size error and no rows.
+#[test]
+fn many_defective_parts_get_a_truncated_report_not_a_size_error() {
+    const PARTS: usize = 5_000;
+    let terminals: Vec<String> = (1..=16).map(|n| n.to_string()).collect();
+    let pads: Vec<String> = (1..=17).map(|n| n.to_string()).collect();
+    let map = Value::Object(terminals.iter().map(|terminal| (terminal.clone(), json!([terminal]))).collect());
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library("acme", "Acme", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/tps62130.json".into(), bga_1024_symbol_json("tps62130", &terminals)),
+        ("footprints/qfn16-ep.json".into(), bga_1024_footprint_json("acme", "qfn16-ep", &pads, false, false)),
+    ]);
+    for i in 0..PARTS {
+        let id = format!("tps62130-rgt-{i:04}");
+        documents.insert(format!("parts/{id}.json"), bga_part_json("acme", &id, Some("tps62130"), "qfn16-ep", 1, &map));
+    }
+    let source = NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "the folder loads natively: {:?}", source.problems().first());
+
+    let params = json!({"documents": documents});
+    let mut session = Session::default();
+    let desktop = session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(session.execute(CHECK, &params).unwrap(), desktop, "headless and desktop give the same report");
+    let listed = desktop["findings"].as_array().unwrap();
+    assert!(listed.len() > 4_000 && listed.len() < PARTS, "{} listed", listed.len());
+    assert_eq!((&desktop["truncated"], &desktop["omitted"]), (&json!(true), &json!(PARTS - listed.len())));
+    assert_eq!((&desktop["counts"]["error"], &desktop["totals"]["package.pad.unaccounted"]), (&json!(PARTS), &json!(PARTS)));
+    assert_eq!(desktop["blocks_publish"], true);
+    for (i, finding) in listed.iter().enumerate() {
+        assert_eq!(finding["rule"], "package.pad.unaccounted");
+        assert_eq!(finding["subject"]["part"]["id"], format!("tps62130-rgt-{i:04}"), "listed findings are the report-order prefix");
+        assert_eq!(finding["subject"]["number"], "17");
+    }
+    assert!(serde_json::to_vec(&desktop).unwrap().len() <= MAX_REPORT_BYTES);
 }
 
 /// Numeric terminal and pad labels `1..=1024`, the shortest distinct spelling of a full package.
