@@ -14,8 +14,9 @@ use std::sync::{
 /// `measure_native_limit_*` tests) charged 18.74 u/B for compact 1:1 terminal-to-pad maps, 16.50
 /// for packages listing every pad as unconnected, 8.23 for symbol-less packages, 2.34 for compact
 /// 1,024-pad footprints and 1.46 for pretty-printed 32×32 BGAs; the slowest check took 3.6 s and
-/// the check itself raised resident memory by at most 1,173 MiB (the 1:1 maps, measured from a
-/// reset peak before the check, excluding the source text the caller already holds). Sizing the budget at `32 * MAX_SOURCE_BYTES`
+/// the check itself raised resident memory by at most 1,173 MiB (the 1:1 maps, measured as the
+/// peak minus the resident size at a peak reset just before the check, so the process baseline and
+/// the 32 MiB source text the caller already holds are excluded). Sizing the budget at `32 * MAX_SOURCE_BYTES`
 /// (`1,073,741,824` units) admits every full 32 MiB native source—including desktop folder checks
 /// that cannot split a folder—plus optional drafts and referenced catalog definitions, while still
 /// bounding catalog fan-out amplification.

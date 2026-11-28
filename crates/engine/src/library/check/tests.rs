@@ -1672,9 +1672,9 @@ fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bound
 
     // Amplification guard: 200 parts x 64 empty-mapping packages (= 12,800 packages) referencing
     // the 1,024-pin symbol must stop at MAX_REPORT_BYTES without cloning 13M strings. Copying the
-    // symbol's terminals into every package first would charge `copy_cost` work units (about 690M,
-    // still under MAX_WORK, so the refusal alone cannot tell the two orders apart); the work
-    // actually used must stay far below it.
+    // symbol's terminals into every package first would charge `copy_cost` work units (12,800
+    // packages x 51,776 = 662,732,800, still under MAX_WORK, so the refusal alone cannot tell the
+    // two orders apart); the work actually used must stay below one eighth of it (82,841,600).
     let mut flood = Documents::from([("library.json".into(), manifest), ("symbols/sym-bga.json".into(), sym), ("footprints/fp-bga.json".into(), fp)]);
     let empty_map = json!({});
     let parts = 200usize;
