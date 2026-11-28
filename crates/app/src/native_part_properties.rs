@@ -213,7 +213,7 @@ impl PcbApp {
                         params["manufacturer_digest"] = json!(pcbcraft_engine::library::sources::manufacturer_digest(record));
                     }
                 }
-                self.session.apply(SET_PART, &params).map_err(|error| error.to_string())?;
+                self.apply_editor_command(SET_PART, &params).map_err(|error| error.to_string())?;
                 Ok(())
             });
             match result {

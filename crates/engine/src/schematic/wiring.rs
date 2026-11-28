@@ -45,6 +45,11 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    /// Pair a resolved symbol with a validated pin token; existence is checked by the resolver.
+    pub(crate) const fn from_token(symbol: u64, number: PinNumber) -> Self {
+        Self { symbol, number }
+    }
+
     /// Return a placed symbol's terminals, one per pin of its definition, in pin order.
     pub(crate) fn for_symbol(symbol: u64, definition: &SymbolUnit) -> Vec<Self> {
         definition.pins.iter().filter_map(|pin| Some(Self { symbol, number: PinNumber::new(&pin.number)? })).collect()

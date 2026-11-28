@@ -43,7 +43,7 @@ fn fixture(board: bool) -> Session {
 /// Supply the live revision while exercising the production transaction path.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Deliberately nonnumeric permutations, two lands for shared terminal 3, and an explicit NC pad.
@@ -199,7 +199,7 @@ fn unplaced_counterparts_report_when_update_pcb_is_required() {
     let revision = session.revision();
     let placement = json!({"component":component,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision});
     assert!(matches!(
-        session.apply(PLACE_ASSIGNED_FOOTPRINT, &placement),
+        session.apply_fixture(PLACE_ASSIGNED_FOOTPRINT, &placement),
         Err(crate::CommandError::Unavailable(reason)) if reason.contains("reviewed package update")
     ));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));

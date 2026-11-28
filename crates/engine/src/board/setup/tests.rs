@@ -49,7 +49,7 @@ fn technical_layer_builder_is_disposable_until_shared_command_adoption() {
 /// Supply the current revision as a GUI or headless MCP caller would.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Read a candidate from public inspection instead of reconstructing stored records.
@@ -386,7 +386,7 @@ fn populated_initialization_explicitly_resolves_existing_copper_bindings() {
             } else {
                 params["mapping"] = json!({"1":"2","2":"1"});
             }
-            s.apply(PLACE_FOOTPRINT, &params).unwrap();
+            s.apply_fixture(PLACE_FOOTPRINT, &params).unwrap();
         }
         let layer = s.project().unwrap().boards().next().unwrap().layers()[0].id;
         apply(&mut s, crate::ADD_DRAWING, json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":30_000_000,"y_nm":0}],"closed":false}));
@@ -701,9 +701,11 @@ fn board_format_23_carries_zone_outlines() {
         let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
         let nets = s.project().unwrap().inspect_net_registry().unwrap();
         assert_eq!(nets["nets"].as_array().unwrap().len(), 1);
-        let anchor: crate::nets::Anchor = serde_json::from_value(nets["nets"][0]["anchor"].clone()).unwrap();
-        anchor.validate_form().unwrap();
-        assert_eq!(anchor.scope, s.project().unwrap().net_scope());
+        let anchor = nets["nets"][0]["anchor"].clone();
+        let project = s.project().unwrap();
+        let typed = crate::nets::Anchor::from_command_value(project, &anchor).unwrap();
+        typed.validate_form().unwrap();
+        assert_eq!(typed.scope, project.net_scope());
         apply(
             &mut s,
             crate::board::zones::ADD_ZONE,

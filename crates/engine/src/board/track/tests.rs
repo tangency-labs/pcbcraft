@@ -41,7 +41,7 @@ pub(crate) fn routed_fixture() -> Session {
     let mut session = super::super::ratsnest::tests::fixture();
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
     session
-        .apply(
+        .apply_fixture(
             crate::CONNECT_PINS,
             &json!({"from":{"symbol":symbols[1],"terminal":"2"},"to":{"symbol":symbols[2],"terminal":"2"},"expected_revision":session.revision()}),
         )

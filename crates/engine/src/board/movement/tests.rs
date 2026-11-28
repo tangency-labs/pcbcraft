@@ -8,7 +8,7 @@ use serde_json::json;
 /// Submit through the same revision-checked catalog as GUI and live/headless clients.
 fn edit(s: &mut Session, id: &str, mut p: Value) -> Result<u64, CommandError> {
     p["expected_revision"] = json!(s.revision());
-    s.apply(id, &p)
+    s.apply_fixture(id, &p)
 }
 /// Two placed two-net footprints, an outline, zone and free copper exercise every category.
 fn fixture() -> Session {
@@ -96,7 +96,7 @@ fn refused_groups_leave_all_objects_and_history_unchanged() {
         json!({"items":selection,"dx_nm":1000,"dy_nm":0,"expected_revision":revision-1}),
         json!({"items":selection,"dx_nm":crate::schematic::MAX_CENTER_NM,"dy_nm":0,"expected_revision":revision}),
     ] {
-        assert!(s.apply(MOVE_ITEMS, &p).is_err());
+        assert!(s.apply_fixture(MOVE_ITEMS, &p).is_err());
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }

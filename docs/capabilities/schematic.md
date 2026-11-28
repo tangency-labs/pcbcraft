@@ -158,9 +158,9 @@
 Components, placed symbols, wires, junctions, net labels, hierarchical labels and
 sheet symbols have [persistent UUIDs](../formats/object-identity.md#schematic-object-uuids)
 that survive edits, undo, save/reopen and conversion between folders and packed
-archives. New objects get random ids (122 random bits). Inspection reports each id
-beside the object's display handle, such as `symbol-3`, which commands keep using
-as the address. The first Save of an older project upgrades the file and writes the
+archives. New objects get random ids (122 random bits). Inspection reports the ids,
+and commands on the shared command path accept an object's UUID in parameters that
+take its handle. The first Save of an older project upgrades the file and writes the
 UUIDs. Footprint instances and library items keep their counters and names for now.
 
 The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet

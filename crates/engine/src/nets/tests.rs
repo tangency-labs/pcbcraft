@@ -20,7 +20,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "project.rename" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Create independent original resistor terminals without naming or promoting their networks.
@@ -99,8 +99,17 @@ fn automatic_numbering_and_idempotent_promotion_are_read_only_on_inspection() {
     assert_eq!(promote(&mut session, &pins[1]), id);
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
-    let typed = project.net_registry.record(id).unwrap().primary.clone();
-    apply(&mut session, PROMOTE, json!({"anchor":typed}));
+    let typed = &project.net_registry.record(id).unwrap().primary;
+    let uuid_anchor = typed.command_value(&project).unwrap();
+    let raw = json!({"anchor":typed,"expected_revision":revision});
+    // Command API version 2 addressing refuses an anchor owned by a display counter.
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    assert!(matches!(session.apply(PROMOTE, &raw), Err(crate::CommandError::InvalidParams(_))));
+    let class_input = json!({"target":{"kind":"derived","anchor":typed},"classes":[],"expected_revision":revision});
+    assert!(matches!(session.apply(SET_CLASSES, &class_input), Err(crate::CommandError::InvalidParams(_))));
+    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
+    session.apply(PROMOTE, &json!({"anchor":uuid_anchor,"expected_revision":revision})).unwrap();
+    session.apply(SET_CLASSES, &json!({"target":{"kind":"derived","anchor":uuid_anchor},"classes":[],"expected_revision":revision})).unwrap();
     assert_eq!(session.revision(), revision);
     let error = session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).unwrap_err();
     assert!(matches!(&error, crate::CommandError::StaleRevision { current } if *current == revision), "{error}");

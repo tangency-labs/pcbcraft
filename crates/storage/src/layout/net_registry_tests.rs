@@ -10,7 +10,8 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply(command, &params).unwrap();
+    let params = session.project().map_or(std::borrow::Cow::Borrowed(&params), |project| project.editor_command_params(command, &params));
+    session.apply(command, params.as_ref()).unwrap();
 }
 
 /// Build a small unnamed network with an explicit board or schematic owner.

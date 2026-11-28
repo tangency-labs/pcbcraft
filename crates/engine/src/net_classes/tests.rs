@@ -22,7 +22,7 @@ fn edit(session: &mut Session, command: &str, mut params: Value) -> Result<u64, 
 /// Apply a command whose fixture-local object handles take the editor's UUID serialization.
 fn fixture_edit(session: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params)
+    session.apply_fixture(command, &params)
 }
 
 /// Capture a newly allocated identity by comparing catalogs, without relying on vector order/names.

@@ -434,7 +434,7 @@ fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
     .unwrap();
     let sheet = s.project().unwrap().sheets().last().unwrap().target;
     let label = s.project().unwrap().for_sheet(sheet).unwrap().net_labels()[0].clone();
-    s.apply(
+    s.apply_fixture(
         crate::net_labels::SET,
         &json!({"sheet":sheet.id(),"id":label.object_id(),"name":"OTHER","style":"global",
         "x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"rotation":label.rotation,"expected_revision":s.revision()}),

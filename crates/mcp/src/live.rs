@@ -316,6 +316,22 @@ fn call_editor_with_commit_limit(
     reply_limit: usize,
     authorize: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
+    if request["method"] == "engine.execute" {
+        let previous = editor.session().set_address_mode(command_api::address_mode(&request["params"]["version"]));
+        let result = dispatch_editor(editor, request, reply_limit, authorize);
+        editor.session().set_address_mode(previous);
+        result
+    } else {
+        dispatch_editor(editor, request, reply_limit, authorize)
+    }
+}
+
+fn dispatch_editor(
+    editor: &mut dyn Editor,
+    request: &Value,
+    reply_limit: usize,
+    authorize: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     let method = request["method"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing control method"))?;
     let params = &request["params"];
     match method {
@@ -400,7 +416,14 @@ fn call_editor_with_commit_limit(
                 };
             }
             check_window_version(editor, id, &params["version"])?;
-            editor.run_window_command(id, &params["params"])?;
+            let mode = editor.session().address_mode();
+            let addressed = match editor.session().project() {
+                Some(project) if matches!(id, "view.select" | "view.select_inspection") => {
+                    project.window_selection_handles(id, &params["params"], mode).map_err(Failure::from)?
+                }
+                _ => std::borrow::Cow::Borrowed(&params["params"]),
+            };
+            editor.run_window_command(id, addressed.as_ref())?;
             if params["inspect"].as_bool() == Some(false) { Ok(json!({"revision": editor.session().revision()})) } else { Ok(editor.inspect()) }
         }
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`"))),

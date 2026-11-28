@@ -446,9 +446,17 @@ impl Session {
     /// snapshot, allocation watermark, approval capability or history. Only accepted, eligible,
     /// unplaced assignments are included. The preview is disposable and grants no commit authority.
     pub fn preview_footprint_placement(&self, params: &Value) -> Result<Arc<Project>, CommandError> {
+        self.refuse_stale(PLACE_ASSIGNED_FOOTPRINTS, params)?;
+        let resolved = self.resolve_object_uuids(PLACE_ASSIGNED_FOOTPRINTS, params)?;
+        let params = resolved.as_ref();
         let command = crate::command(PLACE_ASSIGNED_FOOTPRINTS).ok_or_else(|| CommandError::Unknown(PLACE_ASSIGNED_FOOTPRINTS.into()))?;
         crate::check_params(command, params)?;
         self.check_revision(params)?;
+        self.footprint_placement_candidate(params)
+    }
+
+    /// Build the candidate from already validated and normalized command parameters.
+    pub(crate) fn footprint_placement_candidate(&self, params: &Value) -> Result<Arc<Project>, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let components = component_ids(&params["components"]).ok_or_else(|| CommandError::InvalidParams("invalid component IDs".into()))?;

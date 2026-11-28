@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 /// Apply an ordinary shared command at the session's current revision.
 fn run(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Preview and command agree on geometry; native roundtrip and one Undo/Redo step retain

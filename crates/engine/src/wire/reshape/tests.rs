@@ -38,7 +38,7 @@ fn routes(session: &Session) -> Vec<Vec<Point>> {
 fn run(session: &mut Session, command: &str, params: Value) -> Result<u64, CommandError> {
     let mut params = params;
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params)
+    session.apply_fixture(command, &params)
 }
 
 /// The project's identities and connections, which no reshape may change.
@@ -178,8 +178,8 @@ fn invalid_reshapes_change_nothing() {
         (segment, json!({"wire": wire, "at": at(10, 5), "to": at(12, 6)}), "across its direction"),
         (corner, json!({"wire": wire, "at": at(5, 0), "to": at(5, 3)}), "not a corner"),
         (corner, json!({"wire": wire, "at": at(0, 0), "to": at(1, 1)}), "an end of the wire"),
-        (corner, json!({"wire": "wire-999", "at": at(10, 0), "to": at(1, 1)}), "does not exist"),
-        (crate::MOVE_JUNCTION, json!({"junction": "junction-999", "to": at(1, 1)}), "does not exist"),
+        (corner, json!({"wire": uuid::Uuid::from_u128(999), "at": at(10, 0), "to": at(1, 1)}), "no schematic object has UUID"),
+        (crate::MOVE_JUNCTION, json!({"junction": uuid::Uuid::from_u128(999), "to": at(1, 1)}), "no schematic object has UUID"),
     ];
     for (command, params, reason) in cases {
         let error = run(&mut session, command, params).unwrap_err().to_string();

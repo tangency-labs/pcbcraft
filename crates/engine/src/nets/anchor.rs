@@ -60,7 +60,38 @@ pub struct Anchor {
     pub terminal: String,
 }
 
+impl AnchorKind {
+    /// The permanent schematic identity type addressed by this net-key kind.
+    pub(crate) const fn owner_kind(self) -> crate::identity::Kind {
+        use crate::identity::Kind;
+        match self {
+            Self::Label => Kind::NetLabel,
+            Self::Port => Kind::Port,
+            Self::Terminal => Kind::PartInstance,
+            Self::Junction => Kind::Junction,
+        }
+    }
+}
+
 impl Anchor {
+    /// Inspect a live command anchor with the permanent owner ID, without changing codec keys.
+    pub fn command_value(&self, project: &crate::Project) -> Option<serde_json::Value> {
+        let uuid = project.object_uuid(self.kind.owner_kind(), self.object)?;
+        let mut value = serde_json::to_value(self).ok()?;
+        value["object"] = serde_json::json!(uuid);
+        Some(value)
+    }
+
+    /// Decode a live command anchor into the project-local key used by typed editor controls.
+    pub fn from_command_value(project: &crate::Project, value: &serde_json::Value) -> Result<Self, crate::CommandError> {
+        let counter = project.resolve_net_anchor_owner(value)?;
+        let mut value = value.clone();
+        value["object"] = serde_json::json!(counter);
+        let anchor: Self = serde_json::from_value(value).map_err(|e| crate::CommandError::InvalidParams(e.to_string()))?;
+        anchor.validate_form().map_err(crate::CommandError::InvalidParams)?;
+        Ok(anchor)
+    }
+
     /// Reject nil owners, noncanonical scope IDs and kind-incompatible field forms.
     /// This validates the key vocabulary; live-object resolution belongs to the project graph.
     pub fn validate_form(&self) -> Result<(), String> {
@@ -123,6 +154,6 @@ pub(crate) fn schema() -> serde_json::Value {
         "kind":{"type":"string","enum":["label","port","terminal"]},
         "project":{"type":"string","format":"uuid"},
         "scope":{"type":"object","properties":{"kind":{"type":"string","enum":["board","schematic"]},"id":{"type":"string","format":"uuid"}},"required":["kind","id"],"additionalProperties":false},
-        "occurrence":{"type":"string","format":"uuid"},"object":{"type":"integer","minimum":1,"maximum":crate::MAX_OBJECT_ID},"terminal":{"type":"string","maxLength":256}
+        "occurrence":{"type":"string","format":"uuid"},"object":{"type":"string","format":"uuid","pattern":crate::identity::UUID_PATTERN},"terminal":{"type":"string","maxLength":256}
     },"required":["kind","project","scope","occurrence","object","terminal"],"additionalProperties":false})
 }

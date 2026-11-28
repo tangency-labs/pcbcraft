@@ -11,10 +11,11 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// Production commands keep fixture histories and targets identical to ordinary clients.
+/// Production commands keep fixture histories and targets identical to ordinary clients;
+/// fixture-local object handles and typed anchors take the editor's UUID serialization.
 fn run(s: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params)
+    s.apply_fixture(command, &params)
 }
 /// Pick two distinct meaningful nets from the shared identity inspection, never display text.
 fn targets(s: &Session) -> Vec<Value> {
@@ -142,9 +143,11 @@ fn automatic_pad_and_track_inheritance_and_explicit_conflict() {
     let target = targets(&s)
         .into_iter()
         .find(|t| {
-            let (p, a) = s.project().unwrap().with_via_target(t).unwrap();
-            let _ = p;
-            let (_, addressed) = s.project().unwrap().with_via_target(&json!(current)).unwrap();
+            // Inspection names anchor owners by UUID; the typed target holds the local key.
+            let project = s.project().unwrap();
+            let local = crate::nets::ClassTarget::from_command_value(project, t).unwrap();
+            let (_, a) = project.with_via_target(&json!(local)).unwrap();
+            let (_, addressed) = project.with_via_target(&json!(current)).unwrap();
             a.net != addressed.net
         })
         .unwrap();

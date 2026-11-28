@@ -2110,8 +2110,7 @@ fn pcb_box_selection_direction_modifiers_and_delete() {
         let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
         let revision = h.state().session.revision();
         h.state_mut()
-            .session
-            .apply(
+            .apply_editor_command(
                 pcbcraft_engine::PLACE_FOOTPRINT,
                 &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":12_000_000,"y_nm":0,"expected_revision":revision}),
             )

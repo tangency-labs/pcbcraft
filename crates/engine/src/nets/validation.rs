@@ -453,7 +453,8 @@ impl Project {
                     .iter()
                     .find_map(|anchor| electrical.net_index_for_endpoint(self.anchor_endpoint(anchor)?).map(|index| electrical.net_name(index)))
                     .unwrap_or_else(|| "Unresolved net".into());
-                serde_json::json!({"id":id,"anchor":network.anchors.first(),"names":network.names,"name":display_name})
+                let anchor = network.anchors.first().and_then(|anchor| anchor.command_value(self));
+                serde_json::json!({"id":id,"anchor":anchor,"names":network.names,"name":display_name})
             })
             .collect();
         let mut result = serde_json::json!({"scope":self.net_scope(),"records":self.net_registry.records,"nets":nets});

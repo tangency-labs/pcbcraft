@@ -1,0 +1,24 @@
+{
+  "schema": {
+    "type": "string",
+    "format": "uuid",
+    "minLength": 36,
+    "maxLength": 36,
+    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+  },
+  "cases": [
+    {"name": "canonical", "value": "01900000-0000-4abc-8def-0000000000ff", "accepted": true},
+    {"name": "uppercase", "value": "01900000-0000-4ABC-8DEF-0000000000FF", "accepted": false},
+    {"name": "simple", "value": "0190000000004abc8def0000000000ff", "accepted": false},
+    {"name": "braced", "value": "{01900000-0000-4abc-8def-0000000000ff}", "accepted": false},
+    {"name": "urn", "value": "urn:uuid:01900000-0000-4abc-8def-0000000000ff", "accepted": false},
+    {"name": "newline", "value": "01900000-0000-4abc-8def-0000000000ff\n", "accepted": false},
+    {"name": "bad_digit", "value": "01900000-0000-4abc-8def-0000000000fg", "accepted": false},
+    {"name": "empty", "value": "", "accepted": false},
+    {"name": "null", "value": null, "accepted": false},
+    {"name": "number", "value": 1, "accepted": false},
+    {"name": "boolean", "value": false, "accepted": false},
+    {"name": "array", "value": [], "accepted": false},
+    {"name": "object", "value": {}, "accepted": false}
+  ]
+}

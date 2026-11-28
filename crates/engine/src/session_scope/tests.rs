@@ -178,7 +178,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | EXPORT_FABRICATION => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
-            clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
+            clipboard::COPY => {
+                let symbol = project.object_uuid(crate::identity::Kind::Symbol, symbol.ordinal).unwrap();
+                json!({"items":{"symbols":[symbol],"wires":[]},"expected_revision":revision})
+            }
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
@@ -233,8 +236,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::PREVIEW_FOOTPRINT_REVISION => {
                 // A read: this fixture has no library placement, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
-                // library::sources::updates::preview_tests.
-                let params = json!({"board":board,"part_instance":"absent"});
+                // library::sources::updates::preview_tests. The part instance is a well-formed
+                // UUID that names no object.
+                let params = json!({"board":board,"part_instance":uuid::Uuid::nil()});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
@@ -450,7 +454,7 @@ fn reopening_never_widens_scope_but_default_sessions_can_edit() {
     }
     let params = json!({"symbol":symbol,"x_nm":1_000_000,"y_nm":0,"expected_revision":editor.revision()});
     let revision = editor.revision();
-    assert!(editor.apply(MOVE_SYMBOL, &params).unwrap() > revision);
+    assert!(editor.apply_fixture(MOVE_SYMBOL, &params).unwrap() > revision);
     assert_ne!(encode_documents(editor.snapshot().unwrap()).unwrap(), encode_documents(original.clone()).unwrap());
     editor.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(editor.snapshot().unwrap()).unwrap(), encode_documents(original).unwrap());

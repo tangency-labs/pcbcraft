@@ -138,6 +138,7 @@ fn native_limit_metadata(bytes: usize) -> pcbcraft_engine::schematic::fields::Me
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Apply metadata or lock intent while retaining the selected owner's reference and value.
+/// The editor-local symbol handle is sent as its permanent UUID, as the editor does.
 pub(super) fn native_limit_fields(session: &mut pcbcraft_engine::Session, symbol: &str, mut params: Value) {
     let project = session.project().unwrap();
     let placement = project.symbols().iter().find(|placement| placement.id() == symbol).unwrap();
@@ -146,6 +147,7 @@ pub(super) fn native_limit_fields(session: &mut pcbcraft_engine::Session, symbol
     params["reference"] = json!(part.reference());
     params["value"] = json!(part.value());
     params["expected_revision"] = json!(session.revision());
+    let params = project.editor_command_params(pcbcraft_engine::SET_SYMBOL_FIELDS, &params).into_owned();
     session.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &params).unwrap();
 }
 

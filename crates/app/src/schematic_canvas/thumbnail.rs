@@ -432,10 +432,13 @@ mod tests {
         use pcbcraft_engine::schematic::fields::{Field, Layout, Metadata};
         let project = pcbcraft_engine::persistence::decode(include_bytes!("../../tests/fixtures/two-resistors.pc")).unwrap();
         let mut session = Session::default();
-        session.open_snapshot(project);
+        session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(project).unwrap());
+        // Edit the fixture's symbol-2, addressed by its permanent UUID rather than list order.
+        let symbols = session.inspect()["project"]["schematic"]["symbols"].clone();
+        let symbol = symbols.as_array().unwrap().iter().find(|symbol| symbol["id"] == "symbol-2").unwrap()["uuid"].clone();
         let mut metadata = Metadata::default();
         metadata.fields.insert("manufacturer".into(), Field { name: "Manufacturer".into(), value: "ACME".into() });
-        session.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,
+        session.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"1k","metadata":metadata,
             "field_layout":{"reference":Layout{visible:false,..Layout::default()},"manufacturer":Layout{offset:Some(Point{x_nm:0,y_nm:5_080_000}),..Layout::default()}},"expected_revision":session.revision()})).unwrap();
         let preview = Thumbnail::new(session.project().unwrap()).unwrap();
         let ctx = egui::Context::default();

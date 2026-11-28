@@ -108,7 +108,7 @@ fn unmarked_coincident_pins_remain_atomic_refusals() {
                     json!({"items":{"symbols":[],"wires":[wire.id()]},"dx_nm":0,"dy_nm":p(0,8).y_nm,"auto_heal":auto_heal,"expected_revision":revision}),
                 )
             };
-            assert!(s.apply(command, &params).unwrap_err().to_string().contains("coincident"));
+            assert!(s.apply_fixture(command, &params).unwrap_err().to_string().contains("coincident"));
             assert_eq!(s.revision(), revision);
             assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         }

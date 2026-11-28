@@ -1,5 +1,5 @@
 //! Shared command composition and native output for the two distributed demonstrations.
-use pcbcraft_engine::{DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, schematic::GRID_NM};
+use pcbcraft_engine::{DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, identity::Kind, schematic::GRID_NM};
 use serde_json::{Value, json};
 pub(crate) mod copper;
 use std::{collections::BTreeMap, error::Error};
@@ -30,7 +30,13 @@ impl Demo {
         let (x, y, rotation, mirrored) = pose;
         let definition = self.session.libraries().latest_symbol(library, id).ok_or("catalog symbol missing")?;
         self.session.apply(PLACE_SYMBOL, &json!({"library":library,"definition":id,"definition_revision":definition.revision(),"definition_digest":pcbcraft_engine::library::sources::symbol_digest(&definition)?,"x_nm":x*GRID_NM,"y_nm":y*GRID_NM,"expected_revision":self.session.revision()}))?;
-        let symbol = self.session.project().and_then(|p| p.symbols().last()).ok_or("placed symbol missing")?.id();
+        let schematic = self.session.project().ok_or("missing project")?.inspect_schematic();
+        let symbol = schematic["symbols"]
+            .as_array()
+            .and_then(|symbols| symbols.last())
+            .and_then(|symbol| symbol["uuid"].as_str())
+            .ok_or("missing placed symbol UUID")?
+            .to_owned();
         self.session
             .apply(
                 SET_SYMBOL_FIELDS,
@@ -70,12 +76,16 @@ impl Demo {
         let at = pcbcraft_engine::schematic::Point { x_nm, y_nm };
         let project = self.session.project().ok_or("missing project")?;
         if let Some((id, _)) = project.junctions().find(|(_, p)| *p == at) {
-            return Ok(json!({"junction":format!("junction-{id}")}));
+            let uuid = project.object_uuid(Kind::Junction, id).ok_or("missing junction UUID")?;
+            return Ok(json!({"junction":uuid}));
         }
         let wires: Vec<_> = project.wires().iter().filter(|wire| pcbcraft_engine::wire::path_contains_point(&project.wire_path(wire), at)).collect();
         match wires.as_slice() {
             [] => Ok(value),
-            [wire] => Ok(json!({"wire":wire.id(),"at":at})),
+            [wire] => {
+                let uuid = project.object_uuid(Kind::Wire, wire.ordinal()).ok_or("missing wire UUID")?;
+                Ok(json!({"wire":uuid,"at":at}))
+            }
             _ => Err(format!("ambiguous planned wire contact at {at:?}").into()),
         }
     }

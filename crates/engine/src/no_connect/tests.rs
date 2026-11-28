@@ -14,7 +14,7 @@ fn placed(board: bool) -> (Session, Target, Terminal) {
 
 /// Use the public command contract for both new intent and removal, including current authority.
 fn mark(s: &mut Session, target: &Target, marked: bool) {
-    s.apply(SET, &json!({"target":target,"marked":marked,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":target,"marked":marked,"expected_revision":s.revision()})).unwrap();
 }
 
 /// Marker edits are atomic, revision-checked and idempotent. Intent never changes connectivity,
@@ -44,23 +44,24 @@ fn edits_and_checks_preserve_actual_connectivity_and_history() {
         json!({"target":target,"marked":"true","expected_revision":revision}),
         json!({"target":{"part":target.part,"terminal":target.terminal,"extra":0},"marked":true,"expected_revision":revision}),
     ] {
-        assert!(s.apply(SET, &params).is_err());
+        assert!(s.apply_fixture(SET, &params).is_err());
         assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
     }
-    s.apply(MOVE_SYMBOL, &json!({"symbol":marked.symbols()[0].id(),"x_nm":12_700_000,"y_nm":5_080_000,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_SYMBOL, &json!({"symbol":marked.symbols()[0].id(),"x_nm":12_700_000,"y_nm":5_080_000,"expected_revision":s.revision()}))
+        .unwrap();
     for _ in 0..4 {
         let p = s.snapshot().unwrap();
         let report = p.check_no_connects(s.revision());
         assert_eq!(report.markers[0].appearances[0].at, p.terminal_position(terminal).unwrap());
-        s.apply(ROTATE_SYMBOL, &json!({"symbol":p.symbols()[0].id(),"expected_revision":s.revision()})).unwrap();
+        s.apply_fixture(ROTATE_SYMBOL, &json!({"symbol":p.symbols()[0].id(),"expected_revision":s.revision()})).unwrap();
     }
     let p = s.snapshot().unwrap();
     let other = p.symbols()[0].terminals()[1];
     let before_connection = s.snapshot().unwrap();
-    assert!(s.apply(CONNECT_PINS, &json!({"from":terminal.inspect(),"to":other.inspect(),"expected_revision":s.revision()})).is_err());
+    assert!(s.apply_fixture(CONNECT_PINS, &json!({"from":terminal.inspect(),"to":other.inspect(),"expected_revision":s.revision()})).is_err());
     assert!(Arc::ptr_eq(&before_connection, &s.snapshot().unwrap()));
     mark(&mut s, &target, false);
-    s.apply(CONNECT_PINS, &json!({"from":terminal.inspect(),"to":other.inspect(),"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(CONNECT_PINS, &json!({"from":terminal.inspect(),"to":other.inspect(),"expected_revision":s.revision()})).unwrap();
     mark(&mut s, &target, true);
     assert_eq!(s.snapshot().unwrap().check_no_connects(s.revision()).markers[0].issues, vec!["no_connect_connected"]);
     mark(&mut s, &target, false);
@@ -127,7 +128,7 @@ fn no_connect_intent_follows_mirrors_and_reopens_with_its_placement() {
             for axis in ["horizontal", "vertical"] {
                 let (mut s, target, terminal) = placed(board);
                 let symbol = s.project().unwrap().symbols()[0].id();
-                s.apply(
+                s.apply_fixture(
                     MOVE_SYMBOL,
                     &json!({"symbol":symbol,"x_nm":12_700_000,"y_nm":5_080_000,"rotation":turn*90,"expected_revision":s.revision()}),
                 )
@@ -140,7 +141,7 @@ fn no_connect_intent_follows_mirrors_and_reopens_with_its_placement() {
                     "horizontal" => Point { x_nm: 2 * center.x_nm - at.x_nm, y_nm: at.y_nm },
                     _ => Point { x_nm: at.x_nm, y_nm: 2 * center.y_nm - at.y_nm },
                 };
-                s.apply(crate::MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":axis,"expected_revision":s.revision()})).unwrap();
+                s.apply_fixture(crate::MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":axis,"expected_revision":s.revision()})).unwrap();
                 let mirrored = s.snapshot().unwrap();
                 let report = mirrored.check_no_connects(s.revision());
                 assert_eq!(report.total_markers, 1);
@@ -170,7 +171,7 @@ fn no_connect_intent_follows_mirrors_and_reopens_with_its_placement() {
                     let report = s.project().unwrap().check_no_connects(s.revision());
                     assert_eq!(report.markers[0].target, target);
                     assert_eq!(report.markers[0].appearances[0].at, expected);
-                    s.apply(crate::MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":axis,"expected_revision":s.revision()})).unwrap();
+                    s.apply_fixture(crate::MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":axis,"expected_revision":s.revision()})).unwrap();
                     crate::assert_same_content(&before, &s.snapshot().unwrap());
                 }
             }
@@ -220,8 +221,11 @@ fn multiunit_intent_and_partial_clipboard_use_logical_terminal_identity() {
     let first = s.snapshot().unwrap().symbols()[0].clone();
     let supply = Target { part: first.component_id(), terminal: "3".into() };
     mark(&mut s, &supply, true);
-    s.apply(crate::PLACE_UNIT, &json!({"component":first.component_id(),"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        crate::PLACE_UNIT,
+        &json!({"component":first.component_id(),"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let second = s.snapshot().unwrap().symbols()[1].clone();
     let input_b = Target { part: first.component_id(), terminal: "5".into() };
     mark(&mut s, &input_b, true);
@@ -240,7 +244,7 @@ fn multiunit_intent_and_partial_clipboard_use_logical_terminal_identity() {
     assert_ne!(copy.component_id(), first.component_id());
     assert_eq!(p.component(copy).unwrap().no_connects.keys().collect::<Vec<_>>(), vec!["3"]);
     assert!(p.has_no_connect(copy.terminals().into_iter().find(|pin| pin.number() == "3").unwrap()));
-    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":second.id(),"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":second.id(),"expected_revision":s.revision()})).unwrap();
     let report = s.snapshot().unwrap().check_no_connects(s.revision());
     assert!(report.markers.iter().any(|marker| marker.target == input_b && marker.issues == vec!["no_connect_missing_target"]));
     s.apply("edit.undo", &json!({})).unwrap();
@@ -258,7 +262,7 @@ fn named_contacts_are_checked_against_intent() {
         .unwrap();
     assert_eq!(s.snapshot().unwrap().check_no_connects(s.revision()).markers[0].issues, vec!["no_connect_connected"]);
     let id = s.snapshot().unwrap().net_labels()[0].object_id();
-    s.apply(
+    s.apply_fixture(
         crate::net_labels::SET,
         &json!({"id":id,"name":"NC_CONFLICT","style":"global","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()}),
     )
@@ -312,7 +316,7 @@ fn hierarchical_clipboard_remaps_terminal_intent_with_its_owner() {
     let target = p.no_connect_target(p.symbols()[0].terminals()[0]).unwrap();
     mark(&mut s, &target, true);
     let block = s.project().unwrap().subsheets[0].id;
-    let copied=s.execute(crate::clipboard::COPY,&json!({"sheet":root.id(),"items":crate::selection::Selection::default(),"objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()})).unwrap();
+    let copied=s.execute_fixture(crate::clipboard::COPY,&json!({"sheet":root.id(),"items":crate::selection::Selection::default(),"objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()})).unwrap();
     s.apply(
         crate::clipboard::PASTE,
         &json!({"sheet":root.id(),"text":copied["clipboard"],"x_nm":25_400_000,"y_nm":25_400_000,"expected_revision":s.revision()}),
@@ -361,7 +365,7 @@ fn hierarchical_clipboard_preserves_no_connects_from_every_unit() {
         s.apply(PLACE_SYMBOL, &json!({"sheet":child.id(),"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
             "definition_digest":crate::library::sources::symbol_digest(&definition).unwrap(),"unit":"a","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
         let original = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].clone();
-        s.apply(
+        s.apply_fixture(
             crate::PLACE_UNIT,
             &json!({"sheet":grandchild.id(),"component":original.component_id(),"unit":"b","x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
         )
@@ -378,7 +382,7 @@ fn hierarchical_clipboard_preserves_no_connects_from_every_unit() {
         let expected = before.component(&original).unwrap().no_connects.clone();
         let block = before.subsheets[0].id;
         let copied = s
-            .execute(
+            .execute_fixture(
                 crate::clipboard::COPY,
                 &json!({"sheet":root.id(),"items":crate::selection::Selection::default(),
             "objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()}),

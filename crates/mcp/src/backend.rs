@@ -2,11 +2,10 @@
 
 use pcbcraft_engine::{
     Project, Session, SessionScope,
-    board::Pad,
+    board::{Pad, correspondence::CommandTerminal},
     catalog,
     command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation},
     error_codes::ErrorCode,
-    schematic::Terminal,
 };
 use serde_json::{Value, json};
 
@@ -261,20 +260,22 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::check::CHECK
                 )
             {
-                session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
+                with_address_mode(session, &params["version"], |session| session.apply(id, &params["params"]))
+                    .map(|revision| json!({"revision": revision}))
+                    .map_err(Failure::from)
             } else {
-                session.execute(id, &params["params"]).map_err(Failure::from)
+                with_address_mode(session, &params["version"], |session| session.execute(id, &params["params"])).map_err(Failure::from)
             }
         }
         "project.inspect" => Ok(session.inspect()),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
-            let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
             let revision = params["expected_revision"]
                 .as_u64()
                 .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "expected_revision must be an unsigned integer"))?;
-            let mut result = session.resolve_counterparts(source, revision).inspect();
+            let mut result = session
+                .inspect_command_counterparts(&params["source"], revision)
+                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
             result["revision"] = json!(session.revision());
             result["opening"] = json!(session.history_root_revision());
             Ok(result)
@@ -284,14 +285,23 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
     }
 }
 
+/// Run one command under the schematic addressing of its stated API version: version 1 and
+/// unversioned requests also accept display handles. The session's own mode is restored after.
+fn with_address_mode<T>(session: &mut Session, version: &Value, run: impl FnOnce(&mut Session) -> T) -> T {
+    let previous = session.set_address_mode(command_api::address_mode(version));
+    let result = run(session);
+    session.set_address_mode(previous);
+    result
+}
+
 /// Resolve a pin or pad against the open project's indexes. Missing mappings return null.
 fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
     let invalid = |message: &str| Failure::new(ErrorCode::InvalidParams, message);
     let project = session.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
     match (params.get("terminal"), params.get("pad")) {
         (Some(terminal), None) => {
-            let terminal = Terminal::parse(terminal).ok_or_else(|| invalid("invalid schematic terminal"))?;
-            Ok(json!({"pad": project.pad_for_terminal(terminal).map(Pad::inspect)}))
+            let terminal = CommandTerminal::parse(terminal).ok_or_else(|| invalid("invalid schematic terminal"))?;
+            Ok(json!({"pad":terminal.resolve(project).and_then(|pin| project.pad_for_terminal(pin)).map(Pad::inspect)}))
         }
         (None, Some(pad)) => {
             let object = pad
@@ -309,7 +319,7 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
             )
             .ok_or_else(|| invalid("invalid board pad"))?
             .on_board(board.board);
-            Ok(json!({"terminal": project.terminal_for_pad(pad).map(Terminal::inspect)}))
+            Ok(json!({"terminal":project.terminal_for_pad(pad).and_then(|terminal| CommandTerminal::inspect(project, terminal))}))
         }
         _ => Err(invalid("provide either a terminal or a pad")),
     }

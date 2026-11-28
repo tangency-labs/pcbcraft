@@ -124,7 +124,7 @@ fn pad(s: &Session, footprint: &str, number: &str) -> Point {
 fn add(s: &mut Session, command: &str, params: Value) {
     let mut params = params;
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Every leg follows the requested posture.

@@ -380,8 +380,14 @@ impl State {
     /// Refresh the shared board-net chooser once per source revision, outside repeated form painting.
     pub(super) fn refresh_net_choices(&mut self, board: BoardView<'_>, revision: u64) {
         if self.via_choices.as_ref().is_none_or(|(b, r, _)| *b != board.target || *r != revision) {
-            self.via_choices =
-                Some((board.target, revision, board.inspect_zone_nets().map(|rows| crate::board_net_choice::net_choices(&rows)).unwrap_or_default()));
+            self.via_choices = Some((
+                board.target,
+                revision,
+                board
+                    .inspect_zone_nets()
+                    .map(|rows| crate::board_net_choice::net_choices(&rows, |anchor| board.parse_net_anchor(anchor).ok()))
+                    .unwrap_or_default(),
+            ));
         }
     }
 

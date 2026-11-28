@@ -79,7 +79,7 @@ pub(crate) const COMMANDS: [Command; 2] = [
         title: "Edit Part Selection",
         summary: "Edit package, typed requirements or MPN in one transaction. Later requirement/package changes retain an incompatible MPN with explicit review findings.",
         params: &[
-            Param { name: "component", required: true, summary: "Existing part instance ID", kind: ParamKind::Text },
+            Param { name: "component", required: true, summary: "Existing part instance UUID from schematic inspection", kind: ParamKind::PartId },
             PACKAGE,
             MANUFACTURER,
             MANUFACTURER_DIGEST,
@@ -242,6 +242,7 @@ impl Session {
         )
     }
     /// Retain stable part identity while editing selection data. Invalid edits leave project and history intact.
+    /// Dispatch has already resolved the public `component` UUID to the instance's internal handle.
     pub(crate) fn edit_library_part(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let id = params["component"]

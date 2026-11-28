@@ -24,8 +24,9 @@ fn finishing_a_redraw_keeps_the_path_shown_in_its_preview() {
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":grid(14,12).x_nm,"y_nm":grid(14,12).y_nm,"expected_revision":s.revision()}))
         .unwrap();
     let pin = s.project().unwrap().symbols()[0].terminals()[0];
-    s.apply(DRAW_WIRE, &json!({"from":grid(-10,0),"to":WireEndpoint::Terminal(pin).inspect(),"bends":[grid(10,0)],"expected_revision":s.revision()}))
-        .unwrap();
+    let params = json!({"from":grid(-10,0),"to":WireEndpoint::Terminal(pin).inspect(),"bends":[grid(10,0)],"expected_revision":s.revision()});
+    let params = s.project().unwrap().editor_command_params(DRAW_WIRE, &params);
+    s.apply(DRAW_WIRE, params.as_ref()).unwrap();
     h.state_mut().browser.open = false;
     h.run();
     let before = h.state().session.snapshot().unwrap();

@@ -1,5 +1,5 @@
 //! Shared typed net choices for board intent forms; display names never grant authority.
-use pcbcraft_engine::nets::ClassTarget;
+use pcbcraft_engine::nets::{Anchor, ClassTarget};
 use serde_json::Value;
 /// A revision-qualified derived/persistent target and display label; names never grant authority.
 #[derive(Clone, Debug)]
@@ -25,14 +25,14 @@ impl NetChoice {
 }
 
 /// Build picker presentation once from an engine inspection; unnamed nets remain distinguishable.
-pub(super) fn net_choices(rows: &Value) -> Vec<NetChoice> {
+pub(super) fn net_choices(rows: &Value, parse_anchor: impl Fn(&Value) -> Option<Anchor>) -> Vec<NetChoice> {
     rows["nets"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
         .filter_map(|(index, row)| {
-            let anchor: pcbcraft_engine::nets::Anchor = serde_json::from_value(row["anchor"].clone()).ok()?;
+            let anchor = parse_anchor(&row["anchor"])?;
             let label = row["name"].as_str().filter(|name| !name.is_empty()).map_or_else(|| format!("Net {}", index + 1), str::to_owned);
             let id = serde_json::from_value(row["id"].clone()).ok();
             let target = if let Some(net) = id {

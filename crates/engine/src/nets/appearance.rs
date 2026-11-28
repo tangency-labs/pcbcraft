@@ -201,14 +201,18 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Inspect the effective appearance of a current or saved net without editing the project.
+    /// Inspect effective appearance without an edit, returning a reusable public target even before promotion.
     pub(crate) fn inspect_net_appearance(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = params.get("target").ok_or_else(|| CommandError::InvalidParams("A net target is required.".into()))?;
         let target = ClassTarget::parse(target)?;
         let (id, _) = project.class_target(&target)?;
         let Some(id) = id else {
-            return Ok(json!({"target":target,"appearance":null,"status":"derived"}));
+            let ClassTarget::Derived { anchor } = target else {
+                return Err(CommandError::InvalidParams("A derived net needs a current anchor.".into()));
+            };
+            let anchor = anchor.command_value(project).ok_or_else(|| CommandError::NotFound("No UUID for this net anchor owner.".into()))?;
+            return Ok(json!({"target":{"kind":"derived","anchor":anchor},"appearance":null,"status":"derived"}));
         };
         let record = project.net_registry.record(id).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
         let status = match &record.state {

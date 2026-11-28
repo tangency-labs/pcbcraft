@@ -467,7 +467,7 @@ impl PcbApp {
         if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target() {
             params["sheet"] = json!(sheet.id());
         }
-        self.session.apply(SET_SYMBOL_FIELDS, &params).map_err(|e| e.to_string())?;
+        self.apply_editor_command(SET_SYMBOL_FIELDS, &params).map_err(|e| e.to_string())?;
         self.views.active.schematic.properties.draft = None;
         self.views.sync(&self.session);
         self.message = None;

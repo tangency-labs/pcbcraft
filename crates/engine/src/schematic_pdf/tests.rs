@@ -654,7 +654,7 @@ fn selected_alternate_pin_function_appears_in_exported_pdf() {
 
     let part = session.project().unwrap().symbols()[0].component_id();
     session
-        .execute(
+        .execute_fixture(
             crate::pin_functions::SET,
             &json!({"target":{"part":part,"terminal":"1"},"function":"ADC_IN","expected_revision":session.revision()}),
         )

@@ -98,6 +98,32 @@ fn deleted_counter_paths_do_not_accumulate() {
     assert_eq!(nodes(&history.into_iter().collect::<Vec<_>>()), 17 * (crate::MAX_HISTORY / 2));
 }
 
+/// Selection normalization must resolve each UUID from the snapshot's index without visiting
+/// unrelated schematic collections. Exercise the editor boundary, excluding fixture setup.
+#[test]
+fn window_selection_resolves_a_thousand_uuids_at_two_project_sizes() {
+    use crate::Session;
+    use serde_json::json;
+
+    for count in [1000_u64, 10_000] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut project = Project::clone(session.project().unwrap());
+        let table = Arc::make_mut(&mut project.object_ids);
+        for counter in 1..=count {
+            table.set((Kind::Wire, counter), Some(Uuid::from_u128(u128::from(counter))));
+        }
+        let selected: Vec<_> = (1..=count).step_by((count / 1000) as usize).collect();
+        let expected: Vec<_> = selected.iter().map(|n| format!("wire-{n}")).collect();
+        let params = json!({"items":{"wires":selected.iter().map(|&n| Uuid::from_u128(u128::from(n))).collect::<Vec<_>>()}});
+        let start = std::time::Instant::now();
+        let resolved = project.window_selection_handles("view.select", &params, AddressMode::UuidOnly).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(resolved["items"]["wires"], json!(expected));
+        eprintln!("{count} indexed wires, normalize 1000 selected UUIDs: {elapsed:?}");
+    }
+}
+
 /// The public gesture commit must not inspect IDs on an unrelated sheet. A subsequent small
 /// add/delete also exercises the incremental allocator, not just the unchanged-key path.
 #[test]
@@ -141,9 +167,7 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
     let uuid = before.object_uuid(Kind::Symbol, symbol).unwrap();
     let revision = session.revision();
     KEY_VISITS.set(0);
-    session
-        .apply(MOVE_SYMBOL, &json!({"sheet":sheet,"symbol":format!("symbol-{symbol}"),"x_nm":2_540_000,"y_nm":0,"expected_revision":revision}))
-        .unwrap();
+    session.apply(MOVE_SYMBOL, &json!({"sheet":sheet,"symbol":uuid,"x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
     assert!(KEY_VISITS.get() <= 2, "geometry commit visited {} schematic identity keys", KEY_VISITS.get());
     let moved = session.snapshot().unwrap();
     assert_eq!(moved.symbols()[0].position.x_nm, 2_540_000);
@@ -171,11 +195,22 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
     session.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_uuid), Some(added_key));
     KEY_VISITS.set(0);
-    session
-        .apply(crate::DELETE_SYMBOL, &json!({"sheet":sheet,"symbol":format!("symbol-{}", added_key.1),"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(crate::DELETE_SYMBOL, &json!({"sheet":sheet,"symbol":added_uuid,"expected_revision":session.revision()})).unwrap();
     assert!(KEY_VISITS.get() <= 12, "deletion visited {} schematic identity keys", KEY_VISITS.get());
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_uuid), None);
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_part_uuid), None);
     assert_eq!(session.project().unwrap().resolve_object_uuid(unrelated), Some((Kind::PartInstance, start)));
+}
+
+#[test]
+fn parse_handle_requires_canonical_positive_display_handles() {
+    assert_eq!(Kind::Symbol.parse_handle("symbol-1"), Some(1));
+    assert_eq!(Kind::Symbol.parse_handle("symbol-9999"), Some(9999));
+    assert_eq!(Kind::Symbol.parse_handle(&format!("symbol-{}", crate::MAX_OBJECT_ID)), Some(crate::MAX_OBJECT_ID));
+    let overflow = format!("symbol-{}", crate::MAX_OBJECT_ID + 1);
+    for malformed in
+        ["symbol-0", "symbol-02", "symbol-0002", "symbol-+2", "symbol--2", "symbol-", "symbol-2a", "symbol- 2", "wire-2", overflow.as_str()]
+    {
+        assert_eq!(Kind::Symbol.parse_handle(malformed), None, "{malformed}");
+    }
 }

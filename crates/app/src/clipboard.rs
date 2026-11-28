@@ -218,7 +218,9 @@ impl PcbApp {
             return;
         }
         let params = json!({"items":items,"objects":objects,"sheet":project.sheet_target().id(),"expected_revision":source.revision});
-        match self.session.execute(if cut { engine::CUT } else { engine::COPY }, &params) {
+        let command = if cut { engine::CUT } else { engine::COPY };
+        let params = project.editor_command_params(command, &params);
+        match self.session.execute(command, params.as_ref()) {
             Ok(result) => {
                 if let Some(text) = result["clipboard"].as_str() {
                     ctx.copy_text(text.into());
@@ -271,7 +273,9 @@ impl PcbApp {
             }
         } else if matches!(action, crate::schematic_canvas::ToolAction::Copy | crate::schematic_canvas::ToolAction::Cut) {
             let params = json!({"sheet":project.sheet_target().id(),"items":items,"objects":objects,"expected_revision":source.revision});
-            match self.session.execute(if matches!(action, crate::schematic_canvas::ToolAction::Cut) { engine::CUT } else { engine::COPY }, &params) {
+            let command = if matches!(action, crate::schematic_canvas::ToolAction::Cut) { engine::CUT } else { engine::COPY };
+            let params = project.editor_command_params(command, &params);
+            match self.session.execute(command, params.as_ref()) {
                 Ok(result) => {
                     if let Some(text) = result["clipboard"].as_str() {
                         ctx.copy_text(text.into());

@@ -115,8 +115,12 @@ mod hierarchy_tests {
         let label = session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
         let endpoint = WireEndpoint::SheetPin(label);
         let origin = session.project().unwrap().endpoint_position(endpoint).unwrap();
-        session.apply(pcbcraft_engine::DRAW_WIRE,&json!({"sheet":parent.id(),"from":endpoint.inspect(),"to":{"x_nm":origin.x_nm-10*GRID_NM,"y_nm":origin.y_nm},"bends":[],"expected_revision":session.revision()})).unwrap();
-        let wire = session.project().unwrap().wires()[0].id();
+        let params = json!({"sheet":parent.id(),"from":endpoint.inspect(),"to":{"x_nm":origin.x_nm-10*GRID_NM,"y_nm":origin.y_nm},"bends":[],"expected_revision":session.revision()});
+        let params = session.project().unwrap().editor_command_params(pcbcraft_engine::DRAW_WIRE, &params);
+        session.apply(pcbcraft_engine::DRAW_WIRE, params.as_ref()).unwrap();
+        let inspected = session.inspect();
+        let parent_sheet = inspected["project"]["sheets"].as_array().unwrap().iter().find(|sheet| sheet["id"] == json!(parent.id())).unwrap();
+        let wire = parent_sheet["schematic"]["wires"][0]["uuid"].as_str().unwrap();
         session.apply(pcbcraft_engine::BREAK_WIRE,&json!({"sheet":parent.id(),"wire":wire,"at":{"x_nm":origin.x_nm-5*GRID_NM,"y_nm":origin.y_nm},"expected_revision":session.revision()})).unwrap();
         let project = session.project().unwrap();
         let wire = &project.wires()[0];

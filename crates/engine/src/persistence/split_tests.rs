@@ -25,7 +25,7 @@ fn identified_session() -> Session {
 /// Run an ordinary editor command against the latest revision.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Encode through the public working-format writer.

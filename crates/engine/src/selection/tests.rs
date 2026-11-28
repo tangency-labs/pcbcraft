@@ -11,12 +11,12 @@ fn fixture() -> Session {
     for x in [0, 20 * GRID_NM] {
         s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    s.apply(
+    s.apply_fixture(
         DRAW_WIRE,
         &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(PLACE_FOOTPRINT, &json!({"symbol":"symbol-2","definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(PLACE_FOOTPRINT, &json!({"symbol":"symbol-2","definition":crate::board::FOOTPRINT_DEFINITION,"pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     s
 }
 
@@ -35,7 +35,7 @@ fn mixed_move_and_delete_are_atomic_and_round_trip() {
     let items = all(&s);
     let revision = s.revision();
     let delta = Point { x_nm: 5 * GRID_NM, y_nm: 4 * GRID_NM };
-    s.apply(MOVE_ITEMS, &json!({"items":items,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":revision})).unwrap();
+    s.apply_fixture(MOVE_ITEMS, &json!({"items":items,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":revision})).unwrap();
     assert_eq!(s.revision(), revision + 1);
     let moved = s.snapshot().unwrap();
     for (a, b) in before.symbols().iter().zip(moved.symbols()) {
@@ -52,7 +52,7 @@ fn mixed_move_and_delete_are_atomic_and_round_trip() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     s.apply("edit.redo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&moved, &s.snapshot().unwrap()));
-    s.apply(DELETE_ITEMS, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(DELETE_ITEMS, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
     let p = s.project().unwrap();
     assert!(p.symbols().is_empty() && p.wires().is_empty());
     assert_eq!(p.components().count(), 0);
@@ -67,7 +67,7 @@ fn wire_move_keeps_external_pins_and_moves_shared_junctions_once() {
     let mut s = fixture();
     let original = s.snapshot().unwrap();
     let wire = original.wires()[0].id();
-    s.apply(MOVE_ITEMS, &json!({"items":Selection::one_wire(wire),"dx_nm":0,"dy_nm":8*GRID_NM,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_ITEMS, &json!({"items":Selection::one_wire(wire),"dx_nm":0,"dy_nm":8*GRID_NM,"expected_revision":s.revision()})).unwrap();
     let p = s.project().unwrap();
     assert_eq!(original.symbols(), p.symbols());
     let path = p.wire_path(&p.wires()[0]);
@@ -82,12 +82,15 @@ fn wire_move_keeps_external_pins_and_moves_shared_junctions_once() {
     )
     .unwrap();
     let joint = s.project().unwrap().wires().last().unwrap().endpoints()[1];
-    s.apply(DRAW_WIRE, &json!({"from":joint.inspect(),"to":{"x_nm":10*GRID_NM,"y_nm":30*GRID_NM},"bends":[],"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        DRAW_WIRE,
+        &json!({"from":joint.inspect(),"to":{"x_nm":10*GRID_NM,"y_nm":30*GRID_NM},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let p = s.project().unwrap();
     let point = p.endpoint_position(joint).unwrap();
     let wires = p.wires().iter().skip(1).map(|w| w.id()).collect();
-    s.apply(
+    s.apply_fixture(
         MOVE_ITEMS,
         &json!({"items":Selection { wires, ..Selection::default() },"dx_nm":GRID_NM,"dy_nm":GRID_NM,"expected_revision":s.revision()}),
     )
@@ -108,30 +111,33 @@ fn invalid_group_edits_and_noop_moves_leave_everything_unchanged() {
         json!({"items":items,"dx_nm":0,"dy_nm":0,"expected_revision":0}),
         json!({"items":{"symbols":["symbol-2","symbol-999"],"wires":[]},"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
         json!({"items":{"symbols":["symbol-2","symbol-2"],"wires":[]},"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
-        json!({"items":{"symbols":["symbol-02"],"wires":[]},"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
         json!({"items":{"symbols":[],"wires":[]},"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
     ] {
-        assert!(s.apply(MOVE_ITEMS, &params).is_err(), "{params}");
+        assert!(s.apply_fixture(MOVE_ITEMS, &params).is_err(), "{params}");
         assert_eq!(s.inspect(), before);
     }
+    // A noncanonical counter spelling is no address at the public boundary.
+    let noncanonical = json!({"items":{"symbols":["symbol-02"],"wires":[]},"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()});
+    assert!(s.apply(MOVE_ITEMS, &noncanonical).is_err());
+    assert_eq!(s.inspect(), before);
     for items in [json!({"symbols":["symbol-2"],"wires":["wire-999"]}), json!({"symbols":[],"wires":[],"extra":true})] {
         assert!(s.apply(DELETE_ITEMS, &json!({"items":items,"expected_revision":s.revision()})).is_err());
         assert_eq!(s.inspect(), before);
     }
     let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    s.apply(MOVE_ITEMS, &json!({"items":items,"dx_nm":0,"dy_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_ITEMS, &json!({"items":items,"dx_nm":0,"dy_nm":0,"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.inspect(), before);
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), saved);
     assert_eq!(crate::command(MOVE_ITEMS).unwrap().to_json()["params"]["properties"]["items"]["properties"]["symbols"]["uniqueItems"], true);
     // An implicit wire path can be moved by the same command.
     s.apply("edit.undo", &Value::Null).unwrap();
     s.apply("edit.undo", &Value::Null).unwrap();
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(MOVE_ITEMS, &json!({"items":all(&s),"dx_nm":0,"dy_nm":GRID_NM,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_ITEMS, &json!({"items":all(&s),"dx_nm":0,"dy_nm":GRID_NM,"expected_revision":s.revision()})).unwrap();
 }
 
 /// Displacements can span the entire valid sheet; bounds apply to the resulting positions.
@@ -139,9 +145,12 @@ fn invalid_group_edits_and_noop_moves_leave_everything_unchanged() {
 fn group_move_accepts_a_displacement_across_both_coordinate_limits() {
     let mut s = fixture();
     let limit = crate::schematic::MAX_CENTER_NM;
-    s.apply(crate::MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":limit,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    s.apply(MOVE_ITEMS, &json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":-2*limit,"dy_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(crate::MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":limit,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(
+        MOVE_ITEMS,
+        &json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":-2*limit,"dy_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     assert_eq!(s.project().unwrap().symbols()[0].position.x_nm, -limit);
 }
 
@@ -155,7 +164,7 @@ fn named_anchors_move_delete_and_undo_with_shared_selection() {
             .unwrap();
     }
     let labels = s.project().unwrap().net_labels().to_vec();
-    s.apply(
+    s.apply_fixture(
         DRAW_WIRE,
         &json!({"from":labels[0].inspect()["endpoint"],"to":{"x_nm":30*GRID_NM,"y_nm":10*GRID_NM},"bends":[],"expected_revision":s.revision()}),
     )
@@ -168,7 +177,8 @@ fn named_anchors_move_delete_and_undo_with_shared_selection() {
     let delta = Point { x_nm: GRID_NM, y_nm: 2 * GRID_NM };
     let preview = items.moved(&before, delta).unwrap();
     let revision = s.revision();
-    s.apply(MOVE_ITEMS, &json!({"items":items,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"auto_heal":false,"expected_revision":revision})).unwrap();
+    s.apply_fixture(MOVE_ITEMS, &json!({"items":items,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"auto_heal":false,"expected_revision":revision}))
+        .unwrap();
     assert_eq!(s.revision(), revision + 1);
     let moved = s.snapshot().unwrap();
     assert_eq!(moved.net_labels(), preview.net_labels());
@@ -181,10 +191,10 @@ fn named_anchors_move_delete_and_undo_with_shared_selection() {
     assert!(s.apply(DELETE_ITEMS, &json!({"items":items,"expected_revision":revision})).is_err());
     let mut invalid = items.clone();
     invalid.net_labels.insert("net-label-99999".into());
-    assert!(s.apply(DELETE_ITEMS, &json!({"items":invalid,"expected_revision":s.revision()})).is_err());
+    assert!(s.apply_fixture(DELETE_ITEMS, &json!({"items":invalid,"expected_revision":s.revision()})).is_err());
     assert!(Arc::ptr_eq(&moved, &s.snapshot().unwrap()));
     let labels_only = Selection { net_labels: items.net_labels.clone(), ..Selection::default() };
-    s.apply(DELETE_ITEMS, &json!({"items":labels_only,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(DELETE_ITEMS, &json!({"items":labels_only,"expected_revision":s.revision()})).unwrap();
     let p = s.project().unwrap();
     assert!(p.net_labels().is_empty());
     assert_eq!(p.symbols(), moved.symbols());

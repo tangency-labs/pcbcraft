@@ -1248,7 +1248,7 @@ mod tests {
                 .unwrap();
         }
         session
-            .apply(
+            .apply_fixture(
                 CONNECT_PINS,
                 &json!({
                     "from": {"symbol": "symbol-2", "terminal": "2"},
@@ -1310,7 +1310,7 @@ mod tests {
                 .unwrap();
         }
         let wire = |session: &mut Session, from: &str, to: &str| {
-            session.apply(
+            session.apply_fixture(
                 CONNECT_PINS,
                 &json!({
                     "from": {"symbol": "symbol-2", "terminal": from},
@@ -1339,7 +1339,7 @@ mod tests {
             "symbol": "symbol-3", "definition": "generic-through-hole-2",
             "pin_1_pad": 1, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision(),
         });
-        assert!(session.apply(crate::PLACE_FOOTPRINT, &footprint).unwrap_err().to_string().contains("exactly pins 1 and 2"));
+        assert!(session.apply_fixture(crate::PLACE_FOOTPRINT, &footprint).unwrap_err().to_string().contains("exactly pins 1 and 2"));
         let mut forged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         forged["board"] = json!({"footprints": [{
             "id": 9, "component": 3, "definition": "generic-through-hole-2", "definition_revision": 1, "pin_1_pad": 1, "x_nm": 0, "y_nm": 0
@@ -1542,10 +1542,10 @@ mod tests {
     fn rotation_and_edited_fields_round_trip() {
         let mut session = fixture();
         for _ in 0..2 {
-            session.apply(crate::ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
+            session.apply_fixture(crate::ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
         }
         let fields = json!({"symbol": "symbol-3", "reference": "D7", "value": "Red", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let bytes = encode(session.snapshot().unwrap()).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert_eq!(text.matches("\"reference\":").count(), 2, "each component stores its reference");
@@ -1576,7 +1576,7 @@ mod tests {
         reopened.open_snapshot(loaded.clone());
         assert_eq!(without_storage_paths(session.inspect()["project"].clone()), without_storage_paths(reopened.inspect()["project"].clone()));
         reopened
-            .apply(
+            .apply_fixture(
                 MOVE_SYMBOL,
                 &json!({
                     "symbol": "symbol-2", "x_nm": 0, "y_nm": 1_270_000, "expected_revision": reopened.revision()
@@ -1603,7 +1603,7 @@ mod tests {
     fn footprint_links_round_trip_and_survive_schematic_moves() {
         let mut session = fixture();
         session
-            .apply(
+            .apply_fixture(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol": "symbol-3", "definition": "generic-through-hole-2",
@@ -1621,7 +1621,7 @@ mod tests {
         assert_eq!(encode(decoded.clone()).unwrap(), bytes);
         session.open_snapshot(adopt_object_ids(decoded).unwrap());
         session
-            .apply(
+            .apply_fixture(
                 MOVE_SYMBOL,
                 &json!({
                     "symbol":"symbol-3", "x_nm": 2_540_000, "y_nm":0, "expected_revision": session.revision(),
@@ -1648,7 +1648,7 @@ mod tests {
         session.open_snapshot(adopt_object_ids(decode(&serde_json::to_vec(&document).unwrap()).unwrap()).unwrap());
         assert!(session.revision() > 1001, "new object IDs advance past component IDs too");
         session
-            .apply(
+            .apply_fixture(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol": "symbol-2", "definition": "generic-through-hole-2", "pin_1_pad": 2,
@@ -1665,7 +1665,7 @@ mod tests {
         assert!(stored["board"]["footprints"][0].get("symbol").is_none());
         assert_eq!(before.terminal_for_pad(pad), Some(pin));
         let fields = json!({"symbol": "symbol-2", "reference": "R42", "value": "4.7k", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let edited = session.snapshot().unwrap();
         let after = encode(edited.clone()).unwrap();
         let old_text = std::str::from_utf8(&bytes).unwrap();
@@ -1687,13 +1687,13 @@ mod tests {
         session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap_err();
         assert_eq!(session.inspect(), state, "stale field changes are atomic");
         let duplicate = json!({"symbol": "symbol-3", "reference": "R42", "value": "1k", "expected_revision": session.revision()});
-        session.apply(crate::SET_SYMBOL_FIELDS, &duplicate).unwrap_err();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &duplicate).unwrap_err();
         assert_eq!(session.inspect(), state, "duplicate designators do not partially change fields");
         session.apply("edit.undo", &serde_json::Value::Null).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         session.apply("edit.redo", &serde_json::Value::Null).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &edited));
-        session.apply(crate::DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
+        session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": session.revision()})).unwrap();
         let deleted = session.snapshot().unwrap();
         assert_eq!(deleted.components().count(), 1);
         assert!(deleted.wires().is_empty());

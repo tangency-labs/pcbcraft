@@ -8,10 +8,11 @@ use uuid::Uuid;
 mod invalid;
 mod reports;
 
-/// Supply a fresh revision through the public command path.
+/// Supply a fresh revision through the public command path, with fixture-local object
+/// handles in the editor's UUID serialization.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Initialize the ordinary four-layer preset; no project documents are hand-authored.

@@ -28,10 +28,11 @@ fn legacy_fixture() -> Session {
     s.open_snapshot(decode_documents(&documents).unwrap());
     s
 }
-/// Commands share the same revision precondition as GUI and MCP.
+/// Commands share the same revision precondition as GUI and MCP, with fixture-local object
+/// handles in the editor's UUID serialization.
 fn edit(s: &mut Session, id: &str, mut params: Value) -> Result<u64, CommandError> {
     params["expected_revision"] = json!(s.revision());
-    s.apply(id, &params)
+    s.apply_fixture(id, &params)
 }
 fn points() -> Vec<Point> {
     vec![

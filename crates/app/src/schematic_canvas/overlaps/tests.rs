@@ -55,9 +55,8 @@ fn bounds_and_cached_warnings_follow_geometry_without_document_edits() {
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(first.overlaps.len(), 2);
     assert_eq!(first.groups[0].len(), 2);
-    session
-        .apply(pcbcraft_engine::MOVE_SYMBOL, &json!({"symbol":symbol.id(),"x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()}))
-        .unwrap();
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    session.apply(pcbcraft_engine::MOVE_SYMBOL, &json!({"symbol":symbol,"x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let next = cache.get(&session.snapshot().unwrap(), session.revision(), &painter, step);
     assert!(!Arc::ptr_eq(&first, &next));
     assert!(next.overlaps.is_empty());

@@ -18,14 +18,16 @@ project state. The reply contains `revision` and `annotation_preview`, with
 in the same session. The numeric `revision` describes the previewed state and
 cannot authorize Apply.
 
-Each row gives the stable `part_instance` ID, the representative `symbol` ID,
-its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
+Each row gives the permanent `part_instance` UUID, the representative `symbol`
+UUID, its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
 of the part in project order (also outside a sheet scope, because Apply renames
 the shared designator of every unit), its center `at` in integer nanometers,
 `locked`, and the `current` and `proposed` designators. A part with several
 placed units still has one designator and one row. The first in-scope unit is
 its representative: sheets follow project order, and units on each sheet
-sort by increasing Y, then X, then unit ID. Rows with no proposed change
+sort by increasing Y, then X, then unit ID. The part and symbol UUIDs are the `uuid`
+values that project inspection reports, so a row can address its symbol in
+`schematic.set_symbol_fields` directly; counter handles are not reported. Rows with no proposed change
 repeat the current designator, including locked rows.
 
 An unlocked part is eligible only when its displayed designator is exactly its
@@ -39,7 +41,7 @@ unchanged and gets a `no_available_reference` error.
 
 The editor and native file reader already refuse duplicate displayed designators.
 If duplicate references reach the planner, `duplicate_reference` reports all
-claimants when at least one is in scope; the planner leaves them unchanged.
+claimants by part instance UUID when at least one is in scope; the planner leaves them unchanged.
 This is not a way to open an invalid file or to reset duplicates.
 
 Preview does not write files, change the project revision, add an undo entry,

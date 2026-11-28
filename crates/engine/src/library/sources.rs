@@ -233,7 +233,12 @@ pub(crate) const COMMANDS: [Command; 16] = [
         summary: "Compare a placed footprint with its latest available library revision without editing the board or resolving pad maps.",
         params: &[
             Param { name: "board", summary: "Explicit physical board ID", required: true, kind: ParamKind::BoardId },
-            Param { name: "part_instance", summary: "Part instance ID from library.available_revisions", required: true, kind: ParamKind::Text },
+            Param {
+                name: "part_instance",
+                summary: "Part instance UUID from library.available_revisions or project inspection",
+                required: true,
+                kind: ParamKind::PartId,
+            },
             Param { name: "pad", summary: "Limit the preview to this exact pad number", required: false, kind: ParamKind::Text },
         ],
     },

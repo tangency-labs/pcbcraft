@@ -3,7 +3,7 @@ use super::*;
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Parent pins and child labels stay connected through historical migration and optional edits.

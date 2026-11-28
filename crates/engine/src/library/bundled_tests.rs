@@ -66,14 +66,14 @@ fn custom_native_roles_use_normal_instances_and_global_values() {
     assert!(!a.field_layout["reference"].visible);
     let mut layout = a.field_layout.clone();
     layout.get_mut("value").unwrap().offset = Some(Point { x_nm: 5 * GRID_NM, y_nm: 3 * GRID_NM });
-    s.apply(
+    s.apply_fixture(
         SET_SYMBOL_FIELDS,
         &json!({"symbol":a.id(),"reference":c.reference(),"value":"ANOTHER_RETURN","field_layout":layout,"expected_revision":s.revision()}),
     )
     .unwrap();
     let edited = s.snapshot().unwrap();
     assert_ne!(edited.electrical_connectivity().net_index_for(a.terminals()[0]), edited.electrical_connectivity().net_index_for(b.terminals()[0]));
-    s.apply(MOVE_SYMBOL, &json!({"symbol":a.id(),"x_nm":2*GRID_NM,"y_nm":3*GRID_NM,"rotation":90,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_SYMBOL, &json!({"symbol":a.id(),"x_nm":2*GRID_NM,"y_nm":3*GRID_NM,"rotation":90,"expected_revision":s.revision()})).unwrap();
     let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&bytes).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), bytes);
@@ -105,7 +105,7 @@ fn native_power_contacts_follow_the_shared_move_command() {
             let _ = p.electrical_connectivity();
             let to = Point { x_nm: 4 * GRID_NM, y_nm: 4 * GRID_NM };
             let preview = p.transformed_symbol(&sym.id(), to, Some(1), None, disconnect, s.revision(), auto_heal).unwrap();
-            s.apply(MOVE_SYMBOL,&json!({"symbol":sym.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":90,"disconnect":disconnect,"auto_heal":auto_heal,"expected_revision":s.revision()})).unwrap();
+            s.apply_fixture(MOVE_SYMBOL,&json!({"symbol":sym.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":90,"disconnect":disconnect,"auto_heal":auto_heal,"expected_revision":s.revision()})).unwrap();
             let after = s.snapshot().unwrap();
             let mut preview = preview;
             preview.object_ids = after.object_ids.clone();
@@ -227,7 +227,7 @@ fn native_power_roundtrips_with_schematic_only_package_choices() {
     let p = s.project().unwrap();
     let component = p.component(&p.symbols()[1]).unwrap().id();
     let footprint = p.footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
-    s.apply(
+    s.apply_fixture(
         crate::ASSIGN_FOOTPRINT,
         &json!({"component":component,"library":footprint.library,"definition":footprint.id,"definition_revision":footprint.revision,
             "mapping":{"1":"2","2":"1"},"expected_revision":s.revision()}),
@@ -305,7 +305,7 @@ fn changed_bundled_revisions_reopen_offline_without_upgrading_instances() {
         let a = &before.symbols()[0];
         let b = &before.symbols()[1];
         session
-            .apply(
+            .apply_fixture(
                 crate::CONNECT_PINS,
                 &json!({"from":{"symbol":a.id(),"terminal":"1"},"to":{"symbol":b.id(),"terminal":"1"},"expected_revision":session.revision()}),
             )

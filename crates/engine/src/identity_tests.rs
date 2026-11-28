@@ -256,7 +256,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     if command != "project.new" {
         params["expected_revision"] = json!(session.revision());
     }
-    if let Err(error) = session.apply(command, &params) {
+    if let Err(error) = session.apply_fixture(command, &params) {
         panic!("{command}: {error}");
     }
 }
@@ -656,11 +656,12 @@ fn schematic_object_ids_survive_save_reopen_and_conversion() {
         assert_eq!(reopened.resolve_object_uuid(*id), Some((kind, counter)));
     }
 
-    // Editing the reopened project keeps every id.
+    // A command names a symbol by its UUID after reopening; the edit keeps every id.
     session.open_snapshot(reopened.clone());
     let root = reopened.sheets().next().unwrap().target.id();
     let symbol = reopened.symbols()[0].ordinal;
-    apply(&mut session, MOVE_SYMBOL, json!({"sheet":root,"symbol":format!("symbol-{symbol}"),"x_nm":2_540_000,"y_nm":2_540_000}));
+    let id = before[&(identity::Kind::Symbol, symbol)];
+    apply(&mut session, MOVE_SYMBOL, json!({"sheet":root,"symbol":id.to_string(),"x_nm":2_540_000,"y_nm":2_540_000}));
     let moved = session.project().unwrap();
     let position = moved.symbols().iter().find(|placed| placed.ordinal == symbol).unwrap().position;
     assert_eq!((position.x_nm, position.y_nm), (2_540_000, 2_540_000));
@@ -1013,7 +1014,7 @@ fn deleting_the_last_object_keeps_the_current_format() {
     let project = session.project().unwrap();
     let label = project.sheets[0].net_labels[0].id;
     let held = project.object_uuid(identity::Kind::NetLabel, label).unwrap();
-    apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":format!("net-label-{label}")}));
+    apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":held.to_string()}));
     let after = session.project().unwrap();
     assert!(after.saves_object_ids());
     assert!(!after.object_ids().stored(), "the current snapshot retains no deleted ids");
@@ -1042,7 +1043,7 @@ fn label_churn_does_not_retain_deleted_ids_in_the_current_snapshot() {
         let label = project.sheets[0].net_labels[0].id;
         last = project.object_uuid(identity::Kind::NetLabel, label).unwrap();
         assert_ne!(last, uuid::Uuid::nil());
-        apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":format!("net-label-{label}")}));
+        apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":last.to_string()}));
         assert!(!session.project().unwrap().object_ids().stored());
         assert_eq!(session.project().unwrap().resolve_object_uuid(last), None);
     }
@@ -1065,4 +1066,191 @@ fn a_geometry_only_edit_shares_the_identity_table() {
     apply(&mut session, MOVE_SYMBOL, json!({"sheet":root,"symbol":symbol,"x_nm":2_540_000,"y_nm":0}));
     assert!(Arc::ptr_eq(&before.object_ids, &session.project().unwrap().object_ids));
     assert_eq!(session.project().unwrap().symbols()[0].position.x_nm, 2_540_000);
+}
+
+/// Address parameters require a live UUID of the expected kind. Free text is not resolved.
+#[test]
+fn schematic_commands_require_permanent_uuids() {
+    let mut session = fixture();
+    let project = session.project().unwrap().clone();
+    let root = project.sheets().next().unwrap().target.id();
+    let symbol = project.symbols()[0].ordinal;
+    let id = project.object_uuid(identity::Kind::Symbol, symbol).unwrap();
+    let wire = project.object_uuid(identity::Kind::Wire, project.sheets[0].wires[0].ordinal).unwrap();
+    // Each refusal carries the current revision, so a stale revision cannot be what refuses it.
+    let refused = |session: &mut Session, text: String| {
+        let params = json!({"sheet":root,"symbol":text,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(MOVE_SYMBOL, &params).unwrap_err()
+    };
+    // Command API version 2 addressing: a display handle is refused like any other non-UUID.
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    for text in [format!("symbol-{symbol}"), id.to_string().to_uppercase(), id.braced().to_string(), wire.to_string()] {
+        assert!(matches!(refused(&mut session, text.clone()), CommandError::InvalidParams(_)), "{text}");
+    }
+    assert!(matches!(refused(&mut session, uuid::Uuid::from_u128(7).to_string()), CommandError::NotFound(_)));
+    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
+    session.apply(MOVE_SYMBOL, &json!({"sheet":root,"symbol":id,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+
+    // Free text keeps an object's UUID as it is.
+    apply(&mut session, parameters::SET, json!({"scope":"project","name":"Ref","value":id.to_string()}));
+    assert!(format!("{:?}", session.project().unwrap().parameters()).contains(&id.to_string()));
+    session.execute("project.rename", &json!({"name":wire.to_string()})).unwrap();
+    assert_eq!(session.project().unwrap().name, wire.to_string());
+
+    // The id of a deleted object names nothing.
+    // The second delete carries the current revision; the same parameters with a live label's id
+    // are accepted, so only the deleted id is what refuses it.
+    let label = session.project().unwrap().sheets[0].net_labels[0].id;
+    let label_id = session.project().unwrap().object_uuid(identity::Kind::NetLabel, label).unwrap();
+    apply(&mut session, net_labels::DELETE, json!({"sheet":root,"id":label_id.to_string()}));
+    let params = json!({"sheet":root,"id":label_id.to_string(),"expected_revision":session.revision()});
+    assert!(matches!(
+        session.apply(net_labels::DELETE, &params),
+        Err(CommandError::NotFound(message)) if message.contains("no schematic object")
+    ));
+    let live = session.project().unwrap().sheets[0].net_labels[0].id;
+    let live_id = session.project().unwrap().object_uuid(identity::Kind::NetLabel, live).unwrap();
+    session.apply(net_labels::DELETE, &json!({"sheet":root,"id":live_id.to_string(),"expected_revision":session.revision()})).unwrap();
+}
+
+/// Rejection of nested display names is atomic, and stale revision wins over address validation.
+#[test]
+fn wire_and_selection_addresses_are_uuid_only() {
+    let mut session = Session::default();
+    apply(&mut session, "project.new", json!({}));
+    for x in [0, 25_400_000] {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    let before = session.inspect();
+    let symbols = &before["project"]["schematic"]["symbols"];
+    let mut connect = json!({"from":{"symbol":symbols[0]["uuid"],"terminal":"2"},
+        "to":{"symbol":symbols[1]["id"],"terminal":"1"},"expected_revision":session.revision()});
+    // Command API version 2 addressing refuses the display handle; accepted calls use the default.
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    assert!(matches!(session.execute(CONNECT_PINS, &connect), Err(CommandError::InvalidParams(_))));
+    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
+    assert_eq!(session.inspect(), before);
+    connect["to"]["symbol"] = symbols[1]["uuid"].clone();
+    let wired = session.execute(CONNECT_PINS, &connect).unwrap();
+    let wire = &wired["project"]["schematic"]["wires"][0];
+    let mut delete = json!({"items":{"symbols":[],"wires":[wire["id"]]},"expected_revision":session.revision() - 1});
+    assert!(matches!(session.apply(DELETE_ITEMS, &delete), Err(CommandError::StaleRevision { .. })));
+    delete["expected_revision"] = json!(session.revision());
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    assert!(matches!(session.apply(DELETE_ITEMS, &delete), Err(CommandError::InvalidParams(_))));
+    session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
+    assert_eq!(session.inspect(), wired);
+    delete["items"]["wires"][0] = wire["uuid"].clone();
+    session.apply(DELETE_ITEMS, &delete).unwrap();
+    assert!(session.project().unwrap().wires().is_empty());
+}
+
+/// Both direct and nested address schemas require UUIDs, not handles or dual branches.
+#[test]
+fn published_schematic_address_schemas_require_uuids() {
+    let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
+    let symbol = &schema["params"]["properties"]["symbol"];
+    let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
+    let mut without_prose = symbol.as_object().unwrap().clone();
+    assert!(without_prose.remove("description").unwrap().as_str().unwrap().contains("UUID"));
+    assert_eq!(Value::Object(without_prose), corpus["schema"]);
+    let items = crate::command(DELETE_ITEMS).unwrap().to_json();
+    assert_eq!(items["params"]["properties"]["items"]["properties"]["wires"]["items"], corpus["schema"]);
+    let rename = crate::command("project.rename").unwrap().to_json();
+    assert_eq!(rename["params"]["properties"]["name"], json!({"type":"string","description":"The project's name"}));
+}
+
+/// The published UUID-only schema and commands agree
+/// with every row of that corpus for the same live symbol. A format validator can independently
+/// check the shared JSON corpus without adding a schema dependency to the engine.
+#[test]
+fn published_uuid_spelling_corpus_matches_runtime() {
+    let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
+    let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
+    assert_eq!(schema["params"]["properties"]["symbol"]["pattern"], corpus["schema"]["pattern"]);
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let symbol = project.symbols()[0].ordinal;
+    let id: uuid::Uuid = serde_json::from_value(corpus["cases"][0]["value"].clone()).unwrap();
+    let documents =
+        with_saved_uuids(
+            &legacy(&project),
+            |key| if key == (identity::Kind::Symbol, symbol) { id } else { project.object_uuid(key.0, key.1).unwrap() },
+        );
+    session.open_snapshot(decode_documents(&documents).unwrap());
+    let root = session.project().unwrap().sheet_target().id();
+    for case in corpus["cases"].as_array().unwrap() {
+        let result =
+            session.apply(MOVE_SYMBOL, &json!({"sheet":root,"symbol":case["value"],"x_nm":0,"y_nm":0,"expected_revision":session.revision()}));
+        if case["accepted"] == true {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(_))), "{}", case["name"]);
+        }
+    }
+}
+
+/// Every JSON Schema keyword in the catalogue's parameters is one the handle walk follows or
+/// one that holds no schema, so no handle can sit where the walk does not look.
+#[test]
+fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf"];
+    const NO_SCHEMA: &[&str] = &[
+        "type",
+        "description",
+        "title",
+        "pattern",
+        "format",
+        "enum",
+        "const",
+        "required",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+    ];
+    // Keywords whose contents cannot place a value: `not` only excludes values and
+    // `dependentRequired` lists parameter names.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired"];
+    /// Collect the keywords of `schema` and of every schema nested in it.
+    fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
+        let Value::Object(object) = schema else { return };
+        for (key, value) in object {
+            match (key.as_str(), value) {
+                ("properties", Value::Object(properties)) => properties.values().for_each(|inner| keywords(inner, into)),
+                (_, Value::Array(items)) if !NO_SCHEMA.contains(&key.as_str()) => {
+                    items.iter().for_each(|inner| keywords(inner, into));
+                    if key == "items" {
+                        into.insert("items as a list".into());
+                        continue;
+                    }
+                }
+                ("enum" | "const" | "required" | "default", _) => {}
+                (key, _) if NO_HANDLE.contains(&key) => {}
+                _ => keywords(value, into),
+            }
+            into.insert(key.clone());
+        }
+    }
+    let mut used = BTreeSet::new();
+    for command in crate::catalog() {
+        for param in command.params {
+            keywords(&param.kind.schema(), &mut used);
+        }
+    }
+    let unknown: Vec<_> = used
+        .iter()
+        .filter(|key| !FOLLOWED.contains(&key.as_str()) && !NO_SCHEMA.contains(&key.as_str()) && !NO_HANDLE.contains(&key.as_str()))
+        .collect();
+    assert!(unknown.is_empty(), "keywords the handle walk does not know: {unknown:?}");
+    assert!(FOLLOWED.iter().filter(|key| used.contains(**key)).count() >= 4, "{used:?}");
 }

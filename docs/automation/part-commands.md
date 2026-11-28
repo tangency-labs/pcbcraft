@@ -61,9 +61,9 @@ completion](../libraries/symbol-schema.md#complete-loose-packages) for the match
 electrical restrictions.
 
 `part.set_fields` edits several physical components as one revision-checked undo
-step, for a component table or an agent. `edits` holds one row per
-`component-…` ID, so a multi-unit part is one row and all its units show the
-result. Each row takes optional `reference`, `value`, `fields` and `footprint`;
+step, for a component table or an agent. `edits` holds one row per component
+UUID from project inspection, so a multi-unit part is one row and all its units
+show the result. API 1 and unversioned requests also accept `component-N` handles. Each row takes optional `reference`, `value`, `fields` and `footprint`;
 what a row omits is kept. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
 `null` to remove that field and its saved appearance on every placed unit.
@@ -74,9 +74,10 @@ so changing a placed package still needs a reviewed board update. Reference,
 value and field text follow `schematic.set_symbol_fields`. References must be
 unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
-ID. The reply is `{revision, changes}`: each change names `component`, its
-`reference` before the edit, `field` (`reference`, `value`, a field ID or
-`footprint`) and `old` and `new`, null when absent. `dry_run: true` validates the
+ID. The reply is `{revision, changes}`: each change names `component` (the
+`component-N` display handle, not an API 2 address), its `reference` before
+the edit, `field` (`reference`, `value`, a field ID or `footprint`) and `old`
+and `new`, null when absent. `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before

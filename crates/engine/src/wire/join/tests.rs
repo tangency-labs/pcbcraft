@@ -168,6 +168,28 @@ fn joins_the_chosen_crossing_and_keeps_everything_else() {
     assert_ne!(x_b, x_c);
 }
 
+/// Both entry points resolve the two public addresses before joining; neither can use a
+/// display handle under strict addressing, even when the other wire is valid.
+#[test]
+fn strict_join_uses_both_wire_uuids_for_preview_and_apply() {
+    let Crossings { mut s, a, b, .. } = crossings();
+    let before = s.snapshot().unwrap();
+    let params = json!({"wire":a,"other":b,"expected_revision":s.revision()});
+    let public = before.editor_command_params(JOIN, &params).into_owned();
+    s.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    let mut mixed = public.clone();
+    mixed["other"] = json!(b);
+    let history = s.inspect();
+    assert!(matches!(s.apply(JOIN, &mixed), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), history);
+    let mut preview = public.clone();
+    preview["dry_run"] = json!(true);
+    assert!(s.execute(JOIN, &preview).is_ok());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.apply(JOIN, &public).unwrap(), history["revision"].as_u64().unwrap() + 1);
+}
+
 /// Every refusal comes before an edit: the project, revision and history stay as they were.
 #[test]
 fn refusals_leave_the_project_unchanged() {

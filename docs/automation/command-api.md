@@ -10,7 +10,7 @@ output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
+`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
 These are three separate things:
 
 - `command_api_version` is one number for the whole public command contract,
@@ -134,8 +134,15 @@ plain `engine.execute` (omitted or `null` means unpinned), but a legacy editor
 ignores it and may execute the command. A malformed pin on a known command
 that reaches the version check returns `invalid_params` on the live endpoint.
 
-A known, routable project, window or `ui.` command with a different API version
-returns `version_mismatch` without running. Refresh the catalog and adapt the
+This build serves versions 1 and 2. They differ only in schematic addresses:
+version 2 takes the permanent `uuid` of a schematic object from inspection and
+refuses its display ID (`symbol-3`, `wire-12`) with `invalid_params`. A request
+that states version 1, or states no version, takes either form, and both forms of
+one object give the same result. Clients should move to UUIDs and pin version 2;
+version 1 stays for clients written against display IDs.
+
+A known, routable project, window or `ui.` command with a version this build does
+not serve returns `version_mismatch` without running. Refresh the catalog and adapt the
 call. Unknown commands and a missing live editor keep their existing refusals.
 Outer admission checks still run first, including assistant approval, ordinary
 project/window editor refusal and deferred-job expiry, busy and editor refusal.
@@ -196,7 +203,7 @@ a malformed reply from another editor may omit the facts it describes.
 | `no_reply` | No usable reply came back from the editor, so the command may have run; inspect before retrying an edit. |
 | `connection_failed` | Connecting or sending the request failed. A failed send may still have delivered a complete request; inspect before retrying an edit. |
 | `invalid_request` | The request to the live editor is malformed: an unknown method, a missing command id or a missing required version pin. |
-| `version_mismatch` | The stated command API version is older or newer than the one this session serves; the command did not run. `details` gives `command`, `stated_version` and `current_version`. |
+| `version_mismatch` | The stated command API version is older or newer than the versions this session serves; the command did not run. `details` gives `command`, `stated_version` and `current_version`. |
 | `out_of_scope` | A known command is not allowed in the read-only session. `details.command` names it and `details.scope` is `read_only`. The check precedes revision and command parameter validation. |
 
 A version pin is checked before the command’s parameters, including

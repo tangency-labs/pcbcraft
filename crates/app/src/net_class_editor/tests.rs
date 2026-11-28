@@ -472,6 +472,25 @@ fn equal_clearance_is_labelled_as_matching_the_baseline() {
     assert!(h.query_by_label_contains("Active · My constraint").is_some());
 }
 
+/// An anchor-qualified selection finds the voltage owner even when registry JSON reports a UUID.
+#[test]
+fn derived_anchor_preselects_the_matching_voltage_owner() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for (name, x) in [("OTHER", 0), ("SUPPLY", 25_400_000)] {
+        app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let project = app.session.snapshot().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let row = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "SUPPLY").unwrap();
+    assert!(row["anchor"]["object"].is_string());
+    let anchor = Anchor::from_command_value(&project, &row["anchor"]).unwrap();
+    let source = app.views.active.input(&app.session).unwrap();
+    let edit = Edit::capture(project, source, Page::Voltage, app.preferences.units, Ok(Some(ClassTarget::Derived { anchor }))).unwrap();
+    let owner = &edit.owners[edit.voltage.unwrap().owner];
+    assert_eq!(row["id"], json!(owner.net.unwrap()));
+}
+
 /// A designer declares a working voltage on a selected schematic net in Rules, reads its
 /// source and unverified status, and sees a needs-review notice after the reference net is
 /// deleted. Saving a new value keeps the retained reference. Each save is one Undo step and

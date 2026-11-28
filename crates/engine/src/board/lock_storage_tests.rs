@@ -45,7 +45,7 @@ fn marker_fixture() -> Session {
     session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let symbol = session.project().unwrap().symbols[0].id();
     session
-        .apply(
+        .apply_fixture(
             crate::PLACE_FOOTPRINT,
             &json!({"symbol":symbol,"definition":"generic-through-hole-2",
         "pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),

@@ -49,7 +49,8 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
         params["board"] = json!(session.project().unwrap().board_target().unwrap().board);
     }
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    let params = session.project().unwrap().editor_command_params(command, &params);
+    session.apply(command, params.as_ref()).unwrap();
 }
 
 /// Pin an external symbol/package and place physical geometry before removing its only registration.

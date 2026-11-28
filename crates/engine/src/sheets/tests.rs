@@ -4,7 +4,7 @@ use crate::persistence::{DocumentsEncoder, decode_documents, decode_packed, enco
 /// Issue commands at the current revision, retaining their ordinary strict validation.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Geometry, references and history remain independent of whichever projection a reader holds.

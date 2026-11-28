@@ -580,7 +580,11 @@ impl PcbApp {
         let label = board
             .inspect_zone_nets()
             .ok()
-            .and_then(|rows| crate::board_net_choice::net_choices(&rows).into_iter().find(|choice| choice.id == Some(net)))
+            .and_then(|rows| {
+                crate::board_net_choice::net_choices(&rows, |anchor| board.parse_net_anchor(anchor).ok())
+                    .into_iter()
+                    .find(|choice| choice.id == Some(net))
+            })
             .map_or_else(|| net.to_string(), |choice| choice.label);
         self.begin_net_color_for(source, target, net, label, layer, None);
     }

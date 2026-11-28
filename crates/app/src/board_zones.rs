@@ -32,7 +32,7 @@ impl PcbApp {
                 return;
             }
         };
-        let choices = net_choices(&rows);
+        let choices = net_choices(&rows, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok());
         if choices.is_empty() {
             self.message = Some("No current nets are available for a zone.".into());
             return;
@@ -93,7 +93,7 @@ pub(super) fn properties(
     let zone = view.zones().iter().find(|z| state.selected.as_ref() == Some(&z.id.to_string()))?;
     let handle = format!("zone_properties:{}:{}", view_id.0, zone.id);
     if state.zone_choices.as_ref().is_none_or(|(target, rev, _)| *target != view.target || *rev != revision) {
-        let choices = view.inspect_zone_nets().map(|rows| net_choices(&rows)).unwrap_or_default();
+        let choices = view.inspect_zone_nets().map(|rows| net_choices(&rows, |anchor| view.parse_net_anchor(anchor).ok())).unwrap_or_default();
         state.zone_choices = Some((view.target, revision, choices));
     }
     let choices = &state.zone_choices.as_ref()?.2;

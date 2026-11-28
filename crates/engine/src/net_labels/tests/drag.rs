@@ -116,7 +116,7 @@ fn marker_contact_capture_is_optional_and_rejected_edits_are_atomic() {
         ("GND", 0, revision - 1, json!(true)),
         ("GND", 0, revision, json!("yes")),
     ] {
-        assert!(s.apply(SET, &json!({"id":format!("net-label-{id}"),"name":name,"style":"global","x_nm":6*G,"y_nm":8*G,"rotation":rotation,"keep_connected":keep,"expected_revision":expected})).is_err());
+        assert!(s.apply_fixture(SET, &json!({"id":format!("net-label-{id}"),"name":name,"style":"global","x_nm":6*G,"y_nm":8*G,"rotation":rotation,"keep_connected":keep,"expected_revision":expected})).is_err());
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }

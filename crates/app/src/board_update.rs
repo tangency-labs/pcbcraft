@@ -405,13 +405,9 @@ impl PcbApp {
         let candidate = if components.is_empty() {
             None
         } else {
-            Some(
-                self.session
-                    .preview_footprint_placement(
-                        &json!({"board":board.board,"components":components,"x_nm":0,"y_nm":0,"expected_revision":self.session.revision()}),
-                    )
-                    .map_err(|error| error.to_string())?,
-            )
+            let params = json!({"board":board.board,"components":components,"x_nm":0,"y_nm":0,"expected_revision":self.session.revision()});
+            let params = project.editor_command_params(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINTS, &params);
+            Some(self.session.preview_footprint_placement(params.as_ref()).map_err(|error| error.to_string())?)
         };
         let owner = self.views.owner(edit.source.view()).ok_or("The source pane is unavailable.")?;
         let host = self.views.host;

@@ -269,8 +269,7 @@ fn off_grid_items_stay_put_and_keep_their_offset_when_moved() {
     place(&mut h, 307 * MIL, 3 * MIL);
     let revision = h.state().session.revision();
     h.state_mut()
-        .session
-        .apply(
+        .apply_editor_command(
             CONNECT_PINS,
             &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":revision}),
         )

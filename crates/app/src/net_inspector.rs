@@ -545,8 +545,7 @@ mod tests {
 
         harness
             .state_mut()
-            .session
-            .execute(
+            .apply_editor_command(
                 CONNECT_PINS,
                 &json!({"from": {"symbol": "symbol-2", "terminal": "2"}, "to": {"symbol": "symbol-3", "terminal": "1"}, "expected_revision": 3}),
             )

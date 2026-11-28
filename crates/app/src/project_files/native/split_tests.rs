@@ -297,7 +297,8 @@ fn expected_saved_layout(documents: Documents, opened: &Arc<pcbcraft_engine::Pro
 /// Apply ordinary engine mutations with the current revision.
 fn apply(s: &mut Session, command: &str, mut params: serde_json::Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    let params = s.project().unwrap().editor_command_params(command, &params);
+    s.apply(command, params.as_ref()).unwrap();
 }
 
 /// Change component ownership, geometry, board data and library-copy lifetime in one transaction.

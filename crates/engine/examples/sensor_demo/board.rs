@@ -29,7 +29,15 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
         ("C3", "basic-components", "capacitor-0603", 2, -17., 5., 0),
     ] {
         let project = d.session.project().ok_or("missing project")?;
-        let component = project.symbols().iter().find(|s| s.id() == d.symbols[r]).ok_or("missing symbol")?.component_id();
+        let component_id = project.symbols().iter().find(|s| project.reference(s) == r).ok_or("missing symbol")?.component_id();
+        let inspected = d.session.inspect();
+        let component = inspected["project"]["components"]
+            .as_array()
+            .ok_or("missing components")?
+            .iter()
+            .find(|component| component["id"].as_str() == Some(component_id.as_str()))
+            .and_then(|component| component["uuid"].as_str())
+            .ok_or("missing component UUID")?;
         let revision = d.session.libraries().highest_revision(lib, pcbcraft_engine::library::sources::Kind::Footprint, id);
         let definition = d.session.libraries().footprint(lib, id, revision).ok_or("missing package")?;
         let mapping: Map<String, Value> = (1..=n).map(|i| (i.to_string(), json!(if r.starts_with('D') { 3 - i } else { i }.to_string()))).collect();

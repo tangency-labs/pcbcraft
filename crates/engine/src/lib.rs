@@ -197,6 +197,7 @@ enum ParamKind {
     FootprintMapping,
     FootprintId,
     FootprintIds,
+    PartId,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -529,8 +530,9 @@ impl ParamKind {
             Self::Name | Self::Text => json!({"type": "string"}),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
+            Self::PartId => json!({"type":"string","pattern":"^component-[1-9][0-9]*$"}),
             Self::PartIds => {
-                json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
+                json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::PartId.schema()})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
@@ -1015,6 +1017,7 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::PartId if value.as_str().and_then(part_groups::part_instance_key).is_some() => Ok(()),
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -1064,6 +1067,7 @@ impl ParamKind {
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
+            Self::PartId => Err("must identify a part instance"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
@@ -1104,6 +1108,23 @@ fn point_schema() -> Value {
     json!({"type": "object", "properties": {"x_nm": ParamKind::Coordinate.schema(), "y_nm": ParamKind::Coordinate.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
 }
 
+/// Publish the UUID-only schema for positions that address schematic objects.
+fn require_object_uuids(schema: &mut Value) -> bool {
+    match schema {
+        Value::Object(object) => {
+            let handle = object.get("type").and_then(Value::as_str) == Some("string")
+                && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
+            if handle {
+                *schema = identity::schematic_uuid_schema();
+                return true;
+            }
+            object.values_mut().fold(false, |found, value| require_object_uuids(value) | found)
+        }
+        Value::Array(items) => items.iter_mut().fold(false, |found, item| require_object_uuids(item) | found),
+        _ => false,
+    }
+}
+
 /// Publish a strict fixed interface endpoint alongside ordinary terminals and junctions.
 fn hierarchy_endpoint_schema(kind: &str) -> Value {
     let mut properties = Map::new();
@@ -1141,7 +1162,12 @@ impl Command {
             .iter()
             .map(|p| {
                 let mut schema = p.kind.schema();
-                schema["description"] = json!(p.summary);
+                let description = if require_object_uuids(&mut schema) {
+                    format!("{}. Identify schematic objects by their permanent UUIDs from inspection.", p.summary.trim_end_matches('.'))
+                } else {
+                    p.summary.to_owned()
+                };
+                schema["description"] = json!(description);
                 (p.name.to_owned(), schema)
             })
             .collect();
@@ -1818,7 +1844,7 @@ const CATALOG: &[Command] = &[
         title: "Place Part Unit",
         summary: "Place an unplaced unit of an existing part using its pinned definition, including on another sheet. Shares reference, value and footprint. Undoable.",
         params: &[
-            Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::Text },
+            Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::PartId },
             Param { required: true, name: "unit", summary: "Unplaced unit ID from the pinned symbol definition", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
             SYMBOL_X,
@@ -2146,7 +2172,7 @@ const CATALOG: &[Command] = &[
                 summary: "Existing board UUID; omit for schematic-only package choices",
                 kind: ParamKind::BoardId,
             },
-            Param { required: true, name: "component", summary: "Stable component ID from project inspection", kind: ParamKind::Text },
+            Param { required: true, name: "component", summary: "Stable component ID from project inspection", kind: ParamKind::PartId },
             Param { required: true, name: "library", summary: "Exact footprint library identity", kind: ParamKind::Text },
             Param { required: true, name: "definition", summary: "Exact physical footprint identity", kind: ParamKind::Text },
             Param { required: true, name: "definition_revision", summary: "Pinned content revision", kind: ParamKind::Revision },
@@ -2166,7 +2192,7 @@ const CATALOG: &[Command] = &[
         summary: "Place an assigned component using only its project-pinned package and mapping. Undoable.",
         params: &[
             BOARD,
-            Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::Text },
+            Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::PartId },
             Param { required: true, name: "x_nm", summary: "Footprint origin X in nanometers", kind: ParamKind::Coordinate },
             Param { required: true, name: "y_nm", summary: "Footprint origin Y in nanometers", kind: ParamKind::Coordinate },
             EXPECTED_REVISION,
@@ -3364,7 +3390,7 @@ const CATALOG: &[Command] = &[
         summary: "Replace a part instance's complete group set in one undoable step. An empty set removes its memberships.",
         params: &[
             EXPECTED_REVISION,
-            Param { name: "part_instance", kind: ParamKind::Text, required: true, summary: "Stable part-instance ID from project inspection" },
+            Param { name: "part_instance", kind: ParamKind::PartId, required: true, summary: "Stable part-instance ID from project inspection" },
             Param { name: "groups", kind: ParamKind::ClassSet, required: true, summary: "Complete set of part-group UUIDs" },
         ],
     },
@@ -3374,7 +3400,7 @@ const CATALOG: &[Command] = &[
         summary: "Read one part instance's groups, or every grouped part instance, without changing history.",
         params: &[Param {
             name: "part_instance",
-            kind: ParamKind::Text,
+            kind: ParamKind::PartId,
             required: false,
             summary: "Optional part-instance ID; omit to list every part instance that belongs to a group",
         }],
@@ -3913,6 +3939,9 @@ pub struct Session {
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
+    /// Which schematic addresses commands accept; the version 1 window unless a serving backend
+    /// sets UUID-only addressing for a version 2 request.
+    address_mode: identity::AddressMode,
 }
 
 impl Default for Session {
@@ -3934,6 +3963,7 @@ impl Default for Session {
             annotation_preview: None,
             defer_net_reconciliation: false,
             observer: None,
+            address_mode: identity::AddressMode::HandleOrUuid,
         }
     }
 }
@@ -3946,6 +3976,17 @@ impl Session {
     /// Share the exact current snapshot with a background save without copying model data.
     pub fn snapshot(&self) -> Option<Arc<Project>> {
         self.project.clone()
+    }
+
+    /// The schematic addresses commands accept: handles or UUIDs (the version 1 window) unless the
+    /// serving backend chose UUIDs only for a version 2 request.
+    pub const fn address_mode(&self) -> identity::AddressMode {
+        self.address_mode
+    }
+
+    /// Choose which schematic addresses following commands accept, returning the previous mode.
+    pub fn set_address_mode(&mut self, mode: identity::AddressMode) -> identity::AddressMode {
+        std::mem::replace(&mut self.address_mode, mode)
     }
 
     /// Report later history roots and committed edits to `observer`, replacing any earlier one,
@@ -4384,6 +4425,7 @@ impl Session {
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
+    /// Schematic object addresses require permanent UUIDs in the version 2 addressing mode.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
@@ -4418,6 +4460,15 @@ impl Session {
         if id == JOIN_WIRES {
             return self.join_wires(params);
         }
+        if id == MERGE_TRACKS {
+            return self.merge_tracks(params);
+        }
+        if id == UNROUTE_CONNECTION {
+            return self.unroute_connection(params);
+        }
+        let request_params = params;
+        let resolved = self.resolve_object_uuids(id, params)?;
+        let params = resolved.as_ref();
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
@@ -4445,7 +4496,7 @@ impl Session {
         if matches!(id, clipboard::COPY | clipboard::CUT) {
             let text = self.copy_schematic(params, id == clipboard::CUT)?;
             if id == clipboard::CUT {
-                self.apply(id, params)?;
+                self.apply_observed(id, params, request_params)?;
             }
             return Ok(json!({"clipboard":text,"revision":self.revision}));
         }
@@ -4453,7 +4504,7 @@ impl Session {
             let before = self.revision;
             let result = self.library_command(id, params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(result);
         }
@@ -4560,19 +4611,15 @@ impl Session {
         if id == pin_functions::SET {
             self.validate_project_command(id, params)?;
             let before = self.revision;
-            let report = self.set_pin_function(params)?;
+            let mut report = self.set_pin_function(params)?;
+            // Report the part as the request addressed it, by UUID, not by its private counter.
+            report["target"] = request_params["target"].clone();
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
         }
-        if id == MERGE_TRACKS {
-            return self.merge_tracks(params);
-        }
-        if id == UNROUTE_CONNECTION {
-            return self.unroute_connection(params);
-        }
-        self.apply(id, params)?;
+        self.apply_observed(id, params, request_params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
@@ -4598,6 +4645,7 @@ impl Session {
     /// that use while allocating a fresh occurrence after legacy metadata has been adopted.
     /// Scope is checked first, then a stale `expected_revision` is reported before other
     /// validation, except for `pcb.plan_route`.
+    /// Schematic object addresses require their permanent UUIDs.
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
     /// from their prepared publication path, which also serves direct prepared commits.
@@ -4625,10 +4673,24 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if board::track::preparation::can_prepare_copper_edit(id, params) {
+            self.edit_tracks(id, params)?;
+            return Ok(self.revision);
+        }
+        let resolved = self.resolve_object_uuids(id, params)?;
+        self.apply_observed(id, resolved.as_ref(), params)
+    }
+
+    /// Dispatch normalized addresses but retain the caller's request for observers.
+    fn apply_observed(&mut self, id: &str, params: &Value, request_params: &Value) -> Result<u64, CommandError> {
+        if board::track::preparation::can_prepare_copper_edit(id, request_params) {
+            self.edit_tracks(id, request_params)?;
+            return Ok(self.revision);
+        }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
-        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
-            self.report_committed(id, params);
+        if revision != before {
+            self.report_committed(id, request_params);
         }
         Ok(revision)
     }
@@ -4697,6 +4759,14 @@ impl Session {
             return self.apply_to_sheet(id, params);
         }
         self.apply_inner(id, params)
+    }
+
+    /// Resolve public UUID arguments to the private counter addresses used by handlers.
+    fn resolve_object_uuids<'a>(&self, id: &str, params: &'a Value) -> Result<std::borrow::Cow<'a, Value>, CommandError> {
+        let Some(command) = command(id) else { return Ok(std::borrow::Cow::Borrowed(params)) };
+        identity::resolve_uuid_params(self.project.as_deref(), params, self.address_mode, |name| {
+            command.params.iter().find(|param| param.name == name).map(|param| param.kind.schema())
+        })
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
@@ -5117,7 +5187,7 @@ impl Session {
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
             PLACE_ASSIGNED_FOOTPRINTS => {
-                let candidate = self.preview_footprint_placement(params)?;
+                let candidate = self.footprint_placement_candidate(params)?;
                 self.change((*candidate).clone())?;
             }
             PLACE_FOOTPRINT => self.place_footprint(params)?,
@@ -5397,7 +5467,7 @@ impl Session {
     /// Ordinary validation precedes encoding; native size limits can still refuse the preview.
     /// An edit that publishes nothing changes no document, so it skips both project encodes.
     fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        let mut candidate = Self { project: self.project.clone(), revision: self.revision, ..Self::default() };
+        let mut candidate = Self { project: self.project.clone(), revision: self.revision, address_mode: self.address_mode, ..Self::default() };
         let mut params = params.clone();
         params["dry_run"] = json!(false);
         candidate.apply(id, &params)?;
@@ -6020,7 +6090,8 @@ mod tests {
         s.apply("project.new", &json!({})).unwrap();
         s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":1})).unwrap();
         let before = s.snapshot().unwrap();
-        let mut params = json!({"symbol":"symbol-2","reference":"R7","value":"4.7k","rotation":90,"expected_revision":s.revision()});
+        let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+        let mut params = json!({"symbol":symbol,"reference":"R7","value":"4.7k","rotation":90,"expected_revision":s.revision()});
         let revision = s.revision();
         s.apply(SET_SYMBOL_FIELDS, &params).unwrap();
         assert_eq!(s.revision(), revision + 1);
@@ -6051,14 +6122,15 @@ mod tests {
         for x_nm in [0, 25_400_000] {
             s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
         }
-        s.apply(
+        s.apply_fixture(
             CONNECT_PINS,
             &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
         )
         .unwrap();
         let before = s.snapshot().unwrap();
         let revision = s.revision();
-        let mut params = json!({"symbol":"symbol-2","reference":"R7","value":"4.7k","rotation":90,
+        let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+        let mut params = json!({"symbol":symbol,"reference":"R7","value":"4.7k","rotation":90,
             "x_nm":2_540_001,"y_nm":-1_270_001,"expected_revision":revision});
         s.apply(SET_SYMBOL_FIELDS, &params).unwrap();
         assert_eq!(s.revision(), revision + 1);
@@ -6104,7 +6176,7 @@ mod tests {
         }
         s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":40*g,"y_nm":40*g,"expected_revision":s.revision()})).unwrap();
         let before = s.inspect();
-        let symbol = s.project().unwrap().symbols()[0].id();
+        let symbol = &before["project"]["schematic"]["symbols"][0]["uuid"];
         for auto_heal in [true, false] {
             assert!(
                 s.apply(
@@ -6128,8 +6200,8 @@ mod tests {
             s.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
         }
         let link = json!({"from": {"symbol": "symbol-2", "terminal": "2"}, "to": {"symbol": "symbol-3", "terminal": "1"}, "expected_revision": s.revision()});
-        s.apply(CONNECT_PINS, &link).unwrap();
-        s.apply(ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": s.revision()})).unwrap();
+        s.apply_fixture(CONNECT_PINS, &link).unwrap();
+        s.apply_fixture(ROTATE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": s.revision()})).unwrap();
         let symbol = &s.inspect()["project"]["schematic"]["symbols"][0];
         assert_eq!(symbol["rotation"], 90);
         // A quarter turn counterclockwise takes pin 2 from the right to the top.
@@ -6139,7 +6211,7 @@ mod tests {
 
         let fields = |s: &mut Session, reference: &str, value: &str| {
             let params = json!({"symbol": "symbol-3", "reference": reference, "value": value, "expected_revision": s.revision()});
-            s.apply(SET_SYMBOL_FIELDS, &params)
+            s.apply_fixture(SET_SYMBOL_FIELDS, &params)
         };
         assert!(fields(&mut s, "R1", "1k").is_err(), "R1 is taken");
         assert!(fields(&mut s, "R 9", "1k").is_err(), "no spaces in a reference");
@@ -6155,7 +6227,7 @@ mod tests {
         assert_eq!(references, [json!("R1"), json!("R2"), json!("R3")], "a reference back at its default clears the edit");
 
         let before = s.inspect()["project"].clone();
-        s.apply(DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": s.revision()})).unwrap();
+        s.apply_fixture(DELETE_SYMBOL, &json!({"symbol": "symbol-2", "expected_revision": s.revision()})).unwrap();
         let project = s.project().unwrap();
         assert_eq!((project.symbols().len(), project.wires().len()), (2, 0));
         s.apply("edit.undo", &Value::Null).unwrap();
@@ -6446,8 +6518,8 @@ mod wiring_tests {
         assert_eq!(initial["project"]["schematic"]["netlist"]["nets"], json!([]));
         assert_eq!(initial["project"]["schematic"]["netlist"]["unconnected"].as_array().unwrap().len(), 6);
 
-        let first = session.execute(CONNECT_PINS, &json!({"from": b, "to": a, "expected_revision": 4})).unwrap();
-        let second = session.execute(CONNECT_PINS, &json!({"from": c, "to": b, "expected_revision": 5})).unwrap();
+        let first = session.execute_fixture(CONNECT_PINS, &json!({"from": b, "to": a, "expected_revision": 4})).unwrap();
+        let second = session.execute_fixture(CONNECT_PINS, &json!({"from": c, "to": b, "expected_revision": 5})).unwrap();
         let schematic = &second["project"]["schematic"];
         let path = json!([{"x_nm": -5_080_000, "y_nm": 0}, {"x_nm": 5_080_000, "y_nm": 0}]);
         let uuid = session.project().unwrap().object_uuid(identity::Kind::Wire, 5).unwrap();
@@ -6471,20 +6543,23 @@ mod wiring_tests {
         let mut session = three_resistors();
         let a = terminal("symbol-2", "1");
         let b = terminal("symbol-3", "2");
-        session.execute(CONNECT_PINS, &json!({"from": a, "to": b, "expected_revision": 4})).unwrap();
+        session.execute_fixture(CONNECT_PINS, &json!({"from": a, "to": b, "expected_revision": 4})).unwrap();
         let before = session.inspect();
         for params in [
             json!({"from": b, "to": a, "expected_revision": 5}),
             json!({"from": a, "to": a, "expected_revision": 5}),
             json!({"from": a, "to": terminal("symbol-999", "1"), "expected_revision": 5}),
             json!({"from": a, "to": terminal("symbol-4", "3"), "expected_revision": 5}),
-            json!({"from": a, "to": terminal("symbol-04", "1"), "expected_revision": 5}),
             json!({"from": a, "to": {"symbol": "symbol-4", "terminal": "1", "extra": true}, "expected_revision": 5}),
             json!({"from": a, "to": terminal("symbol-4", "1"), "expected_revision": 4}),
         ] {
-            assert!(session.execute(CONNECT_PINS, &params).is_err(), "{params}");
+            assert!(session.execute_fixture(CONNECT_PINS, &params).is_err(), "{params}");
             assert_eq!(session.inspect(), before);
         }
+        // A noncanonical counter spelling is no address at the public boundary.
+        let noncanonical = json!({"from": a, "to": terminal("symbol-04", "1"), "expected_revision": 5});
+        assert!(session.execute(CONNECT_PINS, &noncanonical).is_err());
+        assert_eq!(session.inspect(), before);
     }
 }
 

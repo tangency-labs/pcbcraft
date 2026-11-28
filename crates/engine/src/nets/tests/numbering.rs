@@ -104,7 +104,7 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
     let b = name_at(&session, &pins[4]);
     assert_ne!(a, b);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
-    // Give the legacy project its schematic UUIDs, as opening does.
+    // Commands address permanent UUIDs; give the legacy project its IDs as opening does.
     let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
     session.open_snapshot(opened);
     apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":pins[0]["symbol"]}));

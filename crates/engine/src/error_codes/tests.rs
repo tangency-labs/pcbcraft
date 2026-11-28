@@ -137,19 +137,20 @@ fn state_lookup_and_limit_failures_have_their_codes() {
     assert_eq!(unavailable.to_string(), "nothing to undo");
 
     let mut session = fixture();
-    let missing = session.execute(net_labels::DELETE, &json!({"id": "net-label-99", "expected_revision": session.revision()})).unwrap_err();
+    let absent = uuid::Uuid::from_u128(99);
+    let missing = session.execute(net_labels::DELETE, &json!({"id":absent, "expected_revision":session.revision()})).unwrap_err();
     assert_eq!(missing.code(), ErrorCode::NotFound, "{missing}");
-    assert_eq!(missing.to_string(), "unknown net label on this sheet");
-    // An id not of the expected form reads as not found where the lookup parses it, and as
-    // invalid parameters where the command checks its form first.
+    assert_eq!(missing.to_string(), format!("no schematic object has UUID {absent}"));
+    // Under version 2 addressing the boundary rejects malformed UUIDs before the object lookup.
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     let revision = session.revision();
     let unit = json!({"component": "garbage", "unit": "a", "x_nm": 0, "y_nm": 0, "expected_revision": revision});
     let part = session.execute(crate::PLACE_UNIT, &unit).unwrap_err();
-    assert_eq!(part.code(), ErrorCode::NotFound, "{part}");
-    assert_eq!(part.to_string(), "unknown part instance");
+    assert_eq!(part.code(), ErrorCode::InvalidParams, "{part}");
+    assert!(part.to_string().contains("expected a permanent schematic UUID"), "{part}");
     let label = session.execute(net_labels::DELETE, &json!({"id": "garbage", "expected_revision": revision})).unwrap_err();
     assert_eq!(label.code(), ErrorCode::InvalidParams, "{label}");
-    assert!(label.to_string().contains("must identify a named net label"), "{label}");
+    assert!(label.to_string().contains("expected a permanent schematic UUID"), "{label}");
 
     let grid = crate::schematic::GRID_NM;
     for k in 0..net_labels::MAX_LABELS as i64 {
@@ -173,6 +174,7 @@ fn state_lookup_and_limit_failures_have_their_codes() {
 #[test]
 fn apply_reports_a_stale_revision_before_other_faults() {
     let mut session = fixture();
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     let revision = session.revision();
     let before = session.inspect();
     let stale = session.apply(net_labels::DELETE, &json!({"id": "garbage", "expected_revision": revision + 1})).unwrap_err();
@@ -183,6 +185,6 @@ fn apply_reports_a_stale_revision_before_other_faults() {
     assert_eq!(session.inspect(), before);
     let current = session.apply(net_labels::DELETE, &json!({"id": "garbage", "expected_revision": revision})).unwrap_err();
     assert_eq!(current.code(), ErrorCode::InvalidParams, "{current}");
-    assert!(current.to_string().contains("must identify a named net label"), "{current}");
+    assert!(current.to_string().contains("expected a permanent schematic UUID"), "{current}");
     assert_eq!(session.revision(), revision);
 }

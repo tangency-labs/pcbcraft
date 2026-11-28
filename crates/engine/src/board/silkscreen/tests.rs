@@ -11,7 +11,7 @@ fn session() -> Session {
     s.apply("project.new", &json!({"create_board":true,})).unwrap();
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols()[0].id();
-    s.apply(
+    s.apply_fixture(
         PLACE_FOOTPRINT,
         &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
     )
@@ -88,7 +88,7 @@ fn technical_reference_retains_the_q_tail_above_sot23() {
     let mut s = session();
     s.apply(PLACE_SYMBOL, &json!({"definition":"npn","x_nm":30_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().last().unwrap().id();
-    s.apply(
+    s.apply_fixture(
         PLACE_FOOTPRINT,
         &json!({"symbol":symbol,"definition":"sot23","mapping":{"1":"1","2":"2","3":"3"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
     )

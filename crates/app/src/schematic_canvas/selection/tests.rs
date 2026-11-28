@@ -19,7 +19,7 @@ fn harness() -> Harness<'static, PcbApp> {
             .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x*GRID_NM,"y_nm":0,"expected_revision":app.session.revision()}))
             .unwrap();
     }
-    app.session.apply(DRAW_WIRE,&json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"expected_revision":app.session.revision()})).unwrap();
+    app.apply_editor_command(DRAW_WIRE,&json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"expected_revision":app.session.revision()})).unwrap();
     let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(20).build_ui_state(|ui, app| app.frame(ui), app);
     h.run();
     h
@@ -105,7 +105,9 @@ fn modifiers_escape_and_stale_edits_are_safe() {
     assert_eq!(h.state().views.active.schematic.selection, selected);
     start(&mut h, from, to, PointerButton::Secondary, Modifiers::NONE);
     let revision = h.state().session.revision();
-    h.state_mut().session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":-15*GRID_NM,"y_nm":GRID_NM,"expected_revision":revision})).unwrap();
+    h.state_mut()
+        .apply_editor_command(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":-15*GRID_NM,"y_nm":GRID_NM,"expected_revision":revision}))
+        .unwrap();
     h.run();
     release(&mut h, to, PointerButton::Secondary, Modifiers::NONE);
     assert_eq!(h.state().views.active.schematic.selection, selected);

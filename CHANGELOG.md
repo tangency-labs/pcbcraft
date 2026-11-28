@@ -56,11 +56,14 @@ junctions, net labels, hierarchical labels and sheet symbols each keep one id
 through edits, undo, save, reopen and conversion between folders and packed
 archives. Opening a project without saved schematic UUIDs allocates fresh IDs,
 and the first Save upgrades the file to store them. New objects also get random
-UUIDs. Inspection reports each object's `uuid` beside its display ID such as
-`symbol-3`; commands keep addressing objects by display ID. The UUIDs are an
-optional `uuid` field on current project/68 component records and on sheet
-object records, present on every such record or on none. UUIDs do not require
-another project, instance or sheet format change.
+UUIDs. Inspection reports each object's `uuid`; command API 2 requires it instead
+of counter names such as `symbol-3` in schematic addresses, including endpoints,
+selections and `part.set_selection` targets. A display ID returns `invalid_params`
+in version 2. Version 1 and unversioned commands accept either address. The live
+commands `view.select` and `view.select_inspection` follow the same rule; the
+separate `cross_probe` query accepts either form. `annotate.preview`,
+`library.available_revisions` and `library.preview_footprint_revision` report these
+objects by UUID. This does not change the project, instance or sheet format.
 Builds without this change refuse files that carry UUIDs.
 
 Pane headers support explicit up/down and left/right splits, with previews and

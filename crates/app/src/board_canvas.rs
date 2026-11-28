@@ -1867,14 +1867,23 @@ mod tests {
             s.apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i*20_000_000,"y_nm":0,"expected_revision":s.revision()}))
                 .unwrap();
         }
+        // Commands address parts by permanent UUID, as the editor serializes them.
+        let apply = |s: &mut pcbcraft_engine::Session, command: &str, mut params: serde_json::Value| {
+            params["expected_revision"] = json!(s.revision());
+            let params = s.project().unwrap().editor_command_params(command, &params).into_owned();
+            s.apply(command, &params).unwrap();
+        };
         let components: Vec<_> = s.project().unwrap().components().map(|component| component.id()).collect();
         for component in &components {
-            s.apply(pcbcraft_engine::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()})).unwrap();
+            apply(
+                &mut s,
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+            );
         }
         s.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
         for (component, (x, y)) in components.iter().zip([(0, 0), second]) {
-            s.apply(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":y,"expected_revision":s.revision()}))
-                .unwrap();
+            apply(&mut s, pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":x,"y_nm":y}));
         }
         s
     }

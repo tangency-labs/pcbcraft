@@ -12,7 +12,7 @@ fn fixture() -> Session {
     let symbols = session.project().unwrap().symbols();
     let from = symbols[0].terminals()[1].inspect();
     let to = symbols[1].terminals()[0].inspect();
-    session.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
     session
 }
 
@@ -34,7 +34,7 @@ fn portable_copy_paste_is_atomic_and_offline() {
     let mut source = fixture();
     let before = source.snapshot().unwrap();
     let revision = source.revision();
-    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":revision})).unwrap();
+    let copied = source.execute_fixture(COPY, &json!({"items":all(&source),"expected_revision":revision})).unwrap();
     assert!(Arc::ptr_eq(&source.snapshot().unwrap(), &before));
     assert_eq!(source.revision(), revision);
     let text = copied["clipboard"].as_str().unwrap();
@@ -70,10 +70,10 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
             source.apply(crate::part_groups::CREATE, &json!({"name":"Source group","expected_revision":source.revision()})).unwrap();
             let group = source.project().unwrap().part_groups().groups[0].id;
             let grouped = source.project().unwrap().symbols()[1].component;
-            source.apply(crate::part_groups::SET_GROUPS, &json!({"part_instance":crate::part_groups::part_instance_address(grouped),"groups":[group],"expected_revision":source.revision()})).unwrap();
+            source.apply_fixture(crate::part_groups::SET_GROUPS, &json!({"part_instance":crate::part_groups::part_instance_address(grouped),"groups":[group],"expected_revision":source.revision()})).unwrap();
             let before = source.snapshot().unwrap();
             let items = Selection::one_symbol(before.symbols()[selected].id());
-            let result = source.execute(command, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
+            let result = source.execute_fixture(command, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
             let text = result["clipboard"].as_str().unwrap();
             let fragment = Fragment::from_text(text).unwrap();
             assert!(fragment.project.part_groups().groups.is_empty());
@@ -112,7 +112,7 @@ fn part_groups_stay_in_the_source_project_on_copy_and_cut() {
 fn partial_copy_detaches_absent_endpoints_and_preserves_branches() {
     let mut source = fixture();
     let end = source.project().unwrap().wires()[0].endpoints()[1].inspect();
-    source.apply(DRAW_WIRE, &json!({"from":end,"to":{"x_nm":40*GRID_NM,"y_nm":0},"bends":[],"expected_revision":source.revision()})).unwrap();
+    source.apply_fixture(DRAW_WIRE, &json!({"from":end,"to":{"x_nm":40*GRID_NM,"y_nm":0},"bends":[],"expected_revision":source.revision()})).unwrap();
     let items = Selection { wires: source.project().unwrap().wires().iter().map(|w| w.id()).collect(), ..Selection::default() };
     let fragment = Fragment::from_text(&Fragment::capture(source.project().unwrap(), &items).unwrap().to_text().unwrap()).unwrap();
     assert_eq!(fragment.project.symbols().len(), 0);
@@ -131,7 +131,7 @@ fn cut_keeps_unselected_incident_routes() {
     let mut source = fixture();
     let before = source.snapshot().unwrap();
     let items = Selection::one_symbol(before.symbols()[0].id());
-    let result = source.execute(CUT, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
+    let result = source.execute_fixture(CUT, &json!({"items":items,"expected_revision":source.revision()})).unwrap();
     assert_eq!(Fragment::from_text(result["clipboard"].as_str().unwrap()).unwrap().counts(), (1, 0, 0));
     let after = source.snapshot().unwrap();
     assert_eq!(after.symbols().len(), 1);
@@ -195,7 +195,7 @@ fn paste_targets_the_requested_sheet_and_rotates_the_whole_fragment() {
 fn copied_package_assignments_keep_the_pinned_mapping() {
     let mut source = fixture();
     let component = source.project().unwrap().components().next().unwrap().id();
-    source.apply(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":source.revision()})).unwrap();
+    source.apply_fixture(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":source.revision()})).unwrap();
     let text = Fragment::capture(source.project().unwrap(), &all(&source)).unwrap().to_text().unwrap();
     let mut target = Session::default();
     target.apply("project.new", &Value::Null).unwrap();
@@ -338,15 +338,18 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         if kind != "wire" {
             let part = source.project().unwrap().symbols()[0].component_id();
             source
-                .apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":source.revision()}))
+                .apply_fixture(
+                    crate::no_connect::SET,
+                    &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":source.revision()}),
+                )
                 .unwrap();
         }
         if kind != "pin" {
             source.apply(DRAW_WIRE,&json!({"from":{"x_nm":-20*GRID_NM,"y_nm":20*GRID_NM},"to":{"x_nm":20*GRID_NM,"y_nm":20*GRID_NM},"bends":[],"expected_revision":source.revision()})).unwrap();
             let target = source.project().unwrap().wire_end_targets().find(|(_, at)| at.y_nm == 20 * GRID_NM).unwrap().0;
-            source.apply(crate::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":source.revision()})).unwrap();
+            source.apply_fixture(crate::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":source.revision()})).unwrap();
         }
-        let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+        let copied = source.execute_fixture(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
         let legacy = persistence::decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap().with_board_folders(".").unwrap();
         let docs = persistence::historical_documents(Arc::new(legacy.clone()), "pcbcraft-project/14");
         assert_eq!(serde_json::from_slice::<Value>(&docs["project.json"]).unwrap()["format"], "pcbcraft-project/14");

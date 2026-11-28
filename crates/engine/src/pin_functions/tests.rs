@@ -43,8 +43,14 @@ fn fixture(board: bool) -> Session {
     session
 }
 
+/// Public commands address the part by its permanent UUID, never its display counter.
+fn part_uuid(project: &Project, part: u64) -> String {
+    project.object_uuid(crate::identity::Kind::PartInstance, part).unwrap().to_string()
+}
+
 fn part_target(session: &Session) -> Value {
-    json!({"part":session.project().unwrap().symbols()[0].component_id(),"terminal":"1"})
+    let project = session.project().unwrap();
+    json!({"part":part_uuid(project, project.symbols()[0].component),"terminal":"1"})
 }
 
 fn format_of(docs: &crate::persistence::Documents) -> Value {
@@ -81,6 +87,7 @@ fn chooses_typed_function_without_changing_connectivity() {
     let mut choice = params(&session, json!("ADC_IN"));
     choice["dry_run"] = json!(true);
     let preview = session.execute(SET, &choice).unwrap();
+    assert_eq!(preview["pin_function_change"]["target"], choice["target"]);
     assert_eq!(preview["pin_function_change"]["before"]["electrical_type"], "bidirectional");
     assert_eq!(preview["pin_function_change"]["after"]["name"], "ADC_IN");
     assert_eq!(session.revision(), revision);
@@ -148,7 +155,7 @@ fn pin_function_edit_shares_snapshot_and_drawing_uses_one_owner_in_a_large_proje
     assert_eq!(before.components.len(), crate::schematic::MAX_SYMBOLS);
     let target = before.symbols().last().unwrap();
     let symbol_id = target.id();
-    let target = json!({"part":target.component_id(),"terminal":"1"});
+    let target = json!({"part":part_uuid(&before, target.component),"terminal":"1"});
     let choice = |session: &Session, function: Value, dry_run| json!({"target":target,"function":function,"dry_run":dry_run,"expected_revision":session.revision()});
     FULL_PREPARATIONS.set(0);
     session.execute(SET, &choice(&session, json!("ADC_IN"), true)).unwrap();
@@ -256,10 +263,17 @@ fn board_netlist_uses_selected_function_without_changing_accepted_state() {
     assert_eq!(board_netlist(&session), before);
 }
 
-/// Unknown, malformed or stale requests cannot publish any part of the transaction.
+fn symbol_uuid(session: &Session) -> String {
+    let project = session.project().unwrap();
+    project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string()
+}
+
+/// Unknown, malformed or stale requests cannot publish any part of the transaction. The part
+/// is addressed by UUID: a display id, a UUID of another kind or an unheld UUID is refused.
 #[test]
 fn refuses_unknown_terminal_function_and_stale_request() {
     let mut session = fixture(false);
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     let before = session.snapshot().unwrap();
     let valid = params(&session, json!("ADC_IN"));
     for (key, value, expected) in [
@@ -268,7 +282,12 @@ fn refuses_unknown_terminal_function_and_stale_request() {
         ("function", json!(" ADC_IN"), Some("must be a trimmed pin function name or null")),
         ("target", json!({"junction":"junction-1"}), Some("must be a logical {part, terminal} address")),
         ("target", json!({"part":part_target(&session)["part"],"terminal":"99"}), Some("Unknown terminal")),
-        ("target", json!({"part":"component-9999","terminal":"1"}), Some("Unknown part instance")),
+        (
+            "target",
+            json!({"part":session.project().unwrap().symbols()[0].component_id(),"terminal":"1"}),
+            Some("expected a permanent schematic UUID"),
+        ),
+        ("target", json!({"part":symbol_uuid(&session),"terminal":"1"}), Some("names an object of the wrong kind")),
     ] {
         let mut invalid = valid.clone();
         invalid[key] = value;
@@ -281,6 +300,10 @@ fn refuses_unknown_terminal_function_and_stale_request() {
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         assert_eq!(session.revision(), valid["expected_revision"].as_u64().unwrap());
     }
+    let mut unknown = valid.clone();
+    unknown["target"]["part"] = json!(uuid::Uuid::from_u128(9999).to_string());
+    assert!(matches!(session.execute(SET, &unknown), Err(CommandError::NotFound(reason)) if reason.contains("no schematic object has UUID")));
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
     let mut missing = valid.clone();
     missing.as_object_mut().unwrap().remove("function");
     assert!(matches!(session.apply(SET, &missing), Err(CommandError::InvalidParams(reason)) if reason.contains("needs `function`")));
@@ -308,7 +331,7 @@ fn pin_function_storage_writes_current_format_and_refuses_invalid_records() {
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
         assert_eq!(stored["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
-        assert!(stored["components"][0]["uuid"].is_string());
+        assert_eq!(stored["components"][0]["uuid"], part_target(&session)["part"]);
         for (path, bytes) in &before {
             if path != ENTRY_POINT {
                 assert_eq!(docs.get(path), Some(bytes), "changed {path}");
@@ -359,7 +382,7 @@ fn pin_function_symbol_placement_adopts_current_project_storage() {
     let mut session = fixture(false);
     let placed = &session.project().unwrap().symbols()[0];
     let definition = placed.definition.clone();
-    let symbol = placed.id();
+    let symbol = symbol_uuid(&session);
     session
         .execute(crate::clipboard::COPY, &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":session.revision()}))
         .unwrap();
@@ -518,7 +541,7 @@ fn pin_function_storage_with_designator_lock_keeps_the_current_header() {
         session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
         let project = session.project().unwrap();
         let placed = &project.symbols()[0];
-        let fields = json!({"symbol":placed.id(),"reference":project.reference(placed),"value":project.value(placed),
+        let fields = json!({"symbol":symbol_uuid(&session),"reference":project.reference(placed),"value":project.value(placed),
             "designator_locked":true,"expected_revision":session.revision()});
         session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let saved = session.snapshot().unwrap();
@@ -700,7 +723,7 @@ fn project_56_with_pin_function_lock_opens_and_saves_with_object_ids() {
         session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
         let project = session.project().unwrap();
         let placed = &project.symbols()[0];
-        let fields = json!({"symbol":placed.id(),"reference":project.reference(placed),"value":project.value(placed),
+        let fields = json!({"symbol":symbol_uuid(&session),"reference":project.reference(placed),"value":project.value(placed),
             "designator_locked":true,"expected_revision":session.revision()});
         session.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
         let snapshot = session.snapshot().unwrap();

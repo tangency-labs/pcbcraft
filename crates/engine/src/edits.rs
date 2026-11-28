@@ -109,6 +109,47 @@ mod tests {
         );
     }
 
+    /// UUID requests reach the observer unchanged through apply, execute and schematic cut;
+    /// copying and stale requests leave both the project snapshot and event list untouched.
+    #[test]
+    fn uuid_requests_keep_their_received_parameters() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Observed UUIDs"})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        let mut expected = Vec::new();
+        for (execute, x_nm) in [(false, 1_000_000), (true, 2_000_000)] {
+            let params = json!({"symbol":symbol,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()});
+            if execute {
+                session.execute(crate::MOVE_SYMBOL, &params).unwrap();
+            } else {
+                session.apply(crate::MOVE_SYMBOL, &params).unwrap();
+            }
+            expected.push(params);
+            assert_eq!(*log.1.lock().unwrap(), expected);
+        }
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let stale = json!({"symbol":symbol,"x_nm":3_000_000,"y_nm":0,"expected_revision":revision - 1});
+        let refused = session.execute(crate::MOVE_SYMBOL, &stale).unwrap_err();
+        assert!(matches!(&refused, crate::CommandError::StaleRevision { current } if *current == revision), "{refused}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(*log.1.lock().unwrap(), expected);
+        let cut = json!({"items":{"symbols":[symbol],"wires":[]},"expected_revision":session.revision()});
+        session.execute(crate::clipboard::COPY, &cut).unwrap();
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(*log.1.lock().unwrap(), expected);
+        session.execute(crate::clipboard::CUT, &cut).unwrap();
+        expected.push(cut);
+        assert_eq!(*log.1.lock().unwrap(), expected);
+        assert_eq!(log.0.lock().unwrap().len(), expected.len() + 1);
+        assert_eq!(log.0.lock().unwrap().last().unwrap().0, crate::clipboard::CUT);
+    }
+
     /// Local history shares ordering with project edits and leaves recovery and file state alone.
     #[test]
     fn local_history_leaves_authored_state_and_recovery_untouched() {

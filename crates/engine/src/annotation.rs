@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{CommandError, MAX_REFERENCE_NUMBER, PartInstance, Point, Project, Session, SheetTarget, schematic::SymbolPlacement};
+use crate::{CommandError, MAX_REFERENCE_NUMBER, PartInstance, Point, Project, Session, SheetTarget, identity::Kind, schematic::SymbolPlacement};
 use serde_json::{Value, json};
 
 /// Preview schematic reference designators without publishing any edit.
@@ -28,12 +28,13 @@ struct Target<'a> {
     occurrence: Uuid,
 }
 
+/// Rows and findings name parts and symbols by the permanent UUIDs that commands accept.
 #[derive(Serialize)]
 struct Row<'a> {
     #[serde(skip)]
     ordinal: u64,
-    part_instance: String,
-    symbol: String,
+    part_instance: Option<Uuid>,
+    symbol: Option<Uuid>,
     sheet: Uuid,
     sheets: Vec<Uuid>,
     occurrence: Uuid,
@@ -46,8 +47,8 @@ struct Row<'a> {
 #[derive(Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 enum Finding<'a> {
-    DuplicateReference { reference: &'a str, part_instances: Vec<String> },
-    NoAvailableReference { part_instance: String },
+    DuplicateReference { reference: &'a str, part_instances: Vec<Option<Uuid>> },
+    NoAvailableReference { part_instance: Option<Uuid> },
 }
 
 #[derive(Serialize)]
@@ -112,8 +113,9 @@ fn first_free_reference(prefix: &str, start: usize, occupied: &BTreeMap<&str, Ve
 
 /// Preserve every existing designator except an unlocked exact `prefix?` placeholder. All parts
 /// reserve their displayed strings, even outside the scope. A duplicate involving the scope is
-/// reported with all claimants and is not repaired here.
-fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>) -> Preview<'a> {
+/// reported with all claimants and is not repaired here. `ids` supplies the permanent UUIDs.
+fn plan<'a>(ids: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>) -> Preview<'a> {
+    let part_uuid = |part: &PartInstance| ids.object_uuid(Kind::PartInstance, part.ordinal);
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
         #[cfg(test)]
@@ -124,7 +126,7 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
     let mut errors: Vec<_> = occupied
         .iter()
         .filter(|(_, parts)| parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)))
-        .map(|(&reference, parts)| Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() })
+        .map(|(&reference, parts)| Finding::DuplicateReference { reference, part_instances: parts.iter().map(|&part| part_uuid(part)).collect() })
         .collect();
     let mut rows = Vec::with_capacity(targets.len());
     for target in targets {
@@ -140,13 +142,13 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
             if let Some(reference) = first_free_reference(prefix, 1, &occupied) {
                 proposed = reference;
             } else {
-                errors.push(Finding::NoAvailableReference { part_instance: part.id() });
+                errors.push(Finding::NoAvailableReference { part_instance: part_uuid(part) });
             }
         }
         rows.push(Row {
             ordinal: part.ordinal,
-            part_instance: part.id(),
-            symbol: target.unit.id(),
+            part_instance: part_uuid(part),
+            symbol: ids.object_uuid(Kind::Symbol, target.unit.ordinal),
             sheet: target.sheet,
             sheets: target.sheets.clone(),
             occurrence: target.occurrence,
@@ -161,7 +163,7 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
 
 /// Produce the same proposal from a resolved scope for both review and publication.
 fn draft(project: &Project, scope: Option<SheetTarget>) -> Preview<'_> {
-    plan(&targets(project, scope), project.components.values())
+    plan(project, &targets(project, scope), project.components.values())
 }
 
 impl Session {

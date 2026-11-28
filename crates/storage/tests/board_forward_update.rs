@@ -37,7 +37,8 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
         params["board"] = json!(board(session).target.board);
     }
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    let params = session.project().unwrap().editor_command_params(command, &params);
+    session.apply(command, params.as_ref()).unwrap();
 }
 
 /// Resolve only the explicit board registered in this project; schematic-only state is asserted separately.
@@ -275,7 +276,9 @@ fn schematic_to_updatable_single_board_survives_flat_and_hierarchical_offline_wo
         assign(&mut session, &added, "resistor-0402", false);
         let package = session.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0603").unwrap();
         let before_invalid = session.snapshot().unwrap();
-        assert!(session.apply(ASSIGN_FOOTPRINT,&json!({"board":board(&session).target.board,"component":parts[0].component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"1"},"expected_revision":session.revision()})).is_err());
+        let params = json!({"board":board(&session).target.board,"component":parts[0].component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"1"},"expected_revision":session.revision()});
+        let params = before_invalid.editor_command_params(ASSIGN_FOOTPRINT, &params);
+        assert!(session.apply(ASSIGN_FOOTPRINT, params.as_ref()).is_err());
         assert!(Arc::ptr_eq(&before_invalid, &session.snapshot().unwrap()));
         assign(&mut session, &parts[0], "resistor-0603", true);
         edit(

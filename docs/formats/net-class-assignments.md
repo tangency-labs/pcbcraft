@@ -15,6 +15,8 @@ instances and board ownership transfers remain under #307.
 `net_assignments`, containing the registry scope, saved records and meaningful
 derived networks. Each network exposes a nullable persistent ID and a canonical
 typed `anchor`, including the project, owner, occurrence and object identities.
+The public `object` field is the permanent UUID of the schematic owner, not a
+local counter. Stored registry anchors are internal keys, not command addresses.
 Inspection does not promote nets or change saved bytes, history or dirty state.
 
 `nets.set_classes` requires `expected_revision`, `target` and the complete

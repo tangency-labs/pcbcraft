@@ -347,7 +347,7 @@ fn refuse_choice_overflow(session: &mut Session, command: &str, mut params: Json
     let history = (session.undo.len(), session.redo.len());
     let revision = session.revision();
     params["expected_revision"] = json!(revision);
-    let error = session.apply(command, &params).unwrap_err();
+    let error = session.apply_fixture(command, &params).unwrap_err();
     assert!(matches!(&error, crate::CommandError::InvalidParams(msg) if msg.contains(reason)), "{error:?}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
@@ -446,7 +446,7 @@ fn command_pad_arrays_keep_the_released_per_terminal_limit() {
     let component = session.project().unwrap().components().next().unwrap().id();
     let mut assignment = json!({"component":component,"library":"grid","definition":"bga-1024","definition_revision":1,
         "mapping":mapping,"expected_revision":session.revision()});
-    session.apply(crate::board::assignment::ASSIGN_FOOTPRINT, &assignment).unwrap();
+    session.apply_fixture(crate::board::assignment::ASSIGN_FOOTPRINT, &assignment).unwrap();
     let snapshot = session.snapshot().unwrap();
     let before = encode_documents(snapshot.clone()).unwrap();
     let revision = session.revision();
@@ -458,7 +458,7 @@ fn command_pad_arrays_keep_the_released_per_terminal_limit() {
     let placement = json!({"symbol":session.project().unwrap().symbols()[0].id(),
         "definition":crate::board::definition::BASIC_COMPONENT_IDS[0],"mapping":excessive,"x_nm":0,"y_nm":0,"expected_revision":revision});
     for (command, params) in [(crate::board::assignment::ASSIGN_FOOTPRINT, assignment), (crate::PLACE_FOOTPRINT, placement)] {
-        let error = session.apply(command, &params).unwrap_err();
+        let error = session.apply_fixture(command, &params).unwrap_err();
         assert!(
             matches!(&error, crate::CommandError::InvalidParams(message) if message == "`mapping` terminal \"A1\" must map to at most 128 pads, not 129"),
             "{error:?}"
@@ -487,11 +487,11 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     let mut params = json!({"component":component,"library":"grid","definition":"bga-1024","definition_revision":1,
         "mapping":entries(MAX_TERMINALS + 1),"expected_revision":session.revision()});
     let command = crate::board::assignment::ASSIGN_FOOTPRINT;
-    assert!(matches!(session.apply(command, &params), Err(crate::CommandError::InvalidParams(message))
+    assert!(matches!(session.apply_fixture(command, &params), Err(crate::CommandError::InvalidParams(message))
         if message == "`mapping` must contain at most 1024 terminal entries, not 1025"));
     params["mapping"] = json!({"A1":"A1"});
     params["unconnected_pads"] = json!(balls(MAX_PADS + 1));
-    assert!(matches!(session.apply(command, &params), Err(crate::CommandError::InvalidParams(message))
+    assert!(matches!(session.apply_fixture(command, &params), Err(crate::CommandError::InvalidParams(message))
         if message == "`unconnected_pads` must contain at most 1024 pads, not 1025"));
     assert!(crate::library::parts::PadIds::Many(balls(MAX_PADS)).valid());
     assert!(!crate::library::parts::PadIds::Many(balls(MAX_PADS + 1)).valid());

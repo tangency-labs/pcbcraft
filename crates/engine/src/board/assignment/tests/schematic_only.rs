@@ -5,8 +5,7 @@ fn schematic() -> (Session, Value) {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    let mut params = choice(&s);
-    params["component"] = s.inspect()["project"]["components"][0]["id"].clone();
+    let params = choice(&s);
     (s, params)
 }
 
@@ -56,7 +55,7 @@ fn choices_roundtrip_without_a_board_and_follow_explicit_creation() {
     let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
     let mut metadata = crate::schematic::fields::Metadata::default();
     metadata.attributes.do_not_populate = true;
-    s.apply(
+    s.apply_fixture(
         crate::SET_SYMBOL_FIELDS,
         &json!({"symbol":symbol,"reference":reference,"value":"1k","metadata":metadata,"expected_revision":s.revision()}),
     )
@@ -130,17 +129,18 @@ fn retiring_schematic_components_releases_only_unused_packages() {
     let (mut s, params) = schematic();
     s.apply(ASSIGN_FOOTPRINT, &params).unwrap();
     s.apply(PLACE_RESISTOR, &json!({"x_nm":10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    let component = s.project().unwrap().components().last().unwrap().id();
+    let inspected = s.inspect();
+    let component = &inspected["project"]["components"][1]["uuid"];
     let mut second = params.clone();
     second["component"] = json!(component);
     second["expected_revision"] = json!(s.revision());
     s.apply(ASSIGN_FOOTPRINT, &second).unwrap();
     let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbols[0],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbols[0],"expected_revision":s.revision()})).unwrap();
     let one = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(s.project().unwrap().footprint_assignments().len(), 1);
     assert_eq!(one.keys().filter(|path| path.starts_with("library/footprints/")).count(), 1);
-    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbols[1],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbols[1],"expected_revision":s.revision()})).unwrap();
     let empty = encode_documents(s.snapshot().unwrap()).unwrap();
     assert!(s.project().unwrap().footprint_assignments().is_empty());
     assert!(!empty.keys().any(|path| path.starts_with("library/footprints/")));

@@ -19,8 +19,11 @@ fn symbol(s: &mut Session, name: &str) -> String {
 }
 /// Assign a built-in definition by explicit terminal-to-pad identity and retain its placement ID.
 fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> String {
-    s.apply(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":definition,"mapping":mapping,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":definition,"mapping":mapping,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
@@ -103,23 +106,23 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
         let second = s.project().unwrap().symbols().last().unwrap();
         let second_component = format!("component-{}", second.component);
         let second = second.id();
-        s.apply(
+        s.apply_fixture(
             crate::CONNECT_PINS,
             &json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"},"expected_revision":s.revision()}),
         )
         .unwrap();
         // The reviewed baseline requires assignments even for components left unplaced.
         let package = basic_components("resistor-0402").unwrap();
-        s.apply(
+        s.apply_fixture(
             crate::ASSIGN_FOOTPRINT,
             &json!({"component":second_component,"library":package.library,"definition":package.id,
                 "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
         )
         .unwrap();
     }
-    s.apply(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()})).unwrap();
     s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
-    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     s
 }
 
@@ -144,9 +147,9 @@ fn schematic_clipboard_roundtrips_npth_with_a_designator_lock() {
     let sheet = project.sheet_target().id();
     let fields = json!({"symbol":id,"reference":part.reference(),"value":part.value(),
         "designator_locked":true,"expected_revision":source.revision()});
-    source.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    source.apply_fixture(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
     let copied = source
-        .execute(crate::clipboard::COPY, &json!({"sheet":sheet,"items":{"symbols":[id],"wires":[]},"expected_revision":source.revision()}))
+        .execute_fixture(crate::clipboard::COPY, &json!({"sheet":sheet,"items":{"symbols":[id],"wires":[]},"expected_revision":source.revision()}))
         .unwrap();
     let text = copied["clipboard"].as_str().unwrap();
     let mut envelope: Value = serde_json::from_str(text).unwrap();
@@ -229,7 +232,8 @@ fn interactive_via_uses_the_connected_route_clearance() {
     let anchor =
         Anchor { kind: AnchorKind::Terminal, project: project.id, scope: project.net_scope(), occurrence: Uuid::nil(), object, terminal: "1".into() };
     let class = project.net_classes().definitions[0].id;
-    s.apply(crate::nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor},"classes":[class],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor},"classes":[class],"expected_revision":s.revision()}))
+        .unwrap();
     let classified = mounting_route(&s, 2_350_000, false);
     let error = prepare_mounting_route(&s, &classified).err().expect("0.45 mm does not satisfy the route's 0.50 mm rule");
     assert!(error.to_string().contains("Via land at (5350000, 5000000)"), "{error}");
@@ -538,8 +542,11 @@ fn invalid_physical_footprints_and_mappings_are_atomic() {
     let revision = s.revision();
     for mapping in [json!({"1":"1","2":"2"}), json!({"1":"1","2":"1","3":"3"}), json!({"1":"1","2":"2","4":"3"})] {
         assert!(
-            s.apply(PLACE_FOOTPRINT, &json!({"symbol":q,"definition":"sot23","mapping":mapping,"x_nm":0,"y_nm":0,"expected_revision":revision}))
-                .is_err()
+            s.apply_fixture(
+                PLACE_FOOTPRINT,
+                &json!({"symbol":q,"definition":"sot23","mapping":mapping,"x_nm":0,"y_nm":0,"expected_revision":revision})
+            )
+            .is_err()
         );
         assert_eq!(s.revision(), revision);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
@@ -611,8 +618,8 @@ fn physical_footprints_on_multiple_sheets_share_the_board_without_aliasing_nets(
             s.apply(PLACE_SYMBOL, &json!({"sheet":target.sheet,"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
             symbols.push(s.project().unwrap().for_sheet(*target).unwrap().symbols().last().unwrap().id());
         }
-        s.apply(crate::CONNECT_PINS,&json!({"sheet":target.sheet,"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()})).unwrap();
-        s.apply(PLACE_FOOTPRINT,&json!({"sheet":target.sheet,"symbol":symbols[0],"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        s.apply_fixture(crate::CONNECT_PINS,&json!({"sheet":target.sheet,"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()})).unwrap();
+        s.apply_fixture(PLACE_FOOTPRINT,&json!({"sheet":target.sheet,"symbol":symbols[0],"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
     let snapshot = s.snapshot().unwrap();
     let target = snapshot.board_target().unwrap();

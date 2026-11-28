@@ -51,7 +51,7 @@ pub(crate) fn bridged_split(bridge: Bridge) -> Session {
     let (symbol_a, symbol_b) = (symbol(component), symbol(other_component));
     let wires: Vec<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
     let board = view(&s).target.board;
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":symbol_a,"terminal":terminals.0},"to":{"symbol":symbol_b,"terminal":terminals.1},"expected_revision":s.revision()}),
     )
@@ -87,7 +87,7 @@ pub(crate) fn bridged_split(bridge: Bridge) -> Session {
     }
     assert_eq!(shorts(&s, 0).len(), 0, "same intended net is a clean control before the split");
     for wire in added {
-        s.apply(DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
+        s.apply_fixture(DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
     }
     assert_eq!(shorts(&s, 0).len(), 0, "unaccepted schematic splits do not change board intent");
     accept_update(&mut s);
@@ -225,7 +225,7 @@ pub(crate) fn coincident_named_pads(count: usize, style: &str, opposite_side: bo
         let symbol = &projection.symbols()[0];
         let at = projection.terminal_position(symbol.terminals()[0]).unwrap();
         let symbol = symbol.id();
-        s.apply(
+        s.apply_fixture(
             crate::PLACE_FOOTPRINT,
             &json!({"board":board,"sheet":sheet.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
             "x_nm":0,"y_nm":0,"expected_revision":s.revision()}),

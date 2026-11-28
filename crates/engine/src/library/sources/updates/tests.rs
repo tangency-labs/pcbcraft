@@ -10,6 +10,11 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// The permanent UUIDs of the project's part instances, in report order.
+fn instance_uuids(project: &Project) -> Vec<uuid::Uuid> {
+    project.components().map(|instance| project.object_uuid(ObjectKind::PartInstance, instance.ordinal).unwrap()).collect()
+}
+
 /// Publish independent synthetic symbols through the native authoring encoder.
 fn symbols(last: u32) -> (Documents, Key) {
     let manifest = new_library("revision-demo", "Revision demo", "MIT OR Apache-2.0").unwrap();
@@ -66,7 +71,7 @@ fn available_revisions_lists_exactly_two_of_three_without_editing() {
     let bytes = encode_documents(before.clone()).unwrap();
     let catalog_generation = session.libraries().generation();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    let instances: Vec<_> = before.components().map(|instance| instance.id()).collect();
+    let instances = instance_uuids(&before);
     assert_eq!(report["outdated_instances"], json!(&instances[..2]));
     assert_eq!(report["instances"].as_array().unwrap().len(), 3);
     for row in &report["instances"].as_array().unwrap()[..2] {
@@ -194,8 +199,9 @@ fn available_revisions_finds_newer_candidates_without_the_pinned_source() {
     let missing = session.libraries().item(&key).unwrap_err();
     assert_eq!(missing, format!("Unavailable Symbol {}/{} r1.", key.library, key.id));
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    let instance = session.project().unwrap().components().next().unwrap().id();
+    let instance = instance_uuids(session.project().unwrap())[0];
     assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["instances"][0]["part_instance"], json!(instance));
     let row = &report["instances"][0]["items"][0];
     assert_eq!(row["pinned"], json!(key));
     assert_eq!(row["status"], "Update available");
@@ -320,7 +326,7 @@ fn available_revisions_checks_shared_dependency_content_after_source_replacement
     let (mut session, mut documents, key, mut part) = pinned_part_fixture();
     let snapshot = session.snapshot().unwrap();
     let saved = encode_documents(snapshot.clone()).unwrap();
-    let instance = snapshot.components().next().unwrap().id();
+    let instance = instance_uuids(&snapshot)[0];
     let symbol_path = documents.keys().find(|path| path.starts_with("symbols/") && path.contains("-r1.")).unwrap().clone();
     let original_symbol = documents[&symbol_path].clone();
     let mut changed: Value = serde_json::from_str(&original_symbol).unwrap();
@@ -435,7 +441,7 @@ fn available_revisions_includes_standalone_footprint_choices() {
     let mut current = key;
     current.revision = 2;
     place(&mut session, &current);
-    let instance = session.project().unwrap().components().next().unwrap().id();
+    let instance = instance_uuids(session.project().unwrap())[0];
     let footprint = first.item().footprint().unwrap();
     session
         .apply(
@@ -496,7 +502,7 @@ fn available_revisions_uses_owning_parts_and_surfaces_unresolved_latest() {
     documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([before.components().next().unwrap().id()]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuids(&before)[0]]));
     assert_eq!(report["instances"][0]["items"][0]["latest"]["revision"], 2);
     part.revision = 3;
     part.symbol.as_mut().unwrap().revision = 99;

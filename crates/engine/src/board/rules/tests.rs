@@ -244,7 +244,7 @@ fn rule_changes_preserve_net_registry_identity_and_instance_bytes() {
     }
     let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
     session
-        .apply(
+        .apply_fixture(
             crate::CONNECT_PINS,
             &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":session.revision()}),
         )
@@ -252,14 +252,14 @@ fn rule_changes_preserve_net_registry_identity_and_instance_bytes() {
     let components: Vec<_> = session.project().unwrap().components().map(|component| component.id()).collect();
     let footprint = crate::board::definition::basic_components("resistor-0402").unwrap();
     for component in components {
-        session.apply(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":footprint.library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
+        session.apply_fixture(crate::ASSIGN_FOOTPRINT,&json!({"component":component,"library":footprint.library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
     }
     session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     assert_eq!(session.project().unwrap().net_registry.records.len(), 1);
     set(&mut session, json!(Values::default())).unwrap();
     assert_eq!(session.project().unwrap().net_registry.records.len(), 1);
     let symbol = session.project().unwrap().symbols()[0].id();
-    session.apply(crate::nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()})).unwrap();
     let registry = session.project().unwrap().inspect_net_registry().unwrap();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     set(&mut session, json!(Values { clearance_nm: 700_000, ..Values::default() })).unwrap();

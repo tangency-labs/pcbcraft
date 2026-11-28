@@ -16,7 +16,7 @@ fn project_names_are_read_only_canonical_and_follow_reference_history() {
     for x in [0, 20_000_000] {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":"symbol-3","terminal":"1"},"to":{"symbol":"symbol-2","terminal":"2"},"expected_revision":s.revision()}),
     )
@@ -73,15 +73,15 @@ fn reference_edits_and_explicit_name_adoption_keep_typed_identity() {
     for x in [0, 20_000_000] {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(crate::nets::PROMOTE, &json!({"anchor":{"symbol":"symbol-2","terminal":"2"},"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::nets::PROMOTE, &json!({"anchor":{"symbol":"symbol-2","terminal":"2"},"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     let id = before.net_registry.records[0].id;
-    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"Z99","value":"R","expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"Z99","value":"R","expected_revision":s.revision()})).unwrap();
     assert_eq!(s.project().unwrap().connectivity().net_name(0), "Net-0001");
     assert_eq!(s.project().unwrap().net_registry.records[0].id, id);
     s.apply("edit.undo", &json!({})).unwrap();
@@ -111,19 +111,19 @@ fn topology_changes_preserve_surviving_numbers_and_undo_exactly() {
     }
     let endpoint = |id| json!({"symbol":format!("symbol-{id}"),"terminal":"1"});
     for (a, b) in [(2, 3), (3, 4), (5, 6), (6, 7)] {
-        s.apply(CONNECT_PINS, &json!({"from":endpoint(b),"to":endpoint(a),"expected_revision":s.revision()})).unwrap();
+        s.apply_fixture(CONNECT_PINS, &json!({"from":endpoint(b),"to":endpoint(a),"expected_revision":s.revision()})).unwrap();
     }
     let names = |s: &Session| {
         let graph = s.project().unwrap().electrical_connectivity();
         (0..graph.nets.len()).map(|i| graph.net_name(i)).collect::<BTreeSet<_>>()
     };
     assert_eq!(names(&s), BTreeSet::from(["Net-0001".into(), "Net-0002".into()]));
-    s.apply(CONNECT_PINS, &json!({"from":endpoint(4),"to":endpoint(5),"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(CONNECT_PINS, &json!({"from":endpoint(4),"to":endpoint(5),"expected_revision":s.revision()})).unwrap();
     let bridge = s.project().unwrap().wires().last().unwrap().id();
     assert_eq!(names(&s), BTreeSet::from(["Net-0003".into()]));
-    s.apply(crate::DELETE_WIRE, &json!({"wire":bridge,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_WIRE, &json!({"wire":bridge,"expected_revision":s.revision()})).unwrap();
     assert_eq!(names(&s), BTreeSet::from(["Net-0003".into(), "Net-0004".into()]));
-    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":"symbol-2","expected_revision":s.revision()})).unwrap();
     assert_eq!(names(&s), BTreeSet::from(["Net-0003".into(), "Net-0004".into()]));
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(names(&s), BTreeSet::from(["Net-0003".into(), "Net-0004".into()]));
@@ -180,7 +180,7 @@ fn hierarchical_port_aliases_use_the_child_occurrence_path() {
     let pin = parent_pin.label.id;
     let bend = crate::schematic::Point { x_nm: own.symbols()[0].pins()[0].x_nm, y_nm: parent_pin.at.y_nm };
     let symbol = own.symbols()[0].id();
-    s.apply(crate::DRAW_WIRE,&json!({"sheet":root.id(),"from":{"symbol":symbol,"terminal":"1"},"to":{"sheet_pin":format!("label-{pin}")},"bends":[bend],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DRAW_WIRE,&json!({"sheet":root.id(),"from":{"symbol":symbol,"terminal":"1"},"to":{"sheet_pin":format!("label-{pin}")},"bends":[bend],"expected_revision":s.revision()})).unwrap();
     let graph = s.project().unwrap().electrical_connectivity();
     assert_eq!(
         (0..graph.nets.len()).map(|i| graph.net_name(i)).collect::<BTreeSet<_>>(),
@@ -196,12 +196,12 @@ fn physical_edits_retain_the_project_naming_cache() {
     for x in [0, 20_000_000] {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(
+    s.apply_fixture(
         crate::PLACE_FOOTPRINT,
         &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
     )
@@ -224,7 +224,7 @@ fn first_board_creation_invalidates_sheet_name_qualification() {
     for x in [0, 20_000_000] {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
-    s.apply(
+    s.apply_fixture(
         CONNECT_PINS,
         &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
     )

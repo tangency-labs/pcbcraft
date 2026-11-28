@@ -14,7 +14,7 @@ fn locked_clipboard(tree: bool) -> (Session, Value) {
         args["objects"] = json!([format!("sheet-symbol-{}", source.project().unwrap().subsheets[0].id)]);
     }
     args["expected_revision"] = json!(source.revision());
-    let response = source.execute(clipboard::COPY, &args).unwrap();
+    let response = source.execute_fixture(clipboard::COPY, &args).unwrap();
     let envelope: Value = serde_json::from_str(response["clipboard"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["format"], "pcbcraft-clipboard/3");
     let entry: Value = serde_json::from_str(envelope["documents"][persistence::ENTRY_POINT].as_str().unwrap()).unwrap();
@@ -199,7 +199,7 @@ fn designator_lock_real_document_limit_and_authority_precedence() {
     assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes);
     let params =
         |revision| json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":revision});
-    let good = session.execute(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap();
+    let good = session.execute_fixture(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap();
     assert_eq!(good["changes"][0]["after"].as_str().unwrap().len(), persistence::MAX_DOCUMENT_BYTES);
     lock(&mut session, true);
     assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
@@ -208,7 +208,7 @@ fn designator_lock_real_document_limit_and_authority_precedence() {
     assert_eq!(identified_documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES - lock_bytes + 1);
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
-    let error = session.execute(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap_err();
+    let error = session.execute_fixture(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if message == "Encoded instance document exceeds its size limit."), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
@@ -216,11 +216,11 @@ fn designator_lock_real_document_limit_and_authority_precedence() {
     assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap_err(), "Encoded instance document exceeds its size limit.");
     let oversized = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
-    let error = session.execute(SET_SYMBOL_FIELDS, &params(0)).unwrap_err();
+    let error = session.execute_fixture(SET_SYMBOL_FIELDS, &params(0)).unwrap_err();
     assert_eq!(error, CommandError::StaleRevision { current: history.0 });
     let mut invalid = params(session.revision());
     invalid["reference"] = json!("R 1");
-    let error = session.execute(SET_SYMBOL_FIELDS, &invalid).unwrap_err();
+    let error = session.execute_fixture(SET_SYMBOL_FIELDS, &invalid).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("reference") && message.contains("spaces")), "{error}");
     assert!(Arc::ptr_eq(&oversized, &session.snapshot().unwrap()));
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
@@ -244,7 +244,7 @@ fn designator_lock_preview_compares_migrated_save_paths() {
     session.open_snapshot(opened);
     let before = identified_documents(&session);
     let preview = session
-        .execute(
+        .execute_fixture(
             SET_SYMBOL_FIELDS,
             &json!({"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":session.revision()}),
         )

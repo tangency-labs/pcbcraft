@@ -46,7 +46,7 @@ fn promotion_assignment_inspection_and_removal_are_atomic_and_sparse() {
     let snapshot = s.snapshot().unwrap();
     let t = target(&s, &pins[0]);
     let revision = s.revision();
-    let report = s.execute(INSPECT_CLASSES, &json!({"target":t})).unwrap();
+    let report = s.execute_fixture(INSPECT_CLASSES, &json!({"target":t})).unwrap();
     assert_eq!(report["net_assignments"]["status"], "ready");
     apply(&mut s, SET_CLASSES, json!({"target":t,"classes":[]}));
     assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
@@ -63,13 +63,33 @@ fn promotion_assignment_inspection_and_removal_are_atomic_and_sparse() {
     let addressed = address(&s, id);
     apply(&mut s, SET_CLASSES, json!({"target":addressed,"classes":[power]}));
     assert!(Arc::ptr_eq(&assigned, &s.snapshot().unwrap()));
-    for params in [
-        json!({"target":address(&s,id),"classes":[power],"expected_revision":s.revision()-1}),
-        json!({"target":address(&s,id),"classes":[Uuid::from_u128(1)],"expected_revision":s.revision()}),
-        json!({"target":{"kind":"derived","anchor":{"kind":"terminal","project":s.project().unwrap().id,"scope":s.project().unwrap().net_scope(),"occurrence":Uuid::nil(),"object":s.project().unwrap().symbols().iter().find(|symbol|symbol.id()==pins[2]["symbol"].as_str().unwrap()).unwrap().component,"terminal":"1"}},"classes":[power],"expected_revision":s.revision()}),
-        json!({"target":{"kind":"persistent","project":Uuid::from_u128(2),"scope":s.project().unwrap().net_scope(),"net":id},"classes":[power],"expected_revision":s.revision()}),
+    let project = s.project().unwrap();
+    let component = project.symbols().iter().find(|symbol| symbol.id() == pins[2]["symbol"].as_str().unwrap()).unwrap().component;
+    let component_uuid = project.object_uuid(crate::identity::Kind::PartInstance, component).unwrap();
+    for (params, reason) in [
+        (json!({"target":address(&s,id),"classes":[power],"expected_revision":s.revision()-1}), "project changed"),
+        (json!({"target":address(&s,id),"classes":[Uuid::from_u128(1)],"expected_revision":s.revision()}), "Unknown net class."),
+        (
+            json!({"target":{"kind":"derived","anchor":{"kind":"terminal","project":s.project().unwrap().id,"scope":s.project().unwrap().net_scope(),"occurrence":Uuid::nil(),"object":component_uuid,"terminal":"1"}},"classes":[power],"expected_revision":s.revision()}),
+            "Class assignment requires a current meaningful net.",
+        ),
+        (
+            json!({"target":{"kind":"persistent","project":Uuid::from_u128(2),"scope":s.project().unwrap().net_scope(),"net":id},"classes":[power],"expected_revision":s.revision()}),
+            "Unknown or foreign scoped net identity.",
+        ),
     ] {
-        assert!(s.apply(SET_CLASSES, &params).is_err());
+        let error = s.apply(SET_CLASSES, &params).unwrap_err();
+        assert!(
+            if reason == "project changed" {
+                matches!(&error, crate::CommandError::StaleRevision { current } if *current == s.revision())
+            } else if matches!(reason, "Unknown net class." | "Unknown or foreign scoped net identity.") {
+                matches!(&error, crate::CommandError::NotFound(_))
+            } else {
+                matches!(&error, crate::CommandError::InvalidParams(_))
+            },
+            "{error}"
+        );
+        assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
         assert!(Arc::ptr_eq(&assigned, &s.snapshot().unwrap()));
     }
     let addressed = address(&s, id);

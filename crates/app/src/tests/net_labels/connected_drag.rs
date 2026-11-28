@@ -88,10 +88,11 @@ fn ground_pickup_properties_and_live_moves_share_connected_geometry() {
         if mode == "live" {
             let ctx = h.ctx.clone();
             let revision = h.state().session.revision();
+            let uuid = h.state().session.inspect()["project"]["schematic"]["symbols"][1]["uuid"].clone();
             let result = pcbcraft_mcp::live::call_editor(
                 &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
                 &json!({"method":"engine.execute","params":{"command":pcbcraft_engine::MOVE_SYMBOL,"params":{
-                    "symbol":label.id(),"x_nm":target.x_nm,"y_nm":target.y_nm,"expected_revision":revision
+                    "symbol":uuid,"x_nm":target.x_nm,"y_nm":target.y_nm,"expected_revision":revision
                 }}}),
             );
             assert!(result.is_ok(), "{result:?}");

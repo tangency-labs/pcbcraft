@@ -39,6 +39,17 @@ pub enum ClassTarget {
     Derived { anchor: Anchor },
 }
 impl ClassTarget {
+    /// Convert an inspected command target back to the typed editor key for this snapshot.
+    pub fn from_command_value(project: &Project, value: &Value) -> Result<Self, CommandError> {
+        if value["kind"] == "derived" {
+            let anchor = Anchor::from_command_value(project, &value["anchor"])?;
+            let mut local = value.clone();
+            local["anchor"] = json!(anchor);
+            return Self::parse(&local);
+        }
+        Self::parse(value)
+    }
+
     /// Validate the typed envelope independently of current project membership.
     pub(crate) fn parse(value: &Value) -> Result<Self, CommandError> {
         let target: Self = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -193,7 +204,13 @@ impl Project {
                 json!({"target":ClassTarget::Persistent{project:self.id,scope:self.net_scope(),net:id},"bindings":record.class_bindings,"status":status,"resolution":resolution}),
             )
         } else {
-            Ok(json!({"target":target,"bindings":[],"status":"derived","resolution":self.resolve_net_classes(&[],self.board_target())?}))
+            let ClassTarget::Derived { anchor } = target else {
+                return Err(CommandError::InvalidParams("A derived net needs a current anchor.".into()));
+            };
+            let anchor = anchor.command_value(self).ok_or_else(|| CommandError::NotFound("No UUID for this net anchor owner.".into()))?;
+            Ok(
+                json!({"target":{"kind":"derived","anchor":anchor},"bindings":[],"status":"derived","resolution":self.resolve_net_classes(&[],self.board_target())?}),
+            )
         }
     }
 

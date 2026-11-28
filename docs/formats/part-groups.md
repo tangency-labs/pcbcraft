@@ -28,7 +28,7 @@ Two published names keep the older word for compatibility:
 
 | Name | Meaning |
 | --- | --- |
-| `component-N` | The ID of part instance `N` in commands and reports. `part_instances.set_groups` and `part_instances.inspect_groups` take it in `part_instance`. |
+| `component-N` | The display ID of part instance `N` in reports. For `part_instances.set_groups` and `part_instances.inspect_groups`, pass its permanent `uuid` from inspection in `part_instance`. |
 | `components` in `project.json` | The project's part-instance records, keyed by the same number `N` that a membership's `part_instance` stores. |
 
 Both stay as they are on every saved format; renaming either would need a new
@@ -58,7 +58,7 @@ For example, after inspecting the current revision:
 
 ```json
 {"command":"part_groups.create","params":{"expected_revision":1,"name":"Connectors"}}
-{"command":"part_instances.set_groups","params":{"expected_revision":2,"part_instance":"component-3","groups":["<group UUID from inspection>"]}}
+{"command":"part_instances.set_groups","params":{"expected_revision":2,"part_instance":"<part-instance uuid from inspection>","groups":["<group UUID from inspection>"]}}
 ```
 
 Use fresh inspected revisions for later edits rather than reusing the example's

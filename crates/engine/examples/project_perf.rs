@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(path, &bytes)?;
     }
     let pin = source.symbols()[0].terminals()[0];
+    let schematic = source.inspect_schematic();
+    let symbol = schematic["symbols"][0]["uuid"].as_str().ok_or("missing symbol UUID")?;
     let json_bytes: usize = documents.values().map(Vec::len).sum();
     println!("{SYMBOLS} symbols, {} wires, {json_bytes} JSON bytes, {} packed bytes", source.wires().len(), bytes.len());
     measure("cold connectivity index", |_| {
@@ -49,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(start.elapsed() / 1000)
     })?;
     measure("move with cached connectivity", |index| {
-        let args = json!({"symbol":"symbol-2", "x_nm":0, "y_nm": (index + 1) * 1_270_000, "expected_revision":session.revision()});
+        let args = json!({"symbol":symbol, "x_nm":0, "y_nm": (index + 1) * 1_270_000, "expected_revision":session.revision()});
         let start = Instant::now();
         session.apply(MOVE_SYMBOL, &args)?;
         black_box(session.project().ok_or("no project open")?.connectivity().net_for(pin));
@@ -88,21 +90,28 @@ fn fixture() -> Result<Session, Box<dyn std::error::Error>> {
             }),
         )?;
     }
+    let schematic = session.project().ok_or("no project open")?.inspect_schematic();
+    let symbols: Vec<_> = schematic["symbols"]
+        .as_array()
+        .ok_or("missing symbols")?
+        .iter()
+        .map(|symbol| symbol["uuid"].as_str().ok_or("missing symbol UUID"))
+        .collect::<Result<_, _>>()?;
     for index in 0..SYMBOLS - 1 {
         session.apply(
             CONNECT_PINS,
             &json!({
-                "from": {"symbol": format!("symbol-{}", index + 2), "terminal": "1"},
-                "to": {"symbol": format!("symbol-{}", index + 3), "terminal": "1"},
+                "from": {"symbol": symbols[index], "terminal": "1"},
+                "to": {"symbol": symbols[index + 1], "terminal": "1"},
                 "expected_revision": session.revision()
             }),
         )?;
     }
-    for index in 0..SYMBOLS {
+    for (index, symbol) in symbols.iter().enumerate() {
         session.apply(
             PLACE_FOOTPRINT,
             &json!({
-                "symbol": format!("symbol-{}", index + 2),
+                "symbol": symbol,
                 "definition": "generic-through-hole-2",
                 "pin_1_pad": if index % 2 == 0 { 1 } else { 2 },
                 "x_nm": (index % 64) as i64 * 2_540_000,

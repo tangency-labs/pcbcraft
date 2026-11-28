@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// Keep commands on the same validated GUI/MCP path while supplying the current revision.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Place the starter two-pin resistor at the origin and return its stable placement ID.

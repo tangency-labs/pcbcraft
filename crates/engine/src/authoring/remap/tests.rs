@@ -10,7 +10,7 @@ fn preview(item: &Item, pins: &[PinRemap], revision: Option<u32>, project: Optio
 /// Drive project edits through catalog validation and runtime revision authority.
 fn edit(project: &mut crate::Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(project.revision());
-    project.execute(command, &params).unwrap();
+    project.execute_fixture(command, &params).unwrap();
 }
 
 /// Publish an original two-pin symbol, place it twice, wire like terminals, and name both nets.
@@ -161,7 +161,10 @@ fn add_ballast(project: &mut crate::Session, sheet: crate::SheetTarget, target: 
         }
         let ids: Vec<_> = sheet_project.symbols().iter().take((target - count).min(count)).map(|symbol| symbol.id()).collect();
         let clipboard = project
-            .execute(crate::clipboard::COPY, &json!({"sheet":sheet.id(),"expected_revision":project.revision(),"items":{"symbols":ids,"wires":[]}}))
+            .execute_fixture(
+                crate::clipboard::COPY,
+                &json!({"sheet":sheet.id(),"expected_revision":project.revision(),"items":{"symbols":ids,"wires":[]}}),
+            )
             .unwrap();
         edit(project, crate::clipboard::PASTE, json!({"sheet":sheet.id(),"text":clipboard["clipboard"],"x_nm":0,"y_nm":0}));
         assert_eq!(project.project().unwrap().for_sheet(sheet).unwrap().symbols().len(), count + ids.len());
@@ -629,8 +632,9 @@ fn pin_remap_review_budget_bounds_expanded_rows_before_work() {
         let count = project.project().unwrap().components().count();
         let added = (241 - count).min(count);
         let symbols: Vec<_> = project.project().unwrap().symbols().iter().take(added).map(|symbol| symbol.id()).collect();
-        let copied =
-            project.execute(crate::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":project.revision()})).unwrap();
+        let copied = project
+            .execute_fixture(crate::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":project.revision()}))
+            .unwrap();
         edit(&mut project, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":0}));
         assert_eq!(project.project().unwrap().components().count(), count + added);
     }

@@ -14,14 +14,14 @@ pub(crate) fn fixture() -> Session {
     for (index, (symbol, component)) in symbols.iter().enumerate() {
         let definition = super::super::definition::basic_components("resistor-0402").unwrap();
         session
-            .apply(
+            .apply_fixture(
                 super::super::assignment::ASSIGN_FOOTPRINT,
                 &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
                 "definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()}),
             )
             .unwrap();
         session
-            .apply(
+            .apply_fixture(
                 super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
                 &json!({"component":format!("component-{component}"),"x_nm":(2-index) as i64 * 8_000_000,"y_nm":2_000_000,
                 "expected_revision":session.revision()}),
@@ -29,7 +29,7 @@ pub(crate) fn fixture() -> Session {
             .unwrap();
         if index > 0 {
             session
-                .apply(
+                .apply_fixture(
                     CONNECT_PINS,
                     &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},
                 "to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
@@ -103,17 +103,17 @@ fn proposed_connections_names_and_removals_cannot_rewire_accepted_airwires() {
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     let before = ratsnest(session.project().unwrap());
     let label = session.project().unwrap().net_labels()[0].clone();
-    session.apply(crate::net_labels::SET, &json!({"id":label.object_id(),"name":"PROPOSED","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::net_labels::SET, &json!({"id":label.object_id(),"name":"PROPOSED","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":session.revision()})).unwrap();
     assert_eq!(ratsnest(session.project().unwrap()), before);
     let wire = session.project().unwrap().wires()[0].id();
-    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
     assert_eq!(ratsnest(session.project().unwrap()), before);
     let symbol = session.project().unwrap().symbols[0].id();
     session
-        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":"22k","expected_revision":session.revision()}))
+        .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":"22k","expected_revision":session.revision()}))
         .unwrap();
     assert_eq!(ratsnest(session.project().unwrap()), before);
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     assert_eq!(ratsnest(session.project().unwrap()), before);
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(ratsnest(session.project().unwrap()), before);

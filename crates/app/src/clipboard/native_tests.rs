@@ -160,7 +160,7 @@ fn native_clipboard_peer() -> eframe::Result {
             )
             .unwrap();
         if board {
-            app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+            app.apply_editor_command(pcbcraft_engine::PLACE_FOOTPRINT, &json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
         }
         app.views.sync(&app.session);
         if !hierarchy {

@@ -156,7 +156,7 @@ fn first_legacy_physical_edit_persists_the_same_board_identity() {
     session.open_snapshot(persistence::adopt_object_ids(legacy).unwrap());
     assert_eq!(persistence::encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap(), before);
     session
-        .apply(
+        .apply_fixture(
             crate::PLACE_FOOTPRINT,
             &json!({
                 "symbol":"symbol-2", "definition":"generic-through-hole-2", "pin_1_pad":1,
@@ -189,7 +189,7 @@ fn legacy_typed_uuid_collision_keeps_a_readable_compatibility_encoding() {
     session.open_snapshot(persistence::adopt_object_ids(loaded).unwrap());
     for symbol in ["symbol-2", "symbol-3"] {
         session
-            .apply(
+            .apply_fixture(
                 crate::PLACE_FOOTPRINT,
                 &json!({
                     "symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,
@@ -221,7 +221,7 @@ fn metadata_and_optional_board_ownership_round_trip_with_strict_combined_schema(
         let mut metadata = Metadata::default();
         metadata.attributes.do_not_populate = true;
         session
-            .apply(
+            .apply_fixture(
                 crate::SET_SYMBOL_FIELDS,
                 &json!({"symbol":"symbol-2","reference":"R1","value":"10k","metadata":metadata,"expected_revision":session.revision()}),
             )
@@ -271,7 +271,7 @@ fn saving_legacy_metadata_registers_the_board_and_keeps_the_current_format() {
     let mut metadata = crate::schematic::fields::Metadata::default();
     metadata.attributes.do_not_populate = true;
     session
-        .apply(
+        .apply_fixture(
             crate::SET_SYMBOL_FIELDS,
             &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,"expected_revision":session.revision()}),
         )
@@ -284,7 +284,7 @@ fn saving_legacy_metadata_registers_the_board_and_keeps_the_current_format() {
     assert_eq!(reopened.board_target(), Some(target));
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), before);
     session.open_snapshot(reopened);
-    session.apply(crate::PLACE_FOOTPRINT,&json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::PLACE_FOOTPRINT,&json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let after = persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let registered: Value = serde_json::from_slice(&after["project.json"]).unwrap();
     assert_eq!(registered["format"], crate::persistence::CURRENT_PROJECT_FORMAT);

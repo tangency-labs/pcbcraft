@@ -2005,7 +2005,7 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
         )
         .unwrap();
     }
-    let wire = s.project().unwrap().wires()[0].id();
+    let wire = s.inspect()["project"]["schematic"]["wires"][0]["uuid"].clone();
     s.apply(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
     s.apply(pcbcraft_engine::board::update::PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;

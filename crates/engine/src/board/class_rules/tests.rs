@@ -7,19 +7,20 @@ use crate::board::{
 };
 use crate::{
     Session,
-    nets::{Anchor, AnchorKind, ClassTarget},
+    nets::{Anchor, AnchorKind},
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
     schematic::Point,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Every authored fixture edit uses the ordinary revision-checked command boundary.
+/// Every authored fixture edit uses the ordinary revision-checked command boundary, with
+/// fixture-local object handles in the editor's UUID serialization.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Capture the newly created stable definition; names remain editable fixture input only.
@@ -41,7 +42,8 @@ fn assign(session: &mut Session, index: usize, terminal: &str, classes: &[Uuid])
         object: component,
         terminal: terminal.into(),
     };
-    apply(session, crate::nets::SET_CLASSES, json!({"target":ClassTarget::Derived{anchor},"classes":classes}));
+    let anchor = anchor.command_value(project).unwrap();
+    apply(session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":classes}));
 }
 
 /// Resolve the real terminal-to-pad map; this fixture intentionally swaps pad numbers.

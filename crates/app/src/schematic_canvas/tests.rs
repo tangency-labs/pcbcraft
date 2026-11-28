@@ -149,12 +149,13 @@ fn rotated_led_labels_clear_the_drawing() {
     let ctx = egui::Context::default();
     pcbcraft_chrome::fonts::install(&ctx);
 
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     for step in [5.0, 10.16, 20.0] {
         for turns in 0..4 {
             session
                 .execute(
                     pcbcraft_engine::SET_SYMBOL_FIELDS,
-                    &json!({"symbol":"symbol-2","reference":"D1","value":"LED","rotation":u16::from(turns)*90,"expected_revision":session.revision()}),
+                    &json!({"symbol":symbol,"reference":"D1","value":"LED","rotation":u16::from(turns)*90,"expected_revision":session.revision()}),
                 )
                 .unwrap();
             let project = session.snapshot().unwrap();

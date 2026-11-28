@@ -14,15 +14,18 @@ fn session(configured: bool, placed: bool) -> Session {
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let component = s.inspect()["project"]["components"][0]["id"].clone();
     let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
-    s.apply(
+    s.apply_fixture(
         ASSIGN_FOOTPRINT,
         &json!({"component":component,"library":definition.library,
         "definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":s.revision()}),
     )
     .unwrap();
     if placed {
-        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":5_000_000,"y_nm":-2_000_000,"expected_revision":s.revision()}))
-            .unwrap();
+        s.apply_fixture(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":5_000_000,"y_nm":-2_000_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
     }
     s
 }

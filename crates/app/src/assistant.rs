@@ -1240,7 +1240,7 @@ mod chat_tests {
         for (x, revision) in [(0, 1), (20_000_000, 2)] {
             app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": x, "y_nm": 0, "expected_revision": revision}))?;
         }
-        app.session.apply(
+        app.apply_editor_command(
             pcbcraft_engine::CONNECT_PINS,
             &json!({"from": {"symbol": "symbol-2", "terminal": "2"}, "to": {"symbol": "symbol-3", "terminal": "1"}, "expected_revision": 3}),
         )?;
@@ -1389,7 +1389,8 @@ mod chat_tests {
     fn calls_after_stop_or_a_new_chat_do_not_run() -> Result<(), Box<dyn std::error::Error>> {
         let (mut harness, script, endpoint) = harness_with_agent()?;
         let revision = harness.state().session.revision();
-        let delete = json!({"wire": "wire-4", "expected_revision": revision});
+        let wire = harness.state().session.inspect()["project"]["schematic"]["wires"][0]["uuid"].clone();
+        let delete = json!({"wire": wire, "expected_revision": revision});
         let idle = call(&mut harness, &endpoint, pcbcraft_engine::DELETE_WIRE, delete.clone(), None).unwrap_err();
         assert_eq!(idle.code(), "cancelled");
         assert!(idle.message().contains("did not run"), "no reply was asked for: {idle}");
@@ -1424,9 +1425,9 @@ mod chat_tests {
         let revision = harness.state().session.revision();
         open_turn(&mut harness);
         harness.state_mut().assistant.chat.stop();
+        let wire = harness.state().session.inspect()["project"]["schematic"]["wires"][0]["uuid"].clone();
         let result = thread::scope(|scope| {
-            let request =
-                json!({"command": pcbcraft_engine::DELETE_WIRE, "params": {"wire": "wire-4", "expected_revision": revision}, "inspect": false});
+            let request = json!({"command": pcbcraft_engine::DELETE_WIRE, "params": {"wire": wire, "expected_revision": revision}, "inspect": false});
             let endpoint = &endpoint;
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
@@ -1532,7 +1533,8 @@ mod chat_tests {
         let (mut harness, _script, endpoint) = harness_with_agent()?;
         open_turn(&mut harness);
         let revision = harness.state().session.revision();
-        let deleted = call(&mut harness, &endpoint, pcbcraft_engine::DELETE_WIRE, json!({"wire": "wire-4", "expected_revision": revision}), None)?;
+        let wire = harness.state().session.inspect()["project"]["schematic"]["wires"][0]["uuid"].clone();
+        let deleted = call(&mut harness, &endpoint, pcbcraft_engine::DELETE_WIRE, json!({"wire": wire, "expected_revision": revision}), None)?;
         assert_eq!(deleted["revision"], revision + 1);
         harness.get_by_label("Edited: Delete Wire. Undo reverts it.");
         click(&mut harness, "Undo");

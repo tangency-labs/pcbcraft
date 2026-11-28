@@ -26,10 +26,10 @@ fn fixture(board: bool) -> Session {
             .footprint()
             .unwrap();
         let mapping = session.project().unwrap().default_footprint_mapping(&component, &footprint).unwrap();
-        session.apply(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":mapping,"expected_revision":session.revision()})).unwrap();
+        session.apply_fixture(crate::ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":footprint.id,"definition_revision":footprint.revision,"mapping":mapping,"expected_revision":session.revision()})).unwrap();
         if board {
             session
-                .apply(
+                .apply_fixture(
                     crate::PLACE_ASSIGNED_FOOTPRINT,
                     &json!({"component":component,"x_nm":index as i64*10_000_000,"y_nm":0,"expected_revision":session.revision()}),
                 )
@@ -127,7 +127,7 @@ fn custom_footprints_and_conflicting_physical_destinations_keep_their_bytes() {
 fn retained_board_packages_migrate_without_rewriting_the_capture_or_missing_symbols() {
     let mut session = fixture(true);
     let symbol = session.project().unwrap().symbols()[0].id();
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let before = session.snapshot().unwrap();
     let capture = before.board.baseline.as_ref().unwrap().source.clone();
     let opened = project(decode_documents(&encode_documents(before).unwrap()).unwrap()).unwrap();

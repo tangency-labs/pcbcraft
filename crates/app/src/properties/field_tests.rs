@@ -276,8 +276,7 @@ fn vertical_symbols_keep_automatic_field_alignment_through_appearance_edits() {
         let mut h = fixture();
         let rev = h.state().session.revision();
         h.state_mut()
-            .session
-            .apply(
+            .apply_editor_command(
                 pcbcraft_engine::SET_SYMBOL_FIELDS,
                 &json!({"symbol":"symbol-2","reference":"R1","value":"R","rotation":rotation,"expected_revision":rev}),
             )
@@ -300,8 +299,7 @@ fn vertical_symbols_keep_automatic_field_alignment_through_appearance_edits() {
         let rev = h.state().session.revision();
         let layout = Layout { show_name: true, height_nm: 2_540_000, align: pcbcraft_engine::schematic::TextAlign::End, ..Default::default() };
         h.state_mut()
-            .session
-            .apply(
+            .apply_editor_command(
                 pcbcraft_engine::SET_SYMBOL_FIELDS,
                 &json!({"symbol":"symbol-2","reference":"R1","value":"R","field_layout":{"reference":layout,"value":layout},"expected_revision":rev}),
             )
@@ -767,7 +765,7 @@ fn inline_custom_fields_use_the_shared_metadata_command() {
     let mut h = fixture();
     let id = "00000000-0000-4000-8000-000000000001";
     let rev = h.state().session.revision();
-    h.state_mut().session.apply(pcbcraft_engine::SET_SYMBOL_FIELDS,&json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":{"fields":{id:{"name":"Note","value":"Visible note"}},"attributes":pcbcraft_engine::schematic::fields::Attributes::default()},"field_layout":{id:pcbcraft_engine::schematic::fields::Layout{offset:Some(Point{x_nm:0,y_nm:6_350_000}),..Default::default()}},"expected_revision":rev})).unwrap();
+    h.state_mut().apply_editor_command(pcbcraft_engine::SET_SYMBOL_FIELDS,&json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":{"fields":{id:{"name":"Note","value":"Visible note"}},"attributes":pcbcraft_engine::schematic::fields::Attributes::default()},"field_layout":{id:pcbcraft_engine::schematic::fields::Layout{offset:Some(Point{x_nm:0,y_nm:6_350_000}),..Default::default()}},"expected_revision":rev})).unwrap();
     h.run();
     let before = h.state().session.snapshot().unwrap();
     let point = text_center(&h, "Visible note");
@@ -863,7 +861,8 @@ fn inline_text_owns_live_command_input_until_finished() {
     let ctx = h.ctx.clone();
     assert_eq!(crate::window_commands::inspect_editor(h.state())["text_editing"], true);
     assert!(crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }.refusal("project.rename").is_some());
-    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{"symbol":"symbol-2","reference":"R1","value":"new","expected_revision":h.state().session.revision()}}});
+    let symbol = h.state().session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"new","expected_revision":h.state().session.revision()}}});
     assert!(pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).is_err());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h.key_press(Key::Escape);

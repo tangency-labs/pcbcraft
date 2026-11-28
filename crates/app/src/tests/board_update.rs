@@ -571,7 +571,8 @@ fn group_cursor_rotation_commit_undo_and_cancel_share_one_placement_transaction(
         assert_eq!(h.query_by_label("Bottom view").is_some(), flipped);
         assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
         let params = json!({"components":group.components,"x_nm":group.position.x_nm,"y_nm":group.position.y_nm,"rotation":group.rotation,"expected_revision":group.source.revision});
-        let predicted = h.state().session.preview_footprint_placement(&params).unwrap();
+        let params = accepted.editor_command_params(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINTS, &params);
+        let predicted = h.state().session.preview_footprint_placement(params.as_ref()).unwrap();
         click_canvas_at(&mut h, pointer);
         let poses = |project: &pcbcraft_engine::Project| {
             project.boards().next().unwrap().footprints().map(|f| (f.component, f.position, f.rotation)).collect::<Vec<_>>()
@@ -621,7 +622,8 @@ fn live_group_placement_shares_ownership_and_gui_history() {
     h.key_press(Key::Escape);
     h.run();
     let accepted = h.state().session.snapshot().unwrap();
-    let components: Vec<_> = h.state().session.project().unwrap().components().map(|c| c.id()).collect();
+    let inspected = h.state().session.inspect();
+    let components: Vec<_> = inspected["project"]["components"].as_array().unwrap().iter().map(|component| &component["uuid"]).collect();
     let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINTS,"params":{
         "components":components,"x_nm":0,"y_nm":0,"expected_revision":h.state().session.revision()}}});
     let ctx = h.ctx.clone();

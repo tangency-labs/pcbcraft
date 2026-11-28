@@ -13,10 +13,11 @@
 //! open. Saving persists them as optional `uuid` fields of the current project format, without
 //! changing any format number. Opening a saved project keeps its recorded IDs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 
-#[cfg(test)]
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -54,6 +55,15 @@ impl Kind {
             Kind::Port => "label-",
             Kind::SheetSymbol => "sheet-symbol-",
         }
+    }
+
+    /// Parse a canonical positive display handle (`<prefix>[1-9][0-9]*`) for this kind.
+    pub fn parse_handle(self, text: &str) -> Option<u64> {
+        let digits = text.strip_prefix(self.prefix())?;
+        if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u64>().ok().filter(|&id| id > 0 && id <= crate::MAX_OBJECT_ID)
     }
 
     /// Select the radix-tree root for this kind.
@@ -421,6 +431,219 @@ impl Project {
         self.object_ids = Arc::new(table);
         Ok(())
     }
+
+    /// Resolve the owner of a typed public net address without changing its project/scope keys.
+    pub(crate) fn resolve_net_anchor_owner(&self, value: &Value) -> Result<u64, CommandError> {
+        let kind: crate::nets::AnchorKind =
+            serde_json::from_value(value["kind"].clone()).map_err(|_| CommandError::InvalidParams("invalid net anchor kind".into()))?;
+        let uuid = value["object"]
+            .as_str()
+            .and_then(parse_uuid)
+            .ok_or_else(|| CommandError::InvalidParams("expected a permanent UUID for the net anchor owner".into()))?;
+        let (owner, counter) =
+            self.resolve_object_uuid(uuid).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {uuid}")))?;
+        if owner != kind.owner_kind() {
+            return Err(CommandError::InvalidParams("net anchor owner UUID names an object of the wrong kind".into()));
+        }
+        Ok(counter)
+    }
+
+    /// Serialize editor-owned selections and endpoints as public command arguments. The
+    /// editor stores local counters for geometry; wire protocol clients must send UUIDs.
+    pub fn editor_command_params<'a>(&self, id: &str, params: &'a Value) -> Cow<'a, Value> {
+        let Some(command) = crate::command(id) else { return Cow::Borrowed(params) };
+        match map_address_params::<Infallible>(
+            params,
+            |name| command.params.iter().find(|param| param.name == name).map(|param| param.kind.schema()),
+            |text, kinds| {
+                Ok(kinds.iter().find_map(|&kind| {
+                    let counter = kind.parse_handle(text)?;
+                    self.object_uuid(kind, counter).map(|id| id.to_string())
+                }))
+            },
+            |value| Ok(serde_json::from_value::<crate::nets::Anchor>(value.clone()).ok().and_then(|a| a.command_value(self))),
+        ) {
+            Ok(mapped) => mapped,
+            Err(never) => match never {},
+        }
+    }
+}
+
+/// Which schematic addresses a command accepts.
+///
+/// Command API version 2 takes permanent UUIDs only. Requests stating version 1, or no version
+/// on a backend that still serves version 1 clients, may also name an object by its display
+/// handle (`symbol-3`); both forms of one object give the same result. In-process callers get
+/// the version 1 window by default. Every MCP or live request runs under the mode of its stated
+/// version, on each path that resolves addresses: direct execution, deferred copper edits and
+/// design checks, deferred zone work and window selections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddressMode {
+    /// A display handle or a permanent UUID.
+    #[default]
+    HandleOrUuid,
+    /// Permanent UUIDs only; a display handle is refused.
+    UuidOnly,
+}
+
+/// Resolve public UUID addresses while leaving ordinary strings and other fields alone. Under
+/// [`AddressMode::HandleOrUuid`] an address that is not a UUID, and a net anchor whose owner is
+/// a counter, pass through unchanged for the handler's own checks.
+/// Each lookup, including nested selections and endpoints, reads the snapshot's reverse index.
+pub(crate) fn resolve_uuid_params<'a>(
+    project: Option<&Project>,
+    params: &'a Value,
+    mode: AddressMode,
+    schema: impl Fn(&str) -> Option<Value>,
+) -> Result<Cow<'a, Value>, CommandError> {
+    let handles = mode == AddressMode::HandleOrUuid;
+    map_address_params(
+        params,
+        schema,
+        |text, kinds| {
+            if handles && parse_uuid(text).is_none() {
+                return Ok(None);
+            }
+            let id = parse_uuid(text).ok_or_else(|| CommandError::InvalidParams("expected a permanent schematic UUID".into()))?;
+            let key = project
+                .and_then(|project| project.resolve_object_uuid(id))
+                .ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
+            if !kinds.contains(&key.0) {
+                return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
+            }
+            Ok(Some(handle(key)))
+        },
+        |value| {
+            if handles && value["object"].is_u64() {
+                return Ok(None);
+            }
+            let project = project.ok_or_else(|| CommandError::NotFound("No project is open.".into()))?;
+            let counter = project.resolve_net_anchor_owner(value)?;
+            let mut resolved = value.clone();
+            resolved["object"] = serde_json::json!(counter);
+            Ok(Some(resolved))
+        },
+    )
+}
+
+impl Project {
+    /// Rewrite permanent UUIDs in a schematic window selection (`view.select` items or
+    /// `view.select_inspection` targets) to the display handles the editor selects by. Handles
+    /// stay as they are under [`AddressMode::HandleOrUuid`], so both forms of one object select
+    /// the same thing; [`AddressMode::UuidOnly`] refuses a handle as other commands do.
+    ///
+    /// # Errors
+    /// A UUID that names no object, or an object of another kind, is refused, and so is a handle
+    /// under [`AddressMode::UuidOnly`].
+    pub fn window_selection_handles<'a>(&self, command: &str, params: &'a Value, mode: AddressMode) -> Result<Cow<'a, Value>, CommandError> {
+        let handle = |prefix: &str| serde_json::json!({"type":"string","pattern":format!("^{prefix}[1-9][0-9]*$")});
+        let schema = match command {
+            "view.select" => serde_json::json!({"type":"object","properties":{
+                "symbols":{"type":"array","items":handle(Kind::Symbol.prefix())},
+                "wires":{"type":"array","items":handle(Kind::Wire.prefix())},
+                "net_labels":{"type":"array","items":handle(Kind::NetLabel.prefix())},
+                "no_connects":{"type":"array","items":{"oneOf":[
+                    {"type":"object","properties":{"part":handle(Kind::PartInstance.prefix())}},
+                    {"type":"object","properties":{"junction":handle(Kind::Junction.prefix())}}]}}}}),
+            "view.select_inspection" => serde_json::json!({"type":"array","items":{"oneOf":[
+                {"type":"object","properties":{"symbol":handle(Kind::Symbol.prefix())}}]}}),
+            _ => return Ok(Cow::Borrowed(params)),
+        };
+        let name = if command == "view.select" { "items" } else { "targets" };
+        resolve_uuid_params(Some(self), params, mode, |param| (param == name).then(|| schema.clone()))
+    }
+}
+
+/// Map only strings at schematic address positions of the internal command schema.
+fn map_address_params<'a, E>(
+    params: &'a Value,
+    schema: impl Fn(&str) -> Option<Value>,
+    mut map: impl FnMut(&str, &[Kind]) -> Result<Option<String>, E>,
+    mut anchor: impl FnMut(&Value) -> Result<Option<Value>, E>,
+) -> Result<Cow<'a, Value>, E> {
+    let Some(object) = params.as_object() else { return Ok(Cow::Borrowed(params)) };
+    let mut resolved = None;
+    for (name, value) in object {
+        if let Some(schema) = schema(name)
+            && let Some(rewritten) = map_addresses(value, &[&schema], &mut map, &mut anchor)?
+        {
+            resolved.get_or_insert_with(|| object.clone()).insert(name.clone(), rewritten);
+        }
+    }
+    Ok(resolved.map_or(Cow::Borrowed(params), |object| Cow::Owned(Value::Object(object))))
+}
+
+/// Traverse schema alternatives and the corresponding argument tree in lockstep.
+fn map_addresses<E>(
+    value: &Value,
+    schemas: &[&Value],
+    map: &mut impl FnMut(&str, &[Kind]) -> Result<Option<String>, E>,
+    anchor: &mut impl FnMut(&Value) -> Result<Option<Value>, E>,
+) -> Result<Option<Value>, E> {
+    let mut alternatives = Vec::new();
+    for schema in schemas {
+        alternatives_of(schema, &mut alternatives);
+    }
+    match value {
+        Value::String(text) => {
+            let kinds: Vec<Kind> = alternatives.iter().filter_map(|schema| schema.get("pattern")?.as_str()).flat_map(handle_kinds).collect();
+            if kinds.is_empty() { Ok(None) } else { Ok(map(text, &kinds)?.map(Value::String)) }
+        }
+        Value::Array(items) => {
+            let inner: Vec<&Value> = alternatives.iter().filter_map(|schema| schema.get("items")).collect();
+            if inner.is_empty() {
+                return Ok(None);
+            }
+            let mut changed = None;
+            for (i, item) in items.iter().enumerate() {
+                if let Some(rewritten) = map_addresses(item, &inner, map, anchor)? {
+                    changed.get_or_insert_with(|| items.clone())[i] = rewritten;
+                }
+            }
+            Ok(changed.map(Value::Array))
+        }
+        Value::Object(object) => {
+            // A typed net anchor's discriminator determines what kind of owner the UUID names.
+            // Ordinary terminal/label alternatives do not carry an object or occurrence field.
+            if object.contains_key("object")
+                && alternatives.iter().any(|schema| schema["properties"]["object"]["pattern"].as_str() == Some(UUID_PATTERN))
+            {
+                return anchor(value);
+            }
+            let mut changed = None;
+            for (name, item) in object {
+                let inner: Vec<&Value> = alternatives
+                    .iter()
+                    .filter_map(|schema| {
+                        schema.get("properties").and_then(|properties| properties.get(name)).or_else(|| schema.get("additionalProperties"))
+                    })
+                    .filter(|schema| schema.is_object())
+                    .collect();
+                if !inner.is_empty()
+                    && let Some(rewritten) = map_addresses(item, &inner, map, anchor)?
+                {
+                    changed.get_or_insert_with(|| object.clone()).insert(name.clone(), rewritten);
+                }
+            }
+            Ok(changed.map(Value::Object))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+impl crate::Session {
+    /// Route fixture-local selections through the same UUID serialization as the editor.
+    /// Tests exercising public requests or errors at the address boundary use apply/execute directly.
+    pub(crate) fn apply_fixture(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        let params = self.project().map_or(Cow::Borrowed(params), |project| project.editor_command_params(id, params));
+        self.apply(id, params.as_ref())
+    }
+
+    pub(crate) fn execute_fixture(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let params = self.project().map_or(Cow::Borrowed(params), |project| project.editor_command_params(id, params));
+        self.execute(id, params.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -464,4 +687,44 @@ pub(crate) fn without_object_uuids(mut value: Value) -> Value {
     }
     strip(&mut value);
     value
+}
+
+/// Collect `schema` and, through `anyOf` and `oneOf`, every alternative it allows.
+fn alternatives_of<'a>(schema: &'a Value, into: &mut Vec<&'a Value>) {
+    into.push(schema);
+    for key in ["anyOf", "oneOf"] {
+        for alternative in schema.get(key).and_then(Value::as_array).into_iter().flatten() {
+            alternatives_of(alternative, into);
+        }
+    }
+}
+
+/// The schematic object kinds whose handles a schema pattern accepts, such as `symbol-` for
+/// `^symbol-[1-9][0-9]*$` and two kinds for `^(sheet-symbol|label)-[1-9][0-9]*$`. Other
+/// patterns accept no object handle.
+pub(crate) fn handle_kinds(pattern: &str) -> Vec<Kind> {
+    let Some(stem) = pattern.strip_prefix('^').and_then(|rest| rest.strip_suffix("[1-9][0-9]*$")) else {
+        return Vec::new();
+    };
+    let prefixes: Vec<String> = match stem.strip_prefix('(').and_then(|rest| rest.strip_suffix(")-")) {
+        Some(group) => group.split('|').map(|name| format!("{name}-")).collect(),
+        None => vec![stem.to_owned()],
+    };
+    Kind::ALL.into_iter().filter(|kind| prefixes.iter().any(|prefix| prefix == kind.prefix())).collect()
+}
+
+/// The public spelling of a permanent schematic UUID.
+pub(crate) const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+/// JSON schema for the canonical permanent object address required by command API 2.
+pub fn schematic_uuid_schema() -> Value {
+    serde_json::json!({"type":"string","format":"uuid","minLength":36,"maxLength":36,"pattern":UUID_PATTERN})
+}
+
+/// Parse only the canonical lower-case hyphenated form that inspection reports.
+pub(crate) fn parse_uuid(text: &str) -> Option<Uuid> {
+    if text.len() != 36 {
+        return None;
+    }
+    Uuid::parse_str(text).ok().filter(|id| id.hyphenated().to_string() == text)
 }

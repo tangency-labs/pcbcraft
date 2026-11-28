@@ -19,9 +19,9 @@ fn at(x: i64, y: i64) -> Value {
     json!({"x_nm": x * GRID_NM, "y_nm": y * GRID_NM})
 }
 
-/// The id of the most recently placed symbol; placements are kept in id order.
-fn last_symbol(session: &Session) -> String {
-    session.project().unwrap().symbols().last().unwrap().id()
+/// The public address of the most recently placed symbol; placements are kept in id order.
+fn last_symbol(session: &Session) -> Value {
+    session.inspect()["project"]["schematic"]["symbols"].as_array().unwrap().last().unwrap()["uuid"].clone()
 }
 
 /// Run ten edits of different kinds through the shared commands: placements, a wire between

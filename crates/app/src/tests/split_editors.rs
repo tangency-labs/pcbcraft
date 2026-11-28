@@ -158,7 +158,7 @@ fn browser_highlights_prune_deleted_targets_and_reset_on_reopen() {
         _ => false,
     }));
     let revision = h.state().session.revision();
-    h.state_mut().session.apply(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire,"expected_revision":revision})).unwrap();
+    h.state_mut().apply_editor_command(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire,"expected_revision":revision})).unwrap();
     h.run();
     assert!(h.state().views.highlight_for(ViewId(0), &h.state().session).is_empty());
     click(&mut h, "Undo");
@@ -707,7 +707,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
         match case {
             0 => {
                 let revision = app.session.revision();
-                app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
+                app.apply_editor_command(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
             2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences)),

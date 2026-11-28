@@ -8,7 +8,7 @@ use serde_json::json;
 /// Use only shared native commands to create the nested circuit and unrelated sibling.
 fn apply(s: &mut Session, id: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(id, &params).unwrap();
+    s.apply_fixture(id, &params).unwrap();
 }
 /// Connect explicit hierarchy endpoints using the same orthogonal authored path as the canvas.
 fn connect(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndpoint) {
@@ -55,7 +55,9 @@ fn fixture() -> Session {
 /// Select the root block and optionally the root's part/route, independently of child contents.
 fn selection(s: &Session, flat: bool) -> Value {
     let p = s.project().unwrap();
-    json!({"items":if flat {json!({"symbols":p.symbols().iter().map(|s|s.id()).collect::<Vec<_>>(),"wires":p.wires().iter().map(|w|w.id()).collect::<Vec<_>>()})}else{json!(Selection::default())},"objects":[format!("sheet-symbol-{}",p.subsheets[0].id)],"sheet":p.sheet_target().id(),"expected_revision":s.revision()})
+    let params = json!({"items":if flat {json!({"symbols":p.symbols().iter().map(|s|s.id()).collect::<Vec<_>>(),"wires":p.wires().iter().map(|w|w.id()).collect::<Vec<_>>()})}else{json!(Selection::default())},"objects":[format!("sheet-symbol-{}",p.subsheets[0].id)],"sheet":p.sheet_target().id(),"expected_revision":s.revision()});
+    // Copy and Cut use the same selection contract.
+    p.editor_command_params(COPY, &params).into_owned()
 }
 /// One explicit cursor destination, with caller-selected relocation/reference policy.
 fn paste(s: &Session, text: &str, sheet: SheetTarget) -> Value {
@@ -289,7 +291,10 @@ fn interface_labels_copy_cut_and_allocate_slots_without_parent_wire_loss() {
     let child_path = p.wire_path(&p.wires()[0]);
     let parent_path = s.project().unwrap().wire_path(&s.project().unwrap().wires()[0]);
     let text = s
-        .execute(CUT, &json!({"sheet":child.id(),"items":Selection::default(),"objects":[format!("label-{label}")],"expected_revision":s.revision()}))
+        .execute_fixture(
+            CUT,
+            &json!({"sheet":child.id(),"items":Selection::default(),"objects":[format!("label-{label}")],"expected_revision":s.revision()}),
+        )
         .unwrap()["clipboard"]
         .as_str()
         .unwrap()
@@ -332,7 +337,7 @@ fn malformed_and_unsupported_hierarchy_clipboards_are_atomic() {
     assert!(Fragment::from_text(&envelope.to_string()).is_err());
     let mut args = selection(&s, false);
     args["objects"] = json!(["sheet-symbol-999999"]);
-    assert!(s.execute(COPY, &args).is_err());
+    assert!(s.execute_fixture(COPY, &args).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     while s.project().unwrap().sheets.len() < crate::sheets::MAX_SHEETS {
         let count = s.project().unwrap().sheets.len();

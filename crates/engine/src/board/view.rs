@@ -369,6 +369,11 @@ impl<'a> BoardView<'a> {
     pub(crate) fn project(self) -> &'a Project {
         self.project
     }
+
+    /// Convert a public net address into a typed editor key in this board's snapshot.
+    pub fn parse_net_anchor(self, anchor: &serde_json::Value) -> Result<crate::nets::Anchor, crate::CommandError> {
+        crate::nets::Anchor::from_command_value(self.project, anchor)
+    }
     /// Display name of the addressed board; identity never depends on this label.
     pub fn name(self) -> &'a str {
         match &self.project.board.ownership {
@@ -961,7 +966,7 @@ mod tests {
         ];
         for (command, mut params) in commands {
             params["expected_revision"] = json!(session.revision());
-            session.apply(command, &params).unwrap();
+            session.apply_fixture(command, &params).unwrap();
             let current = session.snapshot().unwrap();
             check_graphics(current.clone());
             assert_eq!(current.board_graphics.lock().unwrap().slots.len(), current.board.footprints().len());
@@ -1052,9 +1057,9 @@ mod tests {
         session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":1})).unwrap();
         let selected = Selection::one_symbol("symbol-2".into());
         assert!(session.project().unwrap().board_view(target).unwrap().footprints_for_selection(&selected).is_empty());
-        session.apply(crate::PLACE_FOOTPRINT, &json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":20_000_000,"y_nm":0,"expected_revision":2})).unwrap();
+        session.apply_fixture(crate::PLACE_FOOTPRINT, &json!({"board":target.board,"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":20_000_000,"y_nm":0,"expected_revision":2})).unwrap();
         session.apply("project.rename", &json!({"name":"Renamed"})).unwrap();
-        session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R20","value":"22k","expected_revision":4})).unwrap();
+        session.apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R20","value":"22k","expected_revision":4})).unwrap();
         let snapshot = session.snapshot().unwrap();
         let bytes = encode_documents(snapshot.clone()).unwrap();
         let restored = decode_documents(&bytes).unwrap();
@@ -1077,7 +1082,7 @@ mod tests {
             let mut params = params;
             params["board"] = json!("00000000-0000-0000-0000-000000000001");
             params["expected_revision"] = json!(session.revision());
-            assert!(session.apply(command, &params).unwrap_err().to_string().contains("unknown board"));
+            assert!(session.apply_fixture(command, &params).unwrap_err().to_string().contains("unknown board"));
             assert_eq!(session.inspect(), before);
         }
         session.apply("project.new", &json!({"create_board":true,})).unwrap();
@@ -1110,7 +1115,7 @@ mod tests {
                     )
                     .unwrap();
                 let symbol = session.project().unwrap().symbols().last().unwrap().id();
-                session.apply(PLACE_FOOTPRINT,&json!({"symbol":symbol,"definition":definition,"mapping":{"1":"1","2":"2"},"x_nm":index as i64*20000000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+                session.apply_fixture(PLACE_FOOTPRINT,&json!({"symbol":symbol,"definition":definition,"mapping":{"1":"1","2":"2"},"x_nm":index as i64*20000000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
             }
             let before = encode_documents(session.snapshot().unwrap()).unwrap();
             let board = session.project().unwrap().boards().next().unwrap();

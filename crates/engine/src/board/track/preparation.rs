@@ -72,7 +72,7 @@ pub struct PreparedCopperEdit {
     /// size-checked `candidate` on the worker thread, so commit only publishes it.
     prepared_highest: Option<u64>,
     command: &'static str,
-    /// The parameters the edit was prepared with, reported with it once committed.
+    /// The original request, reported with the edit once committed.
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
@@ -113,6 +113,7 @@ pub struct CopperEditJob {
     defer_net_reconciliation: bool,
     command: &'static str,
     params: Arc<Value>,
+    request: Arc<Value>,
     phase: u8,
     candidate: Option<Arc<Project>>,
     added: BTreeSet<Uuid>,
@@ -166,11 +167,11 @@ impl Session {
     /// retains derived pads across pointer generations while every candidate is independently checked.
     /// Scope and stale revisions are checked in the same order as by [`Session::execute`].
     pub fn prepare_copper_edit_with(&self, context: &CopperPreparation, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, params)?;
+        let (command, target, resolved) = self.admit_copper_edit(command, params)?;
         if target != context.source.target() || !context.source.is_current(self) {
             return Err(CommandError::InvalidParams("copper preparation source is stale or belongs to another board".into()));
         }
-        Ok(self.copper_job(context, command, Arc::new(params.clone())))
+        Ok(self.copper_job(context, command, Arc::new(params.clone()), resolved))
     }
 
     /// Prepare an interactive route with all its layer transitions checked against mechanical
@@ -219,12 +220,22 @@ impl Session {
     }
 
     /// Check scope before stale revisions or resolving a preparation context.
-    fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
+    fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget, Option<Value>), CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
         if !can_prepare_copper_edit(command, params) {
             return Err(CommandError::InvalidParams("command does not prepare copper".into()));
         }
+        // Track merge has no schematic addresses. In particular, do not traverse its large selection on admission.
+        let resolved = if command == MERGE_TRACKS {
+            None
+        } else {
+            match self.resolve_object_uuids(command, params)? {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(value) => Some(value),
+            }
+        };
+        let params = resolved.as_ref().unwrap_or(params);
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
         if (command == RESHAPE_TRACKS && params.get("mode").is_some() || params["via_moves"].as_array().is_some_and(|moves| !moves.is_empty()))
@@ -234,17 +245,19 @@ impl Session {
         }
         let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
-        Ok((command, target))
+        Ok((command, target, resolved))
     }
 
     /// Construct work only for a validated command with a current preparation context.
-    fn copper_job(&self, context: &CopperPreparation, command: &'static str, params: Arc<Value>) -> CopperEditJob {
+    fn copper_job(&self, context: &CopperPreparation, command: &'static str, request: Arc<Value>, resolved: Option<Value>) -> CopperEditJob {
+        let params = resolved.map_or_else(|| Arc::clone(&request), Arc::new);
         let collect_collisions = command == RESHAPE_TRACKS && params.get("mode").and_then(Value::as_str) == Some("highlight");
         CopperEditJob {
             context: context.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,
             command,
             params,
+            request,
             phase: 0,
             candidate: None,
             added: BTreeSet::new(),
@@ -276,16 +289,16 @@ impl Session {
     /// may drain the job; GUI/MCP hosts can schedule the same work and defer publication.
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        let (command, target, resolved) = self.admit_copper_edit(command, params)?;
+        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params.clone()), resolved))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
     /// as `pcb.merge_tracks` selections move into the job without deep-cloning on the caller's
     /// thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params)))
+        let (command, target, resolved) = self.admit_copper_edit(command, &params)?;
+        Ok(self.copper_job(&self.copper_preparation(target)?, command, Arc::new(params), resolved))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -340,7 +353,7 @@ impl CopperEditJob {
             candidate: candidate.map(Arc::new),
             prepared_highest: None,
             command: self.command,
-            params: self.params.clone(),
+            params: self.request.clone(),
             class_rules: None,
             report: Some(report),
         }));
@@ -459,7 +472,7 @@ impl CopperEditJob {
             candidate,
             prepared_highest,
             command: self.command,
-            params: self.params.clone(),
+            params: self.request.clone(),
             class_rules: self.class_rules.take(),
             report: self.report.take(),
         }));
@@ -552,7 +565,7 @@ impl CopperEditJob {
                         candidate: self.candidate.take(),
                         prepared_highest: None,
                         command: self.command,
-                        params: self.params.clone(),
+                        params: self.request.clone(),
                         class_rules: None,
                         report: None,
                     }));
@@ -757,7 +770,7 @@ impl CopperEditJob {
             candidate: self.candidate.take(),
             prepared_highest: None,
             command: self.command,
-            params: self.params.clone(),
+            params: self.request.clone(),
             class_rules: None,
             report: None,
         }));

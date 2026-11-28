@@ -162,7 +162,7 @@ fn short_window_can_scroll_to_placement_and_close() {
 fn live_assignment_uses_modal_ownership_and_shared_history() {
     use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
     let mut h = component_harness();
-    let component = h.state().session.inspect()["project"]["components"][0]["id"].clone();
+    let component = h.state().session.inspect()["project"]["components"][0]["uuid"].clone();
     let request = json!({"method":"engine.execute","params":{"command":ASSIGN_FOOTPRINT,"params":{
         "component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
         "mapping":{"1":"2","2":"1"},"expected_revision":h.state().session.revision()}}});

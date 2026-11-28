@@ -24,7 +24,7 @@ pub(crate) const COMMAND: Command = Command {
     summary: "Accept a complete footprint revision preview and an explicit terminal map for one instance. Keep existing tracks and vias in place; undo the replacement in one step.",
     params: &[
         Param { required: true, ..crate::BOARD },
-        Param { name: "part_instance", required: true, summary: "Placed part instance ID from the preview", kind: ParamKind::Text },
+        Param { name: "part_instance", required: true, summary: "Placed part instance UUID from the preview", kind: ParamKind::PartId },
         crate::EXPECTED_REVISION,
         Param { name: "acceptance", required: true, summary: "Digest from the unfiltered preview", kind: ParamKind::LibraryDigest },
         Param { name: "mapping", required: true, summary: "Complete reviewed terminal-to-pad mapping", kind: ParamKind::FootprintMapping },
@@ -39,6 +39,7 @@ pub struct FootprintRevisionJob {
     catalog: Arc<Catalog>,
     defer_net_reconciliation: bool,
     params: Value,
+    request: Value,
     pending: Option<(Arc<Project>, u64, DocumentsEncoder)>,
     result: Option<Result<PreparedFootprintRevision, CommandError>>,
     done: bool,
@@ -59,8 +60,9 @@ impl Session {
     pub fn prepare_footprint_revision(&self, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
         self.authorize_command(APPLY_FOOTPRINT_REVISION)?;
         self.refuse_stale(APPLY_FOOTPRINT_REVISION, params)?;
-        self.validate_project_command(APPLY_FOOTPRINT_REVISION, params)?;
-        self.footprint_revision_job(params)
+        let resolved = self.resolve_object_uuids(APPLY_FOOTPRINT_REVISION, params)?;
+        self.validate_project_command(APPLY_FOOTPRINT_REVISION, resolved.as_ref())?;
+        self.footprint_revision_job(resolved.as_ref(), params)
     }
 
     /// Publish one validated edit after rechecking session scope; a different project, opening,
@@ -73,7 +75,7 @@ impl Session {
     }
 
     /// Capture the validated project and catalog by pointer without visiting board records.
-    fn footprint_revision_job(&self, params: &Value) -> Result<FootprintRevisionJob, CommandError> {
+    fn footprint_revision_job(&self, params: &Value, request: &Value) -> Result<FootprintRevisionJob, CommandError> {
         self.check_revision(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
@@ -93,6 +95,7 @@ impl Session {
             catalog: self.libraries.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,
             params: params.clone(),
+            request: request.clone(),
             pending: None,
             result: None,
             done: false,
@@ -113,7 +116,7 @@ impl Session {
 
     /// Headless execution drains the same job. The enclosing command records the edit once.
     pub(crate) fn apply_footprint_revision(&mut self, params: &Value) -> Result<(), CommandError> {
-        let mut job = self.footprint_revision_job(params)?;
+        let mut job = self.footprint_revision_job(params, params)?;
         while !job.step(256) {}
         let edit = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Footprint preparation did not complete.".into()))?;
         self.install_footprint_revision(&edit)
@@ -175,7 +178,7 @@ impl FootprintRevisionJob {
                 catalog: self.catalog.clone(),
                 candidate,
                 highest,
-                params: std::mem::take(&mut self.params),
+                params: std::mem::take(&mut self.request),
             }));
         }
         let project = &self.source.snapshot;

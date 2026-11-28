@@ -356,6 +356,7 @@ fn desktop_native_part_relocation_and_offline_handoff() {
             let selected = clean.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
             assert_eq!(selected.package.as_deref(), Some("0603"));
             assert_eq!(selected.manufacturer.is_some(), package_before_placement);
+            let component = clean.inspect()["project"]["components"][0]["uuid"].clone();
             clean
                 .apply(
                     pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,

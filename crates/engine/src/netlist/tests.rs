@@ -14,7 +14,7 @@ const SCHEMA_V2: &str = include_str!("../../../../docs/schemas/netlist-v2.schema
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
 pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// A new project with the dual amplifier's unit `a` placed on the root sheet.

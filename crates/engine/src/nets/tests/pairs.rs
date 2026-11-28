@@ -56,7 +56,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
         round_trip(&session);
         let packed = encode_packed(session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_packed(decode_packed(&packed).unwrap().project).unwrap(), packed);
-        // Give the landed fixture its schematic UUIDs, as opening does.
+        // Commands address permanent UUIDs; give the landed fixture its IDs as opening does.
         let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
         session.open_snapshot(opened);
         let before = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -394,7 +394,7 @@ fn pair_first_board_transfer_preserves_relationship_and_undo() {
 fn pair_keeps_retired_member_and_reuses_the_relationship_through_history() {
     for board in [false, true] {
         let (mut session, pair, label) = paired(board);
-        // Give the landed fixture its schematic UUIDs, as opening does.
+        // Commands address permanent UUIDs; give the landed fixture its IDs as opening does.
         let opened = crate::persistence::adopt_object_ids(session.snapshot().unwrap()).unwrap();
         session.open_snapshot(opened);
         let original = session.snapshot().unwrap();

@@ -22,17 +22,22 @@ use sha2::{Digest, Sha256};
 /// The command API compatibility version. Raise it only by an explicit decision that a published
 /// change breaks existing callers; backward-compatible catalog additions change
 /// [`catalog_revision`] instead, and the version never falls.
-pub const COMMAND_API_VERSION: u32 = 1;
+pub const COMMAND_API_VERSION: u32 = 2;
 
 /// The optional protocol features this build offers, so a client can check before relying on
 /// one. Features are only ever appended.
 pub const CAPABILITIES: &[&str] = &["command_api", "error_codes", "version_check", "deprecation_warnings"];
 
+/// The oldest command API version this build still serves. Version 1 differs from version 2
+/// only in also accepting display handles where version 2 takes permanent schematic UUIDs.
+pub const MIN_COMMAND_API_VERSION: u32 = 1;
+
 /// Validate an optional API version for a known command before dispatch. A missing or null
-/// version selects the current API on the raw live endpoint.
+/// version is accepted; any version from [`MIN_COMMAND_API_VERSION`] to `current` is served.
 ///
 /// # Errors
-/// Returns `InvalidParams` for a malformed version and `VersionMismatch` for a different version.
+/// Returns `InvalidParams` for a malformed version and `VersionMismatch` for a version outside
+/// the served range.
 pub fn check_version(command: &str, stated: &Value, current: u32) -> Result<(), crate::CommandError> {
     if stated.is_null() {
         return Ok(());
@@ -40,7 +45,17 @@ pub fn check_version(command: &str, stated: &Value, current: u32) -> Result<(), 
     let Some(stated) = stated.as_u64().filter(|version| *version > 0) else {
         return Err(crate::CommandError::InvalidParams("`version` must be a positive integer".into()));
     };
-    if stated == u64::from(current) { Ok(()) } else { Err(crate::CommandError::VersionMismatch { command: command.to_owned(), stated, current }) }
+    if (u64::from(MIN_COMMAND_API_VERSION.min(current))..=u64::from(current)).contains(&stated) {
+        Ok(())
+    } else {
+        Err(crate::CommandError::VersionMismatch { command: command.to_owned(), stated, current })
+    }
+}
+
+/// The schematic addresses a request accepts: a request stating version 1, or no version,
+/// may also use display handles; version 2 and later take permanent UUIDs only.
+pub fn address_mode(stated: &Value) -> crate::identity::AddressMode {
+    if stated.is_null() || stated.as_u64() == Some(1) { crate::identity::AddressMode::HandleOrUuid } else { crate::identity::AddressMode::UuidOnly }
 }
 
 /// A still-supported command or top-level parameter announced for removal in a later release.

@@ -184,14 +184,17 @@ fn board(a: FootprintDefinition, b: FootprintDefinition) -> Session {
         Arc::make_mut(&mut project.board).definitions.insert(definition.key(), Arc::new(definition.clone()));
         session.open_snapshot(Arc::new(project));
         session
-            .apply(
+            .apply_fixture(
                 ASSIGN_FOOTPRINT,
                 &json!({"board":board,"component":component,"library":definition.library,"definition":definition.id,
                     "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
             )
             .unwrap();
         session
-            .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"board":board,"component":component,"x_nm":x,"y_nm":0,"expected_revision":session.revision()}))
+            .apply_fixture(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"board":board,"component":component,"x_nm":x,"y_nm":0,"expected_revision":session.revision()}),
+            )
             .unwrap();
     }
     session

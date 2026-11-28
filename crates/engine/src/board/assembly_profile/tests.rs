@@ -25,13 +25,13 @@ fn fixture() -> (Session, [String; 3]) {
     for (index, (component, package)) in components.iter().zip(["resistor-0402", "resistor-0402", "capacitor-0402"]).enumerate() {
         let definition = basic_components(package).unwrap();
         let component = format!("component-{component}");
-        s.apply(
+        s.apply_fixture(
             ASSIGN_FOOTPRINT,
             &json!({"component":component,"library":definition.library,"definition":definition.id,
                 "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
         )
         .unwrap();
-        s.apply(
+        s.apply_fixture(
             PLACE_ASSIGNED_FOOTPRINT,
             &json!({"component":component,"x_nm":index as i64 * 8 * MM,"y_nm":2 * MM,"expected_revision":s.revision()}),
         )
@@ -803,7 +803,7 @@ fn assembly_profiles_preserve_expanded_and_compact_group_memberships() {
     let project = s.project().unwrap();
     let group = project.part_groups().groups[0].id;
     let member = project.part_instance_addresses().next().unwrap();
-    s.apply(SET_GROUPS, &json!({"part_instance":member,"groups":[group],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET_GROUPS, &json!({"part_instance":member,"groups":[group],"expected_revision":s.revision()})).unwrap();
     let grouped = s.snapshot().unwrap();
     let instance_path = grouped.instances_document_path().unwrap();
     let id = Uuid::from_u128(85);
@@ -1014,7 +1014,7 @@ fn legacy_pin_only_round_trips_flat_split_and_packed_projects() {
     let mut registered = Session::default();
     registered.open_snapshot(crate::persistence::adopt_object_ids(old_split).unwrap());
     registered
-        .apply(
+        .apply_fixture(
             crate::PLACE_FOOTPRINT,
             &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,
         "x_nm":0,"y_nm":0,"expected_revision":registered.revision()}),

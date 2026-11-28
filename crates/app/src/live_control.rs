@@ -449,7 +449,9 @@ impl PcbApp {
             return;
         }
         let params = &request.body()["params"]["params"];
-        let job = self.session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| self.session.design_check_job(params));
+        let job = with_request_address_mode(&mut self.session, request.body(), |session| {
+            session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| session.design_check_job(params))
+        });
         match job {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
@@ -528,16 +530,19 @@ impl PcbApp {
             request.answer(Err(failure));
             return;
         }
-        let job = if command == APPLY_FOOTPRINT_REVISION {
-            self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        let job = if command == pcbcraft_engine::MERGE_TRACKS {
+            // This command addresses only board tracks, not schematic objects.
+            let params = request.take_command_params();
+            self.session.prepare_copper_edit_owned(&command, params).map(|job| RemoteEditJob::Copper(Box::new(job)))
         } else {
-            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
-                let params = request.take_command_params();
-                self.session.prepare_copper_edit_owned(&command, params)
-            } else {
-                self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
-            };
-            prepared.map(|job| RemoteEditJob::Copper(Box::new(job)))
+            with_request_address_mode(&mut self.session, request.body(), |session| {
+                let params = &request.body()["params"]["params"];
+                if command == APPLY_FOOTPRINT_REVISION {
+                    session.prepare_footprint_revision(params).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+                } else {
+                    session.prepare_copper_edit(&command, params).map(|job| RemoteEditJob::Copper(Box::new(job)))
+                }
+            })
         };
         match job {
             Ok(job) => {
@@ -915,6 +920,16 @@ impl Editor for LiveEditor<'_> {
         window_commands::check_command(id, params)?;
         self.app.run_window_command(self.ctx, id, params).map_err(Failure::from)
     }
+}
+
+/// Resolve a deferred request's schematic addresses as the stated command API version does:
+/// version 1 or none accepts display handles beside UUIDs, version 2 takes UUIDs only. The
+/// session returns to its own addressing afterwards, before the job runs or publishes.
+fn with_request_address_mode<T>(session: &mut Session, body: &Value, prepare: impl FnOnce(&mut Session) -> T) -> T {
+    let previous = session.set_address_mode(pcbcraft_engine::command_api::address_mode(&body["params"]["version"]));
+    let result = prepare(session);
+    session.set_address_mode(previous);
+    result
 }
 
 impl Drop for LiveControl {
@@ -1516,6 +1531,74 @@ mod copper_tests {
         assert_eq!(reply.try_recv().unwrap()["result"], expected);
         assert_eq!(app.session.revision(), revision + 1);
         assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// A deferred copper edit resolves its schematic addresses under the version it states.
+    /// Version 2 refuses a net anchor owned by a display counter before queuing; version 1
+    /// accepts it, and places the same via net as the anchor's permanent UUID under version 2.
+    #[test]
+    fn deferred_copper_follows_the_stated_address_version() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let apply = |session: &mut Session, command, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        };
+        for x_nm in [0, 10_000_000] {
+            apply(&mut app.session, engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
+            let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+            apply(
+                &mut app.session,
+                engine::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":0}),
+            );
+        }
+        let symbols = app.session.project().unwrap().symbols();
+        let connection = json!({"from":{"symbol":symbols[0].id(),"terminal":"1"},"to":{"symbol":symbols[1].id(),"terminal":"1"}});
+        apply(&mut app.session, engine::CONNECT_PINS, connection);
+        let project = app.session.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let uuid_anchor = registry["nets"].as_array().unwrap().iter().map(|net| net["anchor"].clone()).find(Value::is_object).unwrap();
+        let counter_anchor = serde_json::to_value(engine::nets::Anchor::from_command_value(project, &uuid_anchor).unwrap()).unwrap();
+        assert!(uuid_anchor["object"].is_string() && counter_anchor["object"].is_u64());
+        let via = |version: u32, anchor: &Value, revision: u64| {
+            json!({"method":"engine.execute","params":{"command":engine::ADD_VIA,"version":version,"inspect":false,"params":{
+                "board":board,"at":{"x_nm":5_000_000,"y_nm":20_000_000},"target":{"kind":"derived","anchor":anchor},"expected_revision":revision}}})
+        };
+
+        let revision = app.session.revision();
+        let snapshot = app.session.snapshot().unwrap();
+        let refused = via(2, &counter_anchor, revision);
+        assert!(app.defer_copper(&refused));
+        let (r, reply, _) = request(&app, refused);
+        app.start_remote_copper(&ctx, r, false);
+        let refusal = reply.try_recv().unwrap();
+        assert_eq!(refusal["code"], "invalid_params", "{refusal}");
+        assert!(refusal["error"].as_str().unwrap().contains("permanent UUID"), "{refusal}");
+        assert!(!app.remote_copper.queue.busy());
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.address_mode(), engine::identity::AddressMode::HandleOrUuid);
+
+        let mut placed = Vec::new();
+        for (version, anchor) in [(1, &counter_anchor), (2, &uuid_anchor)] {
+            let revision = app.session.revision();
+            let (r, reply, _) = request(&app, via(version, anchor, revision));
+            app.start_remote_copper(&ctx, r, false);
+            for _ in 0..100 {
+                app.poll_remote_copper(&ctx);
+            }
+            assert_eq!(reply.try_recv().unwrap()["result"], json!({"revision":revision + 1}), "version {version}");
+            assert_eq!(app.session.address_mode(), engine::identity::AddressMode::HandleOrUuid);
+            let project = app.session.project().unwrap();
+            let vias = project.board_view(project.board_target().unwrap()).unwrap().inspect_vias();
+            assert_eq!(vias.len(), 1);
+            assert_eq!(vias[0]["assignment_mode"], "explicit");
+            placed.push(vias[0]["net"].clone());
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+        }
+        assert!(placed[0].is_string());
+        assert_eq!(placed[0], placed[1]);
     }
 
     /// Deferred admission shares headless validation, after live lease/queue/host checks.

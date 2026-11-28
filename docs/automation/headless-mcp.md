@@ -234,7 +234,8 @@ the project, or `cross_probe` to look up a linked terminal or pad. The additive
 read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
-singular compatibility response.
+singular compatibility response; its terminal `symbol` is the symbol's UUID, and a
+display ID such as `symbol-3` is still accepted.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -261,20 +262,22 @@ An MCP client can use `schematic.connect_pins` to join two terminals from
 `inspect_project`. Describe the command for its input shape, and send the current
 project revision with the two endpoints. The wire never touches a pin, label or
 wire of another net: when the direct route would, it takes the shortest clear
-route with one or two bends on the grid, and when none exists the command is
-refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,
-connected terminal groups and unconnected pins. `schematic.draw_wire` accepts
-terminal references, `{"junction":"junction-N"}` references from inspection, or
-new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
-`expected_revision`. Every leg must be horizontal or vertical. One complete route
-is one undo step; `schematic.delete_wire` removes an inspected wire ID.
+route with one or two bends on the grid. If none exists, the command returns
+`unavailable`; draw that wire with `bends` instead. Inspection returns wires,
+connected terminal groups and unconnected pins. For endpoints, use the owner's
+`uuid`, such as `{"symbol":"<symbol uuid>","terminal":"1"}` or
+`{"junction":"<junction uuid>"}`. Command API 2 rejects schematic display IDs;
+version 1 and unversioned requests accept them. `schematic.draw_wire` also
+accepts free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
+`expected_revision`. Every leg must be horizontal or vertical. A complete route
+is one undo step. `schematic.delete_wire` takes the inspected wire's `uuid`.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
-edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
-and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
-inspection. Missing IDs, stale revisions and invalid geometry reject the complete
+edits as the editor. Both accept `items: {"symbols": ["<symbol uuid>"], "wires": []}`
+and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Use the schematic
+objects' permanent UUIDs from inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
 
 Library authoring actions now include atomic `replace_many`, `edit_pins` (symbol

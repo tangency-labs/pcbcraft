@@ -7,14 +7,15 @@ fn stub() -> (Session, WireTarget) {
     s.apply("project.new", &json!({})).unwrap();
     s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let pin = s.project().unwrap().symbols()[0].terminals()[0];
-    s.apply(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}))
+        .unwrap();
     let target = s.project().unwrap().wire_end_targets().next().unwrap().0;
     (s, target)
 }
 
 /// Use the public revision-checked command rather than mutating fixture data.
 fn mark(s: &mut Session, target: &WireTarget, marked: bool) {
-    s.apply(SET, &json!({"target":target,"marked":marked,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":target,"marked":marked,"expected_revision":s.revision()})).unwrap();
 }
 
 /// A flag silences only its end's dangling warning, retaining unrelated unconnected pins and
@@ -45,7 +46,7 @@ fn wire_no_connect_intent_controls_only_dangling_findings() {
         json!({"target":{"junction":"junction-999999"},"marked":true,"expected_revision":revision}),
         json!({"target":{"junction":target.junction,"extra":true},"marked":true,"expected_revision":revision}),
     ] {
-        assert!(s.apply(SET, &params).is_err());
+        assert!(s.apply_fixture(SET, &params).is_err());
         assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
     }
@@ -109,7 +110,7 @@ fn wire_no_connect_storage_roundtrips_and_rejects_invalid_records() {
 fn wire_no_connect_moves_copies_and_blocks_new_connections() {
     let (mut s, target) = stub();
     mark(&mut s, &target, true);
-    s.apply(MOVE_JUNCTION, &json!({"junction":target.junction,"to":{"x_nm":-38_100_000,"y_nm":0},"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(MOVE_JUNCTION, &json!({"junction":target.junction,"to":{"x_nm":-38_100_000,"y_nm":0},"expected_revision":s.revision()})).unwrap();
     let p = s.snapshot().unwrap();
     assert_eq!(p.check_no_connects(s.revision()).wire_markers[0].appearance.at.x_nm, -38_100_000);
     let wire = p.wires()[0].id();
@@ -122,14 +123,14 @@ fn wire_no_connect_moves_copies_and_blocks_new_connections() {
     s.apply("edit.undo", &json!({})).unwrap();
     let protected = s.snapshot().unwrap();
     assert!(
-        s.apply(
+        s.apply_fixture(
             DRAW_WIRE,
             &json!({"from":{"junction":target.junction},"to":{"x_nm":-50_800_000,"y_nm":0},"bends":[],"expected_revision":s.revision()})
         )
         .is_err()
     );
     assert!(Arc::ptr_eq(&protected, &s.snapshot().unwrap()));
-    s.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).wire_markers.len(), 0);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).wire_markers.len(), 1);
@@ -174,7 +175,7 @@ fn wire_no_connect_hierarchy_clipboard_preserves_root_and_descendant_intent() {
     mark(&mut s, &child_target, true);
     let p = s.snapshot().unwrap();
     let block = p.subsheets[0].id;
-    let copied = s.execute(crate::clipboard::COPY, &json!({"sheet":root.id(),"items":crate::selection::Selection::one_wire(p.wires()[0].id()),"objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()})).unwrap();
+    let copied = s.execute_fixture(crate::clipboard::COPY, &json!({"sheet":root.id(),"items":crate::selection::Selection::one_wire(p.wires()[0].id()),"objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()})).unwrap();
     s.apply(
         crate::clipboard::PASTE,
         &json!({"sheet":root.id(),"text":copied["clipboard"],"x_nm":0,"y_nm":50_800_000,"expected_revision":s.revision()}),
@@ -220,7 +221,7 @@ fn wire_no_connect_and_pin_intent_preserve_physical_drc_findings() {
     assert!(drc.total > 0);
     let graph = before.electrical_connectivity().inspect();
     mark(&mut s, &wire_target, true);
-    s.apply(SET, &json!({"target":pin_target,"marked":true,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":pin_target,"marked":true,"expected_revision":s.revision()})).unwrap();
     let after = s.snapshot().unwrap();
     assert_eq!(after.electrical_connectivity().inspect(), graph);
     assert_eq!(after.board_view(board).unwrap().check_design(Default::default()), drc);
@@ -236,7 +237,7 @@ fn no_connect_selection_delete_preserves_owners_and_roundtrips() {
     mark(&mut s, &wire, true);
     let p = s.snapshot().unwrap();
     let pin = p.no_connect_target(p.symbols()[0].terminals()[1]).unwrap();
-    s.apply(SET, &json!({"target":pin,"marked":true,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":pin,"marked":true,"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     let items = Selection { no_connects: [Attachment::Pin(pin.clone()), Attachment::WireEnd(wire.clone())].into(), ..Default::default() };
     assert_eq!(Selection::parse(&json!(items)), Some(items.clone()));
@@ -248,14 +249,14 @@ fn no_connect_selection_delete_preserves_owners_and_roundtrips() {
         json!({"items":{"symbols":[],"wires":[],"no_connects":[{"junction":"junction-99999"}]},"expected_revision":revision}),
         json!({"items":{"symbols":[],"wires":[],"no_connects":[{"part":pin.part,"terminal":pin.terminal,"extra":true}]},"expected_revision":revision}),
     ] {
-        assert!(s.apply(crate::DELETE_ITEMS, &params).is_err());
+        assert!(s.apply_fixture(crate::DELETE_ITEMS, &params).is_err());
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
     for command in [crate::MOVE_ITEMS, crate::clipboard::COPY] {
-        assert!(s.execute(command, &json!({"items":items,"dx_nm":12_700_000,"dy_nm":0,"expected_revision":revision})).is_err());
+        assert!(s.execute_fixture(command, &json!({"items":items,"dx_nm":12_700_000,"dy_nm":0,"expected_revision":revision})).is_err());
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
-    s.apply(crate::DELETE_ITEMS, &json!({"items":items,"expected_revision":revision})).unwrap();
+    s.apply_fixture(crate::DELETE_ITEMS, &json!({"items":items,"expected_revision":revision})).unwrap();
     let after = s.snapshot().unwrap();
     assert_eq!(s.revision(), revision + 1);
     assert_eq!(after.symbols(), before.symbols());
@@ -284,7 +285,7 @@ fn no_connect_selection_respects_sheet_and_owner_scope() {
     let before = s.snapshot().unwrap();
     let mut items = Selection::one_no_connect(Attachment::WireEnd(target));
     items.wires.insert(before.wires()[0].id());
-    s.apply(crate::MOVE_ITEMS, &json!({"items":items,"dx_nm":0,"dy_nm":12_700_000,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::MOVE_ITEMS, &json!({"items":items,"dx_nm":0,"dy_nm":12_700_000,"expected_revision":s.revision()})).unwrap();
     let moved = s.snapshot().unwrap();
     assert_eq!(moved.check_no_connects(0).wire_markers[0].appearance.at.y_nm, 12_700_000);
     let fragment = crate::clipboard::Fragment::capture(&moved, &items).unwrap();
@@ -293,9 +294,9 @@ fn no_connect_selection_respects_sheet_and_owner_scope() {
     s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Other","expected_revision":s.revision()})).unwrap();
     let other = s.project().unwrap().sheets().find(|sheet| sheet.target != root).unwrap().target;
     let snapshot = s.snapshot().unwrap();
-    assert!(s.apply(crate::DELETE_ITEMS, &json!({"sheet":other.id(),"items":items,"expected_revision":s.revision()})).is_err());
+    assert!(s.apply_fixture(crate::DELETE_ITEMS, &json!({"sheet":other.id(),"items":items,"expected_revision":s.revision()})).is_err());
     assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
-    s.apply(crate::DELETE_ITEMS, &json!({"sheet":root.id(),"items":items,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_ITEMS, &json!({"sheet":root.id(),"items":items,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().wires().is_empty());
     assert_eq!(s.project().unwrap().check_no_connects(0).total_markers, 0);
     s.apply("edit.undo", &json!({})).unwrap();
@@ -311,7 +312,7 @@ fn no_connect_blocks_new_wire_commands_atomically_until_removed() {
     let pin = p.symbols()[0].terminals()[1];
     let pin_target = p.no_connect_target(pin).unwrap();
     mark(&mut s, &wire, true);
-    s.apply(SET, &json!({"target":pin_target,"marked":true,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":pin_target,"marked":true,"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     let docs = persistence::encode_documents(before.clone()).unwrap();
     let revision = s.revision();
@@ -324,8 +325,9 @@ fn no_connect_blocks_new_wire_commands_atomically_until_removed() {
             for auto_heal in [false, true] {
                 let far = json!({"x_nm":-100_000_000,"y_nm":0});
                 let (from, to) = if reverse { (far, target.clone()) } else { (target.clone(), far) };
-                let error =
-                    s.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"auto_heal":auto_heal,"expected_revision":revision})).unwrap_err();
+                let error = s
+                    .apply_fixture(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"auto_heal":auto_heal,"expected_revision":revision}))
+                    .unwrap_err();
                 assert!(error.to_string().contains(WIRE_BLOCKED), "{error}");
                 assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
                 assert_eq!(s.revision(), revision);
@@ -334,14 +336,15 @@ fn no_connect_blocks_new_wire_commands_atomically_until_removed() {
     }
     let other = before.symbols()[0].terminals()[0];
     assert!(
-        s.apply(crate::CONNECT_PINS, &json!({"from":pin.inspect(),"to":other.inspect(),"expected_revision":revision}))
+        s.apply_fixture(crate::CONNECT_PINS, &json!({"from":pin.inspect(),"to":other.inspect(),"expected_revision":revision}))
             .unwrap_err()
             .to_string()
             .contains(WIRE_BLOCKED)
     );
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), docs);
-    s.apply(SET, &json!({"target":pin_target,"marked":false,"expected_revision":s.revision()})).unwrap();
-    s.apply(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":100_000_000,"y_nm":0},"bends":[],"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(SET, &json!({"target":pin_target,"marked":false,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(DRAW_WIRE, &json!({"from":pin.inspect(),"to":{"x_nm":100_000_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}))
+        .unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(0).total_markers, 1);
 }
 
@@ -360,14 +363,15 @@ fn no_connect_blocks_endpoint_attachment_in_both_directions() {
             [(other.junction.clone(), json!({"junction":target.junction})), (target.junction.clone(), json!({"junction":other.junction}))]
         {
             let error = s
-                .apply(crate::ATTACH_JUNCTION, &json!({"junction":source,"to":to,"auto_heal":auto_heal,"expected_revision":s.revision()}))
+                .apply_fixture(crate::ATTACH_JUNCTION, &json!({"junction":source,"to":to,"auto_heal":auto_heal,"expected_revision":s.revision()}))
                 .unwrap_err();
             assert!(error.to_string().contains(WIRE_BLOCKED), "{error}");
             assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         }
     }
     mark(&mut s, &target, false);
-    s.apply(crate::ATTACH_JUNCTION, &json!({"junction":other.junction,"to":{"junction":target.junction},"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::ATTACH_JUNCTION, &json!({"junction":other.junction,"to":{"junction":target.junction},"expected_revision":s.revision()}))
+        .unwrap();
 }
 
 /// Older saved projects can retain a connected marker. Preserve and report that evidence on
@@ -377,7 +381,7 @@ fn legacy_wire_no_connect_conflicts_reopen_without_losing_intent() {
     let (mut s, target) = stub();
     mark(&mut s, &target, true);
     mark(&mut s, &target, false);
-    s.apply(DRAW_WIRE,&json!({"from":{"junction":target.junction},"to":{"x_nm":-50_800_000,"y_nm":0},"bends":[],"auto_heal":false,"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(DRAW_WIRE,&json!({"from":{"junction":target.junction},"to":{"x_nm":-50_800_000,"y_nm":0},"bends":[],"auto_heal":false,"expected_revision":s.revision()})).unwrap();
     // Retain the intent bit as written by the prior editor policy; topology is command-built.
     let mut retained = (*s.snapshot().unwrap()).clone();
     Arc::make_mut(&mut retained.sheet_mut().no_connect_ends).insert(target.ordinal().unwrap());

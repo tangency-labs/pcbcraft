@@ -99,8 +99,8 @@ isn't on your PATH, set its command to the full path of the binary in
 grants access to this window until you disable the connection or close the app.
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
-`inspect_project` to get R1's symbol ID and the current revision. Call `execute`
-with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer
+`inspect_project` to get R1's symbol `uuid` and the current revision. Call `execute`
+with `schematic.move_symbol` and pass that UUID as `symbol`, coordinates as integer
 `x_nm` and `y_nm`, and the inspected revision as `expected_revision`. Move R1 to
 `(0, 5_080_000)` and watch the attached wire follow it. Undo and redo in the
 editor, then inspect again to confirm the position. The edit stays unsaved

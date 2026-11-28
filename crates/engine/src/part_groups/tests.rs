@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     CommandError,
-    CommandError::{CapExceeded, InvalidParams, StaleRevision, Unavailable},
+    CommandError::{CapExceeded, InvalidParams, NotFound, StaleRevision, Unavailable},
     Session,
     persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
 };
@@ -14,7 +14,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(session.revision());
     }
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// The same request as `apply` at the current revision, refused with the given error variant
@@ -22,7 +22,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 #[track_caller]
 fn refuse(session: &mut Session, command: &str, mut params: Value, kind: fn(String) -> CommandError, reason: &str) -> String {
     params["expected_revision"] = json!(session.revision());
-    let error = session.apply(command, &params).unwrap_err();
+    let error = session.apply_fixture(command, &params).unwrap_err();
     let refusal = error.to_string();
     assert_eq!(error, kind(refusal.clone()), "{command} {params}: unexpected refusal kind");
     assert!(refusal.contains(reason), "{command} {params}: expected {reason:?}, got {refusal:?}");
@@ -36,7 +36,7 @@ fn refused_on_read(documents: &crate::persistence::Documents, reason: &str) {
     assert!(refusal.contains(reason), "expected {reason:?}, got {refusal:?}");
 }
 
-/// A project with `count` placed resistors, optionally with a board, and their part-instance IDs.
+/// A project with `count` placed resistors and their fixture-local addresses.
 fn parts(count: usize, board: bool) -> (Session, Vec<String>) {
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({"create_board":board}));
@@ -128,7 +128,7 @@ fn three_memberships_survive_save_and_reload_by_part_instance_id() {
         };
         let keys: Vec<_> = part_instances.iter().map(|address| part_instance_key(address).unwrap()).collect();
         assert_eq!(home["part_group_memberships"], json!(keys.iter().map(|key| json!({"part_instance":key,"group":power})).collect::<Vec<_>>()));
-        let report = s.execute(INSPECT_GROUPS, &json!({"part_instance":part_instances[1]})).unwrap();
+        let report = s.execute_fixture(INSPECT_GROUPS, &json!({"part_instance":part_instances[1]})).unwrap();
         assert_eq!(report["part_instance_memberships"], json!([{"part_instance":part_instances[1],"groups":[power]}]));
     }
 }
@@ -412,10 +412,11 @@ fn catalog_and_membership_edits_are_atomic_and_undoable() {
 
     let refusal = refuse(&mut s, REMOVE, json!({"group":power}), InvalidParams, "still has members");
     assert!(refusal.contains(&part_instances[0]) && refusal.contains(&part_instances[2]) && !refusal.contains(&part_instances[1]), "{refusal}");
+    refuse(&mut s, SET_GROUPS, json!({"part_instance":Uuid::from_u128(999),"groups":[power]}), NotFound, "no schematic object has UUID");
+    s.set_address_mode(crate::identity::AddressMode::UuidOnly);
     for (command, params, reason) in [
-        (SET_GROUPS, json!({"part_instance":part_instance_address(999),"groups":[power]}), "Unknown part instance."),
         (SET_GROUPS, json!({"part_instance":part_instances[1],"groups":[Uuid::from_u128(5)]}), "Unknown part group."),
-        (SET_GROUPS, json!({"part_instance":"R1","groups":[power]}), "Expected a part-instance ID"),
+        (SET_GROUPS, json!({"part_instance":"R1","groups":[power]}), "expected a permanent schematic UUID"),
         (UPDATE, json!({"group":power,"name":" padded"}), "Group name must contain"),
         (UPDATE, json!({"group":Uuid::from_u128(5),"name":"Other"}), "Unknown part group."),
         (REMOVE, json!({"group":Uuid::from_u128(5)}), "Unknown part group."),
@@ -639,8 +640,8 @@ fn command_parameter_edges_are_refused() {
         (json!({"part_instance":part_instances[0],"groups":group}), set),
         (json!({"part_instance":part_instances[0],"groups":["Power"]}), set),
         (json!({"groups":[group]}), "needs `part_instance`"),
-        (json!({"part_instance":null,"groups":[group]}), "`part_instance` must be a string"),
-        (json!({"part_instance":1,"groups":[group]}), "`part_instance` must be a string"),
+        (json!({"part_instance":null,"groups":[group]}), "`part_instance` must identify a part instance"),
+        (json!({"part_instance":1,"groups":[group]}), "`part_instance` must identify a part instance"),
     ] {
         refuse(&mut s, SET_GROUPS, params, InvalidParams, reason);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -654,16 +655,18 @@ fn command_parameter_edges_are_refused() {
     for (params, reason) in [(json!({"group":Uuid::nil()}), uuid), (json!({}), "needs `group`"), (json!({"group":"Power"}), uuid)] {
         refuse(&mut s, REMOVE, params, InvalidParams, reason);
     }
+    s.set_address_mode(crate::identity::AddressMode::UuidOnly);
     for (params, reason) in [
-        (json!({"part_instance":null}), "`part_instance` must be a string"),
-        (json!({"part_instance":"R1"}), "Expected a part-instance ID"),
-        (json!({"part_instance":part_instance_address(999)}), "Unknown part instance."),
+        (json!({"part_instance":null}), "`part_instance` must identify a part instance"),
+        (json!({"part_instance":"R1"}), "expected a permanent schematic UUID"),
     ] {
         let error = s.execute(INSPECT_GROUPS, &params).unwrap_err();
         assert!(matches!(error, InvalidParams(_)), "{error:?}");
         let refusal = error.to_string();
         assert!(refusal.contains(reason), "{params}: expected {reason:?}, got {refusal:?}");
     }
+    let absent = s.execute(INSPECT_GROUPS, &json!({"part_instance":Uuid::from_u128(999)})).unwrap_err();
+    assert!(matches!(absent, NotFound(_)));
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 

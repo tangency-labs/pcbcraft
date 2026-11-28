@@ -189,7 +189,7 @@ impl PcbApp {
                 (pcbcraft_engine::net_labels::SET, params)
             }
         };
-        self.session.apply(command, &params).map_err(|e| e.to_string())?;
+        self.apply_editor_command(command, &params).map_err(|e| e.to_string())?;
         self.views.sync(&self.session);
         self.message = None;
         Ok(())

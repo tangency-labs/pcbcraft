@@ -390,7 +390,8 @@ Drags move by the grid's snapped travel, so an off-grid wire retains its offset 
 selections and explicit **Select Wire** selections still move whole routes. Agents use `schematic.move_wire_segment`,
 `schematic.move_wire_corner` and `schematic.move_junction`. For an explicit connection, use
 `schematic.attach_junction` with `junction`, a pin/junction reference or
-`{"wire":"wire-N","at":{"x_nm":0,"y_nm":0}}` as `to`, and `expected_revision`.
+`{"wire":"<wire uuid>","at":{"x_nm":0,"y_nm":0}}` as `to`, and `expected_revision`.
+Use the object's `uuid` field from inspection for each schematic address.
 The same wire/point target works with `schematic.draw_wire`.
 
 Completed draws and moves heal positive-length collinear overlaps, doubled-back legs,

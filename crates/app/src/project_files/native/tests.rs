@@ -57,7 +57,9 @@ fn complete(files: &mut ProjectFiles, session: &mut Session, result: Result<Outc
 }
 
 fn move_symbol(session: &mut Session, id: &str, x_nm: i64, y_nm: i64) {
-    session.apply(MOVE_SYMBOL, &json!({"symbol":id, "x_nm":x_nm, "y_nm":y_nm, "expected_revision":session.revision()})).unwrap();
+    let inspected = session.inspect();
+    let symbol = inspected["project"]["schematic"]["symbols"].as_array().unwrap().iter().find(|symbol| symbol["id"] == id).unwrap();
+    session.apply(MOVE_SYMBOL, &json!({"symbol":symbol["uuid"], "x_nm":x_nm, "y_nm":y_nm, "expected_revision":session.revision()})).unwrap();
 }
 
 /// An archive includes unsaved edits and is readable before any cleanup. A blocked cleanup
@@ -414,12 +416,13 @@ fn assert_late_move() {
         });
         wait_ready.recv().unwrap();
         move_symbol(&mut fixture.session, "symbol-3", R2_X, STEP);
+        let symbol = fixture.session.inspect()["project"]["schematic"]["symbols"][1]["uuid"].clone();
         fixture
             .session
             .apply(
                 pcbcraft_engine::SET_SYMBOL_FIELDS,
                 &json!({
-                    "symbol": "symbol-3", "reference": "R7", "value": "10k", "expected_revision": fixture.session.revision()
+                    "symbol": symbol, "reference": "R7", "value": "10k", "expected_revision": fixture.session.revision()
                 }),
             )
             .unwrap();
@@ -441,11 +444,12 @@ fn assert_late_move() {
 #[test]
 fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     let mut fixture = Fixture::open();
+    let symbol = fixture.session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     fixture
         .session
         .apply(
             PLACE_FOOTPRINT,
-            &json!({"symbol":"symbol-2", "definition":"generic-through-hole-2", "pin_1_pad":2,
+            &json!({"symbol":symbol, "definition":"generic-through-hole-2", "pin_1_pad":2,
         "x_nm":0,"y_nm":0,"expected_revision":fixture.session.revision()}),
         )
         .unwrap();

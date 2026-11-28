@@ -69,7 +69,7 @@ fn symbol_group_and_sheet_deletions_retain_visible_offline_footprints() {
         if mode != 2 {
             params["sheet"] = json!(main.id());
         }
-        session.apply(command, &params).unwrap();
+        session.apply_fixture(command, &params).unwrap();
         let project = session.project().unwrap();
         assert!(!project.components.contains_key(&component));
         assert_eq!(project.board.footprints().len(), 2);
@@ -110,7 +110,7 @@ fn accepted_assets_are_not_garbage_collected_with_their_last_live_source() {
     let mut session = initialized();
     let symbol = session.project().unwrap().symbols[0].id();
     let footprint = session.project().unwrap().board.footprints()[0].id;
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     session
         .apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[format!("footprint-{footprint}")],"expected_revision":session.revision()}))
         .unwrap();
@@ -127,7 +127,7 @@ fn accepted_pad_nets_do_not_follow_unreviewed_schematic_edits() {
     let mut session = super::tests::fixture();
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
     session
-        .apply(
+        .apply_fixture(
             crate::CONNECT_PINS,
             &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"2"},"expected_revision":session.revision()}),
         )
@@ -145,7 +145,7 @@ fn accepted_pad_nets_do_not_follow_unreviewed_schematic_edits() {
         .collect();
     assert_eq!(old_nets.iter().filter(|name| name.is_some()).count(), 2);
     let wire = session.project().unwrap().wires[0].id();
-    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
     assert!(session.project().unwrap().electrical_connectivity().nets.is_empty());
     let current_nets: Vec<_> = session
         .project()
@@ -210,7 +210,7 @@ fn accepted_pad_net_lookup_is_bound_to_each_lazy_snapshot_traversal() {
     let expected = vec![Some("CHANGED".into()), Some("REVIEWED".into()), Some("REVIEWED".into()), None];
     assert_eq!(labels(session.project().unwrap()), expected);
     let symbol = session.project().unwrap().symbols[0].id();
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     assert!(session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().pending_removal);
     assert_eq!(labels(session.project().unwrap()), expected);
     let restored = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
@@ -249,7 +249,7 @@ fn deleting_after_shared_field_edits_keeps_last_visible_display_metadata() {
         let symbol = session.project().unwrap().symbols[0].id();
         let component = session.project().unwrap().symbols[0].component;
         session
-            .apply(
+            .apply_fixture(
                 crate::SET_SYMBOL_FIELDS,
                 &json!({"sheet":main.id(),"symbol":symbol,"reference":"R20","value":"33k","expected_revision":session.revision()}),
             )
@@ -268,7 +268,7 @@ fn deleting_after_shared_field_edits_keeps_last_visible_display_metadata() {
             }
             _ => crate::sheets::DELETE_SHEET,
         };
-        session.apply(command, &params).unwrap();
+        session.apply_fixture(command, &params).unwrap();
         let updated = session.project().unwrap().board.baseline.as_ref().unwrap();
         assert!(!Arc::ptr_eq(&old, updated));
         assert_eq!(updated.components[&component].reference, "R20");
@@ -326,11 +326,11 @@ fn baseline_validation_and_unsupported_assignment_failures_are_atomic() {
     session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let id = session.project().unwrap().symbols.last().unwrap().component;
     let definition = super::super::definition::basic_components("resistor-0402").unwrap();
-    session.apply(super::super::assignment::ASSIGN_FOOTPRINT, &json!({"component":format!("component-{id}"),"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(super::super::assignment::ASSIGN_FOOTPRINT, &json!({"component":format!("component-{id}"),"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(
         session
-            .apply(
+            .apply_fixture(
                 super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
                 &json!({"component":format!("component-{id}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()})
             )
@@ -383,7 +383,7 @@ fn accepted_terminals_must_match_a_live_identical_symbol_revision() {
     let same_revision = corrupt(documents.clone(), false);
     assert!(decode_documents(&same_revision).unwrap_err().contains("same pinned symbol revision"));
     assert!(decode_documents(&corrupt(documents, true)).is_ok());
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let removed = corrupt(encode_documents(session.snapshot().unwrap()).unwrap(), false);
     let restored = decode_documents(&removed).unwrap();
     assert_eq!(restored.boards().next().unwrap().footprints().count(), 2);

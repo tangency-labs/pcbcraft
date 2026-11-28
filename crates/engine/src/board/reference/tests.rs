@@ -99,7 +99,7 @@ fn literal_print_text_and_component_rename_have_independent_ownership() {
     let symbol = session.project().unwrap().all_symbols().find(|symbol| symbol.component == component).unwrap().id();
     set(&mut session, &id, json!({"text":literal})).unwrap();
     session
-        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":value,"expected_revision":session.revision()}))
+        .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R99","value":value,"expected_revision":session.revision()}))
         .unwrap();
     let changed = view(&session).footprints().find(|f| f.id == id).unwrap();
     assert_eq!(changed.reference, "R99");
@@ -108,7 +108,9 @@ fn literal_print_text_and_component_rename_have_independent_ownership() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
     assert!(
-        session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":duplicate,"value":value,"expected_revision":revision})).is_err()
+        session
+            .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":duplicate,"value":value,"expected_revision":revision}))
+            .is_err()
     );
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);

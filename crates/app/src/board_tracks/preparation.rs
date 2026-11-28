@@ -208,7 +208,11 @@ impl Preparation {
                 let job = if wanted.key.command == pcbcraft_engine::ADD_TRACKS {
                     session.prepare_interactive_route_with(context, &wanted.key.params)
                 } else {
-                    session.prepare_copper_edit_with(context, wanted.key.command, &wanted.key.params)
+                    // Editor-chosen net targets are serialized with their permanent UUIDs.
+                    let params = session.project().map_or(std::borrow::Cow::Borrowed(&wanted.key.params), |project| {
+                        project.editor_command_params(wanted.key.command, &wanted.key.params)
+                    });
+                    session.prepare_copper_edit_with(context, wanted.key.command, params.as_ref())
                 }
                 .map_err(|e| e.to_string())?;
                 Ok::<_, String>(Request { id: wanted.generation, job })

@@ -43,7 +43,7 @@ fn only_board_exclusion_changes_physical_membership() {
     let before = legacy.snapshot().unwrap();
     let params = json!({"symbol":legacy.project().unwrap().symbols[0].id(),"reference":component.reference,
         "value":component.value,"metadata":metadata,"expected_revision":legacy.revision()});
-    assert!(legacy.apply(crate::SET_SYMBOL_FIELDS, &params).is_err());
+    assert!(legacy.apply_fixture(crate::SET_SYMBOL_FIELDS, &params).is_err());
     assert!(Arc::ptr_eq(&before, &legacy.snapshot().unwrap()));
     assert!(!legacy.project().unwrap().component_is_board_eligible(u64::MAX));
 }
@@ -213,7 +213,10 @@ fn excluded_desired_choices_survive_review_roundtrip_reset_and_unexclude() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_reset);
     assert!(
         session
-            .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":format!("component-{id}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .apply_fixture(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{id}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()})
+            )
             .is_err()
     );
     let report = plan(&mut session);

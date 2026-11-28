@@ -52,7 +52,7 @@ fn transforms_are_atomic_revision_checked_and_persistent() {
     session.apply("project.new", &json!({"create_board":true,})).unwrap();
     session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":1})).unwrap();
     session
-        .apply(
+        .apply_fixture(
             PLACE_FOOTPRINT,
             &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":2}),
         )
@@ -110,8 +110,11 @@ fn rotated_board_format_preserves_setup_and_rejects_invalid_orientation() {
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":1})).unwrap();
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":2})).unwrap();
     let symbol = s.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
-    s.apply(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":3}))
-        .unwrap();
+    s.apply_fixture(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":3}),
+    )
+    .unwrap();
     let before = s.inspect();
     let footprint = before["project"]["board"]["footprints"][0]["id"].clone();
     let setup = before["project"]["board"]["setup"].clone();
@@ -170,7 +173,7 @@ fn deleting_placements_is_atomic_and_preserves_components_and_packages() {
         } else {
             params["mapping"] = json!({"1":"2","2":"1"});
         }
-        s.apply(PLACE_FOOTPRINT, &params).unwrap();
+        s.apply_fixture(PLACE_FOOTPRINT, &params).unwrap();
     }
     let original = s.inspect();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -208,8 +211,11 @@ fn deleting_placements_is_atomic_and_preserves_components_and_packages() {
     s.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), removed);
     s.open_snapshot(decode_documents(&removed).unwrap());
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"board":board,"component":retained["component"],"x_nm":0,"y_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"board":board,"component":retained["component"],"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     assert_eq!(s.project().unwrap().board.footprints().len(), 2);
 }
 
@@ -969,7 +975,7 @@ fn flipping_through_hole_pad_mirrors_its_off_center_track_end() {
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().first().unwrap().id();
     let origin = Point { x_nm: 4_000_000, y_nm: 1_000_000 };
-    s.apply(
+    s.apply_fixture(
         PLACE_FOOTPRINT,
         &json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},
             "x_nm":origin.x_nm,"y_nm":origin.y_nm,"expected_revision":s.revision()}),
@@ -1007,7 +1013,7 @@ fn quarter_turn_carries_an_off_center_track_end() {
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().first().unwrap().id();
     let origin = Point { x_nm: 4_000_000, y_nm: 1_000_000 };
-    s.apply(
+    s.apply_fixture(
         PLACE_FOOTPRINT,
         &json!({"symbol":symbol,"definition":"resistor-0603","mapping":{"1":"1","2":"2"},
             "x_nm":origin.x_nm,"y_nm":origin.y_nm,"expected_revision":s.revision()}),

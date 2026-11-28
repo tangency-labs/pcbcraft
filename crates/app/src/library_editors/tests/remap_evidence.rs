@@ -5,7 +5,8 @@ use pcbcraft_mcp::Failure;
 /// Synthetic project edits retain the production command's runtime revision check.
 fn edit(app: &mut PcbApp, command: &str, mut params: Value) -> Value {
     params["expected_revision"] = json!(app.session.revision());
-    app.session.execute(command, &params).unwrap()
+    let params = app.session.project().unwrap().editor_command_params(command, &params);
+    app.session.execute(command, params.as_ref()).unwrap()
 }
 
 /// Publish/load a native definition, bind its editor when requested, and place two copies.

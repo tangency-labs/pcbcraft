@@ -10,10 +10,11 @@ fn session() -> Session {
     s
 }
 
-/// Supply the current revision without disguising the reason of a later refusal.
+/// Supply the current revision without disguising the reason of a later refusal; fixture-local
+/// object handles take the editor's UUID serialization.
 fn edit(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Inspect the canonical setup and build an ordinary count-change candidate.

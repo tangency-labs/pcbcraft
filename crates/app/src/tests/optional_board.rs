@@ -196,12 +196,14 @@ fn live_boardless_assignment_shares_history_and_cannot_place() {
     let mut h = harness();
     resistor_at_origin(&mut h);
     let before = h.state().session.snapshot().unwrap();
-    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let inspected = h.state().session.inspect();
+    let part = &inspected["project"]["components"][0];
+    let component = &part["uuid"];
     let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ASSIGN_FOOTPRINT,"params":{
         "component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
         "mapping":{"1":"1","2":"2"},"expected_revision":h.state().session.revision()}}});
     let ctx = h.ctx.clone();
-    h.state_mut().begin_footprint_assignment(Some(component.clone()));
+    h.state_mut().begin_footprint_assignment(Some(part["id"].as_str().unwrap().to_owned()));
     h.run();
     assert!(pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).is_err());
     click(&mut h, "Close");

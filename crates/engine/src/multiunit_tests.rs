@@ -12,7 +12,7 @@ const SYMBOL: &str = include_str!("../../../examples/native-parts/symbols/dual-a
 /// Keep commands on the same validated GUI/MCP path while supplying the current revision.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Install original native data and place the first drawing of one part.
@@ -113,7 +113,8 @@ fn designator_lock_partial_unit_clipboard_has_independent_destination_owner() {
     let fields = json!({"symbol":second,"reference":part.reference(),"value":part.value(),"designator_locked":true});
     apply(&mut source, SET_SYMBOL_FIELDS, fields);
     let before = encode_documents(source.snapshot().unwrap()).unwrap();
-    let response = source.execute(clipboard::COPY, &json!({"items":{"symbols":[second],"wires":[]},"expected_revision":source.revision()})).unwrap();
+    let response =
+        source.execute_fixture(clipboard::COPY, &json!({"items":{"symbols":[second],"wires":[]},"expected_revision":source.revision()})).unwrap();
     let text = response["clipboard"].as_str().unwrap();
     assert_eq!(serde_json::from_str::<Value>(text).unwrap()["format"], "pcbcraft-clipboard/3");
     apply(&mut source, clipboard::PASTE, json!({"text":text,"x_nm":76_200_000,"y_nm":0}));
@@ -474,7 +475,7 @@ fn hierarchy_relocation_keeps_current_package_of_a_retained_root_part() {
         "definition_revision":package.revision,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}),
     );
     let text = session
-        .execute(
+        .execute_fixture(
             clipboard::CUT,
             &json!({"sheet":root.id(),"items":selection::Selection::one_symbol(first.symbols()[0].id()),
         "objects":[block],"expected_revision":session.revision()}),

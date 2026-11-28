@@ -628,7 +628,7 @@ impl PcbApp {
         if let Some(text) = label.text {
             params["text"] = json!(text);
         }
-        self.session.apply(engine::SET, &params).map_err(|e| e.to_string())?;
+        self.apply_editor_command(engine::SET, &params).map_err(|e| e.to_string())?;
         self.views.sync(&self.session);
         self.message = None;
         Ok(())

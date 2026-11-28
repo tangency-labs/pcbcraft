@@ -21,7 +21,7 @@ fn fixture() -> Session {
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["board"] = json!(session.project().unwrap().board_target().unwrap().board);
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// A refusal leaves all authored documents, the snapshot, revision and undo/redo authority intact.
@@ -31,7 +31,7 @@ fn refused(session: &mut Session, command: &str, mut params: Value) {
     let inspection = session.inspect();
     params["board"] = json!(before.board_target().unwrap().board);
     params["expected_revision"] = json!(revision);
-    let error = session.apply(command, &params).unwrap_err();
+    let error = session.apply_fixture(command, &params).unwrap_err();
     assert!(error.to_string().contains("locked"), "{command}: {error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);

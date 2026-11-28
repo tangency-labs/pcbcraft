@@ -98,7 +98,8 @@ authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and
-`part_instances.set_pin_function` select one per terminal. Inspection, drawn names,
+`part_instances.set_pin_function` select one per terminal; the command addresses the
+part by its `uuid` from inspection. Inspection, drawn names,
 the netlist's terminal metadata and the focused no-connect check use that choice;
 wire endpoints and net membership do not change.
 

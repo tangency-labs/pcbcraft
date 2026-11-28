@@ -111,12 +111,11 @@ fn stale_field_dialogs_cannot_edit_the_current_project() {
         if reopen {
             app.session.open_snapshot(app.session.snapshot().unwrap());
         } else {
-            app.session
-                .apply(
-                    SET_SYMBOL_FIELDS,
-                    &json!({"symbol": "symbol-2", "reference": "R1", "value": "new value", "expected_revision": app.session.revision()}),
-                )
-                .unwrap();
+            app.apply_editor_command(
+                SET_SYMBOL_FIELDS,
+                &json!({"symbol": "symbol-2", "reference": "R1", "value": "new value", "expected_revision": app.session.revision()}),
+            )
+            .unwrap();
         }
         let before = harness.state().session.inspect();
         click(&mut harness, "OK");

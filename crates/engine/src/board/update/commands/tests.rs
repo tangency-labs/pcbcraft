@@ -7,7 +7,7 @@ use crate::{
 /// Submit edits through the normal shared command and current revision guard.
 fn edit(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Begin with real placed packages and an explicitly accepted logical input.
@@ -296,7 +296,7 @@ fn fresh_forward_addition_connectivity_and_removal_share_one_apply_path() {
     );
     assert!(
         session
-            .apply(
+            .apply_fixture(
                 PLACE_ASSIGNED_FOOTPRINT,
                 &json!({"component":format!("component-{new_id}"),"x_nm":5_000_000,"y_nm":0,"expected_revision":session.revision()})
             )

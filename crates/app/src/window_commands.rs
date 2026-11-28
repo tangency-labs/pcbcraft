@@ -254,7 +254,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Symbol, wire and optional named-net anchor ID lists, as the project's group commands take.
+        /// Schematic selection advertised with UUIDs; the editor validator sees resolved local IDs.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -368,12 +368,17 @@ mod live {
                 }
                 Self::NetHighlight => crate::net_highlight::Request::schema(),
                 Self::Inspection => {
-                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
+                    json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::command_schema()})
                 }
                 Self::Selection => {
+                    let uuid = pcbcraft_engine::identity::schematic_uuid_schema();
+                    let ids = json!({"type":"array","uniqueItems":true,"items":uuid});
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut markers = pcbcraft_engine::selection::Selection::marker_schema();
+                    markers["items"]["oneOf"][0]["properties"]["part"] = uuid.clone();
+                    markers["items"]["oneOf"][1]["properties"]["junction"] = uuid;
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": markers}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -2657,6 +2662,93 @@ mod live {
                 assert_eq!(code(id, json!({})), ("unknown_command".into(), format!("unknown command `{id}`")));
             }
             assert_eq!(app.session.revision(), revision);
+        }
+
+        /// Schematic window selections follow the stated command API version, and both commands
+        /// share one address path (`window_selection_handles`), each with its own target schema:
+        /// version 2 refuses a symbol display handle with `invalid_params` and leaves the selection
+        /// alone, version 1 accepts the handle, and version 2 accepts the symbol's UUID with the
+        /// same result. The published schemas advertise API 2, not the legacy compatibility path.
+        #[test]
+        fn live_window_selections_follow_the_stated_address_version() {
+            use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
+            let mut app = PcbApp::default();
+            app.session.apply("project.new", &json!({})).unwrap();
+            let revision = app.session.revision();
+            app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+            let ctx = egui::Context::default();
+            let view = app.views.active.id();
+            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
+            let inspected = app.session.inspect();
+            let symbol = &inspected["project"]["schematic"]["symbols"][0];
+            let (handle, uuid) = (symbol["id"].clone(), symbol["uuid"].clone());
+            assert!(handle.as_str().unwrap().starts_with("symbol-"), "{symbol}");
+            assert_eq!(uuid.as_str().unwrap().len(), 36, "{symbol}");
+            let before = app.session.inspect();
+            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
+                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
+            };
+            let select = |symbol: &Value| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let catalog = window_catalog();
+            let advertised = |id: &str, pointer: &str| {
+                let entry = catalog.iter().find(|entry| entry["id"] == id).unwrap();
+                let schema = entry["params"].pointer(pointer).unwrap();
+                assert_eq!(schema, snapshot["window_commands"][id]["params"].pointer(pointer).unwrap());
+                schema.clone()
+            };
+            let uuid_schema = pcbcraft_engine::identity::schematic_uuid_schema();
+            for property in [
+                "symbols/items",
+                "wires/items",
+                "net_labels/items",
+                "no_connects/items/oneOf/0/properties/part",
+                "no_connects/items/oneOf/1/properties/junction",
+            ] {
+                assert_eq!(advertised("view.select", &format!("/properties/items/properties/{property}")), uuid_schema);
+            }
+            let prefix = "/properties/targets/items/oneOf";
+            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/0/properties/symbol"))["pattern"], uuid_schema["pattern"]);
+            assert_eq!(advertised("view.select_inspection", &format!("{prefix}/1/properties/footprint"))["pattern"], "^footprint-[1-9][0-9]*$");
+
+            let refused = call(&mut app, "view.select", 2, select(&handle)).unwrap_err();
+            assert_eq!(refused.code(), "invalid_params", "{refused}");
+            assert!(refused.message().contains("permanent schematic UUID"), "{refused}");
+            assert!(app.views.active.schematic.selection.is_empty());
+            call(&mut app, "view.select", 1, select(&handle)).unwrap();
+            assert_eq!(app.views.active.schematic.selection.single_symbol(), handle.as_str());
+            call(&mut app, "view.select", 1, json!({"view":view.0,"items":{"symbols":[],"wires":[]}})).unwrap();
+            assert!(app.views.active.schematic.selection.is_empty());
+            call(&mut app, "view.select", 2, select(&uuid)).unwrap();
+            assert_eq!(app.views.active.schematic.selection.single_symbol(), handle.as_str());
+
+            let target = {
+                let project = app.session.project().unwrap();
+                let terminal = project.symbols()[0].terminals()[0];
+                Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal }).inspect()
+            };
+            assert_eq!(target["symbol"], handle, "{target}");
+            let mut uuid_target = target.clone();
+            uuid_target["symbol"] = uuid.clone();
+            let inspect = |app: &PcbApp, target: &Value| {
+                json!({"view":view.0,"targets":[target],"expected_revision":app.session.revision(),
+                    "history_root_revision":app.session.history_root_revision()})
+            };
+            let params = inspect(&app, &target);
+            let refused = call(&mut app, "view.select_inspection", 2, params).unwrap_err();
+            assert_eq!(refused.code(), "invalid_params", "{refused}");
+            assert!(refused.message().contains("permanent schematic UUID"), "{refused}");
+            assert!(app.views.active.inspection.is_empty());
+            let params = inspect(&app, &target);
+            call(&mut app, "view.select_inspection", 1, params).unwrap();
+            let by_handle = app.views.active.inspection.clone();
+            assert_eq!(by_handle.len(), 1);
+            app.views.active.inspection.clear();
+            let params = inspect(&app, &uuid_target);
+            call(&mut app, "view.select_inspection", 2, params).unwrap();
+            assert_eq!(app.views.active.inspection, by_handle);
+            assert_eq!(app.session.inspect(), before);
         }
 
         /// Omitted and null parameters keep the empty-map convention; required keys still apply.

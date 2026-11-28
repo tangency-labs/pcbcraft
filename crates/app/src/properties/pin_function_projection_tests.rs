@@ -86,12 +86,11 @@ fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
     {
         let app = h.state_mut();
         app.session.open_snapshot(project);
-        app.session
-            .apply(
-                pcbcraft_engine::pin_functions::SET,
-                &json!({"target":{"part":part,"terminal":"1"},"function":"ADC_IN","expected_revision":app.session.revision()}),
-            )
-            .unwrap();
+        // The public command addresses the part by UUID; the editor maps its display address.
+        let request = json!({"target":{"part":part,"terminal":"1"},"function":"ADC_IN","expected_revision":app.session.revision()});
+        let request = app.session.project().unwrap().editor_command_params(pcbcraft_engine::pin_functions::SET, &request).into_owned();
+        assert_ne!(request["target"]["part"], json!(part));
+        app.session.apply(pcbcraft_engine::pin_functions::SET, &request).unwrap();
         let sheet = app.session.project().unwrap().sheet_target();
         app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(sheet), &app.session);
         app.home = false;

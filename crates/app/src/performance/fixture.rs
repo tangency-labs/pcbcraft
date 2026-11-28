@@ -182,8 +182,9 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
     })
 }
 
-/// Add optimistic revision checking to every fixture edit through the shared command path.
+/// Add optimistic revision checking and serialize recipe-owned object addresses.
 pub(super) fn apply(session: &mut Session, id: &str, mut params: Value) -> Result<()> {
     params["expected_revision"] = json!(session.revision());
-    session.apply(id, &params).map(|_| ()).map_err(|e| format!("{id}: {e}"))
+    let params = session.project().map_or(std::borrow::Cow::Borrowed(&params), |project| project.editor_command_params(id, &params));
+    session.apply(id, params.as_ref()).map(|_| ()).map_err(|e| format!("{id}: {e}"))
 }

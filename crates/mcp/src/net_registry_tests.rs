@@ -2,7 +2,7 @@
 
 use super::{Backend, Headless};
 use crate::live::{Editor, call_editor};
-use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, Session, nets, selection::Selection};
+use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, Session, nets};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -55,7 +55,8 @@ fn net_class_commands_share_live_and_headless_revision_and_query_behavior() {
 fn part_group_commands_share_live_and_headless_behavior() {
     use pcbcraft_engine::part_groups as groups;
     let mut setup = circuit(2);
-    let part_instance = setup.project().unwrap().part_instance_addresses().next().unwrap();
+    let inspection = setup.inspect();
+    let part = &inspection["project"]["components"][0];
     apply(&mut setup, groups::CREATE, json!({"name":"Power"}));
     let group = setup.project().unwrap().part_groups().groups[0].id;
     let snapshot = setup.snapshot().unwrap();
@@ -77,11 +78,13 @@ fn part_group_commands_share_live_and_headless_behavior() {
     assert_eq!(report["part_groups"]["groups"][0]["id"], json!(group));
     let revision = editor.session.revision();
     let edit =
-        json!({"command":groups::SET_GROUPS,"inspect":false,"params":{"part_instance":part_instance,"groups":[group],"expected_revision":revision}});
+        json!({"command":groups::SET_GROUPS,"inspect":false,"params":{"part_instance":part["uuid"],"groups":[group],"expected_revision":revision}});
     run(&mut editor, &mut headless, edit);
-    let query = json!({"command":groups::INSPECT_GROUPS,"inspect":false,"params":{}});
-    let report = run(&mut editor, &mut headless, query);
-    assert_eq!(report["part_instance_memberships"], json!([{"part_instance":part_instance,"groups":[group]}]));
+    for params in [json!({}), json!({"part_instance":part["uuid"]})] {
+        let query = json!({"command":groups::INSPECT_GROUPS,"inspect":false,"params":params});
+        let report = run(&mut editor, &mut headless, query);
+        assert_eq!(report["part_instance_memberships"], json!([{"part_instance":part["id"],"groups":[group]}]));
+    }
     call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
     assert_eq!(
         pcbcraft_engine::persistence::encode_documents(editor.session.snapshot().unwrap()).unwrap(),
@@ -226,6 +229,10 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
     session.apply(command, &params).unwrap();
 }
 
+fn symbols(inspection: &Value) -> &[Value] {
+    inspection["project"]["schematic"]["symbols"].as_array().unwrap()
+}
+
 /// Build a meaningful unnamed network through the ordinary numbered authoring path.
 fn circuit(count: usize) -> Session {
     let mut session = Session::default();
@@ -233,15 +240,17 @@ fn circuit(count: usize) -> Session {
     for index in 0..count {
         apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
     }
-    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    let inspected = session.inspect();
+    let pins = symbols(&inspected);
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":pins[0]["uuid"],"terminal":"1"},"to":{"symbol":pins[1]["uuid"],"terminal":"1"}}));
     session
 }
 
-/// Load a production historical fixture without persistent net IDs. This keeps the legacy
-/// promotion paths exercised after newly authored networks began owning numbered identities.
+/// Open the existing historical fixture with schematic UUIDs but without persistent net IDs,
+/// so the promotion path remains exercised even though newly authored networks are numbered.
 fn legacy_circuit() -> Arc<pcbcraft_engine::Project> {
     let project = pcbcraft_engine::persistence::decode(include_bytes!("../../app/tests/fixtures/two-resistors.pc")).unwrap();
-    Arc::new(project.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap())
+    pcbcraft_engine::persistence::adopt_object_ids(project).unwrap()
 }
 
 /// Live and headless clients keep the same saved number and UUID when a representative
@@ -249,14 +258,16 @@ fn legacy_circuit() -> Arc<pcbcraft_engine::Project> {
 #[test]
 fn numbered_net_deletion_keeps_live_and_headless_identity_and_name() {
     let mut setup = circuit(3);
-    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-3","terminal":"1"},"to":{"symbol":"symbol-4","terminal":"1"}}));
+    let inspected = setup.inspect();
+    let pins = symbols(&inspected);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":pins[1]["uuid"],"terminal":"1"},"to":{"symbol":pins[2]["uuid"],"terminal":"1"}}));
     let project = setup.snapshot().unwrap();
     let original = setup.inspect()["project"]["net_registry"]["records"][0].clone();
     let mut headless = Headless::with_project(project.clone());
     let mut session = Session::default();
     session.open_snapshot(project);
     let mut editor = OpenEditor { session, blocked: false };
-    let edit = json!({"command":pcbcraft_engine::DELETE_SYMBOL,"params":{"symbol":"symbol-2","expected_revision":editor.session.revision()}});
+    let edit = json!({"command":pcbcraft_engine::DELETE_SYMBOL,"params":{"symbol":pins[0]["uuid"],"expected_revision":editor.session.revision()}});
     let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":edit})).unwrap();
     let remote = headless.call("engine.execute", edit).unwrap();
     assert_eq!(live, remote);
@@ -288,7 +299,8 @@ fn promotion_is_discoverable_and_shared_by_headless_and_live_clients() {
     let inspect = headless.call("project.inspect", json!({})).unwrap();
     assert!(inspect["project"].get("net_registry").is_none());
     let revision = inspect["revision"].clone();
-    let params = json!({"command":nets::PROMOTE,"params":{"anchor":{"symbol":"symbol-2","terminal":"2"},"expected_revision":revision}});
+    let symbol = &symbols(&inspect)[0]["uuid"];
+    let params = json!({"command":nets::PROMOTE,"params":{"anchor":{"symbol":symbol,"terminal":"2"},"expected_revision":revision}});
     editor.blocked = true;
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap_err().message().contains("dialog"));
     assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
@@ -315,16 +327,14 @@ fn promotion_is_discoverable_and_shared_by_headless_and_live_clients() {
 #[test]
 fn ambiguity_resolution_is_available_in_both_mcp_modes() {
     let mut setup = circuit(6);
-    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    let inspected = setup.inspect();
+    let pins = symbols(&inspected);
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":pins[0]["uuid"],"terminal":"1"}}));
     let source = setup.inspect()["project"]["net_registry"]["records"][0]["id"].clone();
-    for (a, b) in [(2, 4), (4, 5), (2, 6), (6, 7)] {
-        apply(
-            &mut setup,
-            CONNECT_PINS,
-            json!({"from":{"symbol":format!("symbol-{a}"),"terminal":"1"},"to":{"symbol":format!("symbol-{b}"),"terminal":"1"}}),
-        );
+    for (a, b) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":pins[a]["uuid"],"terminal":"1"},"to":{"symbol":pins[b]["uuid"],"terminal":"1"}}));
     }
-    let selection = Selection { symbols: ["symbol-2".into(), "symbol-3".into()].into(), ..Default::default() };
+    let selection = json!({"symbols":[pins[0]["uuid"],pins[1]["uuid"]],"wires":[]});
     apply(&mut setup, pcbcraft_engine::DELETE_ITEMS, json!({"items":selection}));
     assert_eq!(active(&setup.inspect(), &source)["state"]["kind"], "ambiguous");
     let snapshot = setup.snapshot().unwrap();
@@ -333,8 +343,14 @@ fn ambiguity_resolution_is_available_in_both_mcp_modes() {
     session.open_snapshot(snapshot);
     let mut editor = OpenEditor { session, blocked: false };
     let before = headless.call("project.inspect", json!({})).unwrap();
-    let branch =
-        before["project"]["net_registry"]["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["object"] == 4).unwrap()["anchor"].clone();
+    let component = before["project"]["components"].as_array().unwrap().iter().find(|part| part["id"] == "component-4").unwrap();
+    let branch = before["project"]["net_registry"]["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|net| net["anchor"]["object"] == component["uuid"])
+        .unwrap()["anchor"]
+        .clone();
     let params = json!({"command":nets::RESOLVE_AMBIGUITY,"params":{"net":source,"anchor":branch,"expected_revision":before["revision"]}});
     let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap();
     let headless = headless.call("engine.execute", params).unwrap();
@@ -349,7 +365,8 @@ fn class_assignments_share_live_headless_targets_queries_and_rejection() {
     use pcbcraft_engine::net_classes;
     let mut setup = circuit(2);
     apply(&mut setup, net_classes::CREATE, json!({"name":"Power","rules":{"clearance_nm":500000}}));
-    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    let inspected = setup.inspect();
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":symbols(&inspected)[0]["uuid"],"terminal":"1"}}));
     let project = setup.snapshot().unwrap();
     let class = project.net_classes().definitions[0].id;
     let target = json!({"kind":"derived","anchor":project.inspect_net_registry().unwrap()["nets"][0]["anchor"]});
@@ -477,6 +494,31 @@ fn net_appearance_shares_live_headless_commands_and_rejects_stale_requests() {
     );
 }
 
+/// API 2 can submit a derived appearance reply unchanged, including before promotion.
+#[test]
+fn api_two_derived_appearance_target_round_trips() {
+    let project = legacy_circuit();
+    let anchor = project.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let target = json!({"kind":"derived","anchor":anchor});
+    let query = |target: &Value| json!({"version":2,"command":nets::INSPECT_APPEARANCE,"inspect":false,"params":{"target":target}});
+    let params = query(&target);
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap();
+    assert_eq!(report["status"], "derived");
+    assert_eq!(report["target"], target);
+    assert_eq!(headless.call("engine.execute", query(&report["target"])).unwrap(), report);
+
+    let edit = json!({"version":2,"command":nets::SET_APPEARANCE,"inspect":false,"params":{
+        "target":report["target"],"appearance":{"width_cp":300},"expected_revision":live.session.revision()}});
+    assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(), headless.call("engine.execute", edit).unwrap());
+    let reply = headless.call("engine.execute", query(&report["target"])).unwrap();
+    assert_eq!(reply["status"], "ready");
+    assert_eq!(reply["appearance"]["width_cp"], 300);
+}
+
 /// Read-only discovery supplies typed derived anchors before any persistent ID exists. Both
 /// hosts then promote and bind in one transaction, without a separate promotion history step.
 #[test]
@@ -535,15 +577,17 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     apply(&mut setup, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
     for index in 0..2 {
         apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":index*10000000,"y_nm":0}));
-        let symbol = setup.project().unwrap().symbols().last().unwrap().id();
+        let inspected = setup.inspect();
+        let symbol = &symbols(&inspected).last().unwrap()["uuid"];
         apply(
             &mut setup,
             pcbcraft_engine::PLACE_FOOTPRINT,
             json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index*10000000,"y_nm":0}),
         );
     }
-    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    let inspected = setup.inspect();
+    let pins = symbols(&inspected);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":pins[0]["uuid"],"terminal":"1"},"to":{"symbol":pins[1]["uuid"],"terminal":"1"}}));
     apply(&mut setup, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
     apply(
         &mut setup,
@@ -612,7 +656,9 @@ fn zone_commands_share_live_and_headless_authority() {
     for x in [0, 25_400_000] {
         apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
     }
-    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    let inspected = s.inspect();
+    let pins = symbols(&inspected);
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":pins[0]["uuid"],"terminal":"1"},"to":{"symbol":pins[1]["uuid"],"terminal":"1"}}));
     apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
     let snapshot = s.snapshot().unwrap();
     let nets = snapshot.inspect_net_registry().unwrap();

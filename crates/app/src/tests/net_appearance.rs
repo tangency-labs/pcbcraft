@@ -280,14 +280,16 @@ fn label_id(h: &Harness<'_, PcbApp>, sheet: SheetTarget, name: &str) -> u64 {
 /// The typed anchor of the current net whose first anchor is one of `labels`. Derived nets have no
 /// saved identity until an edit promotes them, so the public inspection view is the right source.
 /// A global label's net lists one of its two labels first, hence the set of accepted label IDs.
+/// Resolve a public registry anchor back to the fixture's local label counter.
 fn net_anchor_for_labels(h: &Harness<'_, PcbApp>, labels: &[u64]) -> nets::Anchor {
-    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let project = h.state().session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
     registry["nets"]
         .as_array()
         .unwrap()
         .iter()
         .find_map(|row| {
-            let anchor: nets::Anchor = serde_json::from_value(row["anchor"].clone()).ok()?;
+            let anchor = nets::Anchor::from_command_value(project, &row["anchor"]).ok()?;
             (anchor.kind == nets::AnchorKind::Label && labels.contains(&anchor.object)).then_some(anchor)
         })
         .unwrap()

@@ -122,13 +122,16 @@ fn build_package_fixture(
     let part = session.project().unwrap().components().next().unwrap().id();
     let board = session.project().unwrap().board_target().unwrap().board;
     edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":0,"y_nm":0}));
+    // The preview addresses the part instance by the permanent UUID from inspection.
+    let part = session.inspect()["project"]["components"][0]["uuid"].clone();
     (session, documents, json!({"board":board,"part_instance":part}))
 }
 
-/// Keep fixture edits on the same revision-checked path as normal callers.
+/// Keep fixture edits on the same revision-checked path as normal callers, with the fixture's
+/// part addresses serialized as UUIDs.
 fn edit(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Load synthetic definition bytes through the existing library catalog command.
@@ -461,6 +464,36 @@ fn footprint_preview_bounds_dense_single_pad_replies() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// The part instance is addressed only by its permanent UUID, the one that inspection and
+/// `library.available_revisions` report, and the preview names it by that UUID again. A counter
+/// handle, a symbol's UUID and a malformed value are refused without changing the session.
+#[test]
+fn footprint_preview_addresses_and_reports_the_part_instance_by_uuid() {
+    let (mut session, _, params) = fixture(|pad| pad.center.x_nm += 200_000, false);
+    let before = session.snapshot().unwrap();
+    let uuid = params["part_instance"].clone();
+    let available = session.execute(crate::library::sources::AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(available["instances"][0]["part_instance"], uuid);
+    assert_eq!(available["outdated_instances"], json!([uuid]));
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(report["part_instance"], uuid);
+    let counter = before.components().next().unwrap().id();
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    for (address, message) in [
+        (json!(counter), "expected a permanent schematic UUID"),
+        (json!("not-a-uuid"), "expected a permanent schematic UUID"),
+        (symbol, "names an object of the wrong kind"),
+    ] {
+        let mut bad = params.clone();
+        bad["part_instance"] = address;
+        let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &bad).unwrap_err();
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams, "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Target errors, unavailable catalog content, and a conflicting latest revision never substitute
 /// another board, instance, footprint or older candidate.
 #[test]
@@ -473,10 +506,10 @@ fn footprint_preview_refuses_unknown_targets_offline_and_conflicting_sources() {
     assert_eq!(error.code(), crate::error_codes::ErrorCode::NotFound);
     assert!(error.to_string().contains("unknown board"));
     bad = params.clone();
-    bad["part_instance"] = json!("component-9999");
+    bad["part_instance"] = json!(uuid::Uuid::nil());
     let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &bad).unwrap_err();
     assert_eq!(error.code(), crate::error_codes::ErrorCode::NotFound);
-    assert!(error.to_string().contains("Unknown part instance"));
+    assert!(error.to_string().contains("no schematic object has UUID"), "{error}");
     session.execute(REMOVE, &json!({"source":"test"})).unwrap();
     let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
     assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);

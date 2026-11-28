@@ -31,7 +31,8 @@ fn views_share_history_but_keep_local_interactions() {
     assert!(second.schematic.tool.is_none());
     assert!(second.schematic.wire_draft.horizontal_first);
 
-    session.apply(MOVE_SYMBOL, &json!({"symbol": "symbol-2", "x_nm": 1_270_000, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    session.apply(MOVE_SYMBOL, &json!({"symbol": symbol, "x_nm": 1_270_000, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
     assert!(!first.accepts(source, &session));
     assert!(!first.sync(&session));
     assert!(!second.sync(&session));

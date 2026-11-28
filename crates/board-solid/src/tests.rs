@@ -31,9 +31,12 @@ fn board(thickness_nm: Option<i64>) -> Session {
     session
 }
 
+/// Commands address schematic objects by UUID; serialize the fixture's counter addresses as the
+/// editor does.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    let params = session.project().map_or(std::borrow::Cow::Borrowed(&params), |project| project.editor_command_params(command, &params));
+    session.apply(command, params.as_ref()).unwrap();
 }
 
 fn view(session: &Session) -> BoardView<'_> {

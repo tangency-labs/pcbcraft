@@ -92,7 +92,8 @@ fn edited_download_keeps_unaffected_bytes_and_new_geometry() {
     let saved = decode_documents(&original).unwrap();
     let mut session = Session::default();
     session.open_snapshot(saved.clone());
-    session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    session.apply(MOVE_SYMBOL, &json!({"symbol":symbol,"x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let current = session.snapshot().unwrap();
     let baseline = Original::for_project(saved, Arc::new(original.clone()), &current).unwrap();
     let downloaded = encode(current.clone(), Some(baseline));

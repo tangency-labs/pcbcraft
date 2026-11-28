@@ -786,12 +786,11 @@ mod tests {
         let mut app = wired_app();
         for value in ["1k", "1000"] {
             for (symbol, reference) in [("symbol-2", "R10"), ("symbol-3", "R2")] {
-                app.session
-                    .execute(
-                        SET_SYMBOL_FIELDS,
-                        &json!({"symbol":symbol,"reference":reference,"value":value,"expected_revision":app.session.revision()}),
-                    )
-                    .unwrap();
+                app.apply_editor_command(
+                    SET_SYMBOL_FIELDS,
+                    &json!({"symbol":symbol,"reference":reference,"value":value,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
             }
             let before = app.session.inspect();
             let lists = Lists::read(app.session.snapshot().unwrap());
@@ -810,12 +809,11 @@ mod tests {
         for (x, revision) in [(0, 1), (20_000_000, 2)] {
             app.session.execute(PLACE_RESISTOR, &json!({"x_nm": x, "y_nm": 0, "expected_revision": revision})).unwrap();
         }
-        app.session
-            .execute(
-                CONNECT_PINS,
-                &json!({"from": {"symbol": "symbol-2", "terminal": "2"}, "to": {"symbol": "symbol-3", "terminal": "1"}, "expected_revision": 3}),
-            )
-            .unwrap();
+        app.apply_editor_command(
+            CONNECT_PINS,
+            &json!({"from": {"symbol": "symbol-2", "terminal": "2"}, "to": {"symbol": "symbol-3", "terminal": "1"}, "expected_revision": 3}),
+        )
+        .unwrap();
         app
     }
 

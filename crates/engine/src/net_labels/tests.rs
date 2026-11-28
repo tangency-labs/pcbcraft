@@ -7,7 +7,7 @@ mod vector_bus;
 /// Exercise catalog validation and revision checks for every authored test operation.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 /// Create an isolated in-memory project through the production command path.
 fn session() -> Session {
@@ -159,7 +159,7 @@ fn invalid_edits_and_documents_are_atomic() {
     let before = s.snapshot().unwrap();
     let revision = s.revision();
     let good = json!({"id":label.object_id(),"name":"GND","style":"global","x_nm":0,"y_nm":0,"expected_revision":revision});
-    s.apply(SET, &good).unwrap();
+    s.apply_fixture(SET, &good).unwrap();
     assert_eq!(s.revision(), revision);
     for (patch, reason) in [
         (json!({"name":""}), "net name must contain"),
@@ -167,16 +167,16 @@ fn invalid_edits_and_documents_are_atomic() {
         (json!({"name":"GND\n"}), "net name must contain"),
         (json!({"rotation":45}), "`rotation` must be 0, 90, 180 or 270 degrees"),
         (json!({"style":"unknown"}), "`style` must be local or global"),
-        (json!({"id":"net-label-9999"}), "unknown net label on this sheet"),
+        (json!({"id":uuid::Uuid::from_u128(9999)}), "no schematic object has UUID"),
         (json!({"expected_revision":0}), "project changed"),
     ] {
         let mut params = good.clone();
         params.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-        let error = s.apply(SET, &params).unwrap_err();
+        let error = s.apply_fixture(SET, &params).unwrap_err();
         assert!(
             match reason {
                 "project changed" => matches!(&error, CommandError::StaleRevision { current } if *current == s.revision()),
-                "unknown net label on this sheet" => matches!(&error, CommandError::NotFound(_)),
+                "no schematic object has UUID" => matches!(&error, CommandError::NotFound(_)),
                 _ => matches!(&error, CommandError::InvalidParams(_)),
             },
             "{error}"
@@ -268,7 +268,10 @@ fn label_text_appearance_is_persistent_atomic_and_separate_from_wiring() {
     for invalid in [json!(null), json!({"height_nm":-1}), json!(schematic::fields::Layout { height_nm: -1, ..Default::default() })] {
         let revision = s.revision();
         let error = s
-            .apply(SET, &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision}))
+            .apply_fixture(
+                SET,
+                &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision}),
+            )
             .unwrap_err();
         assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("`text` must contain a valid text appearance")), "{error}");
         assert!(Arc::ptr_eq(&after, &s.snapshot().unwrap()));

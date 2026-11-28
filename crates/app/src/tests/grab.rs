@@ -344,8 +344,9 @@ fn live_move_rotation_shares_the_pickup_transaction() {
     let revision = h.state().session.revision();
     let origin = before.symbols()[0].position;
     let ctx = h.ctx.clone();
+    let symbol = h.state().session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     let request = json!({"method":"engine.execute","params":{"command":MOVE_SYMBOL,"params":{
-        "symbol":before.symbols()[0].id(),"x_nm":origin.x_nm,"y_nm":origin.y_nm+8*GRID_NM,"rotation":90,"expected_revision":revision
+        "symbol":symbol,"x_nm":origin.x_nm,"y_nm":origin.y_nm+8*GRID_NM,"rotation":90,"expected_revision":revision
     }}});
     let result = call_editor(&mut LiveEditor { app: h.state_mut(), ctx: &ctx }, &request);
     assert!(result.is_ok(), "{result:?}");

@@ -1,6 +1,10 @@
 //! Complete, read-only pin/pad correspondence over one immutable accepted project state.
 use super::{Pad, view::BoardTarget};
-use crate::{Project, Session, SheetTarget, schematic::Terminal};
+use crate::{
+    Project, Session, SheetTarget,
+    identity::{Kind, UUID_PATTERN, parse_uuid},
+    schematic::{PinNumber, Terminal},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -26,7 +30,7 @@ pub enum Source {
     Pad(PadTarget),
 }
 
-/// Strict wire vocabulary for the additive resolver tool, independent of legacy cross_probe.
+/// Shared qualified address envelope; its caller chooses the terminal owner's vocabulary.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Address {
@@ -34,8 +38,73 @@ enum Address {
     Pad { project: Uuid, board: Uuid, footprint: String, pad: String },
 }
 
+/// Permanent symbol UUID or canonical display handle (`symbol-N`) accepted during the
+/// MCP correspondence compatibility window.
+#[derive(Clone, Copy)]
+enum SymbolAddress {
+    Uuid(Uuid),
+    Handle(u64),
+}
+
+impl SymbolAddress {
+    fn parse(text: &str) -> Option<Self> {
+        if let Some(uuid) = parse_uuid(text) {
+            return Some(Self::Uuid(uuid));
+        }
+        Kind::Symbol.parse_handle(text).map(Self::Handle)
+    }
+
+    fn resolve(self, project: &Project) -> Option<u64> {
+        match self {
+            Self::Uuid(uuid) => match project.resolve_object_uuid(uuid)? {
+                (Kind::Symbol, symbol) => Some(symbol),
+                _ => None,
+            },
+            Self::Handle(symbol) => project.object_uuid(Kind::Symbol, symbol).map(|_| symbol),
+        }
+    }
+}
+
+/// Public pin owner, kept distinct from the editor's snapshot-local Terminal.
+#[derive(Clone, Copy)]
+pub struct CommandTerminal {
+    symbol: SymbolAddress,
+    number: PinNumber,
+}
+
+impl CommandTerminal {
+    /// Strict public input shape used by the singular cross-probe tool.
+    pub fn schema() -> Value {
+        json!({"type":"object","additionalProperties":false,"required":["symbol","terminal"],"properties":{
+            "symbol":{"type":"string","format":"uuid","pattern":UUID_PATTERN},
+            "terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}})
+    }
+
+    /// Parse a permanent symbol UUID or canonical compatibility display handle (`symbol-N`),
+    /// rejecting malformed inputs before resolving against any project.
+    pub fn parse(value: &Value) -> Option<Self> {
+        let object = value.as_object().filter(|object| object.len() == 2)?;
+        Self::from_fields(object.get("symbol")?.as_str()?, object.get("terminal")?.as_str()?)
+    }
+
+    fn from_fields(symbol: &str, terminal: &str) -> Option<Self> {
+        Some(Self { symbol: SymbolAddress::parse(symbol)?, number: PinNumber::new(terminal)? })
+    }
+
+    /// Resolve a placed symbol UUID or canonical display handle in this snapshot.
+    pub fn resolve(self, project: &Project) -> Option<Terminal> {
+        Some(Terminal::from_token(self.symbol.resolve(project)?, self.number))
+    }
+
+    /// Emit the permanent address from an engine-resolved terminal.
+    pub fn inspect(project: &Project, terminal: Terminal) -> Option<Value> {
+        let symbol = project.object_uuid(Kind::Symbol, terminal.symbol)?;
+        Some(json!({"symbol":symbol,"terminal":terminal.number()}))
+    }
+}
+
 impl Source {
-    /// Discoverable strict address vocabulary, matching the parser's explicit ownership fields.
+    /// Discoverable strict address vocabulary for the native window selection commands.
     pub fn schema() -> Value {
         json!({"type":"object","oneOf":[
             {"type":"object","additionalProperties":false,"required":["kind","project","sheet","symbol","terminal"],"properties":{
@@ -47,7 +116,14 @@ impl Source {
         ]})
     }
 
-    /// Parse only explicit qualified addresses. Existence is checked against the captured project.
+    /// Public MCP counterpart inputs share the envelope but use permanent terminal owners.
+    pub fn command_schema() -> Value {
+        let mut schema = Self::schema();
+        schema["oneOf"][0]["properties"]["symbol"] = CommandTerminal::schema()["properties"]["symbol"].clone();
+        schema
+    }
+
+    /// Parse explicit qualified editor addresses. Existence is checked against the captured project.
     pub fn parse(value: &Value) -> Result<Self, String> {
         match serde_json::from_value::<Address>(value.clone()).map_err(|error| error.to_string())? {
             Address::Terminal { project, sheet, symbol, terminal } => {
@@ -61,7 +137,7 @@ impl Source {
         }
     }
 
-    /// Stable tagged address used by query results and the shared MCP boundary.
+    /// Snapshot-local tagged address used by the native editor.
     pub fn inspect(self) -> Value {
         match self {
             Self::Terminal(target) => {
@@ -136,6 +212,25 @@ impl Counterparts {
         if self.pending_update {
             value["pending_update"] = json!(true);
         }
+        value
+    }
+
+    /// Reuse the resolved status and pads but serialize every schematic address by UUID.
+    fn inspect_command(&self, project: &Project, source: &Value) -> Value {
+        let mut value = self.inspect();
+        value["source"] = source.clone();
+        value["terminals"] = json!(
+            self.terminals
+                .iter()
+                .filter_map(|target| {
+                    let mut terminal = CommandTerminal::inspect(project, target.terminal)?;
+                    terminal["kind"] = json!("terminal");
+                    terminal["project"] = json!(target.sheet.project);
+                    terminal["sheet"] = json!(target.sheet.sheet);
+                    Some(terminal)
+                })
+                .collect::<Vec<_>>()
+        );
         value
     }
 }
@@ -254,6 +349,41 @@ impl Session {
             return Counterparts::empty(source, Status::Stale);
         }
         self.project().map_or_else(|| Counterparts::empty(source, Status::NoProject), |project| project.resolve_counterparts(source))
+    }
+
+    /// MCP read surface: check the captured scope before resolving its permanent symbol ID.
+    pub fn inspect_command_counterparts(&self, source: &Value, expected_revision: u64) -> Result<Value, String> {
+        let address = serde_json::from_value::<Address>(source.clone()).map_err(|error| error.to_string())?;
+        let empty =
+            |status: Status| json!({"format":"pcbcraft-counterparts/1","source":source,"status":status,"component":null,"terminals":[],"pads":[]});
+        let common = || {
+            if expected_revision != self.revision() {
+                return Err(Status::Stale);
+            }
+            self.project().ok_or(Status::NoProject)
+        };
+        let result = match address {
+            Address::Terminal { project, sheet, symbol, terminal } => {
+                let terminal = CommandTerminal::from_fields(&symbol, &terminal).ok_or("invalid schematic terminal")?;
+                let sheet = SheetTarget { project, sheet };
+                common().and_then(|snapshot| {
+                    if project != snapshot.id() {
+                        return Err(Status::ForeignProject);
+                    }
+                    if snapshot.for_sheet(sheet).is_none() {
+                        return Err(Status::ForeignSheet);
+                    }
+                    let terminal = terminal.resolve(snapshot).ok_or(Status::MissingTarget)?;
+                    Ok(snapshot.resolve_counterparts(Source::Terminal(TerminalTarget { sheet, terminal })).inspect_command(snapshot, source))
+                })
+            }
+            Address::Pad { project, board, footprint, pad } => {
+                let pad = Pad::parse(&footprint, &pad).ok_or("invalid board pad")?.on_board(board);
+                let target = Source::Pad(PadTarget { board: BoardTarget { project, board }, pad });
+                common().map(|snapshot| snapshot.resolve_counterparts(target).inspect_command(snapshot, source))
+            }
+        };
+        Ok(result.unwrap_or_else(empty))
     }
 }
 

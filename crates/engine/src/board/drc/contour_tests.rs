@@ -51,14 +51,17 @@ pub(crate) fn fixture(shape: PadShape, width_nm: i64, height_nm: i64, probe: Poi
     session.open_snapshot(std::sync::Arc::new(project));
     let component = format!("component-{}", session.project().unwrap().symbols()[0].component);
     session
-        .apply(
+        .apply_fixture(
             ASSIGN_FOOTPRINT,
             &json!({"board":board,"component":component,"library":definition.library,"definition":definition.id,
         "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
         )
         .unwrap();
     session
-        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"board":board,"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .apply_fixture(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"board":board,"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
         .unwrap();
     session
 }

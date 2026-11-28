@@ -13,7 +13,7 @@ fn session() -> Session {
 /// fixture-local object handles take the editor's UUID serialization.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 
 /// Place a resistor away from other geometry and return its stable numeric identity.

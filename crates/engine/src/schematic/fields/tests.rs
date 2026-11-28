@@ -28,7 +28,7 @@ fn metadata_and_appearance_are_atomic_persistent_and_instance_owned() {
     metadata.fields.insert(new_id().unwrap(), Field { name: "Supplier code".into(), value: "ABC123".into() });
     metadata.attributes.do_not_populate = true;
     let mut params = json!({"symbol":"symbol-2","reference":"R1","value":"4.7k","metadata":metadata,"expected_revision":s.revision()});
-    s.apply(SET_SYMBOL_FIELDS, &params).unwrap();
+    s.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap();
     let with_metadata = s.snapshot().unwrap();
     assert_eq!(with_metadata.components().nth(1).unwrap().value(), "R");
     assert!(with_metadata.components().nth(1).unwrap().metadata.is_empty());
@@ -41,7 +41,7 @@ fn metadata_and_appearance_are_atomic_persistent_and_instance_owned() {
     )]);
     params = json!({"symbol":"symbol-2","reference":"R1","value":"4.7k","field_layout":layouts,"expected_revision":s.revision()});
     let revision = s.revision();
-    s.apply(SET_SYMBOL_FIELDS, &params).unwrap();
+    s.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap();
     assert_eq!(s.revision(), revision + 1);
     let after = s.snapshot().unwrap();
     assert_eq!(after.symbols()[0].position, before.symbols()[0].position);
@@ -60,7 +60,7 @@ fn metadata_and_appearance_are_atomic_persistent_and_instance_owned() {
     assert!(Arc::ptr_eq(&after, &s.snapshot().unwrap()));
     params["expected_revision"] = json!(s.revision());
     let revision = s.revision();
-    s.apply(SET_SYMBOL_FIELDS, &params).unwrap();
+    s.apply_fixture(SET_SYMBOL_FIELDS, &params).unwrap();
     assert_eq!(s.revision(), revision, "unchanged property apply is a no-op");
 }
 
@@ -80,7 +80,7 @@ fn invalid_fields_never_partially_edit_content_or_geometry() {
     ] {
         let mut params = json!({"symbol":"symbol-2","reference":"R7","value":"10k","x_nm":12_700_000,"expected_revision":s.revision()});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        assert!(s.apply(SET_SYMBOL_FIELDS, &params).is_err(), "{extra}");
+        assert!(s.apply_fixture(SET_SYMBOL_FIELDS, &params).is_err(), "{extra}");
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
     assert!(
@@ -109,7 +109,7 @@ fn native_versions_reject_downgraded_fields_and_null_extensions() {
     let mut s = fixture();
     let mut metadata = Metadata::default();
     metadata.attributes.exclude_from_bom = true;
-    s.apply(
+    s.apply_fixture(
         SET_SYMBOL_FIELDS,
         &json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":metadata,
         "field_layout":{"value":Layout{visible:false,..Layout::default()}},"expected_revision":s.revision()}),
@@ -145,8 +145,11 @@ fn legacy_metadata_upgrade_preserves_allocation_watermark_and_retired_ids() {
     assert_eq!(opened.numeric_id_high_water, Some(highest));
     let mut metadata = Metadata::default();
     metadata.fields.insert("manufacturer".into(), Field { name: "Manufacturer".into(), value: "Example".into() });
-    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        SET_SYMBOL_FIELDS,
+        &json!({"symbol":"symbol-2","reference":"R1","value":"1k","metadata":metadata,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let header: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     assert_eq!(header["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
@@ -154,7 +157,7 @@ fn legacy_metadata_upgrade_preserves_allocation_watermark_and_retired_ids() {
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&opened, &s.snapshot().unwrap());
     s.apply("edit.redo", &Value::Null).unwrap();
-    s.apply(crate::DELETE_WIRE, &json!({"wire":format!("wire-{highest}"),"expected_revision":s.revision()})).unwrap();
+    s.apply_fixture(crate::DELETE_WIRE, &json!({"wire":format!("wire-{highest}"),"expected_revision":s.revision()})).unwrap();
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     let restored = decode_documents(&documents).unwrap();
     assert_eq!(restored.numeric_id_high_water, Some(highest));
@@ -175,8 +178,11 @@ fn metadata_format_requires_valid_watermark_and_refuses_legacy_smuggling() {
     let mut metadata = Metadata::default();
     metadata.attributes.exclude_from_bom = true;
     let original_single = crate::persistence::encode(crate::persistence::diagnostic_snapshot(s.snapshot().unwrap())).unwrap();
-    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":metadata,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply_fixture(
+        SET_SYMBOL_FIELDS,
+        &json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":metadata,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     for value in [None, Some(Value::Null), Some(json!(0)), Some(json!(crate::MAX_OBJECT_ID + 1))] {
         let mut docs = original.clone();
@@ -203,19 +209,19 @@ fn board_exclusion_is_enforced_without_destroying_placements() {
     let mut metadata = Metadata::default();
     metadata.attributes.exclude_from_board = true;
     let fields = json!({"symbol":"symbol-2","reference":"R1","value":"R","metadata":metadata,"expected_revision":s.revision()});
-    s.apply(SET_SYMBOL_FIELDS, &fields).unwrap();
+    s.apply_fixture(SET_SYMBOL_FIELDS, &fields).unwrap();
     let before = s.snapshot().unwrap();
     let placement =
         json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()});
-    assert!(s.apply(crate::PLACE_FOOTPRINT, &placement).is_err());
+    assert!(s.apply_fixture(crate::PLACE_FOOTPRINT, &placement).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     s.apply("edit.undo", &Value::Null).unwrap();
     let mut placement = placement;
     placement["expected_revision"] = json!(s.revision());
-    s.apply(crate::PLACE_FOOTPRINT, &placement).unwrap();
+    s.apply_fixture(crate::PLACE_FOOTPRINT, &placement).unwrap();
     let placed = s.snapshot().unwrap();
     let mut fields = fields;
     fields["expected_revision"] = json!(s.revision());
-    assert!(s.apply(SET_SYMBOL_FIELDS, &fields).is_err());
+    assert!(s.apply_fixture(SET_SYMBOL_FIELDS, &fields).is_err());
     assert!(Arc::ptr_eq(&placed, &s.snapshot().unwrap()));
 }

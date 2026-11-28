@@ -33,7 +33,7 @@ pub(super) fn fixture() -> Session {
         let name = if index == 0 { "resistor-0402" } else { "resistor-0603" };
         let definition = super::super::definition::basic_components(name).unwrap();
         session
-            .apply(
+            .apply_fixture(
                 super::super::assignment::ASSIGN_FOOTPRINT,
                 &json!({"component":format!("component-{id}"),"library":definition.library,
                     "definition":definition.id,"definition_revision":definition.revision,
@@ -41,7 +41,7 @@ pub(super) fn fixture() -> Session {
             )
             .unwrap();
         session
-            .apply(
+            .apply_fixture(
                 super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
                 &json!({"component":format!("component-{id}"),"x_nm":index as i64 * 8_000_000,
                     "y_nm":2_000_000,"expected_revision":session.revision()}),
@@ -84,7 +84,7 @@ fn connection_changes_are_proposed_without_replacing_board_geometry() {
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
     let before_board = encode_documents(session.snapshot().unwrap()).unwrap()[&session.project().unwrap().board_document_path().unwrap()].clone();
     session
-        .apply(
+        .apply_fixture(
             CONNECT_PINS,
             &json!({"from":{"symbol":symbols[0],"terminal":"1"},
                 "to":{"symbol":symbols[1],"terminal":"2"},"expected_revision":session.revision()}),
@@ -181,7 +181,7 @@ fn retained_removal_does_not_require_a_live_schematic_component() {
     let old_project = session.project().unwrap().clone();
     let accepted = capture(&old_project, 1);
     let symbol = old_project.symbols[0].id();
-    session.apply(DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let mut pending = session.project().unwrap().clone();
     pending.board = old_project.board.clone();
     let proposed = capture(&pending, 2);
@@ -220,7 +220,7 @@ fn invalid_and_stale_updates_leave_the_input_unchanged() {
     let symbol = session.project().unwrap().symbols[0].id();
     let reference = session.project().unwrap().components[&id].reference.clone();
     session
-        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"22k","expected_revision":session.revision()}))
+        .apply_fixture(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"22k","expected_revision":session.revision()}))
         .unwrap();
     assert!(apply_candidate(session.project().unwrap(), &accepted, &proposed).is_err());
     let unchanged = before;
@@ -370,7 +370,7 @@ fn accepted_names_wait_for_review_and_survive_cancellation_history_and_native_co
             )
             .unwrap();
     }
-    session.apply(CONNECT_PINS,&json!({"sheet":main.id(),"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()})).unwrap();
+    session.apply_fixture(CONNECT_PINS,&json!({"sheet":main.id(),"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()})).unwrap();
     session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     let board = session.project().unwrap().board_target().unwrap();
     let names = |project: &Project| {
@@ -420,7 +420,7 @@ fn accepted_names_wait_for_review_and_survive_cancellation_history_and_native_co
 fn accepted_display_metadata_requires_its_version_and_a_nonempty_record() {
     let mut session = fixture();
     session
-        .apply(
+        .apply_fixture(
             CONNECT_PINS,
             &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()}),
         )

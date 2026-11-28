@@ -771,7 +771,7 @@ impl PcbApp {
             if let Some(id) = edit.id {
                 params["id"] = json!(format!("label-{id}"));
             }
-            match self.session.apply(command, &params) {
+            match self.apply_editor_command(command, &params) {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     self.message = None;

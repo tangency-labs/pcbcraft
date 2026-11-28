@@ -134,8 +134,9 @@ impl Session {
     ) -> Result<Value, E> {
         self.authorize_command(SET_FIELDS)?;
         self.refuse_stale(SET_FIELDS, params)?;
-        self.validate_project_command(SET_FIELDS, params)?;
-        let edits = parse_edits(&params["edits"]).map_err(|message| CommandError::InvalidParams(format!("`edits` {message}")))?;
+        let resolved = self.resolve_object_uuids(SET_FIELDS, params)?;
+        self.validate_project_command(SET_FIELDS, resolved.as_ref())?;
+        let edits = parse_edits(&resolved["edits"]).map_err(|message| CommandError::InvalidParams(format!("`edits` {message}")))?;
         let before = self.open_project()?;
         let candidate = self.edited_components(before, &edits)?;
         let changes = changes(before, &candidate, &edits);

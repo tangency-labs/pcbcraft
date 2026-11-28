@@ -16,7 +16,7 @@ fn p(x: i64, y: i64) -> Point {
 /// Execute a fixture edit against the session's current revision.
 fn run(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 /// Open an empty project for command-driven healing fixtures.
 fn session() -> Session {

@@ -137,7 +137,8 @@ fn designator_lock_preview_and_apply_share_mcp_dispatch() {
     session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let revision = session.revision();
     let before = session.snapshot().unwrap();
-    let mut params = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{"symbol":"symbol-2","reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":revision},"inspect":false});
+    let symbol = session.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    let mut params = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{"symbol":symbol,"reference":"R1","value":"R","designator_locked":true,"dry_run":true,"expected_revision":revision},"inspect":false});
     let preview = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap();
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
     assert_eq!(preview["provisional"], true);
@@ -282,9 +283,11 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     let mut editor = OpenEditor(Session::default());
     editor.0.apply("project.new", &json!({})).unwrap();
     editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
+    // Public commands address the placed symbol by its permanent UUID.
+    let symbol = editor.0.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
     editor
         .0
-        .apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R?","value":"R","expected_revision":editor.0.revision()}))
+        .apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R?","value":"R","expected_revision":editor.0.revision()}))
         .unwrap();
     let snapshot = editor.0.snapshot().unwrap();
     editor.0.open_snapshot(snapshot.clone());
@@ -296,6 +299,8 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     let report = headless.call("engine.execute", request).unwrap();
     assert_eq!(report["annotation_preview"], live["annotation_preview"]);
     assert_eq!(report["annotation_preview"]["rows"][0]["proposed"], "R1");
+    // Rows name the symbol by the same UUID the command above used to address it.
+    assert_eq!(report["annotation_preview"]["rows"][0]["symbol"], symbol);
     assert_eq!(report["revision"], revision);
     assert_eq!(live["revision"], before["revision"]);
     assert!(report.get("project").is_none());
@@ -446,7 +451,9 @@ fn no_connect_commands_and_focused_check_are_shared_with_mcp() {
     s.apply("project.new", &json!({})).unwrap();
     s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let p = s.snapshot().unwrap();
-    let target = p.no_connect_target(p.symbols()[0].terminals()[0]).unwrap();
+    let terminal = p.no_connect_target(p.symbols()[0].terminals()[0]).unwrap();
+    let part = s.inspect()["project"]["components"][0]["uuid"].clone();
+    let target = json!({"part":part,"terminal":terminal.terminal});
     let revision = s.revision();
     crate::backend::call_session(
         &mut s,
@@ -475,7 +482,11 @@ fn no_connect_wire_end_commands_are_shared_with_mcp() {
         &json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}),
     )
     .unwrap();
-    let target = s.project().unwrap().wire_end_targets().next().unwrap().0;
+    let end = s.project().unwrap().wire_end_targets().next().unwrap().0;
+    let before = s.inspect();
+    let schematic = &before["project"]["schematic"];
+    let junction = junction_uuid(schematic, &json!(end.junction));
+    let target = json!({"junction":junction});
     let revision = s.revision();
     crate::backend::call_session(
         &mut s,
@@ -490,11 +501,7 @@ fn no_connect_wire_end_commands_are_shared_with_mcp() {
     assert_eq!(report["no_connect_check"]["wire_findings"].as_array().unwrap().len(), 1, "the other open end remains unmarked");
     let inspected = s.inspect();
     assert!(
-        inspected["project"]["schematic"]["junctions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|end| end["id"] == target.junction && end["no_connect"] == true)
+        inspected["project"]["schematic"]["junctions"].as_array().unwrap().iter().any(|end| end["uuid"] == *junction && end["no_connect"] == true)
     );
     let before = s.snapshot().unwrap();
     let revision = s.revision();
@@ -502,7 +509,7 @@ fn no_connect_wire_end_commands_are_shared_with_mcp() {
         &mut s,
         "engine.execute",
         &json!({"command":pcbcraft_engine::DRAW_WIRE,
-        "params":{"from":{"junction":target.junction},"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":revision},"inspect":false}),
+        "params":{"from":target,"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":revision},"inspect":false}),
     );
     assert!(rejected.unwrap_err().message().contains(pcbcraft_engine::no_connect::WIRE_BLOCKED));
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -573,6 +580,11 @@ fn call(server: &mut Server, name: &str, arguments: Value) -> Value {
 
 fn body(result: &Value) -> Value {
     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// Wire endpoint reports retain display handles; locate the inspected junction for a new request.
+fn junction_uuid<'a>(schematic: &'a Value, display_id: &Value) -> &'a Value {
+    &schematic["junctions"].as_array().unwrap().iter().find(|entry| &entry["id"] == display_id).unwrap()["uuid"]
 }
 
 /// The catalog exposes saved defaults and provenance through real MCP dispatch. Bad bounds
@@ -688,7 +700,7 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let mut setup = Session::default();
     setup.apply("project.new", &json!({"create_board":true})).unwrap();
     setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
-    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let component = setup.inspect()["project"]["components"][0]["uuid"].clone();
     let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
     setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
     let snapshot = setup.snapshot().unwrap();
@@ -794,20 +806,20 @@ fn hierarchy_tools_share_engine_transactions_and_endpoint_schemas() {
         "execute",
         json!({"command":ADD_LABEL,"params":{"sheet":child,"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":state["revision"]}}),
     ));
-    let label = state["project"]["sheets"][1]["schematic"]["hierarchical_labels"][0]["id"].clone();
+    let label = &state["project"]["sheets"][1]["schematic"]["hierarchical_labels"][0];
     let parent_pin = &state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0];
     assert_eq!(parent_pin["name"], "DATA");
-    assert_eq!(parent_pin["endpoint"]["sheet_pin"], label);
+    assert_eq!(parent_pin["endpoint"]["sheet_pin"], label["id"]);
     assert_eq!(state["project"]["netlist"]["nets"][0]["interfaces"].as_array().unwrap().len(), 2);
     let state = body(&call(
         &mut s,
         "execute",
-        json!({"command":EDIT_LABEL,"params":{"sheet":child,"id":label,"name":"RENAMED","direction":"output","x_nm":0,"y_nm":0,"expected_revision":state["revision"]}}),
+        json!({"command":EDIT_LABEL,"params":{"sheet":child,"id":label["uuid"],"name":"RENAMED","direction":"output","x_nm":0,"y_nm":0,"expected_revision":state["revision"]}}),
     ));
     assert_eq!(state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["name"], "RENAMED");
     assert_eq!(state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["direction"], "output");
     let parent = state["project"]["sheets"][0]["id"].clone();
-    let block = state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["id"].clone();
+    let block = &state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["uuid"];
     let state = body(&call(
         &mut s,
         "execute",
@@ -841,28 +853,38 @@ fn multi_sheet_tools_preserve_explicit_ownership_and_cross_probe() {
     let ambiguous = call(&mut server, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":2}}));
     assert_eq!(ambiguous["isError"], true);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
-    for (command, params) in [
-        (PLACE_RESISTOR, json!({"sheet":power,"x_nm":0,"y_nm":0,"expected_revision":2})),
-        (
-            pcbcraft_engine::PLACE_FOOTPRINT,
-            json!({"sheet":power,"symbol":"symbol-3","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":3}),
-        ),
-        (RENAME_SHEET, json!({"sheet":power,"name":"Supply","expected_revision":4})),
-    ] {
-        assert_ne!(call(&mut server, "execute", json!({"command":command,"params":params}))["isError"], true);
-    }
+    let placed = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":PLACE_RESISTOR,"params":{"sheet":power,"x_nm":0,"y_nm":0,"expected_revision":before["revision"]}}),
+    ));
+    let symbol = &placed["project"]["sheets"][1]["schematic"]["symbols"][0];
+    let footprint = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::PLACE_FOOTPRINT,"params":{
+            "sheet":power,"symbol":symbol["uuid"],"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,
+            "expected_revision":placed["revision"]
+        }}),
+    ));
+    let renamed = call(
+        &mut server,
+        "execute",
+        json!({"command":RENAME_SHEET,"params":{"sheet":power,"name":"Supply","expected_revision":footprint["revision"]}}),
+    );
+    assert_ne!(renamed["isError"], true, "{renamed}");
     let before = body(&call(&mut server, "inspect_project", json!({})));
     assert!(before["project"]["schematic"].is_null());
     assert_eq!(before["project"]["sheets"][0]["schematic"]["symbols"], json!([]));
     assert_eq!(before["project"]["sheets"][1]["schematic"]["symbols"][0]["id"], "symbol-3");
-    let terminal = json!({"symbol":"symbol-3","terminal":"1"});
+    let terminal = json!({"symbol":before["project"]["sheets"][1]["schematic"]["symbols"][0]["uuid"],"terminal":"1"});
     let mapping = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(mapping["pad"]["footprint"], "footprint-4");
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":mapping["pad"]})))["terminal"], terminal);
     let foreign = call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::MOVE_SYMBOL,"params":{"sheet":main,"symbol":"symbol-3","x_nm":1,"y_nm":0,"expected_revision":5}}),
+        json!({"command":pcbcraft_engine::MOVE_SYMBOL,"params":{"sheet":main,"symbol":symbol["uuid"],"x_nm":1,"y_nm":0,"expected_revision":before["revision"]}}),
     );
     assert_eq!(foreign["isError"], true);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
@@ -880,18 +902,28 @@ fn execute_gives_the_same_state_as_running_the_command_on_a_session() {
         ("project.rename", json!({"name": "blinky v2"})),
         (PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 1270000, "y_nm": 0, "expected_revision": 2})),
         (PLACE_SYMBOL, json!({"definition": "led", "x_nm": 25400000, "y_nm": 0, "expected_revision": 3})),
-        (
-            CONNECT_PINS,
-            json!({"from": {"symbol": "symbol-3", "terminal": "2"}, "to": {"symbol": "symbol-4", "terminal": "1"}, "expected_revision": 4}),
-        ),
-        ("edit.undo", json!({})),
-        ("edit.redo", json!({})),
     ];
     let mut s = server();
     let mut session = Session::default();
     for (command, params) in steps {
         let result = call(&mut s, "execute", json!({"command": command, "params": params}));
         assert_eq!(without_sheet_identity(body(&result)), without_sheet_identity(session.execute(command, &params).unwrap()));
+    }
+    let connection = |inspection: &Value| {
+        let symbols = &inspection["project"]["schematic"]["symbols"];
+        json!({
+            "from":{"symbol":symbols[0]["uuid"],"terminal":"2"},
+            "to":{"symbol":symbols[1]["uuid"],"terminal":"1"},
+            "expected_revision":inspection["revision"]
+        })
+    };
+    let mcp_params = connection(&body(&call(&mut s, "inspect_project", json!({}))));
+    let engine_params = connection(&session.inspect());
+    let result = call(&mut s, "execute", json!({"command":CONNECT_PINS,"params":mcp_params}));
+    assert_eq!(without_sheet_identity(body(&result)), without_sheet_identity(session.execute(CONNECT_PINS, &engine_params).unwrap()));
+    for command in ["edit.undo", "edit.redo"] {
+        let result = call(&mut s, "execute", json!({"command":command,"params":{}}));
+        assert_eq!(without_sheet_identity(body(&result)), without_sheet_identity(session.execute(command, &json!({})).unwrap()));
     }
     assert_eq!(without_sheet_identity(body(&call(&mut s, "inspect_project", json!({})))), without_sheet_identity(session.inspect()));
 }
@@ -926,6 +958,8 @@ fn without_sheet_identity(mut state: Value) -> Value {
         for net in registry["nets"].as_array_mut().unwrap() {
             net["id"] = json!(numbers[net["id"].as_str().unwrap()]);
             normalize_net_anchor(&mut net["anchor"], &scope);
+            assert_eq!(net["anchor"]["object"].as_str().unwrap().len(), 36);
+            net["anchor"]["object"] = Value::Null;
         }
         registry["scope"]["id"] = Value::Null;
     }
@@ -980,7 +1014,7 @@ fn clear_object_uuids(value: &mut Value) {
 }
 
 /// Check exact owner consistency before normalizing entropy-generated project identities in
-/// independent executions. Numeric object/terminal keys and generated net numbers stay exact.
+/// independent executions. Saved numeric keys, terminal tokens and generated net numbers stay exact.
 fn normalize_net_anchor(anchor: &mut Value, scope: &Value) {
     assert_eq!(anchor["scope"], *scope);
     assert_eq!(anchor["project"].as_str().unwrap().len(), 36);
@@ -1249,14 +1283,13 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(failed["structuredContent"]["error"]["code"], "unknown_command");
 }
 
-/// Net appearance commands are backward-compatible catalog additions: discovery keeps API version
-/// 1, publishes their full patch schema, and the catalog revision still changes when they are absent.
+/// Discovery publishes the full net appearance patch schema, and the catalog revision changes
+/// when those commands are absent, independent of the advertised API version.
 #[test]
-fn net_appearance_commands_are_version_one_catalog_additions() {
+fn net_appearance_commands_are_catalog_additions() {
     use pcbcraft_engine::command_api::{COMMAND_API_VERSION, catalog_revision};
     use pcbcraft_engine::nets::{INSPECT_APPEARANCE, MAX_PROPERTY_TARGETS, SET_APPEARANCE, SET_PROPERTIES};
 
-    assert_eq!(COMMAND_API_VERSION, 1);
     let mut s = server();
     let listed = call(&mut s, "list_commands", json!({"detail": true}));
     assert_eq!(listed["structuredContent"]["command_api_version"], json!(COMMAND_API_VERSION));
@@ -1794,6 +1827,7 @@ fn the_wiring_command_describes_exact_terminal_references() {
     let schema = &body(&result)["params"];
     assert_eq!(schema["properties"]["from"]["type"], "object");
     assert_eq!(schema["properties"]["from"]["required"], json!(["symbol", "terminal"]));
+    assert_eq!(schema["properties"]["from"]["properties"]["symbol"]["format"], "uuid");
     assert_eq!(schema["properties"]["to"]["properties"]["terminal"]["pattern"], json!("^[A-Za-z0-9+_-]{1,8}$"));
 }
 
@@ -1837,17 +1871,21 @@ fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     for (command, params) in [
         ("project.new", json!({"name":"Links","create_board":true})),
         (PLACE_SYMBOL, json!({"definition":"led", "x_nm":0, "y_nm":0, "expected_revision":1})),
-        (
-            pcbcraft_engine::PLACE_FOOTPRINT,
-            json!({
-                "symbol":"symbol-2", "definition":"generic-through-hole-2", "pin_1_pad":2, "x_nm":0, "y_nm":0, "expected_revision":2,
-            }),
-        ),
     ] {
         let result = call(&mut server, "execute", json!({"command":command, "params":params, "inspect":false}));
         assert_ne!(result["isError"], true);
     }
-    let terminal = json!({"symbol":"symbol-2", "terminal":"1"});
+    let placed = body(&call(&mut server, "inspect_project", json!({})));
+    let result = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::PLACE_FOOTPRINT,"inspect":false,"params":{
+            "symbol":placed["project"]["schematic"]["symbols"][0]["uuid"],"definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,
+            "expected_revision":placed["revision"]
+        }}),
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let terminal = json!({"symbol":placed["project"]["schematic"]["symbols"][0]["uuid"],"terminal":"1"});
     let inspected = body(&call(&mut server, "inspect_project", json!({})));
     let board = inspected["project"]["boards"][0]["id"].clone();
     let pad = json!({"board":board,"footprint":"footprint-3", "pad":"2"});
@@ -1866,8 +1904,9 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     setup.apply("project.new", &json!({"create_board":true})).unwrap();
     setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
     let project = setup.project().unwrap();
-    let component = project.components().next().unwrap().id();
-    let terminal = project.symbols()[0].terminals()[0].inspect();
+    let inspected = setup.inspect();
+    let component = &inspected["project"]["components"][0]["uuid"];
+    let terminal = json!({"symbol":inspected["project"]["schematic"]["symbols"][0]["uuid"],"terminal":"1"});
     let sheet = project.sheet_target().id();
     let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "sot23").unwrap();
     setup
@@ -1896,11 +1935,59 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     assert_eq!(result["format"], "pcbcraft-counterparts/1");
     assert_eq!(result["status"], "resolved");
     assert_eq!(result["pads"].as_array().unwrap().len(), 2);
-    assert_eq!(result["terminals"].as_array().unwrap().len(), 1);
+    assert_eq!(result["source"], source);
+    assert_eq!(result["terminals"], json!([source]));
+    // During the compatibility window, resolve_counterparts also accepts canonical symbol-N
+    // display handles without a version parameter, echoing the caller's source while returning
+    // canonical UUID endpoints.
+    let mut by_handle = params.clone();
+    by_handle["source"]["symbol"] = inspected["project"]["schematic"]["symbols"][0]["id"].clone();
+    assert_eq!(by_handle["source"]["symbol"], "symbol-2");
+    let mut expected_by_handle = result.clone();
+    expected_by_handle["source"] = by_handle["source"].clone();
+    assert_eq!(body(&call(&mut server, "resolve_counterparts", by_handle)), expected_by_handle);
     let old = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(old.as_object().unwrap().len(), 1);
     assert_eq!(old["pad"]["pad"], "1");
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":old["pad"]}))), json!({"terminal":terminal}));
+    // Valid absent display handles preserve the same missing/unavailable semantics as unknown UUIDs.
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":{"symbol":"symbol-9999","terminal":"1"}}))), json!({"pad":null}));
+    let mut absent_handle = params.clone();
+    absent_handle["source"]["symbol"] = json!("symbol-9999");
+    let missing_handle = body(&call(&mut server, "resolve_counterparts", absent_handle.clone()));
+    assert_eq!(missing_handle["status"], "missing_target");
+    assert_eq!(missing_handle["source"], absent_handle["source"]);
+    assert_eq!(missing_handle["terminals"], json!([]));
+    assert_eq!(missing_handle["pads"], json!([]));
+    let mut stale_handle = absent_handle.clone();
+    stale_handle["expected_revision"] = json!(0);
+    assert_eq!(body(&call(&mut server, "resolve_counterparts", stale_handle))["status"], "stale");
+    for (field, status) in [("project", "foreign_project"), ("sheet", "foreign_sheet")] {
+        let mut foreign_handle = absent_handle.clone();
+        foreign_handle["source"][field] = json!("00000000-0000-0000-0000-000000000001");
+        let unavailable = body(&call(&mut server, "resolve_counterparts", foreign_handle.clone()));
+        assert_eq!(unavailable["status"], status);
+        assert_eq!(unavailable["source"], foreign_handle["source"]);
+    }
+    let mut empty_server = Server::new(Box::new(Headless::default()));
+    let mut no_project_handle = absent_handle.clone();
+    no_project_handle["expected_revision"] = json!(0);
+    let no_project = body(&call(&mut empty_server, "resolve_counterparts", no_project_handle.clone()));
+    assert_eq!(no_project["status"], "no_project");
+    assert_eq!(no_project["source"], no_project_handle["source"]);
+    // Malformed display handles (leading zero, sign, zero) are refused on both tools.
+    for malformed in ["symbol-0", "symbol-02", "symbol-+2"] {
+        let refused_probe = call(&mut server, "cross_probe", json!({"terminal":{"symbol":malformed,"terminal":"1"}}));
+        assert_eq!(refused_probe["isError"], true, "{malformed}: {refused_probe}");
+        assert_eq!(refused_probe["structuredContent"]["error"]["code"], "invalid_params", "{malformed}: {refused_probe}");
+        assert_eq!(refused_probe["content"][0]["text"], "invalid schematic terminal", "{malformed}: {refused_probe}");
+        let mut bad_source = params.clone();
+        bad_source["source"]["symbol"] = json!(malformed);
+        let refused_resolve = call(&mut server, "resolve_counterparts", bad_source);
+        assert_eq!(refused_resolve["isError"], true, "{malformed}: {refused_resolve}");
+        assert_eq!(refused_resolve["structuredContent"]["error"]["code"], "invalid_params", "{malformed}: {refused_resolve}");
+        assert_eq!(refused_resolve["content"][0]["text"], "invalid schematic terminal", "{malformed}: {refused_resolve}");
+    }
     for pad in result["pads"].as_array().unwrap() {
         let reverse = body(&call(&mut server, "resolve_counterparts", json!({"source":pad,"expected_revision":before["revision"]})));
         assert_eq!(reverse["terminals"], result["terminals"]);
@@ -1910,6 +1997,15 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     assert_eq!(stale["status"], "stale");
     assert_eq!(stale["pads"], json!([]));
     assert_eq!(stale["terminals"], json!([]));
+    for (field, status) in [("project", "foreign_project"), ("sheet", "foreign_sheet"), ("symbol", "missing_target")] {
+        let mut missing = params.clone();
+        missing["source"][field] = json!("00000000-0000-0000-0000-000000000001");
+        let unavailable = body(&call(&mut server, "resolve_counterparts", missing.clone()));
+        assert_eq!(unavailable["status"], status);
+        assert_eq!(unavailable["source"], missing["source"]);
+        assert_eq!(unavailable["terminals"], json!([]));
+        assert_eq!(unavailable["pads"], json!([]));
+    }
     for (invalid, reason) in [
         (json!({"source":{},"expected_revision":0}), "missing field `kind`"),
         (json!({"source":source,"expected_revision":-1}), "expected_revision must be an unsigned integer"),
@@ -1922,7 +2018,6 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     for invalid in [
         json!({"source":source}),
         json!({"source":source,"expected_revision":1.5}),
-        json!({"source":{"kind":"terminal","project":project_id,"sheet":sheet,"symbol":"symbol-01","terminal":"1"},"expected_revision":before["revision"]}),
         json!({"source":{"kind":"terminal","project":project_id,"sheet":sheet,"symbol":terminal["symbol"],"terminal":"1","extra":true},"expected_revision":before["revision"]}),
     ] {
         let refused = rpc(&mut server, "tools/call", json!({"name":"resolve_counterparts","arguments":invalid}));
@@ -1932,6 +2027,7 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     let tool = tool_definitions().into_iter().find(|tool| tool["name"] == "resolve_counterparts").unwrap();
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["inputSchema"]["properties"]["source"]["oneOf"][0]["properties"]["symbol"]["format"], "uuid");
 }
 
 /// Live and headless queries use the same resolver without invoking editor commands or edits.
@@ -1968,9 +2064,17 @@ fn resolve_counterparts_agrees_through_headless_and_live_dispatch() {
     let mut setup = Session::default();
     setup.apply("project.new", &json!({"create_board":true})).unwrap();
     setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.inspect()["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    setup
+        .apply(
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":2,
+        "x_nm":0,"y_nm":0,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
     let snapshot = setup.snapshot().unwrap();
-    let terminal = snapshot.symbols()[0].terminals()[0].inspect();
-    let source = json!({"kind":"terminal","project":snapshot.id(),"sheet":snapshot.sheet_target().id(),"symbol":terminal["symbol"],"terminal":terminal["terminal"]});
+    let terminal = json!({"symbol":symbol,"terminal":"1"});
+    let source = json!({"kind":"terminal","project":snapshot.id(),"sheet":snapshot.sheet_target().id(),"symbol":symbol,"terminal":"1"});
     let mut headless = Headless::with_project(snapshot.clone());
     let mut live = Session::default();
     live.open_snapshot(snapshot);
@@ -1978,8 +2082,48 @@ fn resolve_counterparts_agrees_through_headless_and_live_dispatch() {
     let before = headless.call("project.inspect", json!({})).unwrap();
     let params = json!({"source":source,"expected_revision":before["revision"]});
     let actual = headless.call("project.resolve_counterparts", params.clone()).unwrap();
-    assert_eq!(actual["status"], "unassigned");
+    assert_eq!(actual["status"], "resolved");
+    assert_eq!(actual["terminals"], json!([source]));
     assert_eq!(call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":params})).unwrap(), actual);
+    let forward = json!({"terminal":terminal});
+    let linked = headless.call("project.cross_probe", forward.clone()).unwrap();
+    assert_eq!(linked["pad"]["pad"], "2");
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":forward})).unwrap(), linked);
+    let back = json!({"pad":linked["pad"]});
+    assert_eq!(headless.call("project.cross_probe", back.clone()).unwrap()["terminal"], terminal);
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":back})).unwrap()["terminal"], terminal);
+    // During the compatibility window, cross_probe also accepts a canonical symbol display handle.
+    let handle = json!({"terminal":{"symbol":"symbol-2","terminal":"1"}});
+    assert_eq!(headless.call("project.cross_probe", handle.clone()).unwrap(), linked);
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":handle})).unwrap(), linked);
+    let missing_probe = json!({"terminal":{"symbol":"symbol-9999","terminal":"1"}});
+    assert_eq!(headless.call("project.cross_probe", missing_probe.clone()).unwrap(), json!({"pad":null}));
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":missing_probe})).unwrap(), json!({"pad":null}));
+    // Counterpart resolution takes the handle as well, echoing the caller's source with identical endpoints.
+    let mut raw = params.clone();
+    raw["source"]["symbol"] = json!("symbol-2");
+    let mut expected_raw = actual.clone();
+    expected_raw["source"] = raw["source"].clone();
+    assert_eq!(headless.call("project.resolve_counterparts", raw.clone()).unwrap(), expected_raw);
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":raw})).unwrap(), expected_raw);
+    let mut absent_raw = params.clone();
+    absent_raw["source"]["symbol"] = json!("symbol-9999");
+    let headless_missing = headless.call("project.resolve_counterparts", absent_raw.clone()).unwrap();
+    assert_eq!(headless_missing["status"], "missing_target");
+    assert_eq!(headless_missing["source"], absent_raw["source"]);
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":absent_raw})).unwrap(), headless_missing);
+    for malformed in ["symbol-02", "symbol-+2"] {
+        let bad_probe = json!({"terminal":{"symbol":malformed,"terminal":"1"}});
+        assert_eq!(headless.call("project.cross_probe", bad_probe.clone()).unwrap_err().code(), "invalid_params");
+        assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":bad_probe})).unwrap_err().code(), "invalid_params");
+        let mut bad_raw = params.clone();
+        bad_raw["source"]["symbol"] = json!(malformed);
+        assert_eq!(headless.call("project.resolve_counterparts", bad_raw.clone()).unwrap_err().code(), "invalid_params");
+        assert_eq!(
+            call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":bad_raw})).unwrap_err().code(),
+            "invalid_params"
+        );
+    }
     assert_eq!(headless.call("project.inspect", json!({})).unwrap(), before);
     assert_eq!(editor.0.inspect(), before);
 }
@@ -2006,11 +2150,11 @@ fn mcp_draws_free_routes_to_multi_pin_symbols() {
         "execute",
         json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{
             "from":{"x_nm":pin["x_nm"],"y_nm":12_700_000},
-            "to":{"symbol":"symbol-2","terminal":"4"}, "bends":[],"expected_revision":placed["revision"]
+            "to":{"symbol":placed["project"]["schematic"]["symbols"][0]["uuid"],"terminal":"4"}, "bends":[],"expected_revision":placed["revision"]
         }}),
     ));
     assert_eq!(state["project"]["schematic"]["netlist"]["nets"][0]["terminals"], json!([{"symbol":"symbol-2","terminal":"4"}]));
-    let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let wire = &state["project"]["schematic"]["wires"][0]["uuid"];
     let deleted = body(&call(
         &mut server,
         "execute",
@@ -2038,7 +2182,7 @@ fn mcp_slides_wire_segments_and_rejects_stale_retries() {
         json!({"command":pcbcraft_engine::DRAW_WIRE,
         "params":{"from":point(0,0),"to":point(8,6),"bends":[point(8,0)],"expected_revision":1}}),
     ));
-    let wire = &drawn["project"]["schematic"]["wires"][0]["id"];
+    let wire = &drawn["project"]["schematic"]["wires"][0]["uuid"];
     let request = json!({"command":command,"params":{"wire":wire,"at":point(8,3),"to":point(10,3),"expected_revision":drawn["revision"]}});
     let moved = body(&call(&mut server, "execute", request.clone()));
     let route = &moved["project"]["schematic"]["wires"][0];
@@ -2073,9 +2217,11 @@ fn mcp_attaches_junctions_and_rejects_stale_retries() {
             "params":{"from":point(0,y),"to":point(8,y),"bends":[],"expected_revision":state["revision"]}}),
         ));
     }
-    let wires = &state["project"]["schematic"]["wires"];
-    let request =
-        json!({"command":command,"params":{"junction":wires[0]["to"]["junction"],"to":wires[1]["to"],"expected_revision":state["revision"]}});
+    let schematic = &state["project"]["schematic"];
+    let wires = &schematic["wires"];
+    let from = junction_uuid(schematic, &wires[0]["to"]["junction"]);
+    let to = junction_uuid(schematic, &wires[1]["to"]["junction"]);
+    let request = json!({"command":command,"params":{"junction":from,"to":{"junction":to},"expected_revision":state["revision"]}});
     let attached = body(&call(&mut server, "execute", request.clone()));
     let schematic = &attached["project"]["schematic"];
     assert_eq!(schematic["netlist"]["nets"].as_array().unwrap().len(), 1);
@@ -2107,7 +2253,7 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
     let healed = body(&call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::HEAL_WIRES,"params":{"items":{"symbols":[],"wires":[wire["id"]]},"expected_revision":looped["revision"]}}),
+        json!({"command":pcbcraft_engine::HEAL_WIRES,"params":{"items":{"symbols":[],"wires":[wire["uuid"]]},"expected_revision":looped["revision"]}}),
     ));
     assert_eq!(healed["project"]["schematic"]["wires"][0]["bends"], json!([p(6, 0), p(6, 12)]));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
@@ -2156,7 +2302,7 @@ fn mcp_slices_wires_and_deletes_segments() {
         "execute",
         json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{"from":point(0, 0),"to":point(8, 0),"bends":[],"expected_revision":1}}),
     ));
-    let wire = drawn["project"]["schematic"]["wires"][0]["id"].clone();
+    let wire = &drawn["project"]["schematic"]["wires"][0]["uuid"];
     let broken = body(&call(
         &mut server,
         "execute",
@@ -2170,7 +2316,7 @@ fn mcp_slices_wires_and_deletes_segments() {
     let cut = body(&call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::DELETE_WIRE_SEGMENT,"params":{"wire":wires[1]["id"],"at":point(6, 0),"expected_revision":broken["revision"]}}),
+        json!({"command":pcbcraft_engine::DELETE_WIRE_SEGMENT,"params":{"wire":wires[1]["uuid"],"at":point(6, 0),"expected_revision":broken["revision"]}}),
     ));
     assert_eq!(cut["project"]["schematic"]["wires"].as_array().unwrap().len(), 1);
     let refused = call(
@@ -2246,7 +2392,7 @@ fn mcp_reshapes_wire_segments_corners_and_ends() {
     let slid = body(&call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::MOVE_WIRE_SEGMENT,"params":{"wire":wire["id"],"at":point(8, 3),"to":point(10, 3),"expected_revision":drawn["revision"]}}),
+        json!({"command":pcbcraft_engine::MOVE_WIRE_SEGMENT,"params":{"wire":wire["uuid"],"at":point(8, 3),"to":point(10, 3),"expected_revision":drawn["revision"]}}),
     ));
     let after = &slid["project"]["schematic"]["wires"][0];
     assert_eq!((&after["from"], &after["to"]), (&wire["from"], &wire["to"]));
@@ -2254,20 +2400,21 @@ fn mcp_reshapes_wire_segments_corners_and_ends() {
     let cornered = body(&call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::MOVE_WIRE_CORNER,"params":{"wire":wire["id"],"at":point(10, 0),"to":point(9, 0),"expected_revision":slid["revision"]}}),
+        json!({"command":pcbcraft_engine::MOVE_WIRE_CORNER,"params":{"wire":wire["uuid"],"at":point(10, 0),"to":point(9, 0),"expected_revision":slid["revision"]}}),
     ));
     assert_eq!(cornered["project"]["schematic"]["wires"][0]["bends"], json!([point(9, 0), point(9, 6)]));
+    let junction = junction_uuid(&cornered["project"]["schematic"], &wire["to"]["junction"]);
     let moved = body(&call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::MOVE_JUNCTION,"params":{"junction":wire["to"]["junction"],"to":point(12, 6),"expected_revision":cornered["revision"]}}),
+        json!({"command":pcbcraft_engine::MOVE_JUNCTION,"params":{"junction":junction,"to":point(12, 6),"expected_revision":cornered["revision"]}}),
     ));
     assert_eq!(moved["project"]["schematic"]["wires"][0]["bends"], json!([point(9, 0), point(9, 6)]));
     assert_eq!(moved["project"]["schematic"]["netlist"], drawn["project"]["schematic"]["netlist"]);
     let refused = call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::MOVE_WIRE_SEGMENT,"params":{"wire":wire["id"],"at":point(9, 3),"to":point(11, 4),"expected_revision":moved["revision"]}}),
+        json!({"command":pcbcraft_engine::MOVE_WIRE_SEGMENT,"params":{"wire":wire["uuid"],"at":point(9, 3),"to":point(11, 4),"expected_revision":moved["revision"]}}),
     );
     assert_eq!(refused["isError"], true);
 }
@@ -2288,7 +2435,7 @@ fn mcp_branches_into_wire_segments_and_heals_selection() {
         json!({"command":pcbcraft_engine::DRAW_WIRE,
         "params":{"from":point(0,0),"to":point(20,0),"bends":[],"expected_revision":state["revision"]}}),
     ));
-    let wire = state["project"]["schematic"]["wires"][0]["id"].clone();
+    let wire = state["project"]["schematic"]["wires"][0]["uuid"].clone();
     let before = state["project"].clone();
     state = body(&call(
         &mut server,
@@ -2360,7 +2507,7 @@ fn footprint_assignment_is_discoverable_and_separate_from_placement() {
     call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
     call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}}));
     let before = body(&call(&mut s, "inspect_project", json!({})));
-    let component = before["project"]["components"][0]["id"].clone();
+    let component = &before["project"]["components"][0]["uuid"];
     let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap();
     let assigned = call(
         &mut s,
@@ -2431,14 +2578,14 @@ fn accepted_baseline_retains_deleted_source_footprints_through_mcp() {
     };
     execute(&mut server, "project.new", json!({"create_board":true}));
     let state = execute(&mut server, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":1}));
-    let component = state["project"]["components"][0]["id"].clone();
-    let symbol = state["project"]["schematic"]["symbols"][0]["id"].clone();
+    let component = &state["project"]["components"][0];
+    let symbol = &state["project"]["schematic"]["symbols"][0]["uuid"];
     let package = state["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap();
     let assigned = execute(
         &mut server,
         pcbcraft_engine::ASSIGN_FOOTPRINT,
         json!({
-            "component":component,"library":package["library"],"definition":package["id"],
+            "component":component["uuid"],"library":package["library"],"definition":package["id"],
             "definition_revision":package["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":state["revision"]
         }),
     );
@@ -2446,7 +2593,7 @@ fn accepted_baseline_retains_deleted_source_footprints_through_mcp() {
         &mut server,
         pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
         json!({
-            "component":component,"x_nm":0,"y_nm":0,"expected_revision":assigned["revision"]
+            "component":component["uuid"],"x_nm":0,"y_nm":0,"expected_revision":assigned["revision"]
         }),
     );
     let initialized = execute(&mut server, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({"expected_revision":placed["revision"]}));
@@ -2454,7 +2601,7 @@ fn accepted_baseline_retains_deleted_source_footprints_through_mcp() {
     assert_eq!(removed["project"]["components"], json!([]));
     assert_eq!(removed["project"]["board"]["footprints"][0]["id"], placed["project"]["board"]["footprints"][0]["id"]);
     assert_eq!(removed["project"]["board"]["footprints"][0]["pending_removal"], true);
-    assert_eq!(removed["project"]["board"]["pending_removals"], json!([component]));
+    assert_eq!(removed["project"]["board"]["pending_removals"], json!([component["id"]]));
     let restored = execute(&mut server, "edit.undo", json!({}));
     assert_eq!(restored["project"]["components"], placed["project"]["components"]);
     assert_eq!(restored["project"]["board"]["footprints"][0]["pending_removal"], false);
@@ -2469,7 +2616,7 @@ fn populated_setup_and_footprint_deletion_are_discoverable_shared_commands() {
     let execute = |s: &mut Server, command: &str, params: Value| body(&call(s, "execute", json!({"command":command,"params":params})));
     execute(&mut s, "project.new", json!({"create_board":true}));
     let placed_symbol = execute(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":1}));
-    let symbol = placed_symbol["project"]["schematic"]["symbols"][0]["id"].clone();
+    let symbol = &placed_symbol["project"]["schematic"]["symbols"][0]["uuid"];
     let original = execute(
         &mut s,
         PLACE_FOOTPRINT,
@@ -2503,7 +2650,7 @@ fn clipboard_payloads_survive_suppressed_project_inspection() {
     let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{}})));
     let placed =
         body(&call(&mut server, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}})));
-    let symbol = placed["project"]["schematic"]["symbols"][0]["id"].clone();
+    let symbol = &placed["project"]["schematic"]["symbols"][0]["uuid"];
     let selection = json!({"symbols":[symbol],"wires":[]});
     for command in [COPY, CUT] {
         let result = body(&call(
@@ -2847,7 +2994,7 @@ fn pcb_clipboard_payloads_and_component_reuse_share_the_dispatcher() {
     let initial = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
     let symbol =
         body(&call(&mut server, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":initial["revision"]}})));
-    let symbol_id = symbol["project"]["schematic"]["symbols"][0]["id"].clone();
+    let symbol_id = &symbol["project"]["schematic"]["symbols"][0]["uuid"];
     let placed = body(&call(
         &mut server,
         "execute",
@@ -2905,8 +3052,9 @@ fn hierarchical_clipboard_commands_preserve_payload_and_child_identity() {
     let p = s.project().unwrap();
     let root = p.sheet_target();
     let child = p.sheets().find(|p| p.name == "Child").unwrap().target;
-    let block = p.sheet_symbols()[0].id;
-    let cut = json!({"command":pcbcraft_engine::clipboard::CUT,"inspect":false,"params":{"sheet":root.id(),"items":{"symbols":[],"wires":[]},"objects":[format!("sheet-symbol-{block}")],"expected_revision":s.revision()}});
+    let inspection = s.inspect();
+    let block = &inspection["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["uuid"];
+    let cut = json!({"command":pcbcraft_engine::clipboard::CUT,"inspect":false,"params":{"sheet":root.id(),"items":{"symbols":[],"wires":[]},"objects":[block],"expected_revision":s.revision()}});
     let data = crate::backend::call_session(&mut s, "engine.execute", &cut).unwrap();
     assert!(data["clipboard"].as_str().unwrap().contains("pcbcraft-clipboard/2"));
     assert_eq!(s.project().unwrap().parent_sheet(child), None);
@@ -2949,7 +3097,7 @@ fn multiunit_placement_uses_shared_commands_and_part_identity() {
         &mut s,
         "execute",
         json!({"command":pcbcraft_engine::PLACE_UNIT,"params":{
-            "component":symbol["component_id"],"unit":"a","x_nm":30_480_000,"y_nm":0,"expected_revision":first["revision"]
+            "component":first["project"]["components"][0]["uuid"],"unit":"a","x_nm":30_480_000,"y_nm":0,"expected_revision":first["revision"]
         }}),
     ));
     assert_eq!(second["project"]["components"].as_array().unwrap().len(), 1);
@@ -2997,7 +3145,7 @@ fn native_part_selection_and_compatibility_are_available_through_mcp() {
     assert_eq!(instance["part"]["compatibility"]["status"], "meets_requirements");
     let removed = call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"native-parts"}}));
     assert_ne!(removed["isError"], true, "{removed}");
-    let params = json!({"component":instance["id"],"requirements":{
+    let params = json!({"component":instance["uuid"],"requirements":{
         "pcbcraft:tolerance":{"operator":"at_most","value":{"type":"quantity","value":"0.005","unit":"1"}}
     },"expected_revision":placed["revision"]});
     let edited = call(&mut s, "execute", json!({"command":"part.set_selection","params":params}));
@@ -3127,15 +3275,16 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
     for index in 0..2 {
         let x_nm = index * 10_000_000;
         edit(&mut setup, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
-        let symbol = setup.project().unwrap().symbols().last().unwrap().id();
+        // Commands on an engine session address the symbol by its permanent UUID.
+        let symbol = setup.inspect()["project"]["schematic"]["symbols"].as_array().unwrap().last().unwrap()["uuid"].clone();
         edit(
             &mut setup,
             pcbcraft_engine::PLACE_FOOTPRINT,
             json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":0}),
         );
     }
-    let symbols = setup.project().unwrap().symbols();
-    let args = json!({"from":{"symbol":symbols[0].id(),"terminal":"1"},"to":{"symbol":symbols[1].id(),"terminal":"1"}});
+    let symbols = setup.inspect()["project"]["schematic"]["symbols"].clone();
+    let args = json!({"from":{"symbol":symbols[0]["uuid"],"terminal":"1"},"to":{"symbol":symbols[1]["uuid"],"terminal":"1"}});
     edit(&mut setup, pcbcraft_engine::CONNECT_PINS, args);
     edit(&mut setup, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
     use pcbcraft_engine::board::setup::{LayerPurpose, Side};

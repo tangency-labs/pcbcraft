@@ -1,7 +1,7 @@
 //! Original native fixtures exercise the full selection/placement boundary, independent of vendors.
 use super::*;
 use crate::{
-    Session,
+    CommandError, Session,
     library::sources,
     part_instances::{PLACE_PART, SET_PART},
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
@@ -80,7 +80,7 @@ fn documents() -> sources::Documents {
 /// All project edits use the ordinary revision-checked shared commands.
 fn apply(session: &mut Session, command: &str, mut params: Json) {
     params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
+    session.apply_fixture(command, &params).unwrap();
 }
 /// A complete native part may be placed without a physical board or with one already registered.
 fn fixture(board: bool) -> Session {
@@ -176,6 +176,36 @@ fn manufacturer_specifications_are_distinct_from_instance_requirements() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// The public selection edit addresses its part instance by the UUID that inspection reports;
+/// a counter handle or another object's UUID is refused without changing the project.
+#[test]
+fn part_selection_addresses_the_part_instance_by_uuid() {
+    let mut session = fixture(true);
+    let params = placement(&session, true);
+    apply(&mut session, PLACE_PART, params);
+    let before = session.snapshot().unwrap();
+    let counter = before.components().next().unwrap().id();
+    let inspected = session.inspect();
+    let symbol = inspected["project"]["schematic"]["symbols"][0]["uuid"].clone();
+    let requirements = json!({"pcbcraft:tolerance":{"operator":"at_most","value":{"type":"quantity","value":"0.005","unit":"1"}}});
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    for (address, message) in [
+        (json!(counter), "expected a permanent schematic UUID"),
+        (json!("not-a-uuid"), "expected a permanent schematic UUID"),
+        (symbol, "names an object of the wrong kind"),
+    ] {
+        let params = json!({"component":address,"requirements":requirements,"expected_revision":session.revision()});
+        let error = session.apply(SET_PART, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    let uuid = inspected["project"]["components"][0]["uuid"].clone();
+    session.apply(SET_PART, &json!({"component":uuid,"requirements":requirements,"expected_revision":session.revision()})).unwrap();
+    let selected = session.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
+    assert_eq!(selected.compatibility()["status"], "does_not_meet_requirements");
+}
+
 /// One Gerber side includes compatible orderable data, omits incompatible and unselected data,
 /// and preserves known footprint/package facts across attribute dictionary resets.
 #[test]
@@ -247,7 +277,10 @@ fn primary_value_uses_canonical_units_and_fixed_part_values() {
     let before = session.snapshot().unwrap();
     assert!(
         session
-            .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"1 Ohm","expected_revision":session.revision()}))
+            .apply_fixture(
+                crate::SET_SYMBOL_FIELDS,
+                &json!({"symbol":symbol,"reference":"R1","value":"1 Ohm","expected_revision":session.revision()})
+            )
             .is_err()
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -400,7 +433,10 @@ fn native_part_clipboard_is_portable() {
     apply(&mut source, PLACE_PART, params);
     let symbol = source.project().unwrap().symbols()[0].id();
     let copied = source
-        .execute(crate::clipboard::COPY, &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":source.revision()}))
+        .execute_fixture(
+            crate::clipboard::COPY,
+            &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":source.revision()}),
+        )
         .unwrap();
     let mut target = Session::default();
     target.apply("project.new", &json!({"create_board":false})).unwrap();
@@ -494,7 +530,7 @@ fn manufacturer_selection_rejects_conflicting_pinned_dependencies() {
     session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
     let manufacturer =
         session.libraries.manufacturers_for(&Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 }).pop().unwrap();
-    let result = session.apply(
+    let result = session.apply_fixture(
         SET_PART,
         &json!({"component":component,"manufacturer":manufacturer.reference(),
         "manufacturer_digest":sources::manufacturer_digest(&manufacturer),"expected_revision":session.revision()}),

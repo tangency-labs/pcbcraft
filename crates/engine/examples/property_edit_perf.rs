@@ -44,12 +44,13 @@ fn run(path: &str, output: &str, iterations: usize) -> Result<()> {
         return Err("iterations must be 1 through 1000".into());
     }
     let bytes = persistence::read_bytes(File::open(path)?)?;
-    let project = persistence::decode_packed(&bytes)?.project;
+    // Commands address permanent UUIDs; an artifact saved before them receives IDs as on open.
+    let project = persistence::adopt_object_ids(persistence::decode_packed(&bytes)?.project)?;
     if ![8, 128].contains(&project.components().count()) || project.sheets().count() != 1 {
         return Err("use an 8- or 128-part generated artifact".into());
     }
     let placement = project.symbols().first().ok_or("missing symbol")?;
-    let symbol = placement.id();
+    let symbol = project.editor_command_params(SET_SYMBOL_FIELDS, &json!({"symbol":placement.id()}))["symbol"].clone();
     let part = project.component(placement).ok_or("missing symbol owner")?;
     let part_id = part.id();
     let mut initial = Session::default();

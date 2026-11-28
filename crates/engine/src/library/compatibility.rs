@@ -90,7 +90,7 @@ mod tests {
                 let mapping = project.default_footprint_mapping(&component, &footprint).unwrap();
                 assert_eq!(serde_json::to_value(&mapping).unwrap(), json!({"1":"2","2":"1"}));
             }
-            session.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
+            session.apply_fixture(ASSIGN_FOOTPRINT, &json!({"component":component,"library":library,"definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()})).unwrap();
         }
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         for library in ["starter", "basic-components"] {

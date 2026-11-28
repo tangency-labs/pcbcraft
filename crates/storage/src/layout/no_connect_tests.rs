@@ -15,26 +15,30 @@ fn no_connect_folder_and_archive_keep_both_instance_vocabularies() {
             for x in [0, 25_400_000] {
                 s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
             }
+            let inspected = s.inspect();
+            let first = &inspected["project"]["schematic"]["symbols"][0]["uuid"];
+            let second = &inspected["project"]["schematic"]["symbols"][1]["uuid"];
             s.apply(
                 CONNECT_PINS,
-                &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":s.revision()}),
+                &json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"},"expected_revision":s.revision()}),
             )
             .unwrap();
             if registry {
-                s.apply(nets::PROMOTE, &json!({"anchor":{"symbol":"symbol-2","terminal":"1"},"expected_revision":s.revision()})).unwrap();
+                s.apply(nets::PROMOTE, &json!({"anchor":{"symbol":first,"terminal":"1"},"expected_revision":s.revision()})).unwrap();
             }
             let before = encode_documents(s.snapshot().unwrap()).unwrap();
-            let terminal = s.project().unwrap().symbols()[0].terminals()[1];
             s.apply(
                 pcbcraft_engine::DRAW_WIRE,
-                &json!({"from":terminal.inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}),
+                &json!({"from":{"symbol":first,"terminal":"2"},"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}),
             )
             .unwrap();
-            let end = s.project().unwrap().wire_end_targets().next().unwrap().0;
-            s.apply(no_connect::SET, &json!({"target":end,"marked":true,"expected_revision":s.revision()})).unwrap();
             let p = s.snapshot().unwrap();
+            let end = p.wire_end_targets().next().unwrap().0;
+            let params = json!({"target":end,"marked":true,"expected_revision":s.revision()});
+            s.apply(no_connect::SET, p.editor_command_params(no_connect::SET, &params).as_ref()).unwrap();
             let target = p.no_connect_target(p.symbols()[1].terminals()[1]).unwrap();
-            s.apply(no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":s.revision()})).unwrap();
+            let params = json!({"target":target,"marked":true,"expected_revision":s.revision()});
+            s.apply(no_connect::SET, p.editor_command_params(no_connect::SET, &params).as_ref()).unwrap();
             let after = encode_documents(s.snapshot().unwrap()).unwrap();
             for (path, bytes) in &before {
                 if path != "project.json" && !path.starts_with("sheets/") {

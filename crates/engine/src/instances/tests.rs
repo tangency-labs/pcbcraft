@@ -16,7 +16,7 @@ fn apply(s: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
         params["expected_revision"] = json!(s.revision());
     }
-    s.apply(command, &params).unwrap();
+    s.apply_fixture(command, &params).unwrap();
 }
 
 /// Fixed byte-encoding vectors protect compatibility across platforms and independent opens.
