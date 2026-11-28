@@ -204,7 +204,7 @@ fn label_at_wire_crossing_cannot_become_bus() {
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(net_pair(&after), (joined, joined));
     };
-    let refusal = |error| matches!(error, CommandError::InvalidParams(reason) if reason == "a label touching a wire cannot become a bus label");
+    let refusal = |error| matches!(error, CommandError::InvalidParams(reason) if reason == "a label touching a pin, wire, or another contact cannot become a bus label");
     for at in [crossing, Point { x_nm: 30 * G, y_nm: 30 * G }] {
         let mut params = json!({
             "id":label.object_id(),"name":"D[0..7]","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm,
@@ -225,6 +225,66 @@ fn label_at_wire_crossing_cannot_become_bus() {
     assert_eq!(undone.wires(), routes.wires());
     let (a, b) = net_pair(&undone);
     assert_ne!(a, b);
+}
+
+/// A local marker directly on a pin is a contact, even with no wire at all.
+#[test]
+fn label_on_unwired_pin_cannot_become_bus() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let pin = resistor(&mut s, sheet, 0);
+    let id = label(&mut s, sheet, pin, "D0", "local");
+    let before = s.snapshot().unwrap();
+    let at = before.terminal_position(pin).unwrap();
+    let revision = s.revision();
+    let assert_named_pin = |project: &Project| {
+        assert!(project.wires().is_empty());
+        let graph = project.electrical_connectivity();
+        assert_eq!(graph.net_name(graph.net_index_for(pin).unwrap()), "D0");
+    };
+    assert_named_pin(&before);
+    let unchanged = |s: &Session| {
+        let after = s.snapshot().unwrap();
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_named_pin(&after);
+    };
+    let refusal = |error| matches!(error, CommandError::InvalidParams(reason) if reason == "a label touching a pin, wire, or another contact cannot become a bus label");
+    let mut params = json!({"sheet":sheet.id(),"id":id,"name":"D[0..7]","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision});
+    assert!(s.apply(SET, &params).is_err_and(refusal));
+    unchanged(&s);
+    params["dry_run"] = json!(true);
+    assert!(s.execute(SET, &params).is_err_and(refusal));
+    unchanged(&s);
+    assert!(s.apply(SET, &params).is_err_and(refusal));
+    unchanged(&s);
+    params["dry_run"] = json!(false);
+    params["x_nm"] = json!(at.x_nm + 20 * G);
+    params["keep_connected"] = json!(true);
+    assert!(s.apply(SET, &params).is_err_and(refusal));
+    unchanged(&s);
+}
+
+/// A hierarchical label shares the ordinary marker's net through its anchor alone.
+#[test]
+fn label_on_hierarchy_anchor_cannot_become_bus() {
+    let mut s = session();
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"name":"PORT","direction":"input","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD, json!({"name":"D0","style":"local","x_nm":0,"y_nm":0}));
+    let before = s.snapshot().unwrap();
+    assert!(before.wires().is_empty());
+    assert!(before.symbols().is_empty());
+    let local = &before.net_labels()[0];
+    let port = &before.hierarchical_labels()[0];
+    let graph = before.electrical_connectivity();
+    let net = graph.net_index_for_endpoint(WireEndpoint::Label(port.id)).unwrap();
+    assert_eq!(graph.net_index_for_endpoint(WireEndpoint::NetLabel(local.id)), Some(net));
+
+    let revision = s.revision();
+    let params = json!({"id":local.object_id(),"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":0,"expected_revision":revision});
+    assert!(s.apply(SET, &params).is_err_and(|error| matches!(error, CommandError::InvalidParams(reason) if reason.contains("another contact"))));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
 /// Cover the other side of the guard: a bus can overlap wires without making contact,

@@ -171,6 +171,14 @@ impl Project {
         self.named_graph.get_or_init(|| self.build_named_graph())
     }
 
+    /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
+    fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
+        self.symbols()
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
+            .chain(self.hierarchy_endpoints())
+    }
+
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label.
     fn build_named_graph(&self) -> Connectivity {
@@ -189,12 +197,7 @@ impl Project {
                 continue;
             };
             let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
-            for (end, at) in project
-                .symbols()
-                .iter()
-                .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal).zip(s.pins()))
-                .chain(project.hierarchy_endpoints())
-            {
+            for (end, at) in project.named_contact_endpoints() {
                 contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
             }
             let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
@@ -247,7 +250,7 @@ impl Project {
 impl Session {
     /// Validate an isolated candidate before publishing one undoable edit. Unknown/foreign
     /// IDs and stale revisions leave state intact; unchanged properties do not advance history.
-    /// A marker with wire contact cannot become a bus, even when the edit also moves it.
+    /// A marker touching a pin, wire, or another contact cannot become a bus, even if it moves.
     /// With keep_connected, moving captures the old marker's wire/pin contacts before updating
     /// metadata, committing the connected geometry and properties in one undo step.
     pub(crate) fn edit_net_label(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
@@ -301,9 +304,14 @@ impl Session {
                         if project.wires().iter().any(|wire| wire.endpoints().contains(&endpoint)) {
                             return Err(CommandError::InvalidParams(BUS_WIRE_ENDPOINT_REFUSAL.into()));
                         }
-                        // The named graph also connects the old anchor to every route through it.
-                        if project.wires().iter().any(|wire| wire::path_contains_point(&project.wire_path(wire), old.at)) {
-                            return Err(CommandError::InvalidParams("a label touching a wire cannot become a bus label".into()));
+                        // The named graph links the old anchor to other coincident endpoints
+                        // and to every wire route through it, even without a wire endpoint there.
+                        if project.named_contact_endpoints().any(|(other, at)| other != endpoint && at == old.at)
+                            || project.wires().iter().any(|wire| wire::path_contains_point(&project.wire_path(wire), old.at))
+                        {
+                            return Err(CommandError::InvalidParams(
+                                "a label touching a pin, wire, or another contact cannot become a bus label".into(),
+                            ));
                         }
                     }
                     // A bus label holds no contacts, so there is nothing to carry along.

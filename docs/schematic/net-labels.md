@@ -61,7 +61,9 @@ adding a bus adds no net to the export. A member with no matching name on the
 sheet creates no net either. Renaming the bus to `D[0..3]` shrinks
 its members; D4 … D7 keep their own nets. A local or global label whose text is
 `D[0..7]` stays one ordinary net with that literal name.
-An ordinary label touching a wire cannot become a bus: even inside a wire segment, the label's anchor makes an electrical connection.
+An ordinary label touching a pin, wire, or another contact cannot become a bus,
+even if the edit also moves it. Its anchor makes an electrical connection, even
+inside a wire segment.
 
 Inspection lists a bus label's `members` with the net each one joins on the
 sheet, or `null` when no ordinary label, hierarchical label or power symbol of
@@ -149,8 +151,8 @@ Both the live editor and headless MCP use these same schemas and transactions.
 
 Each sheet supports 256 text labels, with names of 1–200 characters without
 surrounding whitespace or control characters. The native writer uses
-[sheet format 10](../formats/native-project-storage.md#current-sheet-records)
-with or without labels or appearance records. Among historical formats, named
+[sheet format 10](../formats/native-project-storage.md#current-sheet-records),
+or format 11 when the sheet has parent pin positions. Among historical formats, named
 labels require sheet/3 or later, symbol field layouts require sheet/4 or later,
 and explicit label text layouts require sheet/5 or later. A bus label is an
 optional `"style": "bus"` record in the same net-label array. It does not change
