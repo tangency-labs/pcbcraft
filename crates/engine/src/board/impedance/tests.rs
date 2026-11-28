@@ -492,7 +492,7 @@ fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
 #[test]
 fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     let command = crate::command(CALCULATE_IMPEDANCE).unwrap();
-    let layers = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let layers = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(4)];
     let params = json!({
         "signal_layer": layers[0], "reference_layers": [layers[1]],
         "topology": "surface_microstrip", "mode": "inverse_width", "target_z0_milliohm": 1,
