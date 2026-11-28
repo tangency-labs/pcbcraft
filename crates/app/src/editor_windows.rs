@@ -520,6 +520,9 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::MergeSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }

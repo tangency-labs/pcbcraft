@@ -439,6 +439,50 @@ fn sheet_text_commands_are_shared_with_mcp() {
     assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
+/// The merge preview survives suppressed inspection through MCP without mutating, and
+/// `schematic.merge_sheet` folds the child sheet back into its parent as one undo step.
+#[test]
+fn merge_preview_and_apply_through_mcp_as_one_undo_step() {
+    use pcbcraft_engine::sheet_split::{MERGE, PREVIEW_MERGE, SPLIT};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for x in [0, 50_800_000] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let (from, to) = (json!({"symbol":symbols[0],"terminal":"2"}), json!({"symbol":symbols[1],"terminal":"1"}));
+    session.apply(CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":session.revision()})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    let items = json!({"symbols":[symbols[0]],"wires":[]});
+    let split = json!({"command":SPLIT,"params":{"items":items,"name":"Split","expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &split).unwrap();
+    let child = session.project().unwrap().sheets().find(|sheet| sheet.name == "Split").unwrap().target;
+
+    let before_merge = session.snapshot().unwrap();
+    let revision = session.revision();
+    let preview = json!({"command":PREVIEW_MERGE,"params":{"sheet":child.id(),"expected_revision":revision},"inspect":false});
+    let report = crate::backend::call_session(&mut session, "engine.execute", &preview).unwrap();
+    assert_eq!(report["revision"], json!(revision));
+    assert!(report.get("project").is_none());
+    assert_eq!(report["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(report["merge_preview"]["parent_sheet"], json!(main.id()));
+    assert_eq!(report["merge_preview"]["removed_ports"].as_array().map(Vec::len), Some(1));
+    assert!(std::sync::Arc::ptr_eq(&before_merge, &session.snapshot().unwrap()));
+
+    let merge = json!({"command":MERGE,"params":{"sheet":child.id(),"expected_revision":revision},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &merge).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().sheets().len(), 1);
+    assert_eq!(session.project().unwrap().symbols().len(), 2);
+
+    let root_refused = json!({"command":PREVIEW_MERGE,"params":{"sheet":main.id()},"inspect":false});
+    let refused = crate::backend::call_session(&mut session, "engine.execute", &root_refused).unwrap_err();
+    assert_eq!(refused.code(), "invalid_params");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().sheets().len(), 2);
+}
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
 #[test]
 fn no_connect_commands_and_focused_check_are_shared_with_mcp() {

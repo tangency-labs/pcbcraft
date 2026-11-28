@@ -133,3 +133,71 @@ refused, leaving the project and revision unchanged, if the resulting netlist
 would group any terminals differently or drop a net name. A net that had only
 a generated number gains the port name, so a later board update reports it as
 the same connections under a new name.
+
+## Preview a merge into the parent sheet
+
+`schematic.preview_merge_sheet` reviews folding a single-use child sheet back
+into its parent sheet without editing anything. Give it the child `sheet` UUID
+(and optionally `expected_revision`). The reply lists:
+
+- the child symbols with their part instances and designators, plus the wires,
+  junctions, net labels, free text notes (`texts`, omitted when empty) and
+  no-connect markers that would move back onto the parent sheet with their IDs
+  unchanged;
+- `removed_ports`: the child sheet's hierarchical labels and matching sheet pins
+  on the parent that will be removed and reconnected;
+- `renamed_nets`: any net whose only name came from a removed port on the child
+  sheet and will therefore revert to its generated `Net-NNNN` number after the
+  merge;
+- `offset`: the grid-aligned `(x_nm, y_nm)` shift applied to child objects.
+  When no child symbol, junction, net label or text note shares a coordinate
+  with a parent object (always true right after `schematic.split_sheet`), the
+  offset is `(0, 0)` and every object keeps its coordinates. Otherwise child
+  objects shift right of the parent's rightmost object position with a
+  4-grid-step margin;
+- `local_label_conflicts`: names shared by separate nets that would join on the
+  parent sheet, including groups with no component terminals. The check covers
+  local and global net labels, power symbols, and the parent's retained
+  hierarchical labels. The child ports being removed do not participate. Each
+  conflict includes `parent_labels` and `child_labels` containing the marker IDs
+  (`net-label-*`, `label-*` or `symbol-*`); `can_merge` is `false`. Repeated names
+  already on the same net do not conflict;
+- `designator_clashes`: any distinct part instances on parent and child that
+  share a reference designator (`can_merge` is `false`; units of the same part
+  instance on both sheets are allowed);
+- `refusal`: present only when there are no conflicts but applying the merge
+  would still be refused (for example, because it would change the netlist).
+  It gives the refusal message, and `can_merge` is `false`, so the preview
+  never offers a merge that `schematic.merge_sheet` refuses.
+
+A root or unparented sheet, a child placed more than once, a child that still
+has its own child sheets (merge one level at a time), an unknown sheet UUID and
+a stale `expected_revision` are refused. The revision, undo history and project
+files do not change, and read-only sessions may run it.
+
+## Merge a child sheet into its parent
+
+When viewing a child sheet, choose **Merge into Parent Sheet…** from the
+**Sheets** ribbon group's menu. The form shows the engine's preview: how many
+objects move back into the parent, which hierarchical ports are removed, whether
+an offset is needed, and any sheet-local name conflicts or designator clashes.
+When conflicts or clashes exist, **Merge Sheet** stays disabled. Cancel leaves
+the project unchanged. A successful merge opens the parent sheet in the pane
+where the merge started.
+
+`schematic.merge_sheet` applies the same plan with `sheet` and
+`expected_revision` as one undo step. Child symbols, part instances, wires,
+junctions, net labels and free text notes move onto the parent sheet with their
+IDs preserved.
+The sheet symbol, hierarchical ports and child sheet are removed, and boundary
+nets are reconnected without changing which component terminals are connected.
+Nets with component terminals keep their persistent IDs; a net without
+component terminals can receive a new ID when it moves to another sheet.
+Non-port net names stay intact. A net whose only name came from a removed port
+reverts to its generated number, so a later board update can report the same
+connections under a new name. Splitting a selection onto a new sheet and
+immediately merging it back leaves part instance IDs, designators, fields,
+persistent IDs of nets with component terminals, and board update previews
+unchanged. Any sheet-local name conflict, designator clash (never re-annotated
+silently), structural refusal or netlist mismatch leaves the project, revision
+and history unchanged.

@@ -135,23 +135,25 @@
 - Duplicate repair and full renumbering remain in
   [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
-## Sheet split
+## Sheet split and merge
 
 ### Available
 
-- [Read-only `schematic.preview_split_sheet`](../schematic/hierarchical-sheets.md#preview-a-split-to-a-new-sheet)
-  and [`schematic.split_sheet`](../schematic/hierarchical-sheets.md#move-a-selection-to-a-new-sheet) in the
-  engine and live/headless MCP, and a Move to New Sheet… form from the schematic context menu and
-  Sheets ribbon menu.
+- [Read-only `schematic.preview_split_sheet`](../schematic/hierarchical-sheets.md#preview-a-split-to-a-new-sheet),
+  [`schematic.split_sheet`](../schematic/hierarchical-sheets.md#move-a-selection-to-a-new-sheet),
+  [read-only `schematic.preview_merge_sheet`](../schematic/hierarchical-sheets.md#preview-a-merge-into-the-parent-sheet)
+  and [`schematic.merge_sheet`](../schematic/hierarchical-sheets.md#merge-a-child-sheet-into-its-parent) in the
+  engine and live/headless MCP, plus a Move to New Sheet… form from the schematic context menu and
+  Sheets ribbon menu and a Merge into Parent Sheet… form in the Sheets ribbon menu.
 - Moved symbols, wires and part instances keep their IDs.
-- Boundary nets become hierarchical labels and sheet pins with previewed names and directions;
-  global or power nets need no port.
-- One undo step, refused if the netlist would change.
+- Boundary nets become or fold back through hierarchical labels and sheet pins with previewed
+  names, directions, offsets and conflict checks; global or power nets need no port.
+- One undo step, refused if the netlist would change or on sheet-local name or designator conflicts.
 
 ### Remaining scope
 
-- Merging sheets back, choosing port names or directions in the form, and splits that need assembly
-  variants.
+- Choosing port names or directions in the split form, multi-use sheet instances, and splits that
+  need assembly variants.
 
 ## Implementation notes
 

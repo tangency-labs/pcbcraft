@@ -2,10 +2,12 @@
 //! canvas menu, a typed name, a refused name, an empty name, keyboard use, a richer plan
 //! and a refusal when moving.
 use super::*;
+use crate::editor_view::DocumentTarget;
 use pcbcraft_engine::{
     CONNECT_PINS, PLACE_RESISTOR,
     library::sources,
     persistence::{Documents, encode_documents},
+    schematic::{GRID_NM, WireEndpoint},
     selection::Selection,
 };
 
@@ -352,4 +354,170 @@ fn split_form_shows_a_refusal_from_the_move_under_the_plan() {
     h.get_by_label("Ports (1)");
     assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Sheet 2"));
     assert_eq!(documents(&h), before);
+}
+
+/// Merge into Parent Sheet… is unavailable on the root sheet, opens from the Sheets ribbon
+/// menu on a child sheet, shows the moved objects and removed ports, keeps Cancel inert,
+/// and merges the child sheet back into its parent as one undo step, showing the parent.
+#[test]
+fn merge_form_folds_child_sheet_into_parent_and_cancel_changes_nothing() {
+    let mut h = split_harness();
+    // On the root sheet, Merge into Parent Sheet… is disabled and begin_merge_sheet is inert.
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    assert!(h.get_by_label("Merge into Parent Sheet…").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().begin_merge_sheet();
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // Split one resistor onto a child sheet, then switch the active view to that child.
+    open(&mut h);
+    click(&mut h, "Move to Sheet");
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.sheets().len(), 2);
+    let child = project.sheets().find(|sheet| sheet.name == "Sheet 2").unwrap().target;
+    let parent = project.parent_sheet(child).unwrap();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.open_sheet", &json!({"view":view.0,"sheet":child.id()})).unwrap();
+    h.run();
+
+    // Open Merge into Parent Sheet…, check the preview, and verify Cancel leaves bytes intact.
+    let mut pre_merge = documents(&h);
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    click(&mut h, "Merge into Parent Sheet…");
+    assert!(matches!(h.state().dialog, Dialog::MergeSheet(_)));
+    h.get_by_label("Ports removed (1)");
+    assert!(!h.get_by_label("Merge Sheet").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(documents(&h), pre_merge);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(child)));
+
+    // Reopen and apply Merge Sheet as one undo step.
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    click(&mut h, "Merge into Parent Sheet…");
+    click(&mut h, "Merge Sheet");
+    if let Dialog::MergeSheet(edit) = &h.state().dialog {
+        panic!("Merge Sheet left the form open: error {:?}, message {:?}", edit.error, h.state().message);
+    }
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().sheets().len(), 1);
+    assert_eq!(h.state().session.project().unwrap().symbols().len(), 2);
+    assert!(!h.state().views.active.unavailable());
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(parent)));
+    let merged_project: Value = serde_json::from_slice(&documents(&h)["project.json"]).unwrap();
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+
+    // Undo restores the authored content, but keeps the allocation watermark from merge.
+    let mut undone = documents(&h);
+    let mut undone_project: Value = serde_json::from_slice(&undone.remove("project.json").unwrap()).unwrap();
+    let pre_merge_project: Value = serde_json::from_slice(&pre_merge.remove("project.json").unwrap()).unwrap();
+    let key = "numeric_id_high_water";
+    assert!(merged_project[key].as_u64().unwrap() >= pre_merge_project[key].as_u64().unwrap());
+    assert_eq!(undone_project[key], merged_project[key]);
+    undone_project[key] = pre_merge_project[key].clone();
+    assert_eq!(undone_project, pre_merge_project);
+    assert_eq!(undone, pre_merge);
+}
+
+/// Wire two same-name markers onto separate pins through the app. The merge form must refuse
+/// the conflict without edits, then succeed and preserve both wires after a label is renamed.
+#[test]
+fn merge_form_lists_local_label_conflict_and_disables_apply() {
+    let mut h = split_harness();
+    open(&mut h);
+    click(&mut h, "Move to Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let main = h.state().session.project().unwrap().sheets().next().unwrap().target;
+    let child = h.state().session.project().unwrap().sheets().find(|sheet| sheet.name == "Sheet 2").unwrap().target;
+    let mut fixtures = Vec::new();
+    for sheet in [main, child] {
+        let project = h.state().session.project().unwrap().for_sheet(sheet).unwrap();
+        let sym = &project.symbols()[0];
+        let pin_num = if sheet == main { "2" } else { "1" };
+        let pin = WireEndpoint::Terminal(sym.terminals().into_iter().find(|t| t.number() == pin_num).unwrap());
+        let at = project.endpoint_position(pin).unwrap();
+        let y_nm = at.y_nm + GRID_NM;
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet.id(),"name":"CLK","style":"local","x_nm":at.x_nm,"y_nm":y_nm,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        assert!(h.state().session.revision() > rev);
+        let project = h.state().session.project().unwrap().for_sheet(sheet).unwrap();
+        let label = project.net_labels().last().unwrap();
+        let label_id = label.object_id();
+        let end = WireEndpoint::NetLabel(label.id);
+        assert_ne!(project.endpoint_position(end), Some(at));
+        let graph = project.electrical_connectivity();
+        assert!(graph.net_index_for_endpoint(end).is_some());
+        assert_ne!(graph.net_index_for_endpoint(pin), graph.net_index_for_endpoint(end), "marker must need a wire");
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::DRAW_WIRE, &json!({"sheet":sheet.id(),"from":pin.inspect(),"to":end.inspect(),"bends":[],"expected_revision":rev}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        assert!(h.state().session.revision() > rev);
+        let project = h.state().session.project().unwrap().for_sheet(sheet).unwrap();
+        let wire = project.wires().iter().find(|wire| wire.endpoints().contains(&pin) && wire.endpoints().contains(&end)).unwrap();
+        let graph = project.electrical_connectivity();
+        let net = graph.net_index_for_endpoint(pin).unwrap();
+        assert_eq!(graph.net_index_for_endpoint(end), Some(net));
+        fixtures.push((label_id, at.x_nm, y_nm, wire.id(), pin, end));
+    }
+    let graph = h.state().session.project().unwrap().electrical_connectivity();
+    assert_ne!(graph.net_index_for_endpoint(fixtures[0].4), graph.net_index_for_endpoint(fixtures[1].4));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.open_sheet", &json!({"view":view.0,"sheet":child.id()})).unwrap();
+    h.run();
+
+    let before = documents(&h);
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    click(&mut h, "Merge into Parent Sheet…");
+    assert!(matches!(h.state().dialog, Dialog::MergeSheet(_)));
+    h.get_by_label("Sheet-local name conflicts");
+    assert!(h.query_by_label_contains("CLK").is_some());
+    assert!(h.get_by_label("Merge Sheet").accesskit_node().is_disabled());
+    assert_eq!(documents(&h), before);
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(documents(&h), before);
+
+    let (child_label, x_nm, y_nm, ..) = &fixtures[1];
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::net_labels::SET,
+        &json!({"sheet":child.id(),"id":child_label,"name":"CHILD_CLK","style":"local","x_nm":x_nm,"y_nm":y_nm,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert!(h.state().session.revision() > rev);
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    click(&mut h, "Merge into Parent Sheet…");
+    assert!(matches!(h.state().dialog, Dialog::MergeSheet(_)));
+    assert!(h.query_by_label("Sheet-local name conflicts").is_none());
+    assert!(!h.get_by_label("Merge Sheet").accesskit_node().is_disabled());
+    click(&mut h, "Merge Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.sheets().len(), 1);
+    assert!(project.for_sheet(child).is_none());
+    let parent = project.for_sheet(main).unwrap();
+    let graph = parent.electrical_connectivity();
+    for (label, _, _, wire, pin, end) in &fixtures {
+        assert!(parent.net_labels().iter().any(|marker| marker.object_id() == *label));
+        assert!(parent.wires().iter().any(|edge| edge.id() == *wire && edge.endpoints().contains(pin) && edge.endpoints().contains(end)));
+        let net = graph.net_index_for_endpoint(*pin).unwrap();
+        assert_eq!(graph.net_index_for_endpoint(*end), Some(net));
+    }
+    assert_ne!(graph.net_index_for_endpoint(fixtures[0].4), graph.net_index_for_endpoint(fixtures[1].4));
 }

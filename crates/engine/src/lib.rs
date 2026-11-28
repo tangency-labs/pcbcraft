@@ -2030,6 +2030,18 @@ const CATALOG: &[Command] = &[
         params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..ANCHOR_X }, Param { required: false, ..ANCHOR_Y }, EXPECTED_REVISION],
     },
     Command {
+        id: sheet_split::PREVIEW_MERGE,
+        title: "Preview Merge into Parent Sheet",
+        summary: "Review merging a single-use child sheet back into its parent sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset, and any sheet-local name or designator conflicts.",
+        params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: sheet_split::MERGE,
+        title: "Merge into Parent Sheet",
+        summary: "Merge a single-use child sheet back into its parent sheet as one undo step. Symbols, part instances, wires and labels keep their IDs; boundary ports and the sheet symbol are removed and reconnected so the netlist is unchanged. Refuses root sheets, multi-use sheets, sheets with children, and sheet-local name or designator conflicts.",
+        params: &[sheets::SHEET, EXPECTED_REVISION],
+    },
+    Command {
         id: annotation::PREVIEW,
         title: "Preview schematic annotation",
         summary: "Review reference designators without editing. Propose the lowest free references for unlocked placeholders and report duplicates.",
@@ -4124,6 +4136,8 @@ impl Session {
             | annotation::APPLY
             | sheet_split::PREVIEW
             | sheet_split::SPLIT
+            | sheet_split::PREVIEW_MERGE
+            | sheet_split::MERGE
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
             | PLACE_FOOTPRINT
@@ -4348,6 +4362,10 @@ impl Session {
         if id == sheet_split::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_split(params);
+        }
+        if id == sheet_split::PREVIEW_MERGE {
+            self.validate_project_command(id, params)?;
+            return self.preview_merge(params);
         }
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -4774,6 +4792,8 @@ impl Session {
                 | annotation::APPLY
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
+                | sheet_split::PREVIEW_MERGE
+                | sheet_split::MERGE
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
                 | PLACE_FOOTPRINT
@@ -5017,6 +5037,10 @@ impl Session {
                 self.preview_split(params)?;
             }
             sheet_split::SPLIT => self.split_sheet(params)?,
+            sheet_split::PREVIEW_MERGE => {
+                self.preview_merge(params)?;
+            }
+            sheet_split::MERGE => self.merge_sheet(params)?,
             wire::cleanup::PREVIEW => {
                 self.preview_wire_cleanup(params)?;
             }

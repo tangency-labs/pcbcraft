@@ -12707,6 +12707,26 @@
         "type": "object"
       }
     },
+    "schematic.merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.mirror_items": {
       "params": {
         "additionalProperties": false,
@@ -14006,6 +14026,25 @@
           "style",
           "text",
           "spacing_nm"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.preview_merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet"
         ],
         "type": "object"
       }

@@ -1,0 +1,774 @@
+use super::*;
+use crate::{
+    CONNECT_PINS, DRAW_WIRE, PLACE_RESISTOR, PLACE_SYMBOL, PLACE_UNIT, SET_SYMBOL_FIELDS, SheetTarget,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition::basic_components,
+        update::{Baseline, SourceCapture, preview},
+    },
+    error_codes::ErrorCode,
+    hierarchy::{ADD_LABEL, CREATE_CHILD},
+    library::sources::{LOAD, symbol_digest},
+    net_labels,
+    persistence::{decode_documents, encode_documents},
+    schematic::{GRID_NM, Point, wiring::Terminal},
+    session_scope::SessionScope,
+    sheet_split::SPLIT,
+};
+
+fn apply(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+fn resistor(s: &mut Session, sheet: SheetTarget, x: i64, y: i64) -> String {
+    apply(s, PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":x,"y_nm":y}));
+    s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().id()
+}
+
+fn pin(symbol: &str, terminal: &str) -> Value {
+    json!({"symbol":symbol,"terminal":terminal})
+}
+
+fn terminal(symbol: &str, number: &str) -> WireEndpoint {
+    WireEndpoint::Terminal(Terminal::parse(&pin(symbol, number)).unwrap())
+}
+
+fn connect(s: &mut Session, sheet: SheetTarget, from: Value, to: Value) {
+    apply(s, CONNECT_PINS, json!({"sheet":sheet.id(),"from":from,"to":to}));
+}
+
+/// Join fixture endpoints with a nonzero route and an orthogonal bend when needed.
+fn draw_fixture_wire(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndpoint) {
+    let view = s.project().unwrap().for_sheet(sheet).unwrap();
+    let start = view.endpoint_position(from).unwrap();
+    let end = view.endpoint_position(to).unwrap();
+    assert_ne!(start, end, "fixture endpoints must be distinct");
+    let bends = if start.x_nm != end.x_nm && start.y_nm != end.y_nm { vec![Point { x_nm: end.x_nm, y_nm: start.y_nm }] } else { Vec::new() };
+    apply(s, DRAW_WIRE, json!({"sheet":sheet.id(),"from":from.inspect(),"to":to.inspect(),"bends":bends}));
+}
+
+/// Place a text marker and return its stable wire endpoint.
+fn text_label(s: &mut Session, sheet: SheetTarget, name: &str, style: &str, at: Point) -> WireEndpoint {
+    apply(s, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+    WireEndpoint::NetLabel(s.project().unwrap().for_sheet(sheet).unwrap().net_labels().last().unwrap().id)
+}
+
+/// Wire a local net name one grid step off the pin, clear of the horizontal fixture routes.
+fn local_label(s: &mut Session, sheet: SheetTarget, at_end: WireEndpoint, name: &str) -> String {
+    let at = s.project().unwrap().for_sheet(sheet).unwrap().endpoint_position(at_end).unwrap();
+    let end = text_label(s, sheet, name, "local", Point { x_nm: at.x_nm, y_nm: at.y_nm + GRID_NM });
+    draw_fixture_wire(s, sheet, at_end, end);
+    end.inspect()["net_label"].as_str().unwrap().to_owned()
+}
+
+/// Create a distinct single-use child with room for fixture wiring.
+fn add_child(s: &mut Session, parent: SheetTarget, name: &str) -> SheetTarget {
+    apply(s, CREATE_CHILD, json!({"sheet":parent.id(),"name":name,"x_nm":20 * GRID_NM,"y_nm":20 * GRID_NM}));
+    s.project().unwrap().sheets().find(|sheet| sheet.name == name).unwrap().target
+}
+
+/// Place the bundled ground definition with a power name supplied by the component value.
+fn power_marker(s: &mut Session, sheet: SheetTarget, name: &str, at: Point) -> (WireEndpoint, String) {
+    let definition = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    apply(
+        s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),
+            "definition_digest":digest,"value":name,"x_nm":at.x_nm,"y_nm":at.y_nm}),
+    );
+    let view = s.project().unwrap().for_sheet(sheet).unwrap();
+    let id = view.symbols().last().unwrap().id();
+    (terminal(&id, "1"), id)
+}
+
+/// Verify an actionable conflict instead of the generic netlist refusal. Neither preview
+/// nor failed apply may change the exact snapshot or revision.
+fn assert_named_merge_refusal(s: &mut Session, child: SheetTarget, name: &str, parent: &str, moved: &str) {
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let params = json!({"sheet":child.id(),"expected_revision":revision});
+    let body = &s.execute(PREVIEW_MERGE, &params).unwrap()["merge_preview"];
+    assert_eq!(body["can_merge"], json!(false));
+    assert_eq!(body["local_label_conflicts"], json!([{"name":name,"parent_labels":[parent],"child_labels":[moved]}]));
+    assert!(body.get("refusal").is_none());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let error = s.apply(MERGE, &params).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.to_string().contains(&format!("sheet-local name(s): {name}")), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+fn snapshot_part_summary(project: &Project) -> Vec<(String, String, String)> {
+    let mut rows: Vec<_> =
+        project.all_symbols().map(|symbol| (symbol.component_id(), project.reference(symbol), project.value(symbol).to_owned())).collect();
+    rows.sort();
+    rows
+}
+
+/// Maps each terminal-bearing net's sorted terminals to its persistent ID, if assigned.
+/// Nets without terminals are skipped.
+fn terminal_net_ids(project: &Project) -> BTreeMap<Vec<Terminal>, Option<Uuid>> {
+    let graph = project.electrical_connectivity();
+    let persistent = project.persistent_net_ids().unwrap();
+    let mut out = BTreeMap::new();
+    for (index, terminals) in graph.nets.iter().enumerate() {
+        if terminals.is_empty() {
+            continue;
+        }
+        let mut sorted = terminals.clone();
+        sorted.sort();
+        out.insert(sorted, persistent.get(index).copied().flatten());
+    }
+    out
+}
+
+/// Start -> split -> merge restores part instance IDs, designators, fields, persistent net
+/// IDs, coordinates, and produces a no-op board update preview for both named and unnamed
+/// boundary nets. One undo restores pre-merge content without rewinding the allocation watermark.
+#[test]
+fn split_then_merge_restores_identities_nets_and_board_noop() {
+    for named in [true, false] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let main = s.project().unwrap().sheet_target();
+        let r1 = resistor(&mut s, main, 0, 0);
+        let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+        connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+        apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":main.id(),"symbol":r1,"reference":"R1","value":"10k","x_nm":0,"y_nm":0}));
+        if named {
+            local_label(&mut s, main, terminal(&r2, "1"), "SIG");
+        }
+        let parts: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.component_id()).collect();
+        let definition = basic_components("resistor-0402").unwrap();
+        for (index, part) in parts.iter().enumerate() {
+            apply(
+                &mut s,
+                ASSIGN_FOOTPRINT,
+                json!({"component":part,"library":definition.library,"definition":definition.id,
+                    "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+            );
+            apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000}));
+        }
+
+        let start = s.snapshot().unwrap();
+        let start_parts = snapshot_part_summary(&start);
+        let start_nets = terminal_net_ids(&start);
+        let capture = |project: &Project, id: u128| {
+            let source = SourceCapture { capture_id: Uuid::from_u128(id), content_digest: "a".repeat(64) };
+            Baseline::proposed(project, &Baseline::current_choices(project), source).unwrap()
+        };
+        let accepted = capture(&start, 1);
+
+        apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1.clone()],"wires":[]},"name":"Child"}));
+        let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+        let pre_merge = s.snapshot().unwrap();
+        let pre_merge_rev = s.revision();
+
+        let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id(),"expected_revision":pre_merge_rev})).unwrap();
+        assert_eq!(report["revision"], json!(pre_merge_rev));
+        assert!(Arc::ptr_eq(&pre_merge, &s.snapshot().unwrap()), "preview must not mutate");
+        let preview_body = &report["merge_preview"];
+        assert_eq!(preview_body["can_merge"], json!(true));
+        assert_eq!(preview_body["sheet"], json!(child.id()));
+        assert_eq!(preview_body["parent_sheet"], json!(main.id()));
+        assert_eq!(preview_body["symbols"].as_array().map(Vec::len), Some(1));
+        assert_eq!(preview_body["symbols"][0]["symbol"], json!(r1));
+        assert_eq!(preview_body["removed_ports"].as_array().map(Vec::len), Some(1));
+        assert_eq!(preview_body["offset"], json!({"x_nm":0,"y_nm":0}));
+        assert_eq!(preview_body["local_label_conflicts"], json!([]));
+        assert_eq!(preview_body["designator_clashes"], json!([]));
+
+        apply(&mut s, MERGE, json!({"sheet":child.id()}));
+        let after = s.snapshot().unwrap();
+        assert_eq!(after.sheets().len(), 1);
+        assert!(after.for_sheet(main).unwrap().sheet_symbols().is_empty());
+        assert_eq!(snapshot_part_summary(&after), start_parts);
+        assert_eq!(terminal_net_ids(&after), start_nets);
+        let main_view = after.for_sheet(main).unwrap();
+        let moved_r1 = main_view.symbols().iter().find(|sym| sym.id() == r1).unwrap();
+        assert_eq!(moved_r1.position, Point { x_nm: 0, y_nm: 0 });
+
+        let update = preview(&accepted, &capture(&after, 2)).unwrap();
+        assert!(update.is_noop(), "named={named}: {:?} {:?}", update.removed_nets, update.added_nets);
+
+        let merged_docs = encode_documents(after.clone()).unwrap();
+        let reopened = decode_documents(&merged_docs).unwrap();
+        assert_eq!(encode_documents(reopened).unwrap(), merged_docs);
+
+        s.apply("edit.undo", &Value::Null).unwrap();
+        let undone = s.snapshot().unwrap();
+        assert_eq!(undone.numeric_id_high_water, after.numeric_id_high_water);
+        crate::assert_same_content(&pre_merge, &undone);
+        s.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), merged_docs);
+    }
+}
+
+/// Merging refuses root sheets, unknown IDs, nested child sheets (until their children are
+/// merged first), multi-use child sheets, and stale revisions without mutating the project.
+#[test]
+fn merge_refuses_root_multi_use_and_nested_children() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+
+    // Root sheet is refused.
+    let before = s.snapshot().unwrap();
+    let err = s.execute(PREVIEW_MERGE, &json!({"sheet":main.id()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Unknown UUID is refused.
+    let err = s.execute(PREVIEW_MERGE, &json!({"sheet":Uuid::from_u128(999)})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+
+    // Split main -> Child -> Grandchild.
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1.clone()],"wires":[]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+    apply(&mut s, CREATE_CHILD, json!({"sheet":child.id(),"name":"Grandchild","x_nm":20 * GRID_NM,"y_nm":20 * GRID_NM}));
+    let grandchild = s.project().unwrap().sheets().find(|sheet| sheet.name == "Grandchild").unwrap().target;
+
+    // Stale revision on MERGE is refused.
+    let stale = s.apply(MERGE, &json!({"sheet":grandchild.id(),"expected_revision":s.revision().saturating_sub(1)})).unwrap_err();
+    assert_eq!(stale.code(), ErrorCode::StaleRevision);
+
+    // Child with its own child sheet is refused (one level at a time).
+    let err = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert!(err.to_string().contains("child sheets"), "{err}");
+
+    // Merging grandchild first unblocks merging child.
+    apply(&mut s, MERGE, json!({"sheet":grandchild.id()}));
+    // A merge into a non-root parent still publishes the canonical root projection.
+    assert_eq!(s.project().unwrap().sheet_target(), main);
+    assert_eq!(s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"]["can_merge"], json!(true));
+
+    // A child placed more than once is refused.
+    let mut multi = crate::Project::clone(&s.snapshot().unwrap());
+    let duplicate = multi.sheets[0].subsheets[0].clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut multi.sheets)[0].subsheets).push(crate::hierarchy::SheetSymbol { id: duplicate.id + 1000, ..duplicate });
+    let err = merge_plan(&multi, child.id()).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert!(err.to_string().contains("more than once"), "{err}");
+}
+
+/// Two separate nets sharing a local label name across parent and child are listed in the
+/// dry run and refused on apply. Two local labels on the same net (connected via a port)
+/// are not a conflict.
+#[test]
+fn merge_reports_and_refuses_local_label_name_conflicts() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1.clone()],"wires":[]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    // Place local label "CLK" on two DIFFERENT nets: r2 pin 2 (parent) and r1 pin 1 (child).
+    let parent_label = local_label(&mut s, main, terminal(&r2, "2"), "CLK");
+    let child_label = local_label(&mut s, child, terminal(&r1, "1"), "CLK");
+
+    let before = s.snapshot().unwrap();
+    let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let body = &report["merge_preview"];
+    assert_eq!(body["can_merge"], json!(false));
+    let conflicts = body["local_label_conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["name"], json!("CLK"));
+    assert_eq!(conflicts[0]["parent_labels"], json!([parent_label]));
+    assert_eq!(conflicts[0]["child_labels"], json!([child_label]));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":s.revision()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert!(err.to_string().contains("CLK"), "{err}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Rename the child label to remove the conflict, and add matching "SIG" labels on the
+    // SAME shared net across parent and child -> no conflict, merge succeeds.
+    apply(&mut s, net_labels::DELETE, json!({"sheet":child.id(),"id":child_label}));
+    local_label(&mut s, main, terminal(&r2, "1"), "SIG");
+    local_label(&mut s, child, terminal(&r1, "2"), "SIG");
+    let clean = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(clean["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(clean["merge_preview"]["local_label_conflicts"], json!([]));
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    assert_eq!(s.project().unwrap().sheets().len(), 1);
+}
+
+/// Local text conflicts with global text on either side, even when one or both name groups
+/// have no terminals. Floating groups still have independent connectivity identities.
+#[test]
+fn merge_refuses_local_global_label_collisions_in_both_directions() {
+    for styles in [["local", "global"], ["global", "local"]] {
+        for wired in [[true, true], [true, false], [false, true], [false, false]] {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({})).unwrap();
+            let parent = s.project().unwrap().sheet_target();
+            let child = add_child(&mut s, parent, "Child");
+            let mut ends = Vec::new();
+            for (i, sheet) in [parent, child].into_iter().enumerate() {
+                let x = i as i64 * 40 * GRID_NM;
+                let marker = text_label(&mut s, sheet, "VCC", styles[i], Point { x_nm: x, y_nm: 4 * GRID_NM });
+                if wired[i] {
+                    let r = resistor(&mut s, sheet, x, 0);
+                    draw_fixture_wire(&mut s, sheet, terminal(&r, "1"), marker);
+                }
+                ends.push(marker);
+            }
+            let graph = s.project().unwrap().borrowed_electrical_connectivity();
+            let a = graph.net_index_for_endpoint(ends[0]).unwrap();
+            let b = graph.net_index_for_endpoint(ends[1]).unwrap();
+            assert_ne!(a, b);
+            assert_eq!([!graph.nets[a].is_empty(), !graph.nets[b].is_empty()], wired);
+            assert_named_merge_refusal(
+                &mut s,
+                child,
+                "VCC",
+                ends[0].inspect()["net_label"].as_str().unwrap(),
+                ends[1].inspect()["net_label"].as_str().unwrap(),
+            );
+        }
+    }
+}
+
+/// A native supply symbol participates in the same local name check regardless of which
+/// sheet it is on, even when the local label has no terminals and the supply is unwired.
+#[test]
+fn merge_refuses_local_power_name_collisions_in_both_directions() {
+    for power_on_child in [false, true] {
+        for local_wired in [false, true] {
+            for power_wired in [false, true] {
+                let mut s = Session::default();
+                s.apply("project.new", &json!({})).unwrap();
+                let parent = s.project().unwrap().sheet_target();
+                let child = add_child(&mut s, parent, "Child");
+                let (local_sheet, supply_sheet) = if power_on_child { (parent, child) } else { (child, parent) };
+                let local = text_label(&mut s, local_sheet, "GND", "local", Point { x_nm: 0, y_nm: 4 * GRID_NM });
+                let (power, symbol) = power_marker(&mut s, supply_sheet, "GND", Point { x_nm: 40 * GRID_NM, y_nm: 4 * GRID_NM });
+                if local_wired {
+                    let r = resistor(&mut s, local_sheet, 0, 0);
+                    draw_fixture_wire(&mut s, local_sheet, terminal(&r, "1"), local);
+                }
+                if power_wired {
+                    let r = resistor(&mut s, supply_sheet, 40 * GRID_NM, 0);
+                    draw_fixture_wire(&mut s, supply_sheet, terminal(&r, "1"), power);
+                }
+                let graph = s.project().unwrap().borrowed_electrical_connectivity();
+                let a = graph.net_index_for_endpoint(local).unwrap();
+                let b = graph.net_index_for_endpoint(power).unwrap();
+                assert_ne!(a, b);
+                assert_eq!(graph.nets[a].len(), usize::from(local_wired));
+                assert_eq!(graph.nets[b].len(), 1 + usize::from(power_wired));
+                let id = local.inspect()["net_label"].as_str().unwrap().to_owned();
+                let (parent_id, child_id) = if power_on_child { (&id, &symbol) } else { (&symbol, &id) };
+                assert_named_merge_refusal(&mut s, child, "GND", parent_id, child_id);
+            }
+        }
+    }
+}
+
+/// A hierarchical label on the retained parent still owns its name in a three-level tree.
+/// A local or global label folded in from the leaf must not join its independent net to it.
+#[test]
+fn merge_refuses_leaf_labels_colliding_with_a_retained_parent_port() {
+    for style in ["local", "global"] {
+        for child_wired in [false, true] {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({})).unwrap();
+            let root = s.project().unwrap().sheet_target();
+            let parent = add_child(&mut s, root, "Parent");
+            let child = add_child(&mut s, parent, "Child");
+            apply(&mut s, ADD_LABEL, json!({"sheet":parent.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":4 * GRID_NM}));
+            let view = s.project().unwrap().for_sheet(parent).unwrap();
+            let port = view.hierarchical_labels()[0].id;
+            let r = resistor(&mut s, parent, 0, 0);
+            draw_fixture_wire(&mut s, parent, terminal(&r, "1"), WireEndpoint::Label(port));
+            let moved = text_label(&mut s, child, "SIG", style, Point { x_nm: 40 * GRID_NM, y_nm: 4 * GRID_NM });
+            if child_wired {
+                let r = resistor(&mut s, child, 40 * GRID_NM, 0);
+                draw_fixture_wire(&mut s, child, terminal(&r, "1"), moved);
+            }
+            let graph = s.project().unwrap().borrowed_electrical_connectivity();
+            let a = graph.net_index_for_endpoint(WireEndpoint::Label(port)).unwrap();
+            assert_eq!(graph.net_index_for_endpoint(WireEndpoint::SheetPin(port)), Some(a));
+            let b = graph.net_index_for_endpoint(moved).unwrap();
+            assert_ne!(a, b);
+            assert_eq!(graph.nets[a].len(), 1);
+            assert_eq!(graph.nets[b].len(), usize::from(child_wired));
+            assert_named_merge_refusal(&mut s, child, "SIG", &format!("label-{port}"), moved.inspect()["net_label"].as_str().unwrap());
+        }
+    }
+}
+
+/// A same-name child hierarchical port that disappears is not a name participant. Its
+/// empty group can vanish without shorting or removing the retained parent's own port.
+#[test]
+fn merge_ignores_the_removal_of_a_same_name_child_port() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    let parent = add_child(&mut s, root, "Parent");
+    let child = add_child(&mut s, parent, "Child");
+    let [kept, removed] = [parent, child].map(|sheet| {
+        apply(&mut s, ADD_LABEL, json!({"sheet":sheet.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":0}));
+        s.project().unwrap().for_sheet(sheet).unwrap().hierarchical_labels()[0].id
+    });
+    let before = s.project().unwrap().borrowed_electrical_connectivity();
+    let a = before.net_index_for_endpoint(WireEndpoint::Label(kept)).unwrap();
+    let b = before.net_index_for_endpoint(WireEndpoint::Label(removed)).unwrap();
+    assert_ne!(a, b);
+    assert!(before.nets[a].is_empty() && before.nets[b].is_empty());
+    let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let preview = &report["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    assert_eq!(preview["local_label_conflicts"], json!([]));
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let after = s.project().unwrap().borrowed_electrical_connectivity();
+    let net = after.net_index_for_endpoint(WireEndpoint::Label(kept)).unwrap();
+    assert_eq!(after.net_index_for_endpoint(WireEndpoint::SheetPin(kept)), Some(net));
+    assert_eq!(after.net_index_for_endpoint(WireEndpoint::Label(removed)), None);
+    assert_eq!(after.net_index_for_endpoint(WireEndpoint::SheetPin(removed)), None);
+}
+
+/// Repeated global names are safe when they already share a single group: two floating
+/// global labels (zero terminals) or a global label and an actual power symbol.
+#[test]
+fn merge_allows_same_net_global_markers_with_or_without_terminals() {
+    for power in [false, true] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let parent = s.project().unwrap().sheet_target();
+        let child = add_child(&mut s, parent, "Child");
+        let a = text_label(&mut s, parent, "GND", "global", Point { x_nm: 0, y_nm: 0 });
+        let at = Point { x_nm: 40 * GRID_NM, y_nm: 0 };
+        let b = if power { power_marker(&mut s, child, "GND", at).0 } else { text_label(&mut s, child, "GND", "global", at) };
+        let before = s.project().unwrap().borrowed_electrical_connectivity();
+        let net = before.net_index_for_endpoint(a).unwrap();
+        assert_eq!(before.net_index_for_endpoint(b), Some(net));
+        assert_eq!(before.nets[net].len(), usize::from(power));
+        let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+        assert_eq!(preview["merge_preview"]["local_label_conflicts"], json!([]));
+        assert_eq!(preview["merge_preview"]["can_merge"], json!(true), "{preview}");
+        apply(&mut s, MERGE, json!({"sheet":child.id()}));
+        let project = s.project().unwrap();
+        assert_eq!(project.sheets().len(), 1);
+        let after = project.borrowed_electrical_connectivity();
+        let net = after.net_index_for_endpoint(a).unwrap();
+        assert_eq!(after.net_index_for_endpoint(b), Some(net));
+        assert_eq!(after.nets[net].len(), usize::from(power));
+    }
+}
+
+/// Even without a repeated name, folding a floating label onto a parent wire endpoint would
+/// short two previously independent groups. The final netlist guard must refuse it.
+#[test]
+fn merge_guard_refuses_a_floating_label_contact_short() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let parent = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, parent, "Child");
+    let r = resistor(&mut s, parent, 0, 0);
+    let pin = terminal(&r, "1");
+    local_label(&mut s, parent, pin, "PARENT");
+    let at = s.project().unwrap().for_sheet(parent).unwrap().endpoint_position(pin).unwrap();
+    let moved = text_label(&mut s, child, "FLOATING", "local", at);
+    let before = s.snapshot().unwrap();
+    let graph = before.borrowed_electrical_connectivity();
+    let a = graph.net_index_for_endpoint(pin).unwrap();
+    let b = graph.net_index_for_endpoint(moved).unwrap();
+    assert_ne!(a, b);
+    assert!(graph.nets[b].is_empty());
+    let revision = s.revision();
+    let params = json!({"sheet":child.id(),"expected_revision":revision});
+    let report = s.execute(PREVIEW_MERGE, &params).unwrap();
+    let body = &report["merge_preview"];
+    assert_eq!(body["offset"], json!({"x_nm":0,"y_nm":0}));
+    assert_eq!(body["local_label_conflicts"], json!([]));
+    assert_eq!(body["can_merge"], json!(false));
+    assert!(body["refusal"].as_str().unwrap().contains("would change the netlist"));
+    let error = s.apply(MERGE, &params).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.to_string().contains("would change the netlist"), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Distinct part instances sharing a designator across parent and child are refused with the
+/// clash listed (never re-annotated silently), whereas separate units of one part instance
+/// merge cleanly.
+#[test]
+fn merge_refuses_designator_clash_and_allows_split_units() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1.clone()],"wires":[]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    // Force a duplicate designator "R1" onto the distinct part instance on parent.
+    let mut dup = (*s.snapshot().unwrap()).clone();
+    let r2_comp = dup.for_sheet(main).unwrap().symbols().iter().find(|sym| sym.id() == r2).unwrap().component;
+    Arc::make_mut(&mut dup.components).get_mut(&r2_comp).unwrap().reference = "R1".into();
+    s.open_snapshot(Arc::new(dup));
+
+    let before = s.snapshot().unwrap();
+    let preview_body = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview_body["can_merge"], json!(false));
+    assert_eq!(preview_body["designator_clashes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(preview_body["designator_clashes"][0]["reference"], json!("R1"));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":s.revision()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert!(err.to_string().contains("R1"), "{err}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Now test a multi-unit part whose units sit on parent and child (same component ID).
+    let mut u = Session::default();
+    u.apply("project.new", &json!({})).unwrap();
+    let u_main = u.project().unwrap().sheet_target();
+    u.execute(
+        LOAD,
+        &json!({"source":"merge-units","documents":{
+            "library.json":r#"{"format":"pcbcraft-library/1","id":"merge-units","name":"Merge unit tests","license":"MIT OR Apache-2.0"}"#,
+            "symbols/dual-amplifier.json":include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let d = u.libraries().latest_symbol("merge-units", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&d).unwrap();
+    apply(
+        &mut u,
+        PLACE_SYMBOL,
+        json!({"sheet":u_main.id(),"library":"merge-units","definition":"dual-amplifier",
+            "definition_revision":d.revision(),"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0}),
+    );
+    let unit_a = u.project().unwrap().symbols()[0].clone();
+    apply(&mut u, PLACE_UNIT, json!({"sheet":u_main.id(),"component":unit_a.component_id(),"unit":"b","x_nm":40 * GRID_NM,"y_nm":0}));
+    apply(&mut u, SPLIT, json!({"sheet":u_main.id(),"items":{"symbols":[unit_a.id()],"wires":[]},"name":"Half"}));
+    let half = u.project().unwrap().sheets().find(|sheet| sheet.name == "Half").unwrap().target;
+    let half_preview = &u.execute(PREVIEW_MERGE, &json!({"sheet":half.id()})).unwrap()["merge_preview"];
+    assert_eq!(half_preview["can_merge"], json!(true));
+    assert_eq!(half_preview["designator_clashes"], json!([]));
+    apply(&mut u, MERGE, json!({"sheet":half.id()}));
+    assert_eq!(u.project().unwrap().sheets().len(), 1);
+    assert_eq!(u.project().unwrap().symbols().len(), 2);
+}
+
+/// Manually created child sheets whose objects collide with parent coordinates are shifted
+/// onto a grid-aligned offset right of the parent's objects, and a child port joined only
+/// through a local net label on the child stays connected after merge.
+#[test]
+fn merge_offsets_overlapping_manual_child_and_preserves_unwired_port_label() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    apply(&mut s, CREATE_CHILD, json!({"sheet":main.id(),"name":"Manual","x_nm":20 * GRID_NM,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Manual").unwrap().target;
+
+    // Place a resistor at the exact same (0, 0) coordinate on the child sheet.
+    let child_r = resistor(&mut s, child, 0, 0);
+    // Add hierarchical label "ENABLE" on child (unwired inside child) and a local label
+    // "ENABLE" wired to child_r pin 1.
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"ENABLE","direction":"input","x_nm":-10 * GRID_NM,"y_nm":0}));
+    local_label(&mut s, child, terminal(&child_r, "1"), "ENABLE");
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    draw_fixture_wire(&mut s, main, terminal(&parent_r, "2"), WireEndpoint::SheetPin(port_id));
+
+    let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let offset_x = report["merge_preview"]["offset"]["x_nm"].as_i64().unwrap();
+    assert!(offset_x > 0 && offset_x % GRID_NM == 0, "expected positive grid offset, got {offset_x}");
+    assert_eq!(report["merge_preview"]["offset"]["y_nm"], json!(0));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let project = s.project().unwrap();
+    assert_eq!(project.sheets().len(), 1);
+    let moved_child_r = project.symbols().iter().find(|sym| sym.id() == child_r).unwrap();
+    assert_eq!(moved_child_r.position, Point { x_nm: offset_x, y_nm: 0 });
+    let graph = project.electrical_connectivity();
+    assert_eq!(
+        graph.net_index_for_endpoint(terminal(&parent_r, "2")),
+        graph.net_index_for_endpoint(terminal(&child_r, "1")),
+        "ENABLE net must stay connected after removing the port"
+    );
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// A read-only session runs `schematic.preview_merge_sheet` identically to a full session
+/// and refuses `schematic.merge_sheet` as out of scope.
+#[test]
+fn read_only_session_allows_preview_merge_and_refuses_merge() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1],"wires":[]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(s.snapshot().unwrap());
+    let params = json!({"sheet":child.id()});
+    assert_eq!(reader.execute(PREVIEW_MERGE, &params).unwrap()["merge_preview"], s.execute(PREVIEW_MERGE, &params).unwrap()["merge_preview"]);
+    let err = reader.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":reader.revision()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::OutOfScope);
+}
+
+/// A net whose only name came from a removed child port is listed in `renamed_nets` during
+/// preview and reverts to a generated number after merge while keeping its terminals joined.
+#[test]
+fn merge_reports_port_only_net_name_reversion() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    apply(&mut s, CREATE_CHILD, json!({"sheet":main.id(),"name":"Manual","x_nm":20 * GRID_NM,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Manual").unwrap().target;
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"ENABLE","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    draw_fixture_wire(&mut s, main, terminal(&parent_r, "2"), WireEndpoint::SheetPin(port_id));
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), terminal(&child_r, "1"));
+
+    let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let body = &report["merge_preview"];
+    assert_eq!(body["can_merge"], json!(true));
+    assert_eq!(body["renamed_nets"], json!([{"port":"ENABLE","net":"ENABLE"}]));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let graph = s.project().unwrap().electrical_connectivity();
+    let net_a = graph.net_index_for_endpoint(terminal(&parent_r, "2")).unwrap();
+    let net_b = graph.net_index_for_endpoint(terminal(&child_r, "1")).unwrap();
+    assert_eq!(net_a, net_b);
+    assert!(graph.net_names(net_a).is_empty(), "port-only net should revert to generated name");
+}
+
+/// Free text notes move back onto the parent sheet with their identities and attributes
+/// intact, shift when a manual child overlaps parent objects, and refuse merges that would
+/// exceed the per-sheet text limit without changing the project.
+#[test]
+fn merge_preserves_text_notes_across_split_and_offsets_manual_notes() {
+    use crate::sheet_text::{ADD as ADD_TEXT, MAX_TEXTS};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    let r2 = resistor(&mut s, main, 40 * GRID_NM, 0);
+    connect(&mut s, main, pin(&r1, "2"), pin(&r2, "1"));
+    apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":"TP1","x_nm":10 * GRID_NM,"y_nm":10 * GRID_NM,"rotation":90}));
+    let original_note = s.project().unwrap().texts()[0].clone();
+
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1],"wires":[],"texts":[original_note.object_id()]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+    assert!(s.project().unwrap().texts().is_empty());
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().texts(), std::slice::from_ref(&original_note));
+
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(preview["merge_preview"]["texts"], json!([original_note.object_id()]));
+    assert_eq!(preview["merge_preview"]["offset"], json!({"x_nm":0,"y_nm":0}));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    assert_eq!(s.project().unwrap().texts(), std::slice::from_ref(&original_note));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().texts().is_empty());
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().texts(), std::slice::from_ref(&original_note));
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+
+    // A manual child with a text note at the same anchor as a parent note shifts right cleanly.
+    let manual = add_child(&mut s, main, "ManualNotes");
+    apply(&mut s, ADD_TEXT, json!({"sheet":manual.id(),"text":"Child note","x_nm":10 * GRID_NM,"y_nm":10 * GRID_NM}));
+    let child_note_id = s.project().unwrap().for_sheet(manual).unwrap().texts()[0].id;
+    let manual_preview = s.execute(PREVIEW_MERGE, &json!({"sheet":manual.id()})).unwrap();
+    let dx = manual_preview["merge_preview"]["offset"]["x_nm"].as_i64().unwrap();
+    assert!(dx > 0, "overlapping child text note must shift right: {manual_preview}");
+    assert_eq!(manual_preview["merge_preview"]["texts"], json!([format!("text-{child_note_id}")]));
+    apply(&mut s, MERGE, json!({"sheet":manual.id()}));
+    let moved = s.project().unwrap().texts().iter().find(|note| note.id == child_note_id).unwrap();
+    assert_eq!(moved.at, Point { x_nm: 10 * GRID_NM + dx, y_nm: 10 * GRID_NM });
+    assert_eq!(moved.text, "Child note");
+
+    // Merging when parent + child text notes exceed MAX_TEXTS is refused in both preview and apply.
+    let overflow_child = add_child(&mut s, main, "OverflowNotes");
+    let parent_existing = s.project().unwrap().texts().len();
+    for i in parent_existing..MAX_TEXTS {
+        let x = ((i as i64 % 16) - 8) * 10 * GRID_NM;
+        let y = ((i as i64 / 16) - 8) * 10 * GRID_NM;
+        apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":format!("P{i}"),"x_nm":x,"y_nm":y}));
+    }
+    apply(&mut s, ADD_TEXT, json!({"sheet":overflow_child.id(),"text":"Extra","x_nm":100 * GRID_NM,"y_nm":100 * GRID_NM}));
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let refused_preview = s.execute(PREVIEW_MERGE, &json!({"sheet":overflow_child.id()})).unwrap();
+    assert_eq!(refused_preview["merge_preview"]["can_merge"], json!(false));
+    assert!(refused_preview["merge_preview"]["refusal"].as_str().is_some_and(|msg| msg.contains("text notes")));
+    let err = s.apply(MERGE, &json!({"sheet":overflow_child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::CapExceeded);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Merging a child sheet with many symbols, boundary ports, and local labels stays fast and
+/// preserves every symbol, label, and terminal connection in one undo step.
+#[test]
+fn merge_scales_with_large_boundary_net_and_many_labels() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+
+    let mut parent_syms = Vec::new();
+    let mut child_syms = Vec::new();
+    for i in 0..60_i64 {
+        let y = (i - 30) * 6 * GRID_NM;
+        parent_syms.push(resistor(&mut s, main, -20 * GRID_NM, y));
+        child_syms.push(resistor(&mut s, main, 20 * GRID_NM, y));
+    }
+    // Share one wide bus across 40 resistors on each side plus 10 distinct point-to-point ports.
+    for pair in parent_syms[..40].windows(2) {
+        connect(&mut s, main, pin(&pair[0], "2"), pin(&pair[1], "2"));
+    }
+    for pair in child_syms[..40].windows(2) {
+        connect(&mut s, main, pin(&pair[0], "1"), pin(&pair[1], "1"));
+    }
+    connect(&mut s, main, pin(&parent_syms[0], "2"), pin(&child_syms[0], "1"));
+    for i in 40..50 {
+        connect(&mut s, main, pin(&parent_syms[i], "2"), pin(&child_syms[i], "1"));
+    }
+    let mut child_labels = Vec::new();
+    for i in 0..50 {
+        let _ = local_label(&mut s, main, terminal(&parent_syms[i], "1"), &format!("P_SIG_{i}"));
+        child_labels.push(local_label(&mut s, main, terminal(&child_syms[i], "2"), &format!("C_SIG_{i}")));
+    }
+
+    let before_split_nets = terminal_net_ids(s.project().unwrap());
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":child_syms,"wires":[],"net_labels":child_labels},"name":"LargeChild"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "LargeChild").unwrap().target;
+
+    let report = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(report["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(report["merge_preview"]["symbols"].as_array().map(Vec::len), Some(60));
+    assert_eq!(report["merge_preview"]["net_labels"].as_array().map(Vec::len), Some(50));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    assert_eq!(merged.symbols().len(), 120);
+    assert_eq!(merged.net_labels().len(), 100);
+    assert_eq!(terminal_net_ids(merged), before_split_nets);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().sheets().len(), 2);
+}

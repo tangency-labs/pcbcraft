@@ -30,11 +30,14 @@ pub const PREVIEW: &str = "schematic.preview_split_sheet";
 /// Move selected schematic objects onto a new child sheet as one undo step.
 pub const SPLIT: &str = "schematic.split_sheet";
 
+mod merge;
+pub use merge::{MERGE, PREVIEW_MERGE};
+
 #[cfg(test)]
 mod tests;
 
 /// One selected placement and the part instance it belongs to.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct MovedSymbol {
     symbol: String,
     part_instance: String,

@@ -1,0 +1,734 @@
+//! Merging a single-use child sheet back into its parent sheet, with a read-only preview.
+//!
+//! The preview names the objects that would move onto the parent sheet with their identities
+//! unchanged, the hierarchical ports and sheet symbol that would be removed, any coordinate
+//! offset needed to avoid landing on parent objects, and any sheet-local name or designator
+//! conflicts that block the merge. It never edits the project.
+//! The merge applies that plan as one undo step and refuses any result whose netlist differs
+//! from the one it started from.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    CommandError, Project, Session,
+    clipboard::allocate,
+    hierarchy::Direction,
+    no_connect::Attachment,
+    schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint},
+};
+
+use super::{MovedSymbol, forget_connectivity, unreached};
+
+/// Preview merging a child sheet back into its parent sheet without editing.
+pub const PREVIEW_MERGE: &str = "schematic.preview_merge_sheet";
+
+/// Merge a child sheet back into its parent sheet as one undo step.
+pub const MERGE: &str = "schematic.merge_sheet";
+
+#[cfg(test)]
+mod tests;
+
+/// One hierarchical port on the child sheet (and its matching pin on the parent sheet symbol)
+/// that is removed when the child sheet folds back into its parent.
+#[derive(Debug, Serialize)]
+struct RemovedPort {
+    id: String,
+    name: String,
+    direction: Direction,
+}
+
+/// Separate nets that would share a sheet-local name after merge. The ID lists identify
+/// the participating net labels, retained hierarchical labels, and power symbol placements.
+#[derive(Debug, Serialize)]
+struct LocalLabelConflict {
+    name: String,
+    parent_labels: Vec<String>,
+    child_labels: Vec<String>,
+}
+
+/// Two distinct part instances on parent and child that share a reference designator.
+/// Merging refuses rather than re-annotating silently.
+#[derive(Debug, Serialize)]
+struct DesignatorClash {
+    reference: String,
+    parent_part_instance: String,
+    child_part_instance: String,
+}
+
+/// A net whose only name came from a removed child port; after the merge its terminals stay
+/// connected on the same net, but its name reverts to a generated `Net-NNNN` number.
+#[derive(Debug, Serialize)]
+struct RenamedNet {
+    port: String,
+    net: String,
+}
+
+/// What `schematic.preview_merge_sheet` reports and `schematic.merge_sheet` applies.
+#[derive(Debug, Serialize)]
+struct MergePreview {
+    sheet: Uuid,
+    sheet_name: String,
+    parent_sheet: Uuid,
+    parent_sheet_name: String,
+    can_merge: bool,
+    symbols: Vec<MovedSymbol>,
+    part_instances: Vec<String>,
+    wires: Vec<String>,
+    junctions: Vec<String>,
+    net_labels: Vec<String>,
+    /// Free text notes on the child sheet, which move onto the parent sheet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    texts: Vec<String>,
+    no_connects: Vec<Attachment>,
+    removed_ports: Vec<RemovedPort>,
+    renamed_nets: Vec<RenamedNet>,
+    offset: Point,
+    local_label_conflicts: Vec<LocalLabelConflict>,
+    designator_clashes: Vec<DesignatorClash>,
+    /// Why Apply would refuse a merge that has no conflicts, so the preview never offers a
+    /// merge the engine then refuses. Absent when the merge would apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<String>,
+    #[serde(skip)]
+    parent_index: usize,
+    #[serde(skip)]
+    child_index: usize,
+    #[serde(skip)]
+    block_id: u64,
+}
+
+/// Whether `point` lies within the schematic coordinate bounds.
+fn in_bounds(point: Point) -> bool {
+    (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&point.x_nm) && (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&point.y_nm)
+}
+
+/// Shift `point` by `offset`, refusing overflow or out-of-bounds coordinates.
+fn shift_point(point: Point, offset: Point) -> Result<Point, CommandError> {
+    if offset.x_nm == 0 && offset.y_nm == 0 {
+        return Ok(point);
+    }
+    let shifted = Point {
+        x_nm: point.x_nm.checked_add(offset.x_nm).ok_or_else(|| CommandError::InvalidParams("merged coordinate overflow".into()))?,
+        y_nm: point.y_nm.checked_add(offset.y_nm).ok_or_else(|| CommandError::InvalidParams("merged coordinate overflow".into()))?,
+    };
+    if !in_bounds(shifted) {
+        return Err(CommandError::InvalidParams("merged geometry would exceed sheet coordinate bounds".into()));
+    }
+    Ok(shifted)
+}
+
+/// Round `delta` up to a non-negative multiple of `GRID_NM`.
+fn snap_up_grid(delta: i64) -> i64 {
+    if delta <= 0 {
+        return 0;
+    }
+    let rem = delta % GRID_NM;
+    if rem == 0 { delta } else { delta.saturating_add(GRID_NM - rem) }
+}
+
+/// Choose the grid-aligned placement offset for child objects moving onto `parent`.
+///
+/// When no child symbol, junction, net label or text note shares an exact coordinate with a
+/// parent object (always true right after `schematic.split_sheet`), objects keep their
+/// coordinates (`(0, 0)`). Otherwise the child's bounding box is shifted right of the
+/// parent's objects with a `4 * GRID_NM` margin so manually placed child sheets do not stack
+/// on parent parts.
+fn placement_offset(project: &Project, parent_index: usize, child_index: usize) -> Result<Point, CommandError> {
+    let Some(parent) = project.sheets.get(parent_index) else {
+        return Err(CommandError::NotFound("unknown parent sheet".into()));
+    };
+    let Some(child) = project.sheets.get(child_index) else {
+        return Err(CommandError::NotFound("unknown sheet ID".into()));
+    };
+    let parent_points: BTreeSet<(i64, i64)> = parent
+        .symbols
+        .iter()
+        .map(|symbol| (symbol.position.x_nm, symbol.position.y_nm))
+        .chain(parent.junctions.values().map(|pt| (pt.x_nm, pt.y_nm)))
+        .chain(parent.net_labels.iter().map(|label| (label.at.x_nm, label.at.y_nm)))
+        .chain(parent.texts.iter().map(|text| (text.at.x_nm, text.at.y_nm)))
+        .collect();
+    let child_points: Vec<Point> = child
+        .symbols
+        .iter()
+        .map(|symbol| symbol.position)
+        .chain(child.junctions.values().copied())
+        .chain(child.net_labels.iter().map(|label| label.at))
+        .chain(child.texts.iter().map(|text| text.at))
+        .collect();
+    if child_points.is_empty() || !child_points.iter().any(|pt| parent_points.contains(&(pt.x_nm, pt.y_nm))) {
+        return Ok(Point { x_nm: 0, y_nm: 0 });
+    }
+    let parent_max_x = parent_points.iter().map(|&(x_nm, _)| x_nm).max().unwrap_or(0);
+    let child_min_x = child_points.iter().map(|pt| pt.x_nm).min().unwrap_or(0);
+    let dx = snap_up_grid(parent_max_x.saturating_sub(child_min_x).saturating_add(4 * GRID_NM));
+    let offset = Point { x_nm: dx, y_nm: 0 };
+    // Verify every shifted coordinate (including wire bends and generated-leg bends) stays
+    // inside sheet bounds.
+    for pt in child_points
+        .into_iter()
+        .chain(child.wires.iter().filter_map(|wire| wire.bends.as_ref()).flatten().copied())
+        .chain(child.generated_legs.iter().filter_map(|leg| leg.bends.as_ref()).flatten().copied())
+    {
+        shift_point(pt, offset)?;
+    }
+    Ok(offset)
+}
+
+type NameParticipants<'a> = BTreeMap<&'a str, (Vec<String>, BTreeSet<Option<usize>>)>;
+
+/// Collect the sheet-local namespace used by the named graph, excluding hierarchical labels
+/// on the child being removed. Power names and terminals come from the same projection as
+/// the graph, and conflict rows report their symbol IDs, not the owning part IDs.
+fn merge_name_participants<'a>(sheet: &'a Project, keep_ports: bool, graph: &Connectivity) -> NameParticipants<'a> {
+    let mut by_name = NameParticipants::new();
+    let mut add = |name: &'a str, id: String, end| {
+        let (ids, nets) = by_name.entry(name).or_default();
+        ids.push(id);
+        nets.insert(graph.net_index_for_endpoint(end));
+    };
+    for label in sheet.hierarchical_labels().iter().filter(|_| keep_ports) {
+        add(&label.name, format!("label-{}", label.id), WireEndpoint::Label(label.id));
+    }
+    for label in sheet.net_labels() {
+        add(&label.name, label.object_id(), WireEndpoint::NetLabel(label.id));
+    }
+    for (end, name, _) in sheet.power_terminals() {
+        if let WireEndpoint::Terminal(pin) = end {
+            add(name, crate::schematic::symbol_id(pin.symbol), end);
+        }
+    }
+    by_name
+}
+
+/// Report names that would join separate groups in the parent's sheet-local namespace.
+/// Matching names are safe only when every participant already belongs to one known group,
+/// even if that group has no component terminals.
+fn local_label_conflicts(project: &Project, parent_index: usize, child_index: usize) -> Vec<LocalLabelConflict> {
+    let parent = Project { sheet_index: parent_index, ..project.clone() };
+    let child = Project { sheet_index: child_index, ..project.clone() };
+    let graph = project.borrowed_electrical_connectivity();
+    let parent_names = merge_name_participants(&parent, true, graph);
+    let mut child_names = merge_name_participants(&child, false, graph);
+    let mut conflicts = Vec::new();
+    for (name, (parent_labels, parent_nets)) in parent_names {
+        let Some((child_labels, child_nets)) = child_names.remove(name) else {
+            continue;
+        };
+        let same_single_net = parent_nets.len() == 1 && !parent_nets.contains(&None) && parent_nets == child_nets;
+        if !same_single_net {
+            conflicts.push(LocalLabelConflict { name: name.to_owned(), parent_labels, child_labels });
+        }
+    }
+    conflicts
+}
+
+/// Detect distinct part instances on parent and child that share a non-placeholder designator.
+/// Units of the same part instance (`a.component == b.component`) are allowed across sheets.
+fn designator_clashes(project: &Project, parent_index: usize, child_index: usize) -> Vec<DesignatorClash> {
+    let (Some(parent), Some(child)) = (project.sheets.get(parent_index), project.sheets.get(child_index)) else {
+        return Vec::new();
+    };
+    let mut parent_refs: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    for symbol in parent.symbols.iter() {
+        let reference = project.reference(symbol);
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || trimmed.ends_with('?') {
+            continue;
+        }
+        let key = trimmed.to_ascii_uppercase();
+        let entry = parent_refs.entry(key).or_default();
+        if !entry.iter().any(|(comp, _)| *comp == symbol.component) {
+            entry.push((symbol.component, reference));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut clashes = Vec::new();
+    for symbol in child.symbols.iter() {
+        let reference = project.reference(symbol);
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || trimmed.ends_with('?') {
+            continue;
+        }
+        let key = trimmed.to_ascii_uppercase();
+        let Some(matches) = parent_refs.get(&key) else {
+            continue;
+        };
+        for (parent_comp, parent_ref) in matches {
+            if *parent_comp != symbol.component && seen.insert((*parent_comp, symbol.component)) {
+                clashes.push(DesignatorClash {
+                    reference: parent_ref.clone(),
+                    parent_part_instance: format!("component-{parent_comp}"),
+                    child_part_instance: symbol.component_id(),
+                });
+            }
+        }
+    }
+    clashes
+}
+
+/// Identify nets whose only name comes from a hierarchical port on `child_index`, so
+/// removing that port reverts the net to its generated number.
+fn renamed_port_only_nets(project: &Project, child_index: usize) -> Vec<RenamedNet> {
+    let Some(child) = project.sheets.get(child_index) else {
+        return Vec::new();
+    };
+    let graph = project.borrowed_electrical_connectivity();
+    let mut named_elsewhere = BTreeSet::new();
+    for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
+        for label in sheet.net_labels.iter() {
+            if let Some(net) = graph.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)) {
+                named_elsewhere.insert(net);
+            }
+        }
+        if sheet_idx != child_index {
+            for label in sheet.labels.iter() {
+                if let Some(net) = graph.net_index_for_endpoint(WireEndpoint::Label(label.id)) {
+                    named_elsewhere.insert(net);
+                }
+            }
+        }
+        for symbol in sheet.symbols.iter() {
+            if symbol.definition.power_terminal().is_some() {
+                for terminal in symbol.terminals() {
+                    if let Some(net) = graph.net_index_for(terminal) {
+                        named_elsewhere.insert(net);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut renamed = Vec::new();
+    for label in child.labels.iter() {
+        let Some(net) =
+            graph.net_index_for_endpoint(WireEndpoint::Label(label.id)).or_else(|| graph.net_index_for_endpoint(WireEndpoint::SheetPin(label.id)))
+        else {
+            continue;
+        };
+        if !named_elsewhere.contains(&net)
+            && graph.nets.get(net).is_some_and(|terminals| !terminals.is_empty())
+            && seen.insert((net, label.name.clone()))
+        {
+            renamed.push(RenamedNet { port: label.name.clone(), net: graph.net_name(net) });
+        }
+    }
+    renamed
+}
+
+/// Build the shared merge plan used by both [`PREVIEW_MERGE`] and [`MERGE`].
+fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, CommandError> {
+    let child_index =
+        project.sheets.iter().position(|sheet| sheet.sheet_id == child_id).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+    let Some(child) = project.sheets.get(child_index) else {
+        return Err(CommandError::NotFound("unknown sheet ID".into()));
+    };
+
+    let mut placements = Vec::new();
+    for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
+        for block in sheet.subsheets.iter() {
+            if block.child == child_id {
+                placements.push((sheet_idx, block.id));
+            }
+        }
+    }
+    let (parent_index, block_id) = match placements.as_slice() {
+        [] => return Err(CommandError::InvalidParams("Only a child sheet placed inside a parent sheet can be merged.".into())),
+        [(parent_index, block_id)] => (*parent_index, *block_id),
+        _ => return Err(CommandError::InvalidParams("A child sheet placed more than once cannot be merged into one parent.".into())),
+    };
+    if parent_index == child_index {
+        return Err(CommandError::InvalidParams("A sheet cannot be merged into itself.".into()));
+    }
+    if !child.subsheets.is_empty() {
+        return Err(CommandError::InvalidParams("Merge this sheet's child sheets before merging it into its parent.".into()));
+    }
+    let Some(parent) = project.sheets.get(parent_index) else {
+        return Err(CommandError::NotFound("unknown parent sheet".into()));
+    };
+
+    let offset = placement_offset(project, parent_index, child_index)?;
+    let local_label_conflicts = local_label_conflicts(project, parent_index, child_index);
+    let designator_clashes = designator_clashes(project, parent_index, child_index);
+
+    let child_label_ids: BTreeSet<u64> = child.labels.iter().map(|label| label.id).collect();
+    let symbols: Vec<MovedSymbol> = child
+        .symbols
+        .iter()
+        .map(|symbol| MovedSymbol { symbol: symbol.id(), part_instance: symbol.component_id(), reference: project.reference(symbol) })
+        .collect();
+    let part_instances: Vec<String> =
+        child.symbols.iter().map(|symbol| symbol.component).collect::<BTreeSet<_>>().into_iter().map(|id| format!("component-{id}")).collect();
+    let wires: Vec<String> = child
+        .wires
+        .iter()
+        .filter(|wire| !wire.endpoints.iter().any(|end| matches!(end, WireEndpoint::Label(id) if child_label_ids.contains(id))))
+        .map(|wire| wire.id())
+        .collect();
+    let junctions: Vec<String> = child.junctions.keys().map(|id| format!("junction-{id}")).collect();
+    let net_labels: Vec<String> = child.net_labels.iter().map(|label| label.object_id()).collect();
+    let texts: Vec<String> = child.texts.iter().map(|text| text.object_id()).collect();
+    let no_connects: Vec<Attachment> = project
+        .sheets()
+        .find(|sheet| sheet.target.id() == child_id)
+        .and_then(|sheet| project.for_sheet(sheet.target))
+        .map(|view| view.no_connect_appearances().map(|(marker, _)| marker).collect::<BTreeSet<_>>().into_iter().collect())
+        .unwrap_or_default();
+    let removed_ports: Vec<RemovedPort> = child
+        .labels
+        .iter()
+        .map(|label| RemovedPort { id: format!("label-{}", label.id), name: label.name.clone(), direction: label.direction })
+        .collect();
+    let renamed_nets = renamed_port_only_nets(project, child_index);
+
+    Ok(MergePreview {
+        sheet: child.sheet_id,
+        sheet_name: child.sheet_name.clone(),
+        parent_sheet: parent.sheet_id,
+        parent_sheet_name: parent.sheet_name.clone(),
+        can_merge: local_label_conflicts.is_empty() && designator_clashes.is_empty(),
+        symbols,
+        part_instances,
+        wires,
+        junctions,
+        net_labels,
+        texts,
+        no_connects,
+        removed_ports,
+        renamed_nets,
+        offset,
+        local_label_conflicts,
+        designator_clashes,
+        refusal: None,
+        parent_index,
+        child_index,
+        block_id,
+    })
+}
+
+/// Keep the partition of terminals and surviving name markers, including label-only nets.
+/// Only the removed child ports may lose their names; disposable wire geometry is not a net
+/// identity. The reverse map test rejects two old groups collapsing into one new group.
+fn same_merged_netlist(
+    before: &Connectivity,
+    after: &Connectivity,
+    removed_ports_by_net: &BTreeMap<usize, BTreeSet<String>>,
+    removed_label_ids: &BTreeSet<u64>,
+) -> bool {
+    let populated = |graph: &Connectivity| graph.nets.iter().filter(|net| !net.is_empty()).count();
+    let after_labels: BTreeMap<_, _> = (0..after.nets.len())
+        .flat_map(|index| {
+            after.endpoints(index).filter(|end| matches!(end, WireEndpoint::Label(_) | WireEndpoint::NetLabel(_))).map(move |end| (end, index))
+        })
+        .collect();
+    let mut seen_after = BTreeSet::new();
+    populated(before) == populated(after)
+        && before.nets.iter().enumerate().all(|(index, net)| {
+            let mut mapped = None;
+            if let Some(first) = net.first() {
+                let Some(other) = after.net_index_for(*first) else {
+                    return false;
+                };
+                mapped = Some(other);
+            }
+            for end in before.endpoints(index).filter(|end| match end {
+                WireEndpoint::NetLabel(_) => true,
+                WireEndpoint::Label(id) => !removed_label_ids.contains(id),
+                _ => false,
+            }) {
+                let Some(&other) = after_labels.get(&end) else {
+                    return false;
+                };
+                if *mapped.get_or_insert(other) != other {
+                    return false;
+                }
+            }
+            let Some(other) = mapped else {
+                return true;
+            };
+            let members: BTreeSet<_> = net.iter().collect();
+            let allowed_dropped = removed_ports_by_net.get(&index);
+            seen_after.insert(other)
+                && after.nets.get(other).is_some_and(|other| other.iter().collect::<BTreeSet<_>>() == members)
+                && before
+                    .net_names(index)
+                    .iter()
+                    .filter(|name| !allowed_dropped.is_some_and(|dropped| dropped.contains(name.as_str())))
+                    .all(|name| after.net_names(other).contains(name))
+        })
+}
+
+/// Apply `plan` to `project` and return the edited project with `child` folded into `parent`.
+fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Project, CommandError> {
+    if !plan.designator_clashes.is_empty() {
+        let refs: Vec<&str> = plan.designator_clashes.iter().map(|clash| clash.reference.as_str()).collect();
+        return Err(CommandError::InvalidParams(format!("Cannot merge because parent and child share designator(s): {}.", refs.join(", "))));
+    }
+    if !plan.local_label_conflicts.is_empty() {
+        let names: Vec<&str> = plan.local_label_conflicts.iter().map(|conflict| conflict.name.as_str()).collect();
+        return Err(CommandError::InvalidParams(format!("Merging would short separate nets sharing sheet-local name(s): {}.", names.join(", "))));
+    }
+
+    let Some(parent_before) = project.sheets.get(plan.parent_index) else {
+        return Err(CommandError::NotFound("unknown parent sheet".into()));
+    };
+    let Some(child_before) = project.sheets.get(plan.child_index) else {
+        return Err(CommandError::NotFound("unknown sheet ID".into()));
+    };
+    if parent_before.texts.len() + child_before.texts.len() > crate::sheet_text::MAX_TEXTS {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} text notes", crate::sheet_text::MAX_TEXTS)));
+    }
+
+    let before_graph = project.borrowed_electrical_connectivity();
+    let child_label_ids: BTreeSet<u64> = child_before.labels.iter().map(|label| label.id).collect();
+    let is_removed_port = |end: WireEndpoint| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if child_label_ids.contains(&id));
+
+    let mut removed_ports_by_net: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for label in child_before.labels.iter() {
+        if let Some(net) = before_graph
+            .net_index_for_endpoint(WireEndpoint::Label(label.id))
+            .or_else(|| before_graph.net_index_for_endpoint(WireEndpoint::SheetPin(label.id)))
+        {
+            removed_ports_by_net.entry(net).or_default().insert(label.name.clone());
+        }
+    }
+
+    // Collect every surviving endpoint that was directly wired to a removed port or sheet pin,
+    // grouped by its pre-merge net so all branches meeting at the removed boundary reconnect.
+    let mut rejoin_by_net: BTreeMap<usize, (Vec<WireEndpoint>, BTreeSet<WireEndpoint>)> = BTreeMap::new();
+    let push_rejoin = |map: &mut BTreeMap<usize, (Vec<WireEndpoint>, BTreeSet<WireEndpoint>)>, net: usize, end: WireEndpoint| {
+        let (ends, seen) = map.entry(net).or_default();
+        if seen.insert(end) {
+            ends.push(end);
+        }
+    };
+    let mut removed_parent_wires = BTreeSet::new();
+    for wire in parent_before.wires.iter() {
+        if wire.endpoints.iter().any(|end| is_removed_port(*end)) {
+            removed_parent_wires.insert(wire.ordinal);
+            for end in wire.endpoints {
+                if !is_removed_port(end)
+                    && let Some(net) = before_graph.net_index_for_endpoint(end)
+                {
+                    push_rejoin(&mut rejoin_by_net, net, end);
+                }
+            }
+        }
+    }
+    let mut removed_child_wires = BTreeSet::new();
+    for wire in child_before.wires.iter() {
+        if wire.endpoints.iter().any(|end| is_removed_port(*end)) {
+            removed_child_wires.insert(wire.ordinal);
+            for end in wire.endpoints {
+                if !is_removed_port(end)
+                    && let Some(net) = before_graph.net_index_for_endpoint(end)
+                {
+                    push_rejoin(&mut rejoin_by_net, net, end);
+                }
+            }
+        }
+    }
+    // A child port can also join a local net label on the child sheet by name without a wire;
+    // include surviving terminals and net labels on each removed port's net so `unreached`
+    // reconnects any branch that lost its link when the port disappeared.
+    for &net in removed_ports_by_net.keys() {
+        if let Some(terminals) = before_graph.nets.get(net) {
+            for &terminal in terminals {
+                push_rejoin(&mut rejoin_by_net, net, WireEndpoint::Terminal(terminal));
+            }
+        }
+    }
+    for label in parent_before.net_labels.iter().chain(child_before.net_labels.iter()) {
+        let end = WireEndpoint::NetLabel(label.id);
+        if let Some(net) = before_graph.net_index_for_endpoint(end)
+            && removed_ports_by_net.contains_key(&net)
+        {
+            push_rejoin(&mut rejoin_by_net, net, end);
+        }
+    }
+
+    let offset = plan.offset;
+    let mut moved_symbols = Vec::with_capacity(child_before.symbols.len());
+    for symbol in child_before.symbols.iter() {
+        let mut copy = symbol.clone();
+        copy.position = shift_point(copy.position, offset)?;
+        moved_symbols.push(copy);
+    }
+    let mut moved_junctions = BTreeMap::new();
+    for (&id, &at) in child_before.junctions.iter() {
+        moved_junctions.insert(id, shift_point(at, offset)?);
+    }
+    let mut moved_net_labels = Vec::with_capacity(child_before.net_labels.len());
+    for label in child_before.net_labels.iter() {
+        let mut copy = label.clone();
+        copy.at = shift_point(copy.at, offset)?;
+        moved_net_labels.push(copy);
+    }
+    let mut moved_texts = Vec::with_capacity(child_before.texts.len());
+    for text in child_before.texts.iter() {
+        let mut copy = text.clone();
+        copy.at = shift_point(copy.at, offset)?;
+        copy.validate().map_err(CommandError::InvalidParams)?;
+        moved_texts.push(copy);
+    }
+    let mut moved_wires = Vec::new();
+    for wire in child_before.wires.iter() {
+        if removed_child_wires.contains(&wire.ordinal) {
+            continue;
+        }
+        let mut copy = wire.clone();
+        if let Some(bends) = copy.bends.as_ref() {
+            let mut shifted = Vec::with_capacity(bends.len());
+            for &pt in bends {
+                shifted.push(shift_point(pt, offset)?);
+            }
+            copy.bends = Some(shifted);
+        }
+        moved_wires.push(copy);
+    }
+    let mut moved_generated_legs = Vec::new();
+    for leg in child_before.generated_legs.iter() {
+        if removed_child_wires.contains(&leg.wire) {
+            continue;
+        }
+        let mut copy = leg.clone();
+        if let Some(bends) = copy.bends.as_ref() {
+            let mut shifted = Vec::with_capacity(bends.len());
+            for &pt in bends {
+                shifted.push(shift_point(pt, offset)?);
+            }
+            copy.bends = Some(shifted);
+        }
+        moved_generated_legs.push(copy);
+    }
+    let moved_no_connect_ends: Vec<_> = child_before.no_connect_ends.iter().copied().collect();
+
+    let mut next = project.clone();
+    let new_parent_index = if plan.child_index < plan.parent_index { plan.parent_index - 1 } else { plan.parent_index };
+
+    {
+        let sheets = Arc::make_mut(&mut next.sheets);
+        let Some(parent) = sheets.get_mut(plan.parent_index) else {
+            return Err(CommandError::NotFound("unknown parent sheet".into()));
+        };
+        Arc::make_mut(&mut parent.subsheets).retain(|block| block.id != plan.block_id && block.child != plan.sheet);
+        Arc::make_mut(&mut parent.wires).retain(|wire| !removed_parent_wires.contains(&wire.ordinal));
+        Arc::make_mut(&mut parent.generated_legs).retain(|leg| !removed_parent_wires.contains(&leg.wire));
+
+        let symbols = Arc::make_mut(&mut parent.symbols);
+        symbols.extend(moved_symbols);
+        symbols.sort_by_key(|symbol| symbol.ordinal);
+
+        let wires = Arc::make_mut(&mut parent.wires);
+        wires.extend(moved_wires);
+        wires.sort_by_key(|wire| wire.ordinal);
+
+        Arc::make_mut(&mut parent.junctions).extend(moved_junctions);
+
+        let net_labels = Arc::make_mut(&mut parent.net_labels);
+        net_labels.extend(moved_net_labels);
+        net_labels.sort_by_key(|label| label.id);
+
+        let texts = Arc::make_mut(&mut parent.texts);
+        texts.extend(moved_texts);
+        texts.sort_by_key(|text| text.id);
+
+        let legs = Arc::make_mut(&mut parent.generated_legs);
+        legs.extend(moved_generated_legs);
+        legs.sort_by_key(|leg| leg.wire);
+
+        Arc::make_mut(&mut parent.no_connect_ends).extend(moved_no_connect_ends);
+
+        sheets.remove(plan.child_index);
+    }
+
+    next.sheet_index = new_parent_index;
+    forget_connectivity(&mut next);
+
+    // Rejoin any separated branches of nets that previously crossed the removed ports.
+    let partial = next.electrical_connectivity();
+    let mut joins = Vec::new();
+    for (ends, _) in rejoin_by_net.values() {
+        let Some(&hub) = ends.iter().find(|end| super::on_sheet(&next, new_parent_index, **end)) else {
+            continue;
+        };
+        // The hub never needs a wire to itself: when every wire it had ran to a removed port it
+        // is on no net yet, and `unreached` would otherwise return it as its own group.
+        let members: Vec<_> = ends.iter().copied().filter(|end| *end != hub).collect();
+        for end in unreached(&next, &partial, new_parent_index, hub, &members) {
+            joins.push((hub, end));
+        }
+    }
+    if !joins.is_empty() {
+        let wires = Arc::make_mut(&mut next.sheet_mut().wires);
+        for (hub, end) in joins {
+            // Match the decoder's canonical order for wires without bends on the first save.
+            let mut endpoints = [hub, end];
+            endpoints.sort_unstable();
+            wires.push(Wire { ordinal: allocate(cursor)?, endpoints, bends: None });
+        }
+        wires.sort_by_key(|wire| wire.ordinal);
+    }
+
+    next.prune_junctions();
+    // Canonical session snapshots always project the root sheet, even after a nested merge.
+    next.sheet_index = 0;
+    forget_connectivity(&mut next);
+
+    if !same_merged_netlist(before_graph, next.borrowed_electrical_connectivity(), &removed_ports_by_net, &child_label_ids) {
+        return Err(CommandError::InvalidParams("Merging this sheet would change the netlist.".into()));
+    }
+    next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
+    next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
+    crate::clipboard::validate_candidate(next)
+}
+
+impl Session {
+    /// Report what merging a child sheet back into its parent sheet would move, remove and
+    /// conflict with, at the current revision. Nothing changes.
+    pub(crate) fn preview_merge(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
+        let mut preview = merge_plan(project, target.id())?;
+        if preview.can_merge {
+            // Run the same edit Apply runs, on a copy, so can_merge promises only what Apply does.
+            let mut cursor = self.next_object_id()?;
+            match merge(project, &preview, &mut cursor) {
+                Ok(next) => {
+                    let new_parent_index = if preview.child_index < preview.parent_index { preview.parent_index - 1 } else { preview.parent_index };
+                    if let Some(parent_after) = next.sheets.get(new_parent_index) {
+                        preview.junctions.retain(|id| {
+                            id.strip_prefix("junction-")
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .is_some_and(|jid| parent_after.junctions.contains_key(&jid))
+                        });
+                    }
+                }
+                Err(error) => {
+                    preview.can_merge = false;
+                    preview.refusal = Some(error.to_string());
+                }
+            }
+        }
+        Ok(json!({"revision":self.revision(), "merge_preview":preview}))
+    }
+
+    /// Merge a child sheet back into its parent sheet as one undo step.
+    /// Refusals leave the project, revision and history unchanged.
+    pub(crate) fn merge_sheet(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
+        let plan = merge_plan(project, target.id())?;
+        let mut cursor = self.next_object_id()?;
+        let next = merge(project, &plan, &mut cursor)?;
+        self.change(next)
+    }
+}
