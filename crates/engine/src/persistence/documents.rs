@@ -116,6 +116,8 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
+/// Current board header when a nonempty impedance profile catalog is present.
+pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -397,6 +399,8 @@ struct BoardDocument {
     placement_origin: Option<crate::board::origin::Origin>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
+    #[serde(default, deserialize_with = "present")]
+    impedance_profiles: Option<Vec<crate::board::impedance::Profile>>,
     #[serde(default, deserialize_with = "present")]
     baseline: Option<crate::board::update::Baseline>,
     #[serde(default, deserialize_with = "present")]
@@ -1058,7 +1062,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let ownership = crate::board::identity::Ownership::decode(registrations.clone(), &metadata)?;
     let has_board = !matches!(ownership, crate::board::identity::Ownership::Explicit(None));
-    let board: BoardDocument = if has_board {
+    let mut board: BoardDocument = if has_board {
         let path = board_path.as_deref().ok_or("missing registered board document path")?;
         used.insert(path.to_owned());
         parse_versioned(documents, path)?
@@ -1069,6 +1073,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
+            impedance_profiles: None,
             setup: None,
             silkscreen: None,
             assignments: None,
@@ -1083,6 +1088,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             footprints: vec![],
         }
     };
+
+    let impedance_format = board.format == IMPEDANCE_BOARD_FORMAT;
+    if impedance_format != board.impedance_profiles.is_some() || board.impedance_profiles.as_ref().is_some_and(Vec::is_empty) {
+        return Err(format!("board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} and a nonempty array."));
+    }
+    let mut impedance_profiles = board.impedance_profiles.take().unwrap_or_default();
+    // The impedance header is a strict extension of the ordinary current board envelope.
+    if impedance_format {
+        board.format = CURRENT_BOARD_FORMAT.into();
+    }
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
@@ -1460,6 +1475,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    crate::board::impedance::canonicalize(&mut impedance_profiles, setup.as_ref()).map_err(|error| format!("board.json: {error}"))?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -1654,6 +1670,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         baseline.validate_assets(project_data)?;
     }
     Arc::make_mut(&mut project_data.board).setup = setup;
+    Arc::make_mut(&mut project_data.board).impedance_profiles = impedance_profiles;
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
@@ -1841,7 +1858,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    const NEWEST: &'static str = IMPEDANCE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2764,7 +2781,17 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::arc::validate(project, &project.board.arcs)?;
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
-    write!(bytes, "{{\n  \"format\": \"{CURRENT_BOARD_FORMAT}\",\n").map_err(|error| error.to_string())?;
+    crate::board::impedance::validate(&board.impedance_profiles, board.setup.as_ref())?;
+    let format = if board.impedance_profiles.is_empty() { CURRENT_BOARD_FORMAT } else { IMPEDANCE_BOARD_FORMAT };
+    write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
+    if !board.impedance_profiles.is_empty() {
+        bytes.write_all(b"  \"impedance_profiles\": [\n").map_err(|error| error.to_string())?;
+        let mut first = true;
+        for profile in &board.impedance_profiles {
+            record(bytes, &mut first, profile)?;
+        }
+        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+    }
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
         if !setup.materials().is_empty() {

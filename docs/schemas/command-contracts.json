@@ -9552,6 +9552,126 @@
         "type": "object"
       }
     },
+    "pcb.set_impedance_profiles": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profiles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "layers": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "dimensions": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "gap_nm": {
+                            "maximum": 100000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "width_nm": {
+                            "maximum": 100000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "width_nm"
+                        ],
+                        "type": "object"
+                      },
+                      "reference_above": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "reference_below": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "signal": {
+                        "format": "uuid",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "signal"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "name": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "enum": [
+                        "single_ended",
+                        "differential"
+                      ],
+                      "type": "string"
+                    },
+                    "nominal_milliohm": {
+                      "maximum": 4294967295,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "tolerance_milliohm": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "mode",
+                    "nominal_milliohm",
+                    "tolerance_milliohm"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "target",
+                "layers"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "required": [
+          "profiles",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_output_recipe": {
       "params": {
         "additionalProperties": false,

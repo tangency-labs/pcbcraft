@@ -88,7 +88,7 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
 and `pcbcraft-sheet/10` for each schematic sheet. A registered board uses
-`pcbcraft-board/59` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
+`pcbcraft-board/59` or `pcbcraft-board/65` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
@@ -354,8 +354,8 @@ same historical records.
 
 ### Current board records
 
-All normal board saves and packed exports use `pcbcraft-board/59`, even when
-no zones are present. It retains the board/43 vocabulary, including optional
+Board saves and packed exports without impedance profiles use `pcbcraft-board/59`,
+even when no zones are present. It retains the board/43 vocabulary, including optional
 [test-point marks](#test-point-records), and adds an explicit
 `remove_unconnected_islands` boolean to each zone's options. Format 42 remains
 readable and refuses test-point marks. The `footprints` array is required and
@@ -372,7 +372,32 @@ assets, accepted baselines, and object identities retain their original content.
 Subsequent no-op saves preserve the current
 bytes, including valid custom formatting. Explicit legacy layout conversion
 still moves the historical board bytes intact, as specified in the conversion
-contract above. The sections below describe the historical readers.
+contract above. The sections below describe impedance profiles and the historical readers.
+
+### Impedance profile records
+
+A board with authored impedance profiles uses `pcbcraft-board/65`, a strict
+extension of format 59 requiring a nonempty top-level `impedance_profiles`
+array and a board setup. Format 59 and earlier readers reject that field.
+Clearing the catalog returns the board to format 59. Profile IDs are non-nil
+UUIDs, unique on that board; names are unique without regard to case. Profiles
+and their layer rows are written in stable ID order.
+
+`target` stores `mode` (`single_ended` or `differential`),
+`nominal_milliohm`, and `tolerance_milliohm` independently of layer geometry.
+`layers` may be empty for a target with no declared layer details. Each row
+names a copper `signal` layer once and may name `reference_above` or
+`reference_below` copper layers by UUID in the physical stack. `dimensions`,
+when present, holds a positive `width_nm` and, for differential targets, a
+positive `gap_nm`. A setup change cannot leave those layer references dangling
+or on the wrong side. Declaring a reference neither assigns a plane net nor
+checks its return path. All these records are target-only; they store no
+calculation or qualification and do not affect routing or resize existing copper.
+
+`pcb.set_impedance_profiles` replaces one board's catalog at the expected
+revision in one undo step. Pass `dry_run: true` to validate and inspect the
+before/after list without changing the board. The catalog is also available
+on that board in project inspection.
 
 Board format `pcbcraft-board/19` adds validated `pcbcraft-rules/1` board defaults
 with a stable UUID, hard limits and preferred routing dimensions. It supports the
@@ -600,7 +625,7 @@ advance the footprint format.
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` or `/65` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
 

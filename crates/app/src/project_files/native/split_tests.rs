@@ -988,6 +988,31 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&cleared_docs[&path]).unwrap()["format"], CURRENT_BOARD_FORMAT);
 }
 
+/// A current impedance board keeps its exact source bytes when the project is saved without edits.
+#[test]
+fn impedance_board_format_keeps_unedited_native_bytes() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::impedance, persistence::IMPEDANCE_BOARD_FORMAT};
+    let mut s = session();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(
+        &mut s,
+        impedance::SET,
+        json!({"profiles":[{"id":uuid::Uuid::from_u128(1),"name":"Target 50",
+        "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":1000},"layers":[]}]}),
+    );
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let mut source = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&source[&path]).unwrap()["format"], IMPEDANCE_BOARD_FORMAT);
+    source.get_mut(&path).unwrap().extend_from_slice(b"\n \t");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("target");
+    folder::save(&root, None, &source, &mut |_| Ok(())).unwrap();
+    let loaded = load(&root).unwrap();
+    assert!(!loaded.target.needs_upgrade());
+    let documents = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+    assert_eq!(documents, source);
+}
+
 /// The shared headless reader accepts the same folder, entry point and archive as desktop.
 #[test]
 fn headless_and_desktop_read_the_same_split_project() {

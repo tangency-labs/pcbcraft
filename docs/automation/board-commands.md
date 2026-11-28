@@ -109,6 +109,17 @@ it. To relocate a marked object, use Move, not Cut. This records intent only: it
 or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+## Impedance profiles
+
+Use `pcb.set_impedance_profiles` with the `board` UUID and `expected_revision`
+from project inspection and a complete `profiles` array. Each record supplies a
+stable UUID, name, target, and optional layer details as described in the
+[native storage contract](../formats/native-project-storage.md#impedance-profile-records).
+`dry_run: true` returns `revision`, `changed`, `before`, and `after` without
+editing. Apply replaces the catalog in one undo step; passing `[]` removes it.
+Inspect the addressed board's `impedance_profiles` for authored records. No
+calculation, routing rule, or electrical qualification is performed.
+
 ## Saved board defaults
 
 `pcb.set_rules` requires an explicit `board`, `expected_revision` and complete

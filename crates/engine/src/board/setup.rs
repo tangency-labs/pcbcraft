@@ -826,6 +826,7 @@ impl Session {
             .transpose()?;
         let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
         if before != &setup || silk_changed {
+            super::impedance::validate(&project.board.impedance_profiles, Some(&setup)).map_err(CommandError::InvalidParams)?;
             let mut project = project.clone();
             let board = std::sync::Arc::make_mut(&mut project.board);
             board.setup = Some(setup);

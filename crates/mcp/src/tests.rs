@@ -1261,6 +1261,29 @@ fn headless_read_only_inspects_layer_groups() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+/// Headless dry run returns the candidate even with inspection disabled, without editing the board.
+#[test]
+fn headless_impedance_dry_run_returns_the_candidate() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    editor.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":editor.revision()})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::Edit, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let profiles = json!([{"id":"00000000-0000-0000-0000-000000000001","name":"Target 50",
+        "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":1000},"layers":[]}]);
+    let result = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::board::impedance::SET,"inspect":false,
+        "params":{"profiles":profiles,"dry_run":true,"expected_revision":before["revision"]}}),
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let preview = body(&result);
+    assert_eq!(preview["after"], profiles);
+    assert_eq!(preview["before"], json!([]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// A failed headless tool call keeps its message as the first text part and adds the published
 /// code and details, as a second text part and as the structured result.
 #[test]

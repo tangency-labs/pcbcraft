@@ -31,6 +31,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod impedance;
 pub mod materials;
 pub mod movement;
 pub mod orientation;
@@ -386,6 +387,8 @@ pub(crate) struct Board {
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
     pub(crate) setup: Option<setup::BoardSetup>,
+    /// Authored targets and layer geometry, sorted by profile ID.
+    pub(crate) impedance_profiles: Vec<impedance::Profile>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.
