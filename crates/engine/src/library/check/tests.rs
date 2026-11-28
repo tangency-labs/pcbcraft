@@ -1721,8 +1721,8 @@ fn resident_kib() -> (u64, u64) {
 /// work units charged, units per input byte, elapsed time and the resident memory the check
 /// itself added. The check runs before the native load so the load's freed pages do not hide
 /// its growth; the peak is reset just before the check, so `check_rss_growth_kib` excludes the
-/// fixture and source text already held by the caller. Every measured case must stay inside
-/// `MAX_WORK`; the printed `BENCH` line is the filed measurement.
+/// fixture and source text already held by the caller. Every measured case must stay within
+/// the documented 22 work units per source byte; the printed `BENCH` line is the filed measurement.
 fn measure_native_library(case: &str, documents: &Documents, catalog: &Catalog, expect_clean: bool) {
     use std::time::Instant;
     let bytes: usize = documents.values().map(String::len).sum();
@@ -1754,7 +1754,7 @@ fn measure_native_library(case: &str, documents: &Documents, catalog: &Catalog, 
         capture.packages().len(),
         report.findings.len()
     );
-    assert!(units <= MAX_WORK / 32 * 24, "{case}: {units} units exceeds the documented 24 units per source byte");
+    assert!(units <= bytes * 22, "{case}: {units} units for {bytes} bytes exceeds the documented 22 units per source byte");
 }
 
 /// Fill a library up to the native 32 MiB source limit with copies of one template document.
