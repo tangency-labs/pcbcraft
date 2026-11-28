@@ -782,9 +782,10 @@ impl Project {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
         let mut edit = Edit::new(self, revision);
+        // Index the earlier routes once: a per-wire scan of `before` is quadratic on every drag frame.
+        let earlier: BTreeMap<u64, &Wire> = before.wires.iter().map(|wire| (wire.ordinal, wire)).collect();
         for wire in self.wires.iter() {
-            if before.wires.iter().find(|w| w.ordinal == wire.ordinal).is_none_or(|old| old != wire || before.wire_path(old) != self.wire_path(wire))
-            {
+            if earlier.get(&wire.ordinal).is_none_or(|old| *old != wire || before.wire_path(old) != self.wire_path(wire)) {
                 edit.touched.insert(wire.ordinal);
             }
         }
