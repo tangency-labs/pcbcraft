@@ -25,8 +25,9 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, convert_legacy_documents, decode_documents, encode_documents, is_document_path,
-    migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
+    encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
+    project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -951,7 +952,7 @@ fn validate_with_hierarchy(
         };
         let field_layout = record.field_layout.unwrap_or_default();
         crate::schematic::fields::validate_layouts(&field_layout, &component.metadata)?;
-        symbols.push(SymbolPlacement {
+        let placement = SymbolPlacement {
             definition: component.definition.clone(),
             ordinal: record.id,
             component: record.component,
@@ -961,7 +962,11 @@ fn validate_with_hierarchy(
             field_layout,
             rotation,
             mirrored: record.mirrored.unwrap_or(false),
-        });
+        };
+        if !placement.pins_fit_sheet() {
+            return Err(format!("symbol {} has a pin outside the schematic bounds", record.id));
+        }
+        symbols.push(placement);
     }
     let placed_components: BTreeSet<_> = units.keys().map(|(component, _)| component).collect();
     if components.keys().any(|id| !placed_components.contains(id)) {

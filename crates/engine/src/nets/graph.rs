@@ -1,7 +1,7 @@
 //! Transient identity-relevant endpoint groups; never a persisted second connectivity graph.
 
 use super::{Anchor, AnchorKind, Record, Scope, ScopeKind, State};
-use crate::{CommandError, Project, SheetTarget, WireEndpoint};
+use crate::{CommandError, Project, SheetTarget, WireEndpoint, schematic::Connectivity};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A derived network's supported anchors and names; anonymous wire geometry is intentionally absent.
@@ -119,7 +119,7 @@ pub(super) struct GraphBuilder {
 impl GraphBuilder {
     fn add_anchor(
         &mut self,
-        graph: &crate::schematic::Connectivity,
+        graph: &Connectivity,
         sheet_id: uuid::Uuid,
         endpoint: WireEndpoint,
         anchor: Anchor,
@@ -324,6 +324,12 @@ impl Graph {
                 return Ok(graph);
             }
         }
+    }
+
+    /// Resolve overview anchors with the same incremental builder. It indexes label and port
+    /// endpoints once from the cached connectivity, so overview rows and anchors agree.
+    pub(super) fn build_for_overview(project: &Project) -> Result<Self, String> {
+        Self::build(project)
     }
 
     /// Resolve a validated terminal/label/port command target in its explicit sheet context.

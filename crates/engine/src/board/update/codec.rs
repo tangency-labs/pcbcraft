@@ -161,7 +161,6 @@ fn validate_component(baseline: &Baseline, id: u64, component: &PartInstanceStat
         || component.revision == 0
         || !super::super::definition::valid_id(&component.library)
         || !super::super::definition::valid_id(&component.definition)
-        || component.terminals.is_empty()
         || component.terminals.len() > crate::library::MAX_TERMINALS
         || !strictly_sorted(&component.terminals)
         || component.terminals.iter().any(|terminal| PinNumber::new(terminal).is_none())

@@ -15,7 +15,12 @@ before any output is returned.
 File names are deterministic and unique after portable-name sanitization,
 including case-insensitive collisions with fixed-purpose output names. `apply`
 validates board and file generation, not ZIP construction; `execute` also returns
-`fabrication.manifest` for the same captured files. Neither operation writes files
+`fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
+Its `rows` list every tool of each returned drill file, plated file first, in
+declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
+`diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
+The rows are built from the same holes as the drill files, so their counts always
+match the files' hits. Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
@@ -28,6 +33,8 @@ support byte checks, not source identity, configuration or check freshness. See
 [desktop/browser publication limits](../editor-guide.md).
 
 ## Review a fabrication ZIP
+
+[![Manufacturing workspace showing the LED flasher archive's verified layers, preflight, and drill counts.](../book/images/manufacturing-review.png)](../book/images/manufacturing-review.png)
 
 To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
 `workspace: "manufacturing"` and the desired pane placement, then call

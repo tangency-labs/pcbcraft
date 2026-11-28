@@ -33,6 +33,7 @@ std::thread_local! {
 }
 pub mod materials;
 pub mod movement;
+pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
@@ -178,7 +179,7 @@ impl Footprint {
                     && definition::valid_id(&self.definition)
                     && self.definition_revision > 0
                     && self.pin_1_pad == 0
-                    && self.mapping.as_ref().is_some_and(|m| !m.is_empty() && m.len() <= crate::library::MAX_TERMINALS)
+                    && self.mapping.as_ref().is_some_and(|m| m.len() <= crate::library::MAX_TERMINALS)
             }
             None => {
                 self.definition == FOOTPRINT_DEFINITION
@@ -195,6 +196,11 @@ impl Footprint {
             && self.reference_offset.is_none_or(|offset| offset != DEFAULT_REFERENCE_OFFSET && valid_reference_offset(offset))
             && self.reference_text.as_ref().is_none_or(|text| self.library.is_some() && text.validate().is_ok())
     }
+    /// The authored placement reference point in board coordinates, before output offsets.
+    fn reference_point(&self) -> Point {
+        Point { x_nm: self.x_nm, y_nm: self.y_nm }
+    }
+
     /// Resolve the pinned library identity; legacy marker geometry is explicit compatibility behavior.
     pub(crate) fn key(&self) -> Option<definition::Key> {
         Some((self.library.clone()?, self.definition.clone(), self.definition_revision))
@@ -596,7 +602,7 @@ impl Board {
 /// Resolution separately checks actual identities and complete pad ownership.
 pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::library::parts::PadIds>> {
     let object = value.as_object()?;
-    if object.is_empty() || object.len() > crate::library::MAX_TERMINALS {
+    if object.len() > crate::library::MAX_TERMINALS {
         return None;
     }
     object
