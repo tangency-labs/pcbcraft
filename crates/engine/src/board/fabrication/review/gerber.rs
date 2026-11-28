@@ -206,6 +206,13 @@ impl Plot {
                 if center == start || center == p {
                     return Err("Gerber arc without radius".into());
                 }
+                // §4.7.2.2 leaves an arc whose end radii differ fuzzy within that difference; the
+                // writer's differ by rounding only, and more than the 1 µm display flattening
+                // has no one curve to draw.
+                let radius = |at: Point| ((at.x_nm - center.x_nm) as f64).hypot((at.y_nm - center.y_nm) as f64);
+                if (radius(start) - radius(p)).abs() > 1_000. {
+                    return Err("Gerber arc radius differs at its ends".into());
+                }
                 flatten(contour, start, p, center, clockwise);
             }
             _ => return Err("Unsupported Gerber region contour".into()),

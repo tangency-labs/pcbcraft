@@ -271,3 +271,20 @@ X2000000Y2000000D02*\nX2000000Y8000000D01*\nX8000000Y8000000D01*\nX8000000Y20000
     assert!(covered(5e6, 5e6), "inside the inner square is copper");
     assert!(covered(1e6, 1e6) && !covered(11e6, 5e6));
 }
+
+/// An arc whose start and end lie at different distances from its centre is refused rather
+/// than drawn as some other curve: on one ray it would sweep a full disk. A writer's rounding of
+/// a few nanometres is still drawn.
+#[test]
+fn fabrication_review_refuses_pour_arcs_whose_radii_differ() {
+    let read = |end: &str, center: &str| {
+        let pour = format!(
+            "G75*\n%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX1000000Y0D01*\nG03*\n{end}{center}D01*\nG01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n"
+        );
+        Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &pour))]).bytes())
+    };
+    for end in ["X2000000Y0", "X2000000Y1"] {
+        assert!(read(end, "I-1000000J0").unwrap_err().contains("radius"), "{end}");
+    }
+    assert!(read("X0Y1000003", "I-1000000J0").is_ok());
+}
