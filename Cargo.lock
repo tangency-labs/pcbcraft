@@ -2946,6 +2946,9 @@ dependencies = [
 [[package]]
 name = "pcbcraft-altium-ascii"
 version = "0.1.0"
+dependencies = [
+ "pcbcraft-units",
+]
 
 [[package]]
 name = "pcbcraft-app"
