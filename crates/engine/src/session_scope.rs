@@ -2,7 +2,7 @@
 
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command,
+    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -54,7 +54,8 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
-/// cleanup previews cache no proposal, and zone fill inspection starts no pour.
+/// cleanup previews cache no proposal. Running ERC replaces only the session's runtime
+/// report, and zone fill inspection starts no pour.
 /// Library checks only report findings. Lifecycle lookup and inspection only read exact pinned or loaded content.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
@@ -63,6 +64,8 @@ pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY

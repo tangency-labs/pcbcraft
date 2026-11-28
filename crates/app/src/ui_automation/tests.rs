@@ -2051,3 +2051,80 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// The Analyze ribbon ERC button and Electrical rules check dialog publish stable revision-scoped
+/// handles so live MCP automation can inspect, navigate, remove markers, rerun and close the check.
+#[test]
+fn named_erc_ribbon_and_dialog_workflow() {
+    use pcbcraft_engine::{PLACE_SYMBOL, erc, no_connect};
+
+    let mut h = ready();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":revision})).unwrap();
+    let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();
+    assert_eq!(parts.len(), 2);
+    for part in &parts {
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":revision}))
+            .unwrap();
+    }
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    let ribbon = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Electrical:ERC"})).unwrap();
+    assert!(
+        ribbon["handles"].as_array().unwrap().iter().any(|target| target["name"] == "toolbar:Electrical:ERC" && target["enabled"] == true),
+        "{ribbon}"
+    );
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+
+    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(live_read["status"], "current");
+    assert_eq!(live_read["revision"], rev0);
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for expected in [
+        format!("erc_report:report:{rev0}:row:0:show"),
+        format!("erc_report:report:{rev0}:row:1:show"),
+        format!("erc_report:report:{rev0}:row:2:show"),
+        format!("erc_report:report:{rev0}:row:2:remove"),
+        format!("erc_report:report:{rev0}:row:3:show"),
+        format!("erc_report:report:{rev0}:row:3:remove"),
+        "erc_report:run_again".into(),
+        "erc_report:close".into(),
+    ] {
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
+    }
+
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:0:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    let rev1 = h.state().session.revision();
+    assert_eq!(rev1, rev0 + 1);
+    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "stale");
+
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection { source }));
+    h.run();
+    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
+    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
+    click_handle(&mut h, "erc_report:run_again");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());
+
+    click_handle(&mut h, "erc_report:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
