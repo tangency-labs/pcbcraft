@@ -333,7 +333,7 @@ mod regeneration {
     #[test]
     fn staged_teardrops_are_checked_in_id_order_against_indexed_base_copper_without_publishing() {
         let layer_setup = {
-            let (mut session, _) = checked_site();
+            let (session, _) = checked_site();
             session
         };
         let copper_layer = crate::board::track::tests::copper_layers(&layer_setup)[0];
@@ -877,7 +877,7 @@ mod regeneration {
 
         // Detach only the first via. Cancel after the O(1) private record swap, while the
         // save-size check is still pending and Undo/Redo both contain an entry.
-        let detach = json!({"tracks":[],"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let detach = json!({"vias":[first.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
         let mut canceled = session.prepare_copper_edit(MOVE_TRACKS, &detach).unwrap();
         let mut retained = 0usize;
         let mut swapped = false;
