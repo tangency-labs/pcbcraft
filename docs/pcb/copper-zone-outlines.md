@@ -159,9 +159,14 @@ becomes two lines through the point where its end tangents meet, so the written
 copper never enters the clearance.
 Export never changes the fill: a zone that cannot be written within 100 nm of it,
 such as a tiny clearance circle that would become a square, or whose edges come
-within 1 µm of each other without meeting, such as a copper strip narrower than
-1 µm between two clearances, is refused with a message naming the zone's net and
-layer, because processing may move each coordinate by 0.5 µm (§4.14.2). The
+within about 2.4 µm of each other without meeting, such as a copper strip that
+narrow between two clearances or a notch whose sides are joined by a short floor,
+is refused with a message naming the zone's net and layer. Processing may move
+each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
+meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
+so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
+a cut-in and the edge it lands on, and edges of one boundary joined by less
+than 2.41 µm of that boundary that turns by at most a right angle are exempt. The
 drill files and boards without zones are unchanged. The Manufacturing review draws
 pour regions; it flattens arcs to within 1 µm for display only.
 

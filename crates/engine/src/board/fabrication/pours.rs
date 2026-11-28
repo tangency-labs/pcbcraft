@@ -522,69 +522,82 @@ fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>
         // A quarter-turn arc's chord grows along its travel, so `along` orders points on any segment.
         list.sort_by(|a, b| ((a.segment + n - entry) % n).cmp(&((b.segment + n - entry) % n)).then(a.along.total_cmp(&b.along)));
     }
-    let cut_ins: Vec<_> = joins.iter().enumerate().flat_map(|(l, list)| list.iter().map(move |join| (l, join))).collect();
-    separated(
-        &loops,
-        cut_ins.iter().map(|&(l, join)| {
-            (join.h, loops[join.hole][entries[join.hole]].start, [(l, join.segment, join.along), (join.hole, entries[join.hole], 0.)])
-        }),
-    )?;
+    let cut_ins = joins.iter().enumerate().flat_map(|(l, list)| list.iter().map(move |join| (l, join)));
+    separated(&loops, cut_ins.map(|(l, join)| (join.h, loops[join.hole][entries[join.hole]].start, (l, join.segment))))?;
     stats.cut_ins += loops.len() - 1;
     Ok(assemble(&loops, &entries, &joins, stats))
 }
 
-/// Closest distance that §4.14.2 allows between points and segments that are not coincident.
-const MIN_SEPARATION_NM: f64 = 1_000.;
+/// Closest distance between pieces of a contour that do not meet: the 1 µm that §4.14.2 requires
+/// between points and segments that are not coincident, plus √2 µm, because processing may move
+/// each coordinate of both pieces by 0.5 µm, so each piece by up to √2/2 µm towards the other.
+const MIN_SEPARATION_NM: f64 = 1_000. * (1. + std::f64::consts::SQRT_2);
 
 /// One straight or circular piece of a contour for the separation check: its end points, its
-/// circle (centre, radius, clockwise) when it is an arc, how far a valid reading of the arc may
-/// stray from that circle (§4.7.2), and what it belongs to.
+/// circle (centre, radius, clockwise) when it is an arc, how far the written piece may stray from
+/// that circle (the §4.7.2 fuzz of an arc, or the lines [`straighten`] writes for a short one),
+/// and what it belongs to.
 struct Part {
     a: Vertex,
     b: Vertex,
     arc: Option<([f64; 2], f64, bool)>,
     fuzz: f64,
     owner: Owner,
+    /// Travel directions at `a` and at `b`.
+    heading: [[f64; 2]; 2],
 }
 
-/// A loop segment (loop, index), or a cut-in whose two ends lie on loop segments, each given as
-/// (loop, index, distance along the segment from its start).
-#[derive(Clone, Copy)]
+/// A loop segment (loop, index), or a cut-in landing inside the loop segment (loop, index).
+#[derive(Clone, Copy, PartialEq)]
 enum Owner {
     Loop(usize, usize),
-    Cut([(usize, usize, f64); 2]),
+    Cut(usize, usize),
 }
 
-/// Check that pieces which do not meet stay 1 µm apart (§4.14.2), so no allowed perturbation
-/// makes the contour cross itself. Pieces sharing an end point meet there, a cut-in meets the
-/// segments its ends lie on, and pieces joined along one loop by less than 1 µm are one
-/// sub-micrometre corner of the fill rather than a gap; everything else is measured. Candidate
-/// pairs come from a sweep over X-sorted bounding boxes, which bound every quadrant-sized arc.
-fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vertex, [(usize, usize, f64); 2])>) -> Result<(), String> {
+/// Check that pieces which do not meet stay [`MIN_SEPARATION_NM`] apart, so no allowed
+/// perturbation brings them within 1 µm (§4.14.2). Exempt are pieces that meet: those sharing an
+/// end point, a cut-in with the segment it lands inside, and two segments of one loop that the
+/// loop joins through less than the threshold while turning by at most a right angle, so the
+/// boundary runs on instead of folding back (a corner made of sub-micrometre fill edges, not a
+/// notch or a strip). Candidate pairs come from a sweep over X-sorted bounding boxes, which bound
+/// every quadrant-sized arc, widened by the largest threshold any pair can have.
+fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vertex, (usize, usize))>) -> Result<(), String> {
     let mut parts = Vec::new();
     let mut along = Vec::with_capacity(loops.len());
     for (l, segments) in loops.iter().enumerate() {
         let n = segments.len();
-        let mut prefix = Vec::with_capacity(n + 1);
-        prefix.push(0.);
+        let mut prefix = vec![0.];
         for k in 0..n {
             let (a, b) = (segments[k].start, segments[(k + 1) % n].start);
             let (arc, fuzz) = match segments[k].shape {
-                Shape::Arc { center, clockwise, .. } => {
+                Shape::Arc { center, clockwise, circle: (_, radius) } => {
                     let (c, ra, rb) = (float(center), distance(float(a), float(center)), distance(float(b), float(center)));
-                    (Some((c, (ra + rb) / 2., clockwise)), (ra - rb).abs())
+                    let chord = distance(float(a), float(b));
+                    let bend = if chord < MIN_ARC_CHORD_NM { short_bend(radius, (chord / (2. * radius)).min(1.).asin(), true) + 1. } else { 0. };
+                    (Some((c, (ra + rb) / 2., clockwise)), (ra - rb).abs() + bend)
                 }
                 Shape::Line => (None, 0.),
             };
-            parts.push(Part { a, b, arc, fuzz, owner: Owner::Loop(l, k) });
+            let heading = |at: Vertex| match arc {
+                Some((c, _, clockwise)) => {
+                    let (dx, dy) = (at.0 as f64 - c[0], at.1 as f64 - c[1]);
+                    if clockwise { [dy, -dx] } else { [-dy, dx] }
+                }
+                None => [(b.0 - a.0) as f64, (b.1 - a.1) as f64],
+            };
+            parts.push(Part { a, b, arc, fuzz, owner: Owner::Loop(l, k), heading: [heading(a), heading(b)] });
             prefix.push(prefix[k] + distance(float(a), float(b)));
         }
         along.push(prefix);
     }
-    parts.extend(cut_ins.map(|(h, v, ends)| Part { a: v, b: h, arc: None, fuzz: 0., owner: Owner::Cut(ends) }));
+    parts.extend(cut_ins.map(|(h, v, landing)| {
+        let heading = [(h.0 - v.0) as f64, (h.1 - v.1) as f64];
+        Part { a: v, b: h, arc: None, fuzz: 0., owner: Owner::Cut(landing.0, landing.1), heading: [heading; 2] }
+    }));
     let boxes: Vec<_> =
         parts.iter().map(|part| [part.a.0.min(part.b.0), part.a.1.min(part.b.1), part.a.0.max(part.b.0), part.a.1.max(part.b.1)]).collect();
-    let reach = MIN_SEPARATION_NM.ceil() as i64 + 1;
+    let widest = parts.iter().map(|part| part.fuzz).fold(0., f64::max);
+    let reach = (MIN_SEPARATION_NM + 2. * widest).ceil() as i64 + 1;
     let mut order: Vec<usize> = (0..parts.len()).collect();
     order.sort_by_key(|&i| boxes[i][0]);
     for (at, &i) in order.iter().enumerate() {
@@ -595,7 +608,8 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
             let gap = gap(&parts[i], &parts[j]);
             if gap < MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz {
                 return Err(format!(
-                    "Two of its edges that do not meet are {gap:.0} nm apart, less than the 1 µm Gerber §4.14.2 requires, so processing could make them touch."
+                    "Two of its edges that do not meet are {gap:.0} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {:.0} nm.",
+                    MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz
                 ));
             }
         }
@@ -603,25 +617,24 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
     Ok(())
 }
 
-/// Whether two pieces meet by construction (see [`separated`]), so their distance is not checked.
+/// Whether two pieces meet, so their distance is not checked (see [`separated`]).
 fn meet(p: &Part, q: &Part, along: &[Vec<f64>]) -> bool {
     if [p.a, p.b].iter().any(|end| *end == q.a || *end == q.b) {
         return true;
     }
-    // Distance along loop `l` from the point `offset` into segment `k` to segment `j`, either way.
-    let apart = |l: usize, k: usize, offset: f64, j: usize| {
-        let prefix = &along[l];
-        let total = prefix[prefix.len() - 1];
-        let at = prefix[k] + offset;
-        (prefix[j] - at).rem_euclid(total).min((at - prefix[j + 1]).rem_euclid(total))
-    };
     match (p.owner, q.owner) {
+        (Owner::Loop(l, k), Owner::Cut(m, j)) | (Owner::Cut(m, j), Owner::Loop(l, k)) => (l, k) == (m, j),
         (Owner::Loop(l, i), Owner::Loop(m, j)) if l == m => {
+            let (prefix, (first, second)) = (&along[l], if i < j { (p, q) } else { (q, p) });
             let (i, j) = (i.min(j), i.max(j));
-            apart(l, i, along[l][i + 1] - along[l][i], j) < MIN_SEPARATION_NM
-        }
-        (Owner::Loop(l, j), Owner::Cut(ends)) | (Owner::Cut(ends), Owner::Loop(l, j)) => {
-            ends.iter().any(|&(m, k, offset)| m == l && (k == j || apart(l, k, offset, j) < MIN_SEPARATION_NM))
+            let total = prefix[prefix.len() - 1];
+            // The loop runs from the first to the second through the segments between them, and
+            // from the second around to the first through the rest.
+            let runs_on = |from: &Part, to: &Part, between: f64| {
+                let ([x, y], [u, v]) = (from.heading[1], to.heading[0]);
+                between < MIN_SEPARATION_NM && x * u + y * v >= 0.
+            };
+            runs_on(first, second, prefix[j] - prefix[i + 1]) || runs_on(second, first, total - prefix[j + 1] + prefix[i])
         }
         _ => false,
     }
@@ -1050,26 +1063,34 @@ mod tests {
         assert!(error.contains("100 nm"), "{error}");
     }
 
-    /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
-    /// too close to write safely; the holes are joined along another axis instead, within the
-    /// tolerance.
+    /// Pieces that do not meet must be 1 + √2 µm apart: processing may move both by √2/2 µm
+    /// towards each other and §4.14.2 still requires 1 µm. This holds for straight edges, arcs and
+    /// a diagonal strip, whose 1131 nm width closes with each coordinate moved under 0.5 µm.
     #[test]
-    fn a_direction_whose_split_is_unsafe_gives_way_to_another() {
-        let holes = [Regions::circle([5 * MM, 5 * MM], 6_000).unwrap(), Regions::circle([5 * MM - 20_000, 5 * MM - 2_400], 6_000).unwrap()];
-        let (_, stats, _) = written_board(&holes);
-        assert_eq!(stats.cut_ins, 2);
-        assert!(stats.deviation_nm <= MAX_DEVIATION_NM, "{}", stats.deviation_nm);
-    }
-
-    /// Facing edges of two holes 500 nm apart could touch under the ±0.5 µm perturbation of
-    /// §4.14.2, so the contour is refused, for straight edges and for arcs; 1 µm or more apart it
-    /// is written.
-    #[test]
-    fn segments_closer_than_one_micrometre_are_refused() {
+    fn segments_closer_than_the_separation_are_refused() {
         let square = |x: i64| Regions::polygon(&[[x, 2 * MM], [x + MM, 2 * MM], [x + MM, 4 * MM], [x, 4 * MM]]).unwrap();
         let disc = |x: i64| Regions::circle([x + MM / 2, 3 * MM], MM).unwrap();
+        // Right triangles whose long sides face each other across x + y = 5 mm + gap.
+        let wedge = |x: i64| {
+            let d = x - 3 * MM;
+            let points = if x == 2 * MM {
+                [[2 * MM, 2 * MM], [3 * MM, 2 * MM], [2 * MM, 3 * MM]]
+            } else {
+                [[2 * MM + d, 3 * MM + d], [3 * MM + d, 2 * MM + d], [3 * MM + d, 3 * MM + d]]
+            };
+            Regions::polygon(&points).unwrap()
+        };
         type Hole<'a> = &'a dyn Fn(i64) -> Regions;
-        let cases: [(Hole, i64, bool); 4] = [(&square, 500, false), (&square, 1_000, true), (&disc, 500, false), (&disc, 1_500, true)];
+        let cases: [(Hole, i64, bool); 8] = [
+            (&square, 500, false),
+            (&square, 2_000, false),
+            (&square, 2_500, true),
+            (&disc, 500, false),
+            (&disc, 2_500, true),
+            (&wedge, 800, false),
+            (&wedge, 1_600, false),
+            (&wedge, 3_000, true),
+        ];
         for (hole, gap, ok) in cases {
             let material = rect(0, 0, 100, 100)
                 .boolean(&hole(2 * MM), Operation::Difference)
@@ -1083,6 +1104,56 @@ mod tests {
                 assert!(error.contains("1 µm"), "{error}");
             }
         }
+    }
+
+    /// A notch whose sides converge on a 500 nm floor: the sides do not meet, and moving the floor
+    /// ends 300 nm towards each other makes them cross, so the contour is refused although the
+    /// floor joins them.
+    #[test]
+    fn notch_sides_joined_by_a_short_floor_are_refused() {
+        let notch = Regions::polygon(&[
+            [5 * MM + 2_000, 10 * MM + 1_000],
+            [5 * MM - 2_000, 10 * MM + 1_000],
+            [5 * MM - 250, 10 * MM - 7_000],
+            [5 * MM + 250, 10 * MM - 7_000],
+        ])
+        .unwrap();
+        let material = rect(0, 0, 100, 100).boolean(&notch, Operation::Difference).unwrap();
+        let boundaries = material.boundaries().unwrap();
+        let error = contour(&boundaries[0], Frame::BOARD_ZERO, &mut Stats::default()).unwrap_err();
+        assert!(error.contains("1 µm"), "{error}");
+    }
+
+    /// The separation sweep reaches every pair the check can refuse: arcs whose end points lie
+    /// 8 nm off their circle have a threshold about 16 nm above the bare separation, and their
+    /// bounding boxes 2420 nm apart must still be compared.
+    #[test]
+    fn the_separation_sweep_reaches_arcs_with_fuzz() {
+        let arc_loop = |mirror: i64, x: i64| {
+            let point = |p: Vertex| (x + mirror * p.0, p.1);
+            let (start, end, corner) = (point((100_005, 0)), point((70_720, 70_720)), point((0, 70_720)));
+            let center = point((0, 0));
+            let circle = ([center.0 as f64, center.1 as f64], 100_005.);
+            vec![
+                Segment { start, exact: float(start), shape: Shape::Arc { center, clockwise: mirror < 0, circle } },
+                Segment { start: end, exact: float(end), shape: Shape::Line },
+                Segment { start: corner, exact: float(corner), shape: Shape::Line },
+            ]
+        };
+        let loops = [arc_loop(1, 0), arc_loop(-1, 2 * 100_005 + 2_420)];
+        let error = separated(&loops, std::iter::empty()).unwrap_err();
+        assert!(error.contains("1 µm"), "{error}");
+    }
+
+    /// The +X cut-in from the left hole would split the right hole's arc 1.9 µm from its top,
+    /// too close to write safely; the holes are joined along another axis instead, within the
+    /// tolerance.
+    #[test]
+    fn a_direction_whose_split_is_unsafe_gives_way_to_another() {
+        let holes = [Regions::circle([5 * MM, 5 * MM], 6_000).unwrap(), Regions::circle([5 * MM - 20_000, 5 * MM - 2_400], 6_000).unwrap()];
+        let (_, stats, _) = written_board(&holes);
+        assert_eq!(stats.cut_ins, 2);
+        assert!(stats.deviation_nm <= MAX_DEVIATION_NM, "{}", stats.deviation_nm);
     }
 
     /// A cut-in never meets a circular segment tangentially (§4.10.3). The +X ray from the left
