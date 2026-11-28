@@ -11,6 +11,7 @@ use super::{
     parts::{Package, PartDefinition, PartFormatError, Reference},
     sources::{Catalog, Documents, MAX_FILE_BYTES, MAX_FILES, check_documents},
 };
+use crate::CommandError;
 use crate::{
     authoring::{Item, Kind, Primitive},
     board::definition::{FootprintDefinition, RectPad},
@@ -21,7 +22,10 @@ use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::AtomicBool},
+};
 
 /// Report typed findings for transported documents and optional drafts without changing anything.
 pub const CHECK: &str = "library.check";
@@ -94,6 +98,8 @@ pub struct Capture {
 /// A capture that cannot be checked. There is no partial or clean report for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckError {
+    /// The caller canceled the capture; no report is available.
+    Cancelled,
     /// Invalid JSON, fields, identities or package assignments.
     Malformed { file: String, reason: String },
     /// A format the check does not read, or one that does not match the authored content.
@@ -114,6 +120,7 @@ impl std::fmt::Display for CheckError {
     /// One line naming the file or reference, for command errors.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("Library check canceled"),
             Self::Malformed { file, reason } => write!(f, "{file}: {reason}"),
             Self::UnsupportedFormat { file, format } => write!(f, "{file}: unsupported or mismatched format {format:?}"),
             Self::Unresolved { kind, reference } => {
@@ -418,6 +425,7 @@ impl Transported {
     /// Decode every footprint, symbol and part document. Categories and manufacturer parts own no
     /// pads or package maps and are not read.
     fn read(documents: &Documents, work: &mut Budget) -> Result<Self, CheckError> {
+        work.checkpoint()?;
         if documents.len() <= MAX_FILES {
             for (path, text) in documents {
                 if text.len() > MAX_FILE_BYTES {
@@ -437,6 +445,7 @@ impl Transported {
         let mut transported = Self::default();
         let mut part_refs = BTreeSet::new();
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
+            work.checkpoint()?;
             let malformed = |reason: &str| CheckError::Malformed { file: path.clone(), reason: reason.into() };
             let library = library.as_deref().ok_or_else(|| malformed("library.json is required to bind document identity"))?;
             if path.starts_with("footprints/") {
@@ -490,6 +499,7 @@ impl Transported {
     }
 }
 
+/// Copy terminal IDs only after charging their text and entry overhead.
 fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mut Budget) -> Result<Vec<String>, CheckError> {
     let mut copy = Vec::new();
     for terminal in terminals {
@@ -648,6 +658,7 @@ impl Capture {
         Self::new_bounded(documents, item, record, catalog, Budget::work(MAX_WORK), Budget::report(MAX_REPORT_BYTES))
     }
 
+    /// Capture the requested documents and drafts within both work and report budgets.
     fn new_bounded(
         documents: &Documents,
         item: Option<&Item>,
@@ -725,10 +736,11 @@ impl Capture {
         // Complete the bounded evaluation before serializing anything. An immutable capture
         // retains those findings so both public check entry points only produce bounded reports.
         let findings = evaluate(&footprints, &packages, &mut work, &mut output)?;
-        let mut hash = CaptureHash(Sha256::new());
-        serde_json::to_writer(&mut hash, &(&footprints, &packages))
-            .map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
-        let digest = format!("{:x}", hash.0.finalize());
+        let mut hash = CaptureHash { sha: Sha256::new(), work: &work, until_checkpoint: 0 };
+        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages));
+        work.checkpoint()?;
+        encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
+        let digest = format!("{:x}", hash.sha.finalize());
         Ok(Self { footprints, packages, digest, findings })
     }
 
@@ -747,11 +759,21 @@ impl Capture {
 }
 
 /// Stream the original compact canonical JSON into SHA-256, without a second capture-sized buffer.
-struct CaptureHash(Sha256);
+struct CaptureHash<'a> {
+    sha: Sha256,
+    work: &'a Budget,
+    until_checkpoint: usize,
+}
 
-impl std::io::Write for CaptureHash {
+impl std::io::Write for CaptureHash<'_> {
+    /// Check cancellation between chunks of the canonical capture, not for each JSON token.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
+        if bytes.len() >= self.until_checkpoint {
+            self.work.checkpoint().map_err(|error| std::io::Error::other(error.to_string()))?;
+            self.until_checkpoint = 4096;
+        }
+        self.until_checkpoint = self.until_checkpoint.saturating_sub(bytes.len());
+        self.sha.update(bytes);
         Ok(bytes.len())
     }
 
@@ -760,8 +782,7 @@ impl std::io::Write for CaptureHash {
     }
 }
 
-/// Footprint occurrences grouped by pad number, each group in authored order. Charge the full
-/// scan on every call, even when several packages resolve to the exact same footprint.
+/// Index a footprint once, retaining authored order within each pad number.
 fn by_number<'a>(pads: &'a [PadOccurrence], work: &mut Budget) -> Result<BTreeMap<&'a str, Vec<PadOccurrenceRef>>, CheckError> {
     let mut groups: BTreeMap<&str, Vec<PadOccurrenceRef>> = BTreeMap::new();
     for pad in pads {
@@ -821,19 +842,22 @@ fn evaluate(
     let mut findings = Vec::new();
     let mut published = BTreeMap::new();
     for footprint in footprints {
-        // Package maps name published footprints, so a draft never stands in for one.
-        if footprint.source != CaptureSource::Draft {
-            published.insert(&footprint.reference, footprint.pads.as_slice());
-        }
-        for (number, occurrences) in by_number(&footprint.pads, work)?.into_iter().filter(|(_, occurrences)| occurrences.len() > 1) {
+        work.checkpoint()?;
+        let groups = by_number(&footprint.pads, work)?;
+        for (&number, occurrences) in groups.iter().filter(|(_, occurrences)| occurrences.len() > 1) {
             output.finding(&footprint.reference, &footprint.source, None, number, occurrences.len())?;
             let subject = Subject::Pad { footprint: footprint.reference.clone(), number: number.into(), source: footprint.source.clone() };
-            findings.push(Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences));
+            findings.push(Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone()));
+        }
+        // Package maps name published footprints, so a draft never stands in for one.
+        if footprint.source != CaptureSource::Draft {
+            published.insert(&footprint.reference, groups);
         }
     }
     for package in packages {
-        let pads = published.get(&package.footprint).copied().unwrap_or_default();
-        let footprint = by_number(pads, work)?;
+        work.checkpoint()?;
+        let footprint =
+            published.get(&package.footprint).ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: package.footprint.clone() })?;
         // Capture already charged this package's materialized terminals and every map
         // entry, paying for the bounded passes over those inputs here as well.
         let pad = |number: &str| Subject::PackagePad {
@@ -844,6 +868,7 @@ fn evaluate(
         };
         let terminals: BTreeSet<&str> = package.terminals.iter().map(String::as_str).collect();
         for terminal in terminals {
+            work.checkpoint()?;
             let mapped = package.mapping.get(terminal).map_or(0, Vec::len);
             if mapped == 0 {
                 output.finding(&package.part, &package.source, Some(&package.package), terminal, 0)?;
@@ -858,10 +883,13 @@ fn evaluate(
         }
         let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
         for number in package.mapping.values().flatten().chain(&package.unconnected_pads) {
+            work.checkpoint()?;
             *assigned.entry(number.as_str()).or_default() += 1;
         }
         if package.symbol.is_some() {
-            for (number, occurrences) in &footprint {
+            for (number, occurrences) in footprint {
+                // Symbol-backed packages still evaluate each distinct pad's coverage.
+                work.text(number)?;
                 if !assigned.contains_key(number) {
                     output.finding(&package.part, &package.source, Some(&package.package), number, occurrences.len())?;
                     findings.push(Finding::new(RuleId::PackagePadUnaccounted, pad(number), 0, occurrences.clone()));
@@ -869,6 +897,7 @@ fn evaluate(
             }
         }
         for (number, count) in &assigned {
+            work.checkpoint()?;
             let occurrences = footprint.get(number).map_or(&[][..], Vec::as_slice);
             if occurrences.is_empty() {
                 output.finding(&package.part, &package.source, Some(&package.package), number, 0)?;
@@ -884,32 +913,50 @@ fn evaluate(
     Ok(findings)
 }
 
-/// Decode `library.check` parameters, capture once and return the serialized report.
-pub(crate) fn execute(params: &Value, catalog: &Catalog) -> Result<Value, String> {
-    let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|error| error.to_string())?;
-    let item = params
-        .get("item")
-        .map(|item| serde_json::to_vec(item).map_err(|error| error.to_string()).and_then(|bytes| Item::decode(&bytes)))
-        .transpose()?;
-    let record =
-        params.get("record").map(|record| serde_json::from_value::<Record>(record.clone()).map_err(|error| error.to_string())).transpose()?;
+/// Immutable catalog snapshot used to run the command off the editor thread.
+pub struct Job(Arc<Catalog>);
+
+impl Job {
+    pub(super) fn new(catalog: Arc<Catalog>) -> Self {
+        Self(catalog)
+    }
+
+    /// Validate and run the same read-only command as headless execution, with cooperative cancellation.
+    pub fn run(self, params: &Value, cancel: Arc<AtomicBool>) -> Result<Value, CommandError> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CommandError::Unavailable(CheckError::Cancelled.to_string()));
+        }
+        let command = crate::command(CHECK).ok_or_else(|| CommandError::Unknown(CHECK.into()))?;
+        crate::check_params(command, params)?;
+        execute(params, &self.0, Some(cancel))
+    }
+}
+
+/// Distinguish an aborted worker from a refusal caused by the request's data.
+fn command_failure<T>(result: Result<T, CheckError>) -> Result<T, CommandError> {
+    result.map_err(|error| match error {
+        CheckError::Cancelled => CommandError::Unavailable(error.to_string()),
+        error => CommandError::InvalidParams(error.to_string()),
+    })
+}
+
+/// Decode validated `library.check` parameters, capture once and return the serialized report.
+pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<AtomicBool>>) -> Result<Value, CommandError> {
+    let invalid = |error: serde_json::Error| CommandError::InvalidParams(error.to_string());
+    let work = Budget::work(MAX_WORK).with_cancel(cancel.clone());
+    command_failure(work.checkpoint())?;
+    let documents = Documents::deserialize(&params["documents"]).map_err(invalid)?;
+    let item =
+        params.get("item").map(|item| Item::decode(&serde_json::to_vec(item).map_err(invalid)?).map_err(CommandError::InvalidParams)).transpose()?;
+    let record = params.get("record").map(Record::deserialize).transpose().map_err(invalid)?;
     let options = Options {
-        stage: params
-            .get("stage")
-            .map(|stage| serde_json::from_value(stage.clone()))
-            .transpose()
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default(),
-        severity: params
-            .get("severity")
-            .map(|severity| serde_json::from_value(severity.clone()))
-            .transpose()
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default(),
+        stage: params.get("stage").map(Stage::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
+        severity: params.get("severity").map(BTreeMap::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
     };
-    let capture = Capture::new(&documents, item.as_ref(), record.as_ref(), catalog).map_err(|error| error.to_string())?;
-    let report = check_with(&capture, &options, RULES).map_err(|error| error.to_string())?;
-    serde_json::to_value(report).map_err(|error| error.to_string())
+    let output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
+    let capture = command_failure(Capture::new_bounded(&documents, item.as_ref(), record.as_ref(), catalog, work, output))?;
+    let report = command_failure(check_with(&capture, &options, RULES))?;
+    serde_json::to_value(report).map_err(invalid)
 }
 
 #[cfg(test)]

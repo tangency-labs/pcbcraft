@@ -337,7 +337,25 @@ the editors and publication refuse. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
 writes no file, changes no project, source registration or history, and runs in
-read-only sessions and through MCP with `inspect: false`.
+read-only headless MCP sessions with either `inspect` setting. Live editor MCP
+and the in-app Assistant do not offer the synchronous command.
+
+In the desktop **Parts Library**, open **Manage**, select a registered native
+folder, and choose **Check library**. The report lists the rule, exact item and
+pad or terminal, measured count and limit. Hover over a clipped row for its
+full text. The desktop reads the folder on a worker and uses the same checker
+with default options. **Cancel check** discards the result and stops between
+bounded operations; an OS file read already in progress must return first. A
+filesystem diagnostic or a source catalog change during the check produces a
+notice rather than a clean report. The action is not available in the browser,
+for built-in libraries, or for pinned project copies.
+
+Paths in the command are `library.json` or one flat `.json` file in `symbols`,
+`footprints`, `categories`, `parts` or `manufacturer-parts`. Leading dots,
+path separators in filenames, and control characters are not allowed. The
+schema expresses the path shape and character limits; the command also checks
+UTF-8 bytes (128 per filename and 1 MiB per file) and the 32 MiB aggregate
+input limit. An item document needs its manifest to bind its library identity.
 
 The check reads `library.json` and decodes footprint, symbol and part
 files structurally, so it can explain defects that strict loading rejects.
@@ -346,8 +364,9 @@ of `categories/*.json` or `manufacturer-parts/*.json`. A clean report does not
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
-plated slots. The current footprint format accepts any supported
-mix of holes; an older format must match the authored holes. Part documents and
+plated slots. The current `pcbcraft-footprint/7` format accepts any supported
+mix of holes and optional orientation metadata; `pcbcraft-footprint/6` refuses
+orientation metadata. An older format must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
 A part that uses a supported format but has invalid values, such as a description
@@ -369,8 +388,9 @@ packages in one part or 1024 terminals or pads in one package also return
 One check also has an aggregate limit of 33,554,432 work units and a 4 MiB
 budget for the estimated compact report size, before stage or severity settings
 are applied. Work units account for captured entries and text, counting every
-mapping occurrence, each package's copy of its symbol terminals, and every pass
-over a footprint even if many packages use the same revision. The report
+mapping occurrence and each package's copy of its symbol terminals. A footprint
+is indexed by pad number once per exact capture; symbol-backed packages also
+account for each distinct pad they check for coverage. The report
 estimate includes every finding's subject text and pad occurrences. Exceeding
 either budget returns `invalid_params` with a size error and no partial report.
 To check fewer items at once, supply a smaller set of documents and keep the

@@ -95,7 +95,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 15] = [
+pub(crate) const COMMANDS: [Command; 16] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -326,9 +326,9 @@ pub(crate) const COMMANDS: [Command; 15] = [
         params: &[
             Param {
                 name: "documents",
-                summary: "Transported native documents including library.json; no filesystem paths",
+                summary: "Native relative paths to document text, including library.json. UTF-8 limits: 128 bytes per filename, 1 MiB per file, 32 MiB total.",
                 required: true,
-                kind: ParamKind::LibraryDocuments,
+                kind: ParamKind::CheckDocuments,
             },
             Param { name: "item", summary: "Captured footprint authoring envelope", required: false, kind: ParamKind::AuthoringItem },
             Param { name: "record", summary: "Captured native generic part draft", required: false, kind: ParamKind::PartDraft },
@@ -623,9 +623,18 @@ fn bounded_documents<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
 /// Validate transported document bounds before cloning JSON values for native parsing.
 pub(crate) fn valid_documents_value(value: &Value) -> bool {
     value.as_object().is_some_and(|files| {
-        files.len() <= MAX_FILES
-            && files.iter().all(|(path, text)| is_document_path(path) && text.as_str().is_some_and(|text| text.len() <= MAX_FILE_BYTES))
-            && files.values().filter_map(Value::as_str).map(str::len).sum::<usize>() <= MAX_SOURCE_BYTES
+        if files.len() > MAX_FILES {
+            return false;
+        }
+        let mut remaining = MAX_SOURCE_BYTES;
+        files.iter().all(|(path, text)| {
+            let Some(text) = text.as_str() else { return false };
+            if !is_document_path(path) || text.len() > MAX_FILE_BYTES || text.len() > remaining {
+                return false;
+            }
+            remaining -= text.len();
+            true
+        })
     })
 }
 
@@ -1115,6 +1124,11 @@ impl Session {
         &self.libraries
     }
 
+    /// Capture the current catalog for a read-only library check without copying its index or project history.
+    pub fn library_check_job(&self) -> super::check::Job {
+        super::check::Job::new(Arc::clone(&self.libraries))
+    }
+
     /// Adopt a source parsed by a background filesystem worker through the same catalog transaction
     /// as library.load_source. This never changes project revision, dirty state or undo history.
     pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
@@ -1296,7 +1310,7 @@ impl Session {
                     .collect();
                 Ok(json!(items))
             }
-            super::check::CHECK => super::check::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
+            super::check::CHECK => super::check::execute(params, &self.libraries, None),
             _ => Err(CommandError::Unknown(id.into())),
         }
     }

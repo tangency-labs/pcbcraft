@@ -1,6 +1,10 @@
 //! Aggregate accounting for one library check. Charges are made on borrowed inputs before
 //! copying them or adding entries to temporary or retained collections.
 use super::{CaptureSource, CheckError, Reference};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Work units for captured structure, string bytes and repeated evaluation passes.
 pub(super) const MAX_WORK: usize = 32 * 1024 * 1024;
@@ -11,18 +15,34 @@ pub(super) struct Budget {
     pub(super) remaining: usize,
     limit: usize,
     what: &'static str,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Budget {
     pub(super) fn work(limit: usize) -> Self {
-        Self { remaining: limit, limit, what: "Library check work units" }
+        Self { remaining: limit, limit, what: "Library check work units", cancel: None }
     }
 
     pub(super) fn report(limit: usize) -> Self {
-        Self { remaining: limit, limit, what: "Library check report byte budget" }
+        Self { remaining: limit, limit, what: "Library check report byte budget", cancel: None }
     }
 
+    pub(super) fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Check for cancellation at bounded work boundaries before charging or allocating.
+    pub(super) fn checkpoint(&self) -> Result<(), CheckError> {
+        if self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err(CheckError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Refuse cancellation or exhausted work before allocating the charged data.
     pub(super) fn charge(&mut self, units: usize) -> Result<(), CheckError> {
+        self.checkpoint()?;
         self.remaining = self.remaining.checked_sub(units).ok_or_else(|| CheckError::TooLarge { what: self.what.into(), limit: self.limit })?;
         Ok(())
     }
@@ -32,11 +52,13 @@ impl Budget {
         self.charge(32usize.saturating_add(text.len().saturating_mul(6)))
     }
 
+    /// Charge both strings of a revision-qualified reference.
     pub(super) fn reference(&mut self, reference: &Reference) -> Result<(), CheckError> {
         self.text(&reference.library)?;
         self.text(&reference.id)
     }
 
+    /// Only a document source carries variable-length path text.
     pub(super) fn source(&mut self, source: &CaptureSource) -> Result<(), CheckError> {
         if let CaptureSource::Document { path } = source {
             self.text(path)?;

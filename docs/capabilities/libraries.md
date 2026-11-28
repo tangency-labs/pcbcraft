@@ -144,9 +144,11 @@ place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers and incomplete or inconsistent package maps in transported library
 documents, a footprint draft or a part draft. Each finding names its rule, exact
-subject, authored pad occurrences, measured count, limit and basis. It runs in
-read-only sessions and through MCP with `inspect: false`, changes nothing, and
-does not relax loading or publication; see
+subject, authored pad occurrences, measured count, limit and basis. On desktop,
+**Check library** in the Parts Library checks the selected native folder on a
+worker. Automation uses headless MCP, including read-only sessions and
+`inspect: false`; the command is not offered through live editor MCP. The check
+changes nothing and does not relax loading or publication; see
 [check library items](../libraries/native-library-sources.md#check-library-items).
 
 Parts Library Preview and `library.where_used` list actual instances of an exact

@@ -1,5 +1,7 @@
 //! Library browsing owns per-pane presentation; reviewed adoption uses shared project history.
 mod adoption;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod checks;
 pub(super) mod project;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -78,6 +80,8 @@ enum Action {
     Relocate,
     Remove,
     Delete,
+    #[cfg(not(target_arch = "wasm32"))]
+    Check,
     Export,
     Split,
     Detach,
@@ -265,6 +269,14 @@ impl PcbApp {
                 "Delete library",
                 "Delete library folder",
                 external && folder && writable && idle && !crate::IN_BROWSER,
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
+            (
+                Action::Check,
+                ToolIcon::Drc,
+                "Check library",
+                "Check the selected native folder for duplicate pads and package-map findings",
+                external && folder && idle && project.is_none() && !self.library_checks.busy(),
             ),
         ];
         let layouts = [
@@ -528,10 +540,34 @@ impl PcbApp {
                 }
             }
             Action::Delete => self.begin_library_delete(ctx, source.as_deref()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Check => self.check_library_folder(ctx, source.as_deref()),
             Action::Export => {
                 self.library_editors.export_library(ctx, self.session.libraries().export_bundle(source.as_deref().unwrap_or_default())?)
             }
         }
+    }
+
+    /// Check a registered native folder without importing it or bypassing editor interaction guards.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_library_folder(&mut self, ctx: &egui::Context, source: Option<&str>) -> Result<(), String> {
+        use pcbcraft_mcp::live::Editor as _;
+        if self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library folder operation before checking it".into());
+        }
+        let command = pcbcraft_engine::library::check::CHECK;
+        if let Some(reason) = (crate::live_control::LiveEditor { app: self, ctx }).refusal(command) {
+            return Err(reason);
+        }
+        let folder = self
+            .library_sources
+            .registered
+            .iter()
+            .find(|row| source == Some(row.source.as_str()) && !row.path.is_empty())
+            .map(|row| std::path::PathBuf::from(&row.path))
+            .ok_or("Select a registered native library folder first")?;
+        let catalog = self.session.libraries().cache_identity();
+        self.library_checks.start(ctx, folder, self.session.library_check_job(), catalog)
     }
 
     /// Live source management invokes the same host operations and confirmations as the ribbon.
@@ -663,6 +699,8 @@ impl PcbApp {
                 .cloned();
             state.selected = None;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_checks.panel(ui);
         self.part_update_actions(ui);
         self.part_document_tabs(ui, &mut state);
         // Move the runtime panel out temporarily: Clone intentionally drops live drags.

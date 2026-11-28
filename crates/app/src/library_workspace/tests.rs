@@ -26,6 +26,56 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
+/// Click the real desktop ribbon action, inspect a non-empty shared check report, then close it.
+/// The same capture must not change the project, Undo/Redo, library registration or source bytes.
+#[test]
+fn check_library_ribbon_displays_duplicate_pad_without_edits() {
+    use pcbcraft_engine::authoring::{Item, Kind, publishing};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let manifest = publishing::new_library("check-workshop", "Check workshop", "MIT OR Apache-2.0").unwrap();
+    fs::write(root.path().join("library.json"), &manifest).unwrap();
+    fs::create_dir(root.path().join("footprints")).unwrap();
+    let prepared = publishing::prepare(Arc::new(Item::new(Kind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+    let (path, text) = prepared.documents().iter().next().unwrap();
+    let mut native: Value = serde_json::from_str(text).unwrap();
+    let pads = native["pads"].as_array_mut().unwrap();
+    let duplicate = pads[0].clone();
+    pads.push(duplicate);
+    let native = native.to_string();
+    fs::write(root.path().join(path), &native).unwrap();
+
+    let mut h = fixture(1800.);
+    let app = h.state_mut();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "check-workshop".into(),
+        path: root.path().to_string_lossy().into_owned(),
+        name: "Check workshop".into(),
+        writable: false,
+    });
+    app.views.active.library.as_mut().unwrap().source = Some("check-workshop".into());
+    let snapshot = app.session.snapshot().unwrap();
+    let before = app.session.inspect();
+    let registered = app.library_sources.storage_text();
+    h.run();
+    click(&mut h, "Check the selected native folder for duplicate pads and package-map findings");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.query_by_label("Library findings: 1").is_none() {
+        assert!(Instant::now() < deadline, "missing desktop library report");
+        std::thread::sleep(Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "Close library report");
+    assert!(h.query_by_label("Library findings: 1").is_none());
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(h.state().library_sources.storage_text(), registered);
+    assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
+}
+
 /// Install a source with a renamed second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]

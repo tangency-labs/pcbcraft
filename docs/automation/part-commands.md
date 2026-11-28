@@ -17,9 +17,12 @@ or generic part `record` and returns typed findings for repeated pad numbers and
 incomplete or inconsistent package maps, each with its severity, plus counts per
 severity and `blocks_publish`, even with `inspect: false`. Optional `stage` and
 per-rule `severity` parameters choose which rules run and how much their
-findings matter. It needs no
-open project, runs in a `--read-only` session and changes nothing. A malformed or
-unresolvable capture is `invalid_params`, never a clean report. See
+findings matter. Use headless MCP: the live editor does not dispatch this
+synchronous command. It needs no open project, runs in a `--read-only` session
+and changes nothing. The same checker is available through **Check library** for
+registered native folders in the desktop Parts Library. A malformed or
+unresolvable capture is `invalid_params`, never a clean report. The schema
+checks path shape; the command enforces the underlying UTF-8 byte limits. See
 [check library items](../libraries/native-library-sources.md#check-library-items).
 
 `schematic.place_symbol` accepts an optional `unit` for a new part, while

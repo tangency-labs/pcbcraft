@@ -132,6 +132,7 @@ enum ParamKind {
     NetLabelId,
     LibrarySource,
     LibraryDocuments,
+    CheckDocuments,
     AuthoringItem,
     PinRemaps,
     RemapBaseRevision,
@@ -323,6 +324,15 @@ impl ParamKind {
             Self::LibraryDocuments => {
                 json!({"type":"object","maxProperties":library::sources::MAX_FILES,"additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}})
             }
+            Self::CheckDocuments => json!({
+                "type":"object",
+                "maxProperties":library::sources::MAX_FILES,
+                "propertyNames":{"anyOf":[{"const":"library.json"},{
+                    "pattern":r"^(symbols|footprints|categories|parts|manufacturer-parts)/[^./\\][^/\\]{0,122}\.json$",
+                    "not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}
+                }]},
+                "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
+            }),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
@@ -629,7 +639,7 @@ impl ParamKind {
             }
             Self::LibraryDigest => Err("must contain a lowercase SHA-256 content digest"),
             Self::LibrarySource if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
-            Self::LibraryDocuments if library::sources::valid_documents_value(value) => Ok(()),
+            Self::LibraryDocuments | Self::CheckDocuments if library::sources::valid_documents_value(value) => Ok(()),
             Self::PartDraft
                 if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
                     && serde_json::from_value::<part_authoring::Record>(value.clone()).is_ok() =>
@@ -651,7 +661,7 @@ impl ParamKind {
             Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
-            Self::LibraryDocuments => Err("must contain bounded native path-to-text entries"),
+            Self::LibraryDocuments | Self::CheckDocuments => Err("must contain bounded native path-to-text entries"),
             Self::PinRemaps => authoring::remap::decode(value).map(|_| ()).map_err(|_| "must contain 1 to 128 explicit valid pin correspondences"),
             Self::RemapBaseRevision => authoring::remap::Scalar::BaseRevision
                 .parse(value)
@@ -2251,6 +2261,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[12],
     library::sources::COMMANDS[13],
     library::sources::COMMANDS[14],
+    library::sources::COMMANDS[15],
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
@@ -3142,12 +3153,11 @@ pub fn replaces_project(id: &str) -> bool {
     matches!(id, "project.new" | kicad_import::IMPORT)
 }
 
-/// Whether `id` runs only in a session of its own (headless MCP, the command line), never in an
-/// open editor. Such a command can run for seconds and replaces the project, so in an editor it
-/// would block the window and could still replace the project after its request expired. Live
-/// hosts leave it out of their catalogs and refuse it before any work.
+/// Whether the synchronous command must stay out of live editor automation. Live hosts leave
+/// these commands out of discovery and refuse them before work. A dedicated desktop worker can
+/// still run a library check on an immutable capture.
 pub fn headless_only(id: &str) -> bool {
-    id == kicad_import::IMPORT
+    matches!(id, kicad_import::IMPORT | library::check::CHECK)
 }
 
 /// Every command there is.

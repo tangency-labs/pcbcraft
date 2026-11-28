@@ -574,7 +574,8 @@ fn transported_footprint_identity_does_not_require_pads() -> Result<(), serde_js
     let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
     definition["pads"] = json!([]);
     let documents = edited(&fixture, |_| definition.to_string());
-    assert!(crate::board::definition::read_saved(documents[&fixture.footprint_path].as_bytes()).is_err());
+    let error = crate::board::definition::read_saved(documents[&fixture.footprint_path].as_bytes()).unwrap_err();
+    assert!(error.contains("pad identities"), "{error}");
     let captured_pads = Capture::from_documents(&documents, &Catalog::default())
         .map(|capture| capture.footprints().iter().map(|footprint| footprint.pads.len()).collect::<Vec<_>>());
     assert_eq!(captured_pads, Ok(vec![0]));
@@ -807,25 +808,101 @@ fn oversized_capture_is_an_error() {
     assert_eq!(error, CheckError::TooLarge { what: fixture.footprint_path.clone(), limit: MAX_FILE_BYTES });
 }
 
-/// A second package has to pay for evaluating the same physical pads again, even if both
-/// packages are clean. The first two passes fit exactly: one footprint pass and one package pass.
+/// The command handles 64 clean symbol-free packages on one 1,024-pad footprint. Replaying
+/// evaluation with exactly one grouping's charge fails if it groups the footprint again.
 #[test]
-fn aggregate_work_charges_a_reused_footprint_for_each_package() -> Result<(), CheckError> {
-    let fixture = fixture();
-    let record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &["3"]);
-    let capture = Capture::from_part_record(&record, &fixture.documents, &Catalog::bundled())?;
-    let package = &capture.packages()[0];
-    let mut one_pass = Budget::work(1024);
-    by_number(&capture.footprints()[0].pads, &mut one_pass)?;
-    let limit = 2 * (1024 - one_pass.remaining);
-    let mut work = Budget::work(limit);
-    let clean = evaluate(capture.footprints(), std::slice::from_ref(package), &mut work, &mut Budget::report(256))?;
+fn packages_share_one_exact_footprint_index() {
+    let mut fixture = fixture();
+    let documents = edited(&fixture, |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let pad = value["pads"][0].clone();
+        value["pads"] = Value::Array(
+            (1..=MAX_PADS)
+                .map(|n| {
+                    let mut pad = pad.clone();
+                    pad["number"] = json!(n.to_string());
+                    pad
+                })
+                .collect(),
+        );
+        value.to_string()
+    });
+    let mut record = Record::new_part(None).unwrap();
+    let Record::Part(part) = &mut record else { panic!("part expected") };
+    part.packages = (0..MAX_PACKAGES)
+        .map(|i| {
+            (
+                format!("pkg-{i}"),
+                Package {
+                    name: format!("Package {i}"),
+                    footprint: fixture.footprint.clone(),
+                    mapping: BTreeMap::new(),
+                    unconnected_pads: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let result = fixture.session.execute(CHECK, &json!({"documents":documents,"record":record})).unwrap();
+    assert_eq!(result["findings"], json!([]));
+    let capture = Capture::from_part_record(&record, &documents, fixture.session.libraries()).unwrap();
+    assert_eq!(capture.packages().len(), 64);
+    let pads = &capture.footprints()[0].pads;
+    assert_eq!(pads.len(), 1024);
+    let work_units = pads.iter().map(|pad| 32 + 6 * pad.number.len()).sum();
+    let mut work = Budget::work(work_units);
+    let clean = evaluate(capture.footprints(), capture.packages(), &mut work, &mut Budget::report(256)).unwrap();
     assert!(clean.is_empty());
     assert_eq!(work.remaining, 0);
-    let two = [package.clone(), PackageCapture { package: "other".into(), ..package.clone() }];
-    let result = evaluate(capture.footprints(), &two, &mut Budget::work(limit), &mut Budget::report(256));
-    assert_eq!(result, Err(CheckError::TooLarge { what: "Library check work units".into(), limit }));
-    Ok(())
+}
+
+/// Flat names visible in discovery agree with the checker. Runtime-only UTF-8 and aggregate
+/// bounds still refuse at the command and leave project snapshot and Undo/Redo unchanged.
+#[test]
+fn command_rejects_bad_paths_and_runtime_byte_bounds_without_edits() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = session.revision();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+    let schema = crate::command(CHECK).unwrap().to_json();
+    let contract = &schema["params"]["properties"]["documents"];
+    assert_eq!(contract["propertyNames"]["anyOf"][0]["const"], "library.json");
+    assert!(contract["description"].as_str().unwrap().contains("32 MiB total"));
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
+    let mut documents = Documents::from([("library.json".into(), manifest)]);
+    for bad in ["bad.json", "categories/.json", "categories/sub/a.json", "categories/one\\two.json", "categories/one\u{0085}.json"] {
+        documents.insert(bad.into(), "{}".into());
+        assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))), "{bad:?}");
+        documents.remove(bad);
+    }
+    let last_name = format!("categories/{}.json", "é".repeat(61) + "x");
+    documents.insert(last_name.clone(), "é".repeat(MAX_FILE_BYTES / 2));
+    assert_eq!(session.execute(CHECK, &json!({"documents":documents})).unwrap()["findings"], json!([]));
+    let text = documents.remove(&last_name).unwrap();
+    documents.insert(last_name.clone(), text + "é");
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    documents.remove(&last_name);
+    documents.insert(format!("categories/{}.json", "é".repeat(62)), "{}".into());
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    documents.retain(|path, _| path == "library.json");
+    for i in 0..32 {
+        documents.insert(format!("categories/{i}.json"), " ".repeat(MAX_FILE_BYTES));
+    }
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.inspect(), before);
+}
+
+/// The editor job shares the command result and refuses cancellation without reporting clean.
+#[test]
+fn snapshot_job_matches_command_and_refuses_cancellation() {
+    let mut fixture = fixture();
+    let params = json!({"documents":edited(&fixture, |text| repeat_pad(text, 2, 2_000_000))});
+    let expected = fixture.session.execute(CHECK, &params).unwrap();
+    assert_eq!(fixture.session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap(), expected);
+    let error = fixture.session.library_check_job().run(&params, Arc::new(AtomicBool::new(true))).unwrap_err();
+    assert_eq!(error, CommandError::Unavailable("Library check canceled".into()));
 }
 
 /// Two copies of the same assigned pad cost two entries, not one distinct number.
@@ -937,7 +1014,8 @@ fn non_plated_holes_are_not_pad_occurrences() {
     let manifest = fixture.documents["library.json"].clone();
     // The fixture already published this footprint, so the edit names the revision it started from.
     let older = json!({"item":item.as_ref(),"documents":{"library.json":manifest}});
-    assert!(fixture.session.execute(PREPARE_PUBLICATION, &older).is_err(), "an edit without its base still needs consent");
+    let error = fixture.session.execute(PREPARE_PUBLICATION, &older).unwrap_err();
+    assert!(error.to_string().contains("confirm before publishing"), "{error}");
     let (_, path, text) = publish(&mut fixture.session, &item, &manifest, Some(fixture.footprint.revision));
     assert!(text.contains(CURRENT_FORMAT));
     let documents = Documents::from([("library.json".into(), manifest), (path, text)]);
@@ -985,7 +1063,8 @@ fn editor_still_refuses_repeated_pad_numbers() {
     let mut editor = footprint_editor();
     let before = editor.snapshot();
     let Primitive::Pad { pad } = before.objects[&4].clone() else { panic!("pad expected") };
-    assert!(editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).is_err());
+    let error = editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap_err();
+    assert!(error.contains("pad identities"), "{error}");
     assert_eq!(editor.snapshot(), before);
     let documents = edited(&fixture, |text| repeat_pad(text, 2, 2_000_000));
     let source = NativeSource::load(&documents).unwrap();
