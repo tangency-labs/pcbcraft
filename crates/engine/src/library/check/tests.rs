@@ -990,7 +990,7 @@ fn aggregate_report_refuses_instead_of_returning_partial_findings() -> Result<()
     let catalog = Catalog::bundled();
     let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
     let from_record = |record: &Record, limit| {
-        Capture::new_bounded(&fixture.documents, None, Some(record), &catalog, Budget::work(MAX_WORK), Budget::report(limit))
+        Capture::new_bounded(&fixture.documents, None, Some(record), &catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(limit))
             .map_err(|error| error.to_string())
     };
     let limit = {
@@ -1490,4 +1490,340 @@ fn plated_slot_footprints_are_checked() {
         let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
         assert_eq!(error, CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: format.into() });
     }
+}
+
+/// 1,024 JEDEC 32x32 BGA ball labels (`A1..AM32`), matching `ball_grid.rs`.
+fn bga_1024_labels() -> Vec<String> {
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPRTUVWY";
+    let mut labels = Vec::with_capacity(MAX_PADS);
+    for row in 0..32usize {
+        let prefix = if row < LETTERS.len() { String::from(LETTERS[row] as char) } else { format!("A{}", LETTERS[row - LETTERS.len()] as char) };
+        for col in 1..=32usize {
+            labels.push(format!("{prefix}{col}"));
+        }
+    }
+    labels
+}
+
+/// Build a native 1,024-pad 32x32 BGA footprint document, pretty-printed or compact.
+fn bga_1024_footprint_json(library: &str, id: &str, labels: &[String], pretty: bool, repeat_last_as_first: bool) -> String {
+    let pads: Vec<Value> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let number = if repeat_last_as_first && i + 1 == labels.len() { &labels[0] } else { label };
+            json!({
+                "number": number,
+                "center": {"x_nm": ((i % 32) as i64) * 800_000, "y_nm": ((i / 32) as i64) * 800_000},
+                "width_nm": 400_000,
+                "height_nm": 400_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let value = json!({
+        "format": CURRENT_FORMAT,
+        "library": library,
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": id, "locator": id},
+        "pads": pads,
+        "graphics": []
+    });
+    if pretty { serde_json::to_string_pretty(&value).unwrap() + "\n" } else { value.to_string() }
+}
+
+/// Build a native 1,024-pin multi-unit `pcbcraft-symbol/4` document with the given terminal labels.
+fn bga_1024_symbol_json(id: &str, labels: &[String]) -> String {
+    const PINS_PER_UNIT: usize = 128;
+    let units: Vec<Value> = labels
+        .chunks(PINS_PER_UNIT)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    json!({
+                        "terminal": label,
+                        "at_nm": [(index as i64 % 16 - 8) * 1_270_000, (index as i64 / 16 - 4) * 1_270_000]
+                    })
+                })
+                .collect();
+            json!({
+                "id": format!("u{}", unit + 1),
+                "drawing": [{"type": "rect", "min_nm": [-11_430_000, -6_350_000], "max_nm": [10_160_000, 5_080_000]}],
+                "pins": pins
+            })
+        })
+        .collect();
+    let terminals: Vec<Value> = labels.iter().map(|label| json!({"id": label, "electrical_type": "passive"})).collect();
+    json!({
+        "format": "pcbcraft-symbol/4",
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "reference_prefix": "U",
+        "default_value": "BGA",
+        "terminals": terminals,
+        "units": units
+    })
+    .to_string()
+}
+
+/// Build a native part document referencing an optional symbol and `package_count` packages.
+fn bga_part_json(library: &str, id: &str, symbol: Option<&str>, footprint: &str, package_count: usize, mapping: &Value) -> String {
+    let mut packages = serde_json::Map::new();
+    for i in 0..package_count {
+        packages.insert(
+            format!("p{i}"),
+            json!({
+                "name": format!("Pkg {i}"),
+                "footprint": {"library": library, "id": footprint, "revision": 1},
+                "mapping": mapping
+            }),
+        );
+    }
+    let mut part = json!({
+        "format": PART_FORMAT,
+        "library": library,
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": id, "locator": id},
+        "packages": packages
+    });
+    if let Some(sym) = symbol {
+        part["symbol"] = json!({"library": library, "id": sym, "revision": 1});
+    }
+    part.to_string()
+}
+
+/// Natively loadable BGA-1024 libraries up to the 32 MiB source limit (exceeding the old
+/// 92-footprint / 33.5M-unit threshold) must be checkable and report real defects.
+#[test]
+fn native_limit_bga_footprints_are_checkable_and_report_defects() {
+    let labels = bga_1024_labels();
+    let manifest = publishing::new_library(LIBRARY, "BGA scale", "MIT OR Apache-2.0").unwrap();
+    let template = bga_1024_footprint_json(LIBRARY, "bga-000", &labels, true, false);
+    let mut documents = Documents::from([("library.json".into(), manifest)]);
+    let count = 128usize;
+    for i in 0..count {
+        let id = format!("bga-{i:03}");
+        let text = template.replace("bga-000", &id);
+        documents.insert(format!("footprints/{id}.json"), text);
+    }
+    let total_bytes: usize = documents.values().map(String::len).sum();
+    assert!(total_bytes > 28 * 1024 * 1024 && total_bytes <= crate::library::sources::MAX_SOURCE_BYTES, "bytes={total_bytes}");
+    assert!(NativeSource::load(&documents).unwrap().problems().is_empty(), "128 pretty BGA-1024 footprints must load natively");
+
+    let mut session = Session::default();
+    let clean = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    assert_eq!(clean["findings"], json!([]));
+
+    let last_id = format!("bga-{:03}", count - 1);
+    documents.insert(format!("footprints/{last_id}.json"), bga_1024_footprint_json(LIBRARY, &last_id, &labels, true, true));
+    let dirty = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    let findings = dirty["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "pad.number.repeated");
+    assert_eq!(findings[0]["subject"]["footprint"]["id"], last_id);
+    assert_eq!(findings[0]["subject"]["number"], "A1");
+    assert_eq!(findings[0]["measured"]["value"], 2);
+}
+
+/// Clean symbol-backed 1,024-pin BGA part libraries exceeding the old 33.5M budget are checkable
+/// and report missing mappings, while empty-mapping amplification stops at the 4 MiB report cap
+/// before copying symbol terminals into every package.
+#[test]
+fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bounded() {
+    let labels = bga_1024_labels();
+    let manifest = publishing::new_library(LIBRARY, "BGA parts", "MIT OR Apache-2.0").unwrap();
+    let sym = bga_1024_symbol_json("sym-bga", &labels);
+    let fp = bga_1024_footprint_json(LIBRARY, "fp-bga", &labels, false, false);
+    let full_map: Value = Value::Object(labels.iter().map(|label| (label.clone(), json!([label]))).collect());
+
+    let mut documents = Documents::from([
+        ("library.json".into(), manifest.clone()),
+        ("symbols/sym-bga.json".into(), sym.clone()),
+        ("footprints/fp-bga.json".into(), fp.clone()),
+    ]);
+    // 4 parts x 40 packages = 160 clean 1,024-pin BGA packages (~44M work units > old 33.5M).
+    for i in 0..4usize {
+        let id = format!("part-{i:02}");
+        documents.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", 40, &full_map));
+    }
+    assert!(NativeSource::load(&documents).unwrap().problems().is_empty());
+    let mut session = Session::default();
+    assert_eq!(session.execute(CHECK, &json!({"documents": documents})).unwrap()["findings"], json!([]));
+
+    // Remove one terminal mapping from the last part's packages and verify exact findings.
+    let mut partial_map = full_map.as_object().unwrap().clone();
+    partial_map.remove("AM32");
+    documents.insert("parts/part-03.json".into(), bga_part_json(LIBRARY, "part-03", Some("sym-bga"), "fp-bga", 1, &Value::Object(partial_map)));
+    let dirty = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    let rules_found: Vec<&str> = dirty["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    assert_eq!(rules_found, ["package.terminal.unmapped", "package.pad.unaccounted"]);
+
+    // Amplification guard: 200 parts x 64 empty-mapping packages (= 12,800 packages) referencing
+    // the 1,024-pin symbol must stop immediately at MAX_REPORT_BYTES without cloning 13M strings.
+    let mut flood = Documents::from([("library.json".into(), manifest), ("symbols/sym-bga.json".into(), sym), ("footprints/fp-bga.json".into(), fp)]);
+    let empty_map = json!({});
+    for i in 0..200usize {
+        let id = format!("flood-{i:03}");
+        flood.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", MAX_PACKAGES, &empty_map));
+    }
+    let error = Capture::from_documents(&flood, &Catalog::default()).unwrap_err();
+    assert_eq!(error, CheckError::TooLarge { what: "Library check report byte budget".into(), limit: MAX_REPORT_BYTES });
+}
+
+/// Numeric terminal and pad labels `1..=1024`, the shortest distinct spelling of a full package.
+fn numeric_1024_labels() -> Vec<String> {
+    (1..=MAX_PADS).map(|number| number.to_string()).collect()
+}
+
+/// Peak and current resident memory of this test process, in KiB, from `/proc/self/status`.
+fn resident_kib() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status.lines().find_map(|line| line.strip_prefix(name)).and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// Check a natively loadable library in one capture and print its measured cost: input bytes,
+/// work units charged, units per input byte, elapsed time and resident memory. Every measured
+/// case must stay inside `MAX_WORK`; the printed `BENCH` line is the filed measurement.
+fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool) {
+    use std::time::Instant;
+    let bytes: usize = documents.values().map(String::len).sum();
+    assert!(bytes <= crate::library::sources::MAX_SOURCE_BYTES && documents.len() <= MAX_FILES, "{case}: bytes={bytes}");
+    let load = Instant::now();
+    assert!(NativeSource::load(documents).unwrap().problems().is_empty(), "{case}: the library must load natively");
+    let load_ms = load.elapsed().as_secs_f64() * 1000.0;
+    let (rss_before, _) = resident_kib();
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(MAX_REPORT_BYTES);
+    let start = Instant::now();
+    let capture = Capture::new_bounded(documents, None, None, &Catalog::default(), &mut work, &mut output).unwrap();
+    let report = check(&capture);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (_, peak) = resident_kib();
+    let units = MAX_WORK - work.remaining;
+    assert_eq!(report.is_clean(), expect_clean, "{case}");
+    let pads: usize = capture.footprints().iter().map(|footprint| footprint.pads.len()).sum();
+    let mappings: usize = capture.packages().iter().map(|package| package.mapping.len()).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let ratio = units as f64 / bytes as f64;
+    eprintln!(
+        "BENCH {case}: files={} bytes={bytes} footprints={} pads={pads} packages={} mappings={mappings} work_units={units} \
+         max_work={MAX_WORK} units_per_byte={ratio:.2} load_ms={load_ms:.1} check_ms={elapsed_ms:.1} rss_before_kib={rss_before} \
+         peak_rss_kib={peak} findings={}",
+        documents.len(),
+        capture.footprints().len(),
+        capture.packages().len(),
+        report.findings.len()
+    );
+    assert!(units <= MAX_WORK / 32 * 24, "{case}: {units} units exceeds the documented 24 units per source byte");
+}
+
+/// Fill a library up to the native 32 MiB source limit with copies of one template document.
+fn fill_to_source_limit(documents: &mut Documents, dir: &str, template_id: &str, template: &str, width: usize) -> usize {
+    let used: usize = documents.values().map(String::len).sum();
+    let count = ((crate::library::sources::MAX_SOURCE_BYTES - used) / (template.len() + 8)).min(MAX_FILES - documents.len());
+    for i in 0..count {
+        let id = format!("{template_id}-{i:0width$}");
+        documents.insert(format!("{dir}/{id}.json"), template.replace(template_id, &id));
+    }
+    count
+}
+
+/// Release measurement: pretty-printed 32x32 BGA footprints up to 32 MiB (the 11B scale case).
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_pretty_bga_footprints() {
+    let labels = bga_1024_labels();
+    let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
+    fill_to_source_limit(&mut documents, "footprints", "bga", &bga_1024_footprint_json(LIBRARY, "bga", &labels, true, false), 4);
+    measure_native_library("pretty_bga_footprints", &documents, true);
+}
+
+/// Release measurement: compact 1,024-pad footprints with numeric pads up to 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_compact_footprints() {
+    let labels = numeric_1024_labels();
+    let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
+    fill_to_source_limit(&mut documents, "footprints", "fp", &bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false), 4);
+    measure_native_library("compact_numeric_footprints", &documents, true);
+}
+
+/// Release measurement: clean 1,024-terminal parts mapped 1:1 with numeric labels, as many
+/// packages per part as fit in one 1 MiB part file, up to 32 MiB (the highest units per byte).
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_one_to_one_parts() {
+    let labels = numeric_1024_labels();
+    let full_map = Value::Object(labels.iter().map(|label| (label.clone(), json!([label]))).collect());
+    let package_bytes = full_map.to_string().len() + 128;
+    let packages = (MAX_FILE_BYTES / package_bytes).min(MAX_PACKAGES);
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels)),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "part", &bga_part_json(LIBRARY, "part", Some("sym"), "fp", packages, &full_map), 4);
+    measure_native_library("one_to_one_numeric_parts", &documents, true);
+}
+
+/// Release measurement: symbol-backed packages that map one terminal and list the other 1,023
+/// pads as unconnected, the densest pad list per byte, up to 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_unconnected_pad_lists() {
+    let labels = numeric_1024_labels();
+    let mut packages = serde_json::Map::new();
+    for i in 0..MAX_PACKAGES {
+        packages.insert(
+            format!("p{i}"),
+            json!({
+                "name": format!("Pkg {i}"),
+                "footprint": {"library": LIBRARY, "id": "fp", "revision": 1},
+                "mapping": {"1": ["1"]},
+                "unconnected_pads": &labels[1..]
+            }),
+        );
+    }
+    let part = json!({
+        "format": PART_FORMAT, "library": LIBRARY, "id": "part", "revision": 1, "name": "part",
+        "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "part", "locator": "part"},
+        "symbol": {"library": LIBRARY, "id": "sym", "revision": 1}, "packages": packages
+    })
+    .to_string();
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels[..1])),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "part", &part, 4);
+    measure_native_library("unconnected_pad_lists", &documents, true);
+}
+
+/// Release measurement: symbol-less parts with 64 packages each on one 1,024-pad footprint,
+/// the most packages per byte, up to 32 MiB or 8,192 files.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_symbolless_packages() {
+    let labels = numeric_1024_labels();
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "part", &bga_part_json(LIBRARY, "part", None, "fp", MAX_PACKAGES, &json!({})), 4);
+    measure_native_library("symbolless_packages", &documents, true);
 }

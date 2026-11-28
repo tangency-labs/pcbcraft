@@ -6,8 +6,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// Work units for captured structure, string bytes and repeated evaluation passes.
-pub(super) const MAX_WORK: usize = 32 * 1024 * 1024;
+/// Maximum aggregate work units for one check, derived from the 32 MiB native source limit.
+///
+/// Any natively loadable source (`<= 8,192` files, `<= 1 MiB` per file, `<= 32 MiB` total UTF-8,
+/// `<= 1,024` pads/footprint, `<= 1,024` terminals/symbol, `<= 64` packages/part) stays within
+/// 24 work units per input byte (worst case: compact 1:1 terminal-to-pad maps at `<= 24` u/B;
+/// compact 1,024-pad footprints at `<= 3.3` u/B; pretty 32×32 BGAs at `~1.5` u/B). Sizing the
+/// budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits every full 32 MiB native
+/// source—including desktop folder checks that cannot split a folder—plus optional drafts and
+/// referenced catalog definitions, while still bounding catalog fan-out amplification.
+pub(super) const MAX_WORK: usize = 32 * super::super::sources::MAX_SOURCE_BYTES;
 /// Upper bound on compact report bytes, including repeated subjects and occurrence lists.
 pub(super) const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
 

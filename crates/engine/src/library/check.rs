@@ -510,19 +510,25 @@ impl Transported {
         }
         Ok(transported)
     }
+}
 
-    /// Terminals of an exact symbol, from the documents first and then the catalog.
-    fn terminals(&self, symbol: Option<&Reference>, catalog: &Catalog, work: &mut Budget) -> Result<Vec<String>, CheckError> {
-        let Some(reference) = symbol else {
-            return Ok(Vec::new());
-        };
-        work.reference(reference)?;
-        if let Some(terminals) = self.symbols.get(reference) {
-            return copy_terminals(terminals, work);
-        }
+/// Resolve an exact symbol once, from the transported documents first and then the catalog.
+fn resolve_symbol<'a>(
+    symbols: &'a mut BTreeMap<Reference, Vec<String>>,
+    symbol: Option<&Reference>,
+    catalog: &Catalog,
+    work: &mut Budget,
+) -> Result<&'a [String], CheckError> {
+    let Some(reference) = symbol else {
+        return Ok(&[]);
+    };
+    work.reference(reference)?;
+    if !symbols.contains_key(reference) {
         let symbol = catalog.indexed_symbol(reference).ok_or_else(|| CheckError::Unresolved { kind: "symbol", reference: reference.clone() })?;
-        copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)
+        let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
+        symbols.insert(reference.clone(), terminals);
     }
+    Ok(symbols.get(reference).map_or(&[], Vec::as_slice))
 }
 
 /// Copy terminal IDs only after charging their text and entry overhead.
@@ -681,7 +687,7 @@ impl Capture {
     /// documents first and then in the catalog; an unresolved reference is an error.
     /// Refuses the whole capture if its work or unfiltered findings exceed the aggregate budgets.
     pub fn new(documents: &Documents, item: Option<&Item>, record: Option<&Record>, catalog: &Catalog) -> Result<Self, CheckError> {
-        Self::new_bounded(documents, item, record, catalog, Budget::work(MAX_WORK), Budget::report(MAX_REPORT_BYTES))
+        Self::new_bounded(documents, item, record, catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(MAX_REPORT_BYTES))
     }
 
     /// Capture the requested documents and drafts within both work and report budgets.
@@ -690,12 +696,13 @@ impl Capture {
         item: Option<&Item>,
         record: Option<&Record>,
         catalog: &Catalog,
-        mut work: Budget,
-        mut output: Budget,
+        work: &mut Budget,
+        output: &mut Budget,
     ) -> Result<Self, CheckError> {
-        let mut transported = Transported::read(documents, &mut work)?;
+        let mut transported = Transported::read(documents, work)?;
         let mut footprints = std::mem::take(&mut transported.footprints);
-        let draft = item.map(|item| draft_footprint(item, &mut work)).transpose()?;
+        let mut symbols = std::mem::take(&mut transported.symbols);
+        let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
         let mut parts: Vec<(CaptureSource, &PartDefinition)> =
             transported.parts.iter().map(|(path, part)| (CaptureSource::Document { path: path.clone() }, part)).collect();
         match record {
@@ -717,8 +724,12 @@ impl Capture {
                 let what = format!("Packages of part {}/{} revision {}", reference.library, reference.id, reference.revision);
                 return Err(CheckError::TooLarge { what, limit: MAX_PACKAGES });
             }
-            let terminals = transported.terminals(part.symbol.as_ref(), catalog, &mut work)?;
-            let terminal_ids = terminals.iter().map(String::as_str).collect();
+            let terminals = resolve_symbol(&mut symbols, part.symbol.as_ref(), catalog, work)?;
+            let terminal_ids = if part.packages.values().any(|package| !package.mapping.is_empty()) {
+                terminals.iter().map(String::as_str).collect()
+            } else {
+                BTreeSet::new()
+            };
             let file = match &source {
                 CaptureSource::Document { path } => path.as_str(),
                 _ => "record",
@@ -733,17 +744,16 @@ impl Capture {
                 }
                 let target = &package.footprint;
                 work.reference(target)?;
-                bounded_package(&reference, name, package, &mut work)?;
+                bounded_package(&reference, name, package, work)?;
                 validate_package_assignments(name, package, part.symbol.is_some(), &terminal_ids, file)?;
                 if let std::collections::btree_map::Entry::Vacant(entry) = footprints.entry(target.clone()) {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
                         .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
                     let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
-                    let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, &mut work)?;
+                    let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
                     entry.insert(footprint);
                 }
-                let package_terminals = copy_terminals(&terminals, &mut work)?;
                 packages.push(PackageCapture {
                     part: reference.clone(),
                     package: name.clone(),
@@ -752,17 +762,24 @@ impl Capture {
                     footprint: target.clone(),
                     mapping: package.mapping.clone(),
                     unconnected_pads: package.unconnected_pads.clone(),
-                    terminals: package_terminals,
+                    terminals: Vec::new(),
                 });
             }
         }
         let mut footprints: Vec<_> = footprints.into_values().chain(draft).collect();
         footprints.sort_by(|a, b| (&a.reference, &a.source).cmp(&(&b.reference, &b.source)));
         packages.sort_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
-        // Complete the bounded evaluation before serializing anything. An immutable capture
-        // retains those findings so both public check entry points only produce bounded reports.
-        let findings = evaluate(&footprints, &packages, &mut work, &mut output)?;
-        let mut hash = CaptureHash { sha: Sha256::new(), work: &work, until_checkpoint: 0 };
+        // Evaluate within the report budget before cloning symbol terminals into every package.
+        // That stops empty-mapping amplification at MAX_REPORT_BYTES instead of allocating
+        // packages * terminals copies up front, while keeping canonical capture fields identical.
+        let findings = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
+        for package in &mut packages {
+            if let Some(symbol) = &package.symbol {
+                let terminals = symbols.get(symbol).map_or(&[][..], Vec::as_slice);
+                package.terminals = copy_terminals(terminals, work)?;
+            }
+        }
+        let mut hash = CaptureHash { sha: Sha256::new(), work: &*work, until_checkpoint: 0 };
         let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages));
         work.checkpoint()?;
         encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
@@ -858,9 +875,22 @@ fn report(capture: &Capture, rules: &[Rule], stage: Stage) -> Report {
 }
 
 /// Every built-in rule's findings, sorted by rule, subject and first occurrence.
+#[cfg(test)]
 fn evaluate(
     footprints: &[FootprintCapture],
     packages: &[PackageCapture],
+    work: &mut Budget,
+    output: &mut Budget,
+) -> Result<Vec<Finding>, CheckError> {
+    evaluate_with_symbols(footprints, packages, None, work, output)
+}
+
+/// Evaluate every built-in rule, reading resolved symbol terminals from `symbols` when present
+/// so unmapped-terminal floods stop at the report budget before copying terminals per package.
+fn evaluate_with_symbols(
+    footprints: &[FootprintCapture],
+    packages: &[PackageCapture],
+    symbols: Option<&BTreeMap<Reference, Vec<String>>>,
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<Vec<Finding>, CheckError> {
@@ -880,20 +910,32 @@ fn evaluate(
             published.insert(&footprint.reference, groups);
         }
     }
+    let symbol_terminals: BTreeMap<&Reference, BTreeSet<&str>> = symbols
+        .map(|map| map.iter().map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).collect())).collect())
+        .unwrap_or_default();
+    let empty_terminals = BTreeSet::new();
     for package in packages {
         work.checkpoint()?;
         let footprint =
             published.get(&package.footprint).ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: package.footprint.clone() })?;
-        // Capture already charged this package's materialized terminals and every map
-        // entry, paying for the bounded passes over those inputs here as well.
+        // Capture already charged this package's map entries and each resolved symbol;
+        // surviving packages also charge their materialized terminal copies right after.
         let pad = |number: &str| Subject::PackagePad {
             part: package.part.clone(),
             package: package.package.clone(),
             number: number.into(),
             source: package.source.clone(),
         };
-        let terminals: BTreeSet<&str> = package.terminals.iter().map(String::as_str).collect();
-        for terminal in terminals {
+        let owned_terminals: BTreeSet<&str>;
+        let terminals: &BTreeSet<&str> = match (symbols, &package.symbol) {
+            (Some(_), Some(reference)) => symbol_terminals.get(reference).unwrap_or(&empty_terminals),
+            (Some(_), None) => &empty_terminals,
+            (None, _) => {
+                owned_terminals = package.terminals.iter().map(String::as_str).collect();
+                &owned_terminals
+            }
+        };
+        for &terminal in terminals {
             work.checkpoint()?;
             let mapped = package.mapping.get(terminal).map_or(0, Vec::len);
             if mapped == 0 {
@@ -969,7 +1011,7 @@ fn command_failure<T>(result: Result<T, CheckError>) -> Result<T, CommandError> 
 /// Decode validated `library.check` parameters, capture once and return the serialized report.
 pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<AtomicBool>>) -> Result<Value, CommandError> {
     let invalid = |error: serde_json::Error| CommandError::InvalidParams(error.to_string());
-    let work = Budget::work(MAX_WORK).with_cancel(cancel.clone());
+    let mut work = Budget::work(MAX_WORK).with_cancel(cancel.clone());
     command_failure(work.checkpoint())?;
     let documents = Documents::deserialize(&params["documents"]).map_err(invalid)?;
     let item =
@@ -979,8 +1021,8 @@ pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<Atom
         stage: params.get("stage").map(Stage::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
         severity: params.get("severity").map(BTreeMap::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
     };
-    let output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
-    let capture = command_failure(Capture::new_bounded(&documents, item.as_ref(), record.as_ref(), catalog, work, output))?;
+    let mut output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
+    let capture = command_failure(Capture::new_bounded(&documents, item.as_ref(), record.as_ref(), catalog, &mut work, &mut output))?;
     let report = command_failure(check_with(&capture, &options, RULES))?;
     serde_json::to_value(report).map_err(invalid)
 }

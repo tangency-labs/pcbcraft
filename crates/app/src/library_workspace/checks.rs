@@ -192,4 +192,74 @@ mod tests {
             assert_eq!(checks.report.as_ref().unwrap().as_ref().unwrap_err(), expected);
         }
     }
+
+    /// A registered native folder with 96 pretty-printed 32x32 BGA footprints (~23 MiB,
+    /// exceeding the old 33.5M work-unit limit) checks cleanly through the real desktop folder
+    /// adapter and reports defects instead of refusing the whole folder.
+    #[test]
+    fn check_folder_handles_bga_folder_exceeding_old_work_budget() {
+        use pcbcraft_engine::{Session, authoring::publishing, board::definition::CURRENT_FORMAT};
+        use serde_json::json;
+        use std::fs;
+
+        const LETTERS: &[u8] = b"ABCDEFGHJKLMNPRTUVWY";
+        let mut labels = Vec::with_capacity(1024);
+        for row in 0..32usize {
+            let prefix = if row < LETTERS.len() { String::from(LETTERS[row] as char) } else { format!("A{}", LETTERS[row - LETTERS.len()] as char) };
+            for col in 1..=32usize {
+                labels.push(format!("{prefix}{col}"));
+            }
+        }
+        let make_bga = |id: &str, duplicate: bool| {
+            let pads: Vec<Value> = labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    let number = if duplicate && i + 1 == labels.len() { &labels[0] } else { label };
+                    json!({
+                        "number": number,
+                        "center": {"x_nm": ((i % 32) as i64) * 800_000, "y_nm": ((i / 32) as i64) * 800_000},
+                        "width_nm": 400_000,
+                        "height_nm": 400_000,
+                        "rotation": 0,
+                        "shape": "circle",
+                        "copper": "component_side"
+                    })
+                })
+                .collect();
+            serde_json::to_string_pretty(&json!({
+                "format": CURRENT_FORMAT,
+                "library": "bga-folder",
+                "id": id,
+                "revision": 1,
+                "name": id,
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": id, "locator": id},
+                "pads": pads,
+                "graphics": []
+            }))
+            .unwrap()
+                + "\n"
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let manifest = publishing::new_library("bga-folder", "BGA folder", "MIT OR Apache-2.0").unwrap();
+        fs::write(root.path().join("library.json"), manifest).unwrap();
+        fs::create_dir(root.path().join("footprints")).unwrap();
+        let template = make_bga("bga-000", false);
+        for i in 0..96usize {
+            let id = format!("bga-{i:03}");
+            let text = if i == 95 { make_bga(&id, true) } else { template.replace("bga-000", &id) };
+            fs::write(root.path().join(format!("footprints/{id}.json")), text).unwrap();
+        }
+
+        let session = Session::default();
+        let rows = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("pad.number.repeated") && rows[0].contains("bga-095") && rows[0].contains("pad A1"), "{rows:?}");
+
+        fs::write(root.path().join("footprints/bga-095.json"), template.replace("bga-000", "bga-095")).unwrap();
+        let clean = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(clean.is_empty(), "{clean:?}");
+    }
 }
