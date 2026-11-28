@@ -86,6 +86,9 @@ actions under Library.
 Every workspace, including Home, the Parts Library and the symbol and footprint editors, ends the app bar with the
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
+
+[![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
+
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
@@ -221,6 +224,8 @@ menu, to move it without holding a mouse button. Attached wires follow the symbo
 press **R** to rotate the preview and click to finish, or use **Esc** or right-click
 to cancel. Ordinary symbol dragging keeps the same connected movement and supports **R**.
 
+[![Grabbing D1 in the flasher schematic moves the symbol preview while the wires bend to follow its pins.](book/images/grab-symbol.png)](book/images/grab-symbol.png)
+
 Press **M** with a symbol selected, or hover a symbol with no selection, to pick
 it up while leaving its wiring in place. Click to place it elsewhere, or press
 **Esc** or right-click to cancel the preview. **Disconnect and Move** in the
@@ -310,6 +315,23 @@ and **Delete Wire** the whole route. Hovering a row previews what it changes. An
 point where three or more wires meet shows a dot, and two wires meeting end to end read as one
 line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
+
+To connect two wires where they cross, select both (click one, Shift-click the other),
+right-click their crossing and choose **Join at Crossing**. The row's tooltip names the nets
+that would join and counts their pins on every sheet, including pins reached through global
+labels and sheet ports; hovering it highlights both wires and shows the junction dot. Clicking joins
+them there as one undo step: both routes keep their shape, the crossing gets a junction dot,
+and other wires at nearby crossings stay separate. Pressing **Esc** closes the menu without a
+change. The row is disabled, with the reason in its tooltip, when the right-click is not on
+exactly one crossing (zoom in where two crossings sit close together), when the wires do not
+cross at an
+ordinary point (each passes straight through the inside of one of its legs), when another wire
+or pin also touches that point, or when both wires are on nets with different authored names.
+An edit made after the menu opened makes the join fail with a message instead of changing the
+project. Agents use `schematic.join_wires` with `wire`, `other`, `expected_revision` and, when
+the wires cross more than once, the crossing point `at`. `dry_run` returns the same report
+without editing: the point, both wires, whether they are already connected, and each wire's
+net with its authored names and terminal count. Applying also returns the new junction.
 `schematic.move_wire_segment` takes `wire`, `at`, `to` and `expected_revision`;
 `to` moves the point at `at` in both axes for a detached straight wire, or perpendicular
 to the segment when its ends are anchored. It uses the same
@@ -559,6 +581,8 @@ stay in place and target that view. The large Parts Catalog captures its opening
 view/revision; compact placement captures the current view when the gesture starts.
 A stale drag or modal choice cannot edit a different view or newer project state. Selecting a sheet in Browser or
 switching workspace changes that pane without adding document tabs.
+
+[![Workspace picker with actions to switch to PCB Layout, open it beside the schematic, or open it in another window.](book/images/workspace-picker.png)](book/images/workspace-picker.png)
 
 On the desktop, **View → New window** opens another view without moving an
 existing one. Multiple native windows and splits can coexist, and each detached
@@ -1099,6 +1123,9 @@ Desktop projects default to a folder containing separate project, schematic,
 board and saved symbol documents. **Save** keeps the opened form, and
 **File → Save As…** offers **Project folder…** and **Packed project (.pc)…**.
 Commit the folder to Git; use the archive to share the complete project.
+
+[![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.
 PCBcraft saves and verifies the archive, switches to it, and keeps the original

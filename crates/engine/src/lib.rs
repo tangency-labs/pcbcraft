@@ -444,7 +444,7 @@ impl ParamKind {
                 json!({"type":"string", "enum":std::iter::once(FOOTPRINT_DEFINITION).chain(board::definition::BASIC_COMPONENT_IDS).collect::<Vec<_>>()})
             }
             Self::FootprintMapping => {
-                json!({"type":"object","minProperties":1,"maxProperties":library::MAX_TERMINALS,"additionalProperties":{"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"},{"type":"array","minItems":1,"maxItems":board::MAX_COMMAND_PADS_PER_TERMINAL,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}]}})
+                json!({"type":"object","maxProperties":library::MAX_TERMINALS,"additionalProperties":{"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"},{"type":"array","minItems":1,"maxItems":board::MAX_COMMAND_PADS_PER_TERMINAL,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}]}})
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
@@ -1058,6 +1058,8 @@ pub const DRAW_WIRE: &str = "schematic.draw_wire";
 pub const DELETE_WIRE: &str = "schematic.delete_wire";
 /// Split a wire into two at a point on it, still connected through a new junction.
 pub const SLICE_WIRE: &str = "schematic.slice_wire";
+/// Connect two wires at one ordinary crossing through a new shared junction, keeping their routes.
+pub const JOIN_WIRES: &str = "schematic.join_wires";
 pub const MOVE_WIRE_SEGMENT: &str = "schematic.move_wire_segment";
 pub const MOVE_WIRE_CORNER: &str = "schematic.move_wire_corner";
 pub const MOVE_JUNCTION: &str = "schematic.move_junction";
@@ -1698,6 +1700,28 @@ const CATALOG: &[Command] = &[
         params: &[
             WIRE,
             Param { required: true, name: "at", summary: "Point on the wire's drawn route, not at either end", kind: ParamKind::Point },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: JOIN_WIRES,
+        title: "Join Crossing Wires",
+        summary: "Connect two wires where they cross through one new junction; both routes keep their geometry and other wires at nearby crossings stay separate. Refused before any edit when the wires do not cross at exactly one ordinary point (or at `at`), another wire or pin is there, or both nets carry different authored names. Returns the point, both wires and their nets; dry_run returns the same report without editing. Undoable.",
+        params: &[
+            WIRE,
+            Param { required: true, name: "other", summary: "The second wire ID from inspection", kind: ParamKind::WireId },
+            Param {
+                required: false,
+                name: "at",
+                summary: "The crossing to join, needed when the wires cross more than once",
+                kind: ParamKind::Point,
+            },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Check and describe the join without editing the project or history",
+                kind: ParamKind::Flag,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -3957,6 +3981,7 @@ impl Session {
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
+            | JOIN_WIRES
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
             | MOVE_WIRE_SEGMENT
@@ -4109,6 +4134,9 @@ impl Session {
         }
         if id == part_instances::SET_FIELDS {
             return self.set_part_fields(params);
+        }
+        if id == JOIN_WIRES {
+            return self.join_wires(params);
         }
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -4288,6 +4316,10 @@ impl Session {
         }
         if id == part_instances::SET_FIELDS {
             self.set_part_fields(params)?;
+            return Ok(self.revision);
+        }
+        if id == JOIN_WIRES {
+            self.join_wires(params)?;
             return Ok(self.revision);
         }
         let before = self.revision;
@@ -4527,6 +4559,7 @@ impl Session {
                 | DRAW_WIRE
                 | DELETE_WIRE
                 | SLICE_WIRE
+                | JOIN_WIRES
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
                 | MOVE_WIRE_SEGMENT
@@ -4699,6 +4732,7 @@ impl Session {
             DRAW_WIRE => self.draw_wire(params)?,
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
+            JOIN_WIRES => self.join_crossing(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
             MOVE_JUNCTION => self.move_junction(params)?,
@@ -4829,7 +4863,7 @@ impl Session {
     /// Exact wire contacts connect; a two-pin placement on a straight run inserts the part.
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
-    /// Placing a version-5 symbol adopts current project storage in the same undoable edit.
+    /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
     fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -4898,7 +4932,7 @@ impl Session {
         };
         let component_id = component.ordinal;
         let mut project = project.clone();
-        if definition.format() == library::SYMBOL_FORMAT_V5 && !project.supports_pin_function_storage() {
+        if definition.format_version >= 5 && !project.supports_pin_function_storage() {
             if project.layout.is_none() || project.numeric_id_high_water.is_none() {
                 project = project.with_board_folders(project.layout_root().unwrap_or(".")).map_err(CommandError::InvalidParams)?;
             }
@@ -5326,6 +5360,16 @@ impl Session {
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
+        if !previous.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+            for (index, sheet) in project.sheets.iter().enumerate() {
+                if previous.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                    continue;
+                }
+                if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
+                    return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+                }
+            }
+        }
         project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
         if !previous.is_some_and(|previous| previous.shares_part_instances(&project)) {
             project.prune_part_group_memberships();
