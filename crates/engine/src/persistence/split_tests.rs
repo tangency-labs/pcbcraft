@@ -526,8 +526,118 @@ fn explicit_conversion_preserves_old_split_packages_and_validates_integrity() {
     assert!(decode_legacy_packed(&encode_packed_documents(expected).unwrap()).is_err());
 }
 
+/// The refusal for a document written by a newer release, naming the found and newest formats.
+fn newer(path: &str, found: &str, newest: &str) -> String {
+    format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
+}
+
+/// Each versioned document saved by a newer release is refused as newer before any field or
+/// cross-document check, through full decoding and the entry-point path helpers alike. The input
+/// is the production encoder's output with only the format number raised.
+#[test]
+fn newer_document_formats_are_refused_as_newer() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols().last().unwrap().id();
+    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let saved = documents(&s);
+    let newest = |path: &str| match path {
+        ENTRY_POINT => CURRENT_PROJECT_FORMAT,
+        path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
+        path if path.ends_with("/board.json") => CURRENT_BOARD_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V7,
+        path if path.starts_with("library/footprints/") => crate::board::definition::CURRENT_FORMAT,
+        path => panic!("unexpected versioned document {path}"),
+    };
+    // Collect every refusal before comparing, so one run reports each document kind.
+    let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for path in saved.keys() {
+        let current = newest(path);
+        let found = format!("{}/99", current.split_once('/').unwrap().0);
+        let mut raised = saved.clone();
+        edit(&mut raised, path, |value| value["format"] = json!(found));
+        actual.push(decode_documents(&raised).unwrap_err());
+        expected.push(newer(path, &found, current));
+        if path == ENTRY_POINT {
+            let entry = &raised[ENTRY_POINT];
+            actual.push(project_board_path(entry).err().unwrap_or_default());
+            actual.push(project_layout_root(entry).err().unwrap_or_default());
+            actual.push(project_instances_path(entry).err().unwrap_or_default());
+            actual.push(project_registered_board_id(entry).err().unwrap_or_default());
+            expected.extend([newer(path, &found, current), newer(path, &found, current), newer(path, &found, current), newer(path, &found, current)]);
+        }
+        kinds.insert(current);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(kinds.len(), 6, "{kinds:?}");
+
+    // A newer release that also adds fields is still named as newer, not as malformed.
+    let board = board_path(&saved);
+    let mut extended = saved.clone();
+    edit(&mut extended, &board, |value| {
+        value["format"] = json!("pcbcraft-board/99");
+        value["field_from_the_future"] = json!(true);
+    });
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", CURRENT_BOARD_FORMAT));
+
+    // Retired or skipped older numbers keep their own refusal.
+    let mut skipped = saved.clone();
+    edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
+    assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
+
+    // A packed project from a newer release names its container format the same way, whether
+    // its files sit at the archive root or under one top-level folder, and when the newer
+    // manifest also adds a field.
+    let packed = encode_packed_documents(saved.clone()).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    let mut text = String::new();
+    zip.by_name("manifest.json").unwrap().read_to_string(&mut text).unwrap();
+    let current: Value = serde_json::from_str(&text).unwrap();
+    let mut packed_refusals = (Vec::new(), Vec::new());
+    for prefix in ["", "bundle/"] {
+        for added_field in [false, true] {
+            let mut manifest = current.clone();
+            manifest["format"] = json!("pcbcraft-container/99");
+            if added_field {
+                manifest["field_from_the_future"] = json!(true);
+            }
+            let mut raised = saved.clone();
+            raised.insert("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap());
+            packed_refusals.0.push(decode_packed(&zip_files(&raised, prefix, false)).err().unwrap_or_default());
+            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/3"));
+        }
+    }
+    assert_eq!(packed_refusals.0, packed_refusals.1);
+}
+
+/// Drive test encoder steps to completion, returning an error if the call limit is exhausted.
+fn bounded_document_steps(label: &str, max_calls: usize, mut step: impl FnMut() -> Result<Option<Documents>, String>) -> Result<Documents, String> {
+    for _ in 0..max_calls {
+        if let Some(encoded) = step()? {
+            return Ok(encoded);
+        }
+    }
+    Err(format!("{label} did not finish within {max_calls} calls"))
+}
+
+/// An encoder that keeps yielding without completing is rejected at the call limit.
+#[test]
+fn bounded_document_steps_rejects_a_stalled_encoder() {
+    let mut calls = 0;
+    let stalled = bounded_document_steps("stalled save", 3, || {
+        calls += 1;
+        Ok(None)
+    });
+    assert_eq!(stalled, Err("stalled save did not finish within 3 calls".to_owned()));
+    assert_eq!(calls, 3);
+}
+
 /// Generated-leg matching indexes sheet wires and scans legs within the step batch budget,
-/// cancels cleanly mid-leg, and matches full encode and decode round-trip byte for byte.
+/// cancels cleanly mid-leg, and preserves bytes across bounded small and large batches and a
+/// decode round trip.
 #[test]
 fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut s = session();
@@ -556,7 +666,13 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let leg_count = legs.len();
     sheet_data.generated_legs = Arc::new(legs);
 
-    let expected = encode_documents(snapshot.clone()).unwrap();
+    // Leave headroom for later phases to stream the same records, but bound every full save.
+    let max_calls = 512 + 8 * (wire_count + leg_count);
+    let encode_reference = |label, project| {
+        let mut encoder = DocumentsEncoder::new(project);
+        bounded_document_steps(label, max_calls, || encoder.step(256)).unwrap()
+    };
+    let expected = encode_reference("large-batch reference save", snapshot.clone());
     let sheet_path = sheet(&expected);
     let parsed_sheet: Value = serde_json::from_slice(&expected[&sheet_path]).unwrap();
     assert_eq!(parsed_sheet["generated_legs"].as_array().unwrap().len(), live_count);
@@ -573,8 +689,8 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut draining: Option<usize> = None;
     let mut drain_steps = 0_usize;
     let mut drains_finished = 0_usize;
-    let incremental = loop {
-        let encoded = encoder.step(budget).unwrap();
+    let incremental = bounded_document_steps("observed stepped save", max_calls, || {
+        let encoded = encoder.step(budget)?;
         budget = batch;
         let progress = encoder.generated_leg_scan_progress();
         if let Some(remaining) = draining.take() {
@@ -589,8 +705,8 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
                 }
             }
         }
-        if let Some(encoded) = encoded {
-            break encoded;
+        if encoded.is_some() {
+            return Ok(encoded);
         }
         if let Some((phase, cursor, indexed, matched)) = progress {
             match phase {
@@ -623,7 +739,9 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
                 phase => panic!("generated-leg scan reported unexpected phase {phase}"),
             }
         }
-    };
+        Ok(None)
+    })
+    .unwrap();
     assert!(wire_index_steps >= 6, "wire indexing should span multiple bounded steps");
     assert!(leg_match_steps >= 6, "generated-leg matching should span multiple bounded steps");
     assert_eq!(drains_finished, 1, "the wire index drain should finish exactly once");
@@ -646,12 +764,12 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     }
     assert!(paused_mid_leg, "encoder should yield mid-leg before finishing phase 24");
     drop(cancelled);
-    assert_eq!(encode_documents(snapshot).unwrap(), expected);
+    assert_eq!(encode_reference("post-cancellation save", snapshot), expected);
 
     // Decode uses the indexed wire lookup and round-trips byte-for-byte.
     let reopened = decode_documents(&expected).unwrap();
     assert_eq!(reopened.sheets[0].generated_legs.len(), live_count);
-    assert_eq!(encode_documents(reopened).unwrap(), expected);
+    assert_eq!(encode_reference("reopened snapshot save", reopened), expected);
 }
 
 /// Native board copper serialization stays within the caller's step budget across arrays,
@@ -786,7 +904,7 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(registry.records.len(), 2);
         let second_id = registry.records[1].id;
         let anchor = registry.records[0].primary.clone();
-        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
+        registry.records[0].lineage = (0..LINEAGE_LEN)
             .map(|index| crate::nets::Lineage {
                 snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
                 net: (index % 2 == 0).then_some(second_id),
@@ -863,91 +981,4 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(reopened.net_registry, large.net_registry);
         assert_eq!(encode_documents(reopened).unwrap(), one_shot);
     }
-}
-
-/// The refusal for a document written by a newer release, naming the found and newest formats.
-fn newer(path: &str, found: &str, newest: &str) -> String {
-    format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
-}
-
-/// Each versioned document saved by a newer release is refused as newer before any field or
-/// cross-document check, through full decoding and the entry-point path helpers alike. The input
-/// is the production encoder's output with only the format number raised.
-#[test]
-fn newer_document_formats_are_refused_as_newer() {
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
-    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
-    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
-    let symbol = s.project().unwrap().symbols().last().unwrap().id();
-    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
-    let saved = documents(&s);
-    let newest = |path: &str| match path {
-        ENTRY_POINT => CURRENT_PROJECT_FORMAT,
-        path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => CURRENT_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V7,
-        path if path.starts_with("library/footprints/") => crate::board::definition::CURRENT_FORMAT,
-        path => panic!("unexpected versioned document {path}"),
-    };
-    // Collect every refusal before comparing, so one run reports each document kind.
-    let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for path in saved.keys() {
-        let current = newest(path);
-        let found = format!("{}/99", current.split_once('/').unwrap().0);
-        let mut raised = saved.clone();
-        edit(&mut raised, path, |value| value["format"] = json!(found));
-        actual.push(decode_documents(&raised).unwrap_err());
-        expected.push(newer(path, &found, current));
-        if path == ENTRY_POINT {
-            let entry = &raised[ENTRY_POINT];
-            actual.push(project_board_path(entry).err().unwrap_or_default());
-            actual.push(project_layout_root(entry).err().unwrap_or_default());
-            actual.push(project_instances_path(entry).err().unwrap_or_default());
-            actual.push(project_registered_board_id(entry).err().unwrap_or_default());
-            expected.extend([newer(path, &found, current), newer(path, &found, current), newer(path, &found, current), newer(path, &found, current)]);
-        }
-        kinds.insert(current);
-    }
-    assert_eq!(actual, expected);
-    assert_eq!(kinds.len(), 6, "{kinds:?}");
-
-    // A newer release that also adds fields is still named as newer, not as malformed.
-    let board = board_path(&saved);
-    let mut extended = saved.clone();
-    edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/99");
-        value["field_from_the_future"] = json!(true);
-    });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", CURRENT_BOARD_FORMAT));
-
-    // Retired or skipped older numbers keep their own refusal.
-    let mut skipped = saved.clone();
-    edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
-    assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
-
-    // A packed project from a newer release names its container format the same way, whether
-    // its files sit at the archive root or under one top-level folder, and when the newer
-    // manifest also adds a field.
-    let packed = encode_packed_documents(saved.clone()).unwrap();
-    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
-    let mut text = String::new();
-    zip.by_name("manifest.json").unwrap().read_to_string(&mut text).unwrap();
-    let current: Value = serde_json::from_str(&text).unwrap();
-    let mut packed_refusals = (Vec::new(), Vec::new());
-    for prefix in ["", "bundle/"] {
-        for added_field in [false, true] {
-            let mut manifest = current.clone();
-            manifest["format"] = json!("pcbcraft-container/99");
-            if added_field {
-                manifest["field_from_the_future"] = json!(true);
-            }
-            let mut raised = saved.clone();
-            raised.insert("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap());
-            packed_refusals.0.push(decode_packed(&zip_files(&raised, prefix, false)).err().unwrap_or_default());
-            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/3"));
-        }
-    }
-    assert_eq!(packed_refusals.0, packed_refusals.1);
 }

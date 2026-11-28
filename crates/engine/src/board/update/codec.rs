@@ -337,6 +337,8 @@ struct BaselineStream<'a, W> {
 }
 
 impl<W: Write> Write for BaselineStream<'_, W> {
+    /// Reject a chunk that would exceed the raw baseline byte limit before writing it.
+    /// When embedded, add two spaces after each newline without charging them to the limit.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let length = self
             .raw_bytes

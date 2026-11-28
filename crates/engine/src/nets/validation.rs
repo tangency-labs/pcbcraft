@@ -99,6 +99,7 @@ impl std::io::Write for ByteCounter<'_> {
     }
 }
 
+/// Borrow ambiguity branch IDs or retirement successor IDs; active records have neither.
 fn history_ids(state: &State) -> Option<&[Uuid]> {
     match state {
         State::Active {} => None,
@@ -112,10 +113,10 @@ fn history_ids(state: &State) -> Option<&[Uuid]> {
 /// ID/number check, differential pair, sheet anchor item, network index entry, record header,
 /// class binding, lineage item, seen-lineage cleanup entry, branch/successor UUID, split
 /// baseline check or index cleanup entry, or [`RecordEncoding`] byte-metering fragment per call.
-/// Three whole-project units remain single isolated steps that yield before and after: warming
-/// `project.borrowed_electrical_connectivity()` and indexing every net's label/port endpoints
-/// (`GraphBuilder` phase 0, building connectivity once per snapshot if not already cached),
-/// sorting derived networks (`GraphBuilder` phase 3), and `numbering::plan` (phase 5).
+/// Warming borrowed connectivity (`GraphBuilder` phase 0), sorting derived networks
+/// (`GraphBuilder` phase 3), and running `numbering::plan` (validation phase 5) each consume
+/// one unit of the caller's record batch; they do not force a yield. The shared interface
+/// index is built lazily on the first label or port lookup in `GraphBuilder` phase 1.
 #[derive(Default)]
 pub(crate) struct RegistryValidation {
     phase: u8,
@@ -159,6 +160,8 @@ impl RegistryValidation {
         }
     }
 
+    /// Report deferred record ID errors before generated-number errors. Validation calls
+    /// this after checking differential pairs, if any.
     fn finish_id_checks(&self) -> Result<(), String> {
         if self.id_error {
             return Err("Net records require unique non-nil UUIDs in canonical order.".into());

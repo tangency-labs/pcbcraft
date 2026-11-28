@@ -2059,6 +2059,7 @@ pub struct DocumentsEncoder {
     size_limit_exceeded: bool,
     pair_capacity_only: bool,
     header: ProjectHeaderFacts,
+    sheet_has_parent_pin: bool,
     sheet_wire_index: BTreeMap<u64, usize>,
     live_generated_legs: Vec<usize>,
     board_checks: BoardChecks,
@@ -2111,6 +2112,7 @@ impl DocumentsEncoder {
             size_limit_exceeded: false,
             pair_capacity_only: false,
             header: ProjectHeaderFacts::default(),
+            sheet_has_parent_pin: false,
             sheet_wire_index: BTreeMap::new(),
             live_generated_legs: Vec::new(),
             board_checks: BoardChecks::default(),
@@ -2531,6 +2533,18 @@ impl DocumentsEncoder {
                         self.finish_instance_document(InstanceTail::Memberships)?;
                     }
                 }
+                40 => {
+                    if let Some(label) = self.project.sheets[self.sheet_cursor].labels.get(self.cursor as usize) {
+                        if label.parent_pin.is_some() {
+                            self.sheet_has_parent_pin = true;
+                            self.prepare_sheet_routes()?;
+                        } else {
+                            self.cursor += 1;
+                        }
+                    } else {
+                        self.prepare_sheet_routes()?;
+                    }
+                }
                 23 => {
                     let sheet = &self.project.sheets[self.sheet_cursor];
                     if let Some(wire) = sheet.wires.get(self.cursor as usize) {
@@ -2891,12 +2905,24 @@ impl DocumentsEncoder {
         Ok(())
     }
 
-    /// Start a sheet: match live generated legs in metered steps when there are any, then
-    /// write the current header.
+    /// Reset per-sheet facts, then check at most one hierarchical label per step for an
+    /// explicit parent-pin position. A sheet without hierarchical labels uses the base format.
     fn start_sheet(&mut self) -> Result<(), String> {
         self.cursor = 0;
         self.first = true;
         self.live_generated_legs.clear();
+        self.sheet_has_parent_pin = false;
+        if self.project.sheets[self.sheet_cursor].labels.is_empty() {
+            self.prepare_sheet_routes()
+        } else {
+            self.phase = 40;
+            Ok(())
+        }
+    }
+
+    /// After selecting the header format, meter live generated-leg matching if needed.
+    fn prepare_sheet_routes(&mut self) -> Result<(), String> {
+        self.cursor = 0;
         if self.project.sheets[self.sheet_cursor].generated_legs.is_empty() {
             self.write_sheet_header()
         } else {
@@ -2908,7 +2934,8 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
+        let format = if self.sheet_has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())
     }
@@ -3366,9 +3393,8 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
     Ok(())
 }
 
-/// Begin a sheet in the current format, retaining any authored paper and its parameters.
-fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> Result<(), String> {
-    let format = if sheet.labels.iter().any(|label| label.parent_pin.is_some()) { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+/// Begin a sheet in the selected format, retaining any authored paper and its parameters.
+fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, format: &str) -> Result<(), String> {
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {
         writeln!(bytes, "  \"page\": {},", json(&page.record())?).map_err(|e| e.to_string())?;

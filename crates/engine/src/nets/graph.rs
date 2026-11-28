@@ -91,32 +91,16 @@ impl Project {
     }
 }
 
-/// Endpoint lookup policy: native validation keeps a temporary label/port index;
-/// the overview borrows the snapshot's own index and does not build another one.
-enum EndpointLookup {
-    Local(BTreeMap<WireEndpoint, usize>),
-    Overview,
-}
-
-impl Default for EndpointLookup {
-    /// Start Save and other generic builders with an empty temporary index.
-    fn default() -> Self {
-        Self::Local(BTreeMap::new())
-    }
-}
-
-/// Incremental builder for [`Graph`] so native Save validation yields between sheets,
-/// symbols, labels, ports, sheet symbols and network anchor indexing. Phase 0 warms
-/// borrowed connectivity without cloning it and, only for the generic builder, indexes
-/// label/port endpoints; phase 3 sorts the derived networks vector in one step; other phases
-/// advance one sheet item or one network anchor entry per step. A new connected group starts
-/// without names; the following steps copy its connectivity names one per step before any
-/// other work.
+/// Incremental builder for [`Graph`] used by native Save validation. Phase 0 warms the
+/// borrowed electrical connectivity without cloning it. The shared interface index is
+/// initialized lazily on the first label or port lookup in phase 1 if not already cached.
+/// Phase 3 sorts the derived networks in one step; other phases advance one sheet item
+/// or network anchor entry per step. After creating a connected group, the builder copies
+/// its connectivity names one per step before resuming the current phase.
 #[derive(Default)]
 pub(super) struct GraphBuilder {
     phase: u8,
     substep: u8,
-    endpoint_lookup: EndpointLookup,
     groups: BTreeMap<Group, Network>,
     /// Connected groups whose connectivity names are still being copied: (net index, next name).
     pending_names: std::collections::VecDeque<(usize, usize)>,
@@ -130,13 +114,9 @@ pub(super) struct GraphBuilder {
 }
 
 impl GraphBuilder {
-    /// Use the same snapshot endpoint index as the overview rows.
-    fn for_overview() -> Self {
-        Self { endpoint_lookup: EndpointLookup::Overview, ..Self::default() }
-    }
-
-    /// Add a validated anchor to its connected network, or keep it as an isolated group.
-    /// A new connected group queues its names for the subsequent incremental copy steps.
+    /// Validate and index the anchor by sheet and endpoint. Use the connected group when
+    /// the endpoint belongs to a net, otherwise use an isolated group for this anchor.
+    /// Queue a new connected group's connectivity names for later steps.
     fn add_anchor(
         &mut self,
         graph: &Connectivity,
@@ -146,14 +126,8 @@ impl GraphBuilder {
         name: Option<&str>,
     ) -> Result<(), String> {
         anchor.validate_form()?;
-        let index = match &self.endpoint_lookup {
-            EndpointLookup::Overview => graph.overview_net_index(endpoint),
-            EndpointLookup::Local(groups) => match endpoint {
-                WireEndpoint::Terminal(pin) => graph.net_index_for(pin),
-                WireEndpoint::NetLabel(_) | WireEndpoint::Label(_) => groups.get(&endpoint).copied(),
-                _ => graph.net_index_for_endpoint(endpoint),
-            },
-        };
+        // These are terminals, labels or ports; sheet pins reuse the child-port anchor below.
+        let index = graph.overview_net_index(endpoint);
         let group = index.map_or_else(|| Group::Isolated(anchor.clone()), Group::Connected);
         let network = match self.groups.entry(group) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -190,17 +164,7 @@ impl GraphBuilder {
         }
         match self.phase {
             0 => {
-                let graph = project.borrowed_electrical_connectivity();
-                if let EndpointLookup::Local(groups) = &mut self.endpoint_lookup {
-                    groups.clear();
-                    for index in 0..graph.nets.len() {
-                        for endpoint in graph.endpoints(index) {
-                            if matches!(endpoint, WireEndpoint::NetLabel(_) | WireEndpoint::Label(_)) {
-                                groups.entry(endpoint).or_insert(index);
-                            }
-                        }
-                    }
-                }
+                project.borrowed_electrical_connectivity();
                 self.phase = 1;
             }
             1 => {
@@ -208,9 +172,6 @@ impl GraphBuilder {
                     self.sheet_index = 0;
                     self.item_index = 0;
                     self.current_occurrence = None;
-                    if let EndpointLookup::Local(groups) = &mut self.endpoint_lookup {
-                        groups.clear();
-                    }
                     self.phase = 2;
                     return Ok(None);
                 };
@@ -345,16 +306,7 @@ impl Graph {
     /// Build from the existing complete project graph, deduplicating repeated physical-terminal
     /// appearances and including standalone authored labels/ports. Does not allocate net IDs.
     pub fn build(project: &Project) -> Result<Self, String> {
-        Self::finish(project, GraphBuilder::default())
-    }
-
-    /// Resolve overview anchors using the cached label/port index shared by overview rows.
-    pub(super) fn build_for_overview(project: &Project) -> Result<Self, String> {
-        Self::finish(project, GraphBuilder::for_overview())
-    }
-
-    /// Drive either lookup mode to completion for synchronous callers.
-    fn finish(project: &Project, mut builder: GraphBuilder) -> Result<Self, String> {
+        let mut builder = GraphBuilder::default();
         loop {
             if let Some(graph) = builder.step(project)? {
                 return Ok(graph);
@@ -499,8 +451,8 @@ mod tests {
         assert_eq!(graph.endpoints, built.endpoints);
     }
 
-    /// On a warm snapshot the overview builder stays in shared lookup mode and produces
-    /// the same label, port, parent-pin alias and terminal anchors as native Save.
+    /// The shared builder preserves child-port aliases, terminals and isolated labels on a
+    /// warm snapshot, so native validation and sheet overview resolve the same anchors.
     #[test]
     fn warm_overview_reuses_endpoint_index_with_anchor_parity() -> Result<(), String> {
         let mut session = Session::default();
@@ -513,12 +465,15 @@ mod tests {
         apply(&mut session, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":0,"y_nm":0}));
         let project = session.project().ok_or("missing project")?;
         let own = project.for_sheet(root).ok_or("missing root sheet")?;
-        let parent_pin = own.sheet_pins(&own.sheet_symbols()[0]).next().ok_or("missing parent pin")?;
+        let block = own.sheet_symbols().first().ok_or("missing child block")?;
+        let parent_pin = own.sheet_pins(block).next().ok_or("missing parent pin")?;
         let port_id = parent_pin.label.id;
-        let terminal = own.symbols()[0].terminals()[0];
-        let symbol = own.symbols()[0].id();
-        let bend = crate::schematic::Point { x_nm: own.symbols()[0].pins()[0].x_nm, y_nm: parent_pin.at.y_nm };
-        let label_id = own.net_labels()[0].id;
+        let resistor = own.symbols().first().ok_or("missing resistor")?;
+        let terminal = resistor.terminals().into_iter().next().ok_or("missing terminal")?;
+        let pin = resistor.pins().into_iter().next().ok_or("missing pin")?;
+        let bend = crate::schematic::Point { x_nm: pin.x_nm, y_nm: parent_pin.at.y_nm };
+        let symbol = resistor.id();
+        let label_id = own.net_labels().first().ok_or("missing local label")?.id;
         apply(
             &mut session,
             DRAW_WIRE,
@@ -531,21 +486,15 @@ mod tests {
         let cached = connectivity.overview_net_index(port).ok_or("port is not connected")?;
         assert_eq!(connectivity.overview_net_index(terminal), Some(cached));
 
-        let mut builder = GraphBuilder::for_overview();
-        let overview = loop {
-            assert!(matches!(&builder.endpoint_lookup, EndpointLookup::Overview));
-            if let Some(graph) = builder.step(project)? {
-                break graph;
-            }
-        };
-        assert_eq!(overview, Graph::build_for_overview(project)?);
-        assert_eq!(overview, Graph::build(project)?);
+        let overview = Graph::build(project)?;
+        assert!(std::ptr::eq(connectivity, project.borrowed_electrical_connectivity()));
         let port_anchor = overview.endpoint_anchor(child, port).ok_or("missing child port anchor")?;
         let terminal_anchor = overview.endpoint_anchor(root, terminal).ok_or("missing terminal anchor")?;
         let label_anchor = overview.endpoint_anchor(root, WireEndpoint::NetLabel(label_id)).ok_or("missing label anchor")?;
         assert_eq!(overview.endpoint_anchor(root, WireEndpoint::SheetPin(port_id)), Some(port_anchor));
-        assert_eq!(overview.network(port_anchor), overview.network(terminal_anchor));
-        assert_ne!(overview.network(label_anchor), overview.network(port_anchor));
+        let connected = overview.network(port_anchor).ok_or("missing port network")?;
+        assert_eq!(overview.network(terminal_anchor), Some(connected));
+        assert_ne!(overview.network(label_anchor), Some(connected));
         Ok(())
     }
 
