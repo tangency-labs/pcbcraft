@@ -1556,12 +1556,13 @@ fn an_authored_zone_keeps_vias_fixed_and_refuses_shove_drag() {
 
 /// On four copper layers a moved through via carries followers of three widths on outer and
 /// inner copper. Each keeps its ID, layer, width and far end, meets the new via center and stays
-/// in the via's copper island, apart from the incoming route, with no clearance violation.
+/// in the via's copper island, apart from the incoming route, with no clearance violation. The
+/// via is assigned a known schematic net, and the via and all three followers keep that net.
 #[test]
 fn a_multilayer_via_move_keeps_mixed_width_followers() {
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
-    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    // Placed resistors give the board real nets; the via is assigned one of them below.
+    let mut s = crate::board::ratsnest::tests::fixture();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     crate::board::drc::tests::outline(&mut s);
     let outer = copper_layers(&s);
     let inner: Vec<_> = view(&s)
@@ -1574,6 +1575,18 @@ fn a_multilayer_via_move_keeps_mixed_width_followers() {
     let at = p(50, 0);
     let (via, followers) =
         via_with_followers(&mut s, at, &[(outer[0], p(50, -30), 250_000), (inner[0], p(20, -30), 400_000), (outer[1], p(80, -30), 200_000)]);
+    let row = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0].clone();
+    let target = json!({"kind":"derived","anchor":row["anchor"]});
+    s.apply(crate::board::via_nets::SET_VIA_NET, &json!({"vias":[via],"target":target,"expected_revision":s.revision()})).unwrap();
+    let assignment = view(&s).vias().iter().find(|v| v.id == via).unwrap().net_assignment;
+    let net = row["name"].as_str().unwrap().to_owned();
+    let members = std::iter::once(via).chain(followers.iter().map(|t| t.id)).collect::<Vec<_>>();
+    let nets = |s: &Session| {
+        let nets = view(s).copper_nets().unwrap();
+        members.iter().map(|id| nets.get(id).cloned()).collect::<Vec<_>>()
+    };
+    assert!(assignment.is_some());
+    assert_eq!(nets(&s), vec![Some(net.clone()); 4], "before the move");
     let request = Request { head: p(20, 3), target: p(80, 3), mode: Mode::ShoveVias, ..request(&s) };
     let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
     assert_eq!(plan.via_moves.len(), 1, "{plan:?}");
@@ -1593,6 +1606,8 @@ fn a_multilayer_via_move_keeps_mixed_width_followers() {
     let routed = view(&s).tracks().iter().find(|t| t.layer == request.layer && t.start == request.head).unwrap().id;
     assert_ne!(island(routed), island(via));
     assert!(!snapshot.exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().net_assignment, assignment);
+    assert_eq!(nets(&s), vec![Some(net); 4], "after the move");
 }
 
 /// The via land keeps its edge clearance on every layer it spans. In open board space a route
