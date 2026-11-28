@@ -199,3 +199,24 @@ X10000000Y5000000D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nX20000
     let pad_arc = "G75*\n%TA.AperFunction,SMDPad,CuDef*%\nG36*\nX0Y0D02*\nG02*\n";
     assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pad_arc))]).bytes()).unwrap_err().contains("Unsupported Gerber record"));
 }
+
+/// A pour with many tall staggered holes keeps every hole's edges active in most bands, so the
+/// sweep visits about the square of the hole count. That work is charged to the mark budget as
+/// the sweep runs: a small budget stops it although its trapezoids alone would fit, and the
+/// full review budget still reads the pour.
+#[test]
+fn fabrication_review_charges_pour_sweep_work_to_the_mark_budget() {
+    let mut pour = String::from("%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX8100000Y0D01*\nX8100000Y5000000D01*\nX0Y5000000D01*\nX0Y0D01*\n");
+    for hole in 0..1600_i64 {
+        let (x, y) = (1_000 + hole * 5_000, 1_000 + hole * 1_000);
+        let (right, top) = (x + 2_000, y + 3_000_000);
+        pour += &format!("X{x}Y{y}D02*\nX{x}Y{top}D01*\nX{right}Y{top}D01*\nX{right}Y{y}D01*\nX{x}Y{y}D01*\n");
+    }
+    pour += "G37*\n%TD.AperFunction*%\n";
+    let text = gerber("Copper,L1,Top", &pour);
+    let mut small = 20_000;
+    assert_eq!(super::gerber::read(&text, &mut small).err().as_deref(), Some("Fabrication geometry exceeds the review limit (G37*)"));
+    let mut full = super::MAX_MARKS;
+    let (layer, _) = super::gerber::read(&text, &mut full).unwrap();
+    assert!(layer.marks.len() < 20_000, "{} marks", layer.marks.len());
+}

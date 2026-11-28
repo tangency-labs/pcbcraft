@@ -1,4 +1,4 @@
-use super::{CoordinateFrame, Layer, LayerRole, Mark, add, coordinate, decimal, point, xy};
+use super::{CoordinateFrame, Layer, LayerRole, Mark, add, charge, coordinate, decimal, point, xy};
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -126,9 +126,7 @@ impl Plot {
                 if !self.linear || contours.is_empty() || contours.iter().any(|contour| contour.len() < 3 || contour.first() != contour.last()) {
                     return Err("Gerber region is open".into());
                 }
-                for mark in trapezoids(&contours) {
-                    add(&mut self.marks, mark, budget)?;
-                }
+                trapezoids(&contours, &mut self.marks, budget)?;
             }
             "G37*" => {
                 let mut vertices = self.region.take().ok_or("No open region")?;
@@ -417,7 +415,12 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// unite and the coincident cut-ins of a contour cancel (§4.10). One sweep over the distinct
 /// vertex heights keeps only the edges crossing each band; a trapezoid grows while the same two
 /// edges bound it, so the marks stay near the edge count rather than bands times spans.
-fn trapezoids(contours: &[Vec<Point>]) -> Vec<Mark> {
+/// Staggered holes can still keep many edges active in every band, so the sweep charges the
+/// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
+fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
+    /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
+    /// unit of the review budget.
+    const VISITS_PER_MARK: usize = 64;
     struct Edge {
         low: Point,
         high: Point,
@@ -439,19 +442,19 @@ fn trapezoids(contours: &[Vec<Point>]) -> Vec<Mark> {
     let x_at = |edge: &Edge, y: f64| {
         edge.low.x_nm as f64 + (edge.high.x_nm - edge.low.x_nm) as f64 * (y - edge.low.y_nm as f64) / (edge.high.y_nm - edge.low.y_nm) as f64
     };
-    let mut marks = Vec::new();
-    let close = |marks: &mut Vec<Mark>, (left, right, bottom): (usize, usize, i64), top: i64| {
+    let close = |marks: &mut Vec<Mark>, budget: &mut usize, (left, right, bottom): (usize, usize, i64), top: i64| {
         let at = |edge: usize, y: i64| point(x_at(&edges[edge], y as f64).round() as i64, y);
         let mut corners = vec![at(left, bottom), at(right, bottom), at(right, top), at(left, top)];
         corners.dedup();
         if corners.len() > 1 && corners.first() == corners.last() {
             corners.pop();
         }
-        if corners.len() >= 3 {
-            marks.push(Mark::Polygon(corners.into()));
+        match corners.len() >= 3 {
+            true => add(marks, Mark::Polygon(corners.into()), budget),
+            false => Ok(()),
         }
     };
-    let (mut active, mut next, mut open) = (Vec::<usize>::new(), 0, Vec::<(usize, usize, i64)>::new());
+    let (mut active, mut next, mut open, mut visits) = (Vec::<usize>::new(), 0, Vec::<(usize, usize, i64)>::new(), 0);
     for band in heights.windows(2) {
         let (bottom, top) = (band[0], band[1]);
         active.retain(|&edge| edges[edge].high.y_nm > bottom);
@@ -459,6 +462,9 @@ fn trapezoids(contours: &[Vec<Point>]) -> Vec<Mark> {
             active.push(next);
             next += 1;
         }
+        visits += active.len();
+        charge(budget, visits / VISITS_PER_MARK)?;
+        visits %= VISITS_PER_MARK;
         let middle = (bottom as f64 + top as f64) / 2.;
         active.sort_by(|&a, &b| x_at(&edges[a], middle).total_cmp(&x_at(&edges[b], middle)));
         let (mut spans, mut winding, mut left) = (Vec::new(), 0, 0);
@@ -480,7 +486,7 @@ fn trapezoids(contours: &[Vec<Point>]) -> Vec<Mark> {
             if current.binary_search(&(span.0, span.1)).is_ok() {
                 kept.push(span);
             } else {
-                close(&mut marks, span, bottom);
+                close(marks, budget, span, bottom)?;
             }
         }
         let mut continued: Vec<_> = kept.iter().map(|span| (span.0, span.1)).collect();
@@ -494,9 +500,9 @@ fn trapezoids(contours: &[Vec<Point>]) -> Vec<Mark> {
     }
     let top = heights.last().copied().unwrap_or_default();
     for span in open {
-        close(&mut marks, span, top);
+        close(marks, budget, span, top)?;
     }
-    marks
+    Ok(())
 }
 
 /// Compare each pair of nonconsecutive edges in a short closed contour.
