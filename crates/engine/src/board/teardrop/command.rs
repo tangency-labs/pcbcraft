@@ -1,6 +1,6 @@
 //! One revision-checked transaction for a batch of straight-via intent changes.
 use super::{
-    Error as ShapeError, Record, ViaTeardrop,
+    Record, ViaTeardrop,
     edit::{self, Addition, Edit, Rule, RuleBlock},
 };
 use crate::{

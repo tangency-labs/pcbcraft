@@ -334,8 +334,8 @@ mod regeneration {
             let (mut session, _) = checked_site();
             session
         };
-        let copper_layer = super::super::track::tests::copper_layers(&layer_setup)[0];
-        let mut session = super::super::track::tests::routed_fixture();
+        let copper_layer = crate::board::track::tests::copper_layers(&layer_setup)[0];
+        let mut session = crate::board::track::tests::routed_fixture();
         let board = view(&session).target.board;
         let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
         let corners = [point(-5_000_000, -5_000_000), point(25_000_000, -5_000_000), point(25_000_000, 45_000_000), point(-5_000_000, 45_000_000)];
