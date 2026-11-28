@@ -7,6 +7,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(super) mod snapshot_kills;
+
 /// Set in the child process of the kill test to the folder it works in.
 const CHILD: &str = "PCBCRAFT_RECOVERY_TEST_CHILD";
 const KILL_TEST: &str = "recovery::tests::ten_edits_survive_a_kill";
@@ -1281,6 +1283,36 @@ fn reopening_the_unchanged_project_drops_its_edits() {
         let (next, result) = place_and_append(&mut session, &mut journal);
         result.unwrap();
         assert_eq!(recover(dir.path(), "entry").unwrap().documents, next);
+    }
+}
+
+/// Snapshot replacement and its journal publish are independent of the saved project.
+/// Exercise all four existing failure switches through the startup reader after releasing the
+/// writer lock, and compare both recovered states and the original saved archive bytes.
+#[test]
+fn interrupted_snapshot_publication_keeps_saved_project_and_reopens_recovery() {
+    for (fault, nth, snapshot_replaced) in [(Fault::Publish, 1, false), (Fault::Flush, 1, true), (Fault::Publish, 2, true), (Fault::Flush, 2, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("recovery");
+        let (mut session, mut writer) = limited_journal(&store, u64::MAX / 2);
+        let original = encode_documents(session.snapshot().unwrap()).unwrap();
+        let bytes = encode_packed_documents(original.clone()).unwrap();
+        let saved = dir.path().join("saved.pc");
+        fs::write(&saved, &bytes).unwrap();
+        let (old, appended) = place_and_append(&mut session, &mut writer);
+        appended.unwrap();
+        session.apply("project.rename", &json!({"name":"Snapshot to publish"})).unwrap();
+        let new = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_ne!(old, new);
+        faults::arm(&store, fault, nth);
+        let error = writer.snapshot(new.clone()).unwrap_err();
+        let reason = if fault == Fault::Publish { "The recovery file could not be staged." } else { "The recovery folder could not be flushed." };
+        assert_eq!(error, reason);
+        drop(writer);
+        let (_claim, recovered) = offer::recover(&store, "entry").unwrap();
+        assert_eq!(recovered.documents, if snapshot_replaced { new } else { old });
+        assert_eq!(fs::read(&saved).unwrap(), bytes);
+        assert_eq!(encode_documents(crate::open(&saved).unwrap()).unwrap(), original);
     }
 }
 

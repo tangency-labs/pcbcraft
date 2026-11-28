@@ -1554,12 +1554,11 @@ leave an active journal with missing staging files. Leftover staging directories
 are ignored and may be removed when no save is running. Interrupted initial saves
 can be recovered by opening their folder or entry-point path.
 
-Tests simulate interruption after staging writes, journal publication, each
-replacement/deletion and completion. They verify that reopening yields the full
-old or new state. These are process-interruption tests on Linux, not hardware
-power-loss tests. Directory fsync is currently Unix-specific; other platforms
-retain the journal recovery protocol without the same directory-durability
-claim. Programs that ignore the advisory lock can still race with publication.
+The [save-interruption tests](#save-interruption-tests) check that reopening
+returns the full old or new state. Directory fsync is currently Unix-specific;
+other platforms retain the journal recovery protocol without the same
+directory-durability claim. Programs that ignore the advisory lock can still
+race with publication.
 
 Failed opens leave the active project, revision and dirty state unchanged. Edits
 made during a background save stay unsaved when its earlier snapshot completes.
@@ -1583,6 +1582,25 @@ until publication completes. A parent swapped after resolution cannot redirect
 the replacement to an external symlink target. A final visible-tree check stops
 adoption and retains the journal if registered paths no longer match the completed
 document set. Restoring the original directory permits ordinary recovery.
+
+### Save-interruption tests
+
+The native tests kill a child at each checkpoint recorded during successful
+folder and archive replacements on synthetic projects. They require at least
+100 distinct checkpoint occurrences. Additional kills use seeded delays between
+checkpoints; the child can reach the next checkpoint before the parent kills it.
+For folder saves, a kill before the transaction journal is published leaves the
+old project; from publication onward, reopening completes the new project. For
+archive replacement, the commit point is the atomic rename itself. In both
+cases the test opens twice and compares the encoded documents with the expected
+complete version.
+
+Recovery-store tests kill a child on either side of both the snapshot and journal
+renames, reopen the entry through the startup reader and check that the saved
+archive is byte-identical. Separate I/O-error cases exercise the returned errors.
+These native tests use the same subprocess mechanism on Linux, Windows and
+macOS. A pass applies to the platform that ran it; killing a process preserves
+the OS cache and does not show what survives a power cut.
 
 ## Unsaved-work recovery store
 
