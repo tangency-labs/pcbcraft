@@ -1,6 +1,10 @@
 //! Time the per-frame drag preview on the oversized connectivity sheet: the same engine calls the
 //! schematic canvas makes on every pointer move while a symbol, a selected wire or a wire segment
 //! is dragged. Commit on release is timed separately by the connectivity bench.
+//!
+//! A frame may route only the wires near the dragged part: every build checks how many routes one
+//! frame builds, so a pass over every wire of the sheet fails here in a debug build too. Release
+//! builds also require 60 frames per second at the median and the 95th percentile.
 use super::connectivity_timing::fixture;
 use crate::{Project, schematic::WireEndpoint, selection::Selection, wire::Reshape};
 use std::{error::Error, time::Instant};
@@ -10,15 +14,23 @@ fn steps() -> usize {
     if cfg!(debug_assertions) { 3 } else { 120 }
 }
 
-/// Require every step to preview, then print the median and 95th percentile in nanoseconds
-/// with the matching frame rate.
-fn report(name: &str, project: &Project, mut samples: Vec<u128>, failed: usize) {
+/// Routes one preview frame may build on this sheet of 4097 wires. Drags here build 17 to 34;
+/// rerouting every wire once would build over 4000.
+const MAX_ROUTES_PER_FRAME: usize = 64;
+
+/// The slowest frame time, at the median and the 95th percentile, that still draws 60 frames a second.
+const FRAME_BUDGET_NS: u128 = 1_000_000_000 / 60;
+
+/// Require every step to preview within the route bound, print the median and 95th percentile
+/// in nanoseconds with the matching frame rate, and hold release builds to 60 frames a second.
+fn report(name: &str, project: &Project, mut samples: Vec<u128>, failed: usize, routes: usize) {
     assert_eq!(failed, 0, "every {name} preview step must yield a valid candidate");
+    assert!(routes <= MAX_ROUTES_PER_FRAME, "a {name} frame built {routes} routes; it must route only the wires near the dragged part");
     samples.sort_unstable();
     let median = samples[samples.len() / 2];
     let p95 = samples[(samples.len() * 95).div_ceil(100).saturating_sub(1)];
     println!(
-        "drag_preview {name} symbols={} wires={} labels={} steps={} failed={failed} median_ns={median} p95_ns={p95} median_fps={:.1} p95_fps={:.1}",
+        "drag_preview {name} symbols={} wires={} labels={} steps={} failed={failed} max_routes={routes} median_ns={median} p95_ns={p95} median_fps={:.1} p95_fps={:.1}",
         project.symbols().len(),
         project.wires().len(),
         project.net_labels().len(),
@@ -26,14 +38,20 @@ fn report(name: &str, project: &Project, mut samples: Vec<u128>, failed: usize) 
         1e9 / median as f64,
         1e9 / p95 as f64,
     );
+    if !cfg!(debug_assertions) {
+        assert!(median <= FRAME_BUDGET_NS && p95 <= FRAME_BUDGET_NS, "{name} drag frames must reach 60 fps: median {median} ns, p95 {p95} ns");
+    }
 }
 
 /// Time one frame: the preview candidate plus the wire appearance read the canvas repeats for it.
-fn frame(preview: impl FnOnce() -> Option<Project>) -> (u128, bool) {
+/// Also return the routes the preview built.
+fn frame(preview: impl FnOnce() -> Option<Project>) -> (u128, bool, usize) {
     let start = Instant::now();
+    crate::wire::ROUTES_BUILT.set(0);
     let candidate = preview();
+    let routes = crate::wire::ROUTES_BUILT.get();
     let ok = candidate.as_ref().is_some_and(|next| next.wire_appearances().is_ok());
-    (start.elapsed().as_nanos(), ok)
+    (start.elapsed().as_nanos(), ok, routes)
 }
 
 /// A junction-to-junction trunk leg near the middle of the sheet.
@@ -55,42 +73,46 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     // Symbol drag: Tool::Move previews `transformed_symbol` at each snapped pointer position.
     let symbol = &project.symbols()[project.symbols().len() / 2];
     let (id, home) = (symbol.id(), symbol.position);
-    let (mut samples, mut failed) = (Vec::new(), 0);
+    let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
     for step in 0..=steps() {
         let to = crate::schematic::Point { x_nm: home.x_nm + offsets(step), y_nm: home.y_nm };
-        let (elapsed, ok) = frame(|| project.transformed_symbol(&id, to, None, None, false, revision, true).ok());
+        let (elapsed, ok, built) = frame(|| project.transformed_symbol(&id, to, None, None, false, revision, true).ok());
         failed += usize::from(!ok);
+        routes = routes.max(built);
         if step > 0 {
             samples.push(elapsed);
         }
     }
-    report("symbol_move", &project, samples, failed);
+    report("symbol_move", &project, samples, failed, routes);
 
     // Selected-wire drag: Tool::MoveItems previews `Selection::transformed` with the pointer delta.
     let (leg, at) = middle_leg(&project)?;
     let items = Selection { wires: [leg.clone()].into(), ..Selection::default() };
-    let (mut samples, mut failed) = (Vec::new(), 0);
+    let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
     for step in 0..=steps() {
         let delta = crate::schematic::Point { x_nm: offsets(step), y_nm: 0 };
-        let (elapsed, ok) = frame(|| items.transformed(&*project, delta, false, revision, true).ok());
+        let (elapsed, ok, built) = frame(|| items.transformed(&project, delta, false, revision, true).ok());
         failed += usize::from(!ok);
+        routes = routes.max(built);
         if step > 0 {
             samples.push(elapsed);
         }
     }
-    report("wire_move", &project, samples, failed);
+    report("wire_move", &project, samples, failed, routes);
 
     // Segment drag: Tool::Reshape previews `reshaped` followed by `healed_with_connections`.
     let edit = Reshape::Segment { wire: leg, at };
-    let (mut samples, mut failed) = (Vec::new(), 0);
+    let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
     for step in 0..=steps() {
         let to = crate::schematic::Point { x_nm: at.x_nm + offsets(step), y_nm: at.y_nm };
-        let (elapsed, ok) = frame(|| project.reshaped(&edit, to).and_then(|next| next.healed_with_connections(&*project, revision, true, &[])).ok());
+        let (elapsed, ok, built) =
+            frame(|| project.reshaped(&edit, to).and_then(|next| next.healed_with_connections(&project, revision, true, &[])).ok());
         failed += usize::from(!ok);
+        routes = routes.max(built);
         if step > 0 {
             samples.push(elapsed);
         }
     }
-    report("wire_reshape", &project, samples, failed);
+    report("wire_reshape", &project, samples, failed, routes);
     Ok(())
 }

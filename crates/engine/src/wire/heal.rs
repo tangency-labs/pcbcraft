@@ -6,14 +6,17 @@ use crate::{
     CommandError, MAX_OBJECT_ID, Project,
     schematic::{Point, Wire, WireEndpoint, wiring::MAX_WIRES},
 };
+use protected::Protected;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     sync::Arc,
 };
 
 mod detach;
 mod loops;
 mod named_move;
+mod protected;
 mod tails;
 
 /// Normalize one orthogonal draft using the same retrace and self-loop cleanup as committed
@@ -42,7 +45,10 @@ pub(super) struct Edit {
     attachments: crate::no_connect::WireAttachments,
     /// Pins, original free ends, marked ends and real branches survive cleanup. Unmarked
     /// degree-two transit junctions may disappear when a retrace makes them redundant.
-    protected: BTreeSet<WireEndpoint>,
+    protected: Protected,
+    /// Positions of pins and named anchors, kept only while `contacts` or `heal` runs: neither
+    /// moves a symbol or an anchor, so each route end is resolved once per pass, not per scan.
+    ends: Option<RefCell<HashMap<WireEndpoint, Option<Point>>>>,
     /// The active drawing gesture wins over a redundant older route. Manual cleanup and
     /// geometry-only moves have no preferred path and retain their length-based policy.
     preferred: BTreeSet<u64>,
@@ -100,6 +106,23 @@ pub(super) fn overlap(a: &[Point], b: &[Point]) -> Option<(Point, Point)> {
     }
 }
 
+/// The first wire seen between an endpoint pair: its index and its oriented route once built.
+type Kept = (usize, Option<Vec<Point>>);
+
+/// Compare two relevant routes within the shared budget. The caller preserves stable pair
+/// order while skipping pairs in which neither wire participated in this edit.
+fn path_overlap(budget: &mut usize, a: &[Point], b: &[Point]) -> Result<Option<(Point, Point)>, CommandError> {
+    for x in a.windows(2) {
+        for y in b.windows(2) {
+            *budget = budget.checked_sub(1).ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
+            if let Some(pair) = overlap(x, y) {
+                return Ok(Some(pair));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Edit {
     /// Finish a candidate with optional normalization. With cleanup disabled, retain authored
     /// paths but reject graph shapes the native format cannot represent; never save invalid
@@ -123,8 +146,9 @@ impl Edit {
     /// routes already attached to the moving symbol. A crossing has no preferred branch.
     fn contact(&self, point: Point, symbol: u64) -> Result<Option<Anchor>, CommandError> {
         let mut found = None;
-        for wire in self.project.wires.iter().filter(|w| !w.terminals().iter().any(|p| p.symbol == symbol)) {
-            let path = self.project.wire_path(wire);
+        let near = |wire: &Wire| self.route_box(wire).is_some_and(|at| super::boxes_meet(at, (point, point)));
+        for wire in self.project.wires.iter().filter(|w| near(w) && !w.terminals().iter().any(|p| p.symbol == symbol)) {
+            let path = self.route(wire);
             if !path.windows(2).any(|s| on_segment(point, s[0], s[1])) {
                 continue;
             }
@@ -147,11 +171,22 @@ impl Edit {
     /// run replaces the run between its pins, so insertion does not short out the component.
     /// Moved free wire ends also attach to stationary pins, never to a nearby body or crossing.
     fn contacts(&mut self, before: &Project) -> Result<(), CommandError> {
+        self.ends = Some(RefCell::default());
+        let result = self.contacts_inner(before);
+        self.ends = None;
+        result
+    }
+
+    fn contacts_inner(&mut self, before: &Project) -> Result<(), CommandError> {
+        // A symbol whose placement is unchanged keeps every terminal where it was.
         let moved: Vec<_> = self
             .project
             .symbols
             .iter()
-            .filter(|s| s.terminals().iter().any(|&p| before.terminal_position(p) != self.project.terminal_position(p)))
+            .filter(|s| {
+                !super::same_placement(before, &self.project, s.ordinal)
+                    && s.terminals().iter().any(|&p| before.terminal_position(p) != self.project.terminal_position(p))
+            })
             .cloned()
             .collect();
         for symbol in moved {
@@ -177,13 +212,17 @@ impl Edit {
                 .collect();
             let contacts = pins.iter().map(|(_, point)| self.contact(*point, symbol.ordinal)).collect::<Result<Vec<_>, _>>()?;
             if pins.len() == 2 && pins[0].1 != pins[1].1 {
+                // A route can span or overlap the pins' run only when its box meets that run's box.
+                let run = super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None }, pins[0].1, pins[1].1);
+                let near = |w: &Wire| self.route_box(w).is_some_and(|at| super::boxes_meet(at, run));
                 let spans: Vec<_> = self
                     .project
                     .wires
                     .iter()
                     .filter(|w| {
-                        !w.terminals().iter().any(|p| p.symbol == symbol.ordinal)
-                            && self.project.wire_path(w).windows(2).any(|s| on_segment(pins[0].1, s[0], s[1]) && on_segment(pins[1].1, s[0], s[1]))
+                        near(w)
+                            && !w.terminals().iter().any(|p| p.symbol == symbol.ordinal)
+                            && self.route(w).windows(2).any(|s| on_segment(pins[0].1, s[0], s[1]) && on_segment(pins[1].1, s[0], s[1]))
                     })
                     .map(|w| w.ordinal)
                     .collect();
@@ -193,8 +232,8 @@ impl Edit {
                         .project
                         .wires
                         .iter()
-                        .filter(|w| !w.terminals().iter().any(|p| p.symbol == symbol.ordinal))
-                        .any(|w| self.project.wire_path(w).windows(2).any(|pair| overlap(pair, &[pins[0].1, pins[1].1]).is_some()))
+                        .filter(|w| near(w) && !w.terminals().iter().any(|p| p.symbol == symbol.ordinal))
+                        .any(|w| self.route(w).windows(2).any(|pair| overlap(pair, &[pins[0].1, pins[1].1]).is_some()))
                 {
                     return Err(CommandError::InvalidParams("part insertion crosses a wire branch; separate that run first".into()));
                 }
@@ -215,7 +254,8 @@ impl Edit {
                 }
             }
         }
-        let moved_ends: Vec<_> = self.project.junctions().filter(|(id, point)| before.junctions.get(id) != Some(point)).collect();
+        let moved_ends: Vec<_> =
+            super::junction_changes(&before.junctions, &self.project.junctions).into_iter().filter_map(|(id, at)| Some((id, at?))).collect();
         self.connect_pins(moved_ends)?;
         Ok(())
     }
@@ -272,13 +312,7 @@ impl Edit {
     /// intentionally dangling wire for an obsolete degree-two transit corner.
     pub fn new(project: &Project, revision: u64) -> Self {
         let highest = project.allocation_high_water().max(revision);
-        let mut degree = BTreeMap::new();
-        for end in project.wires.iter().flat_map(|wire| wire.endpoints) {
-            *degree.entry(end).or_insert(0) += 1;
-        }
-        let mut protected: BTreeSet<_> =
-            degree.into_iter().filter_map(|(end, count)| (count != 2 || !matches!(end, WireEndpoint::Junction(_))).then_some(end)).collect();
-        protected.extend(project.no_connect_ends.iter().copied().map(WireEndpoint::Junction));
+        let protected = Protected::new(project.wires.clone(), project.no_connect_ends.clone());
         let mut project = project.clone();
         project.named_graph = Arc::default();
         Self {
@@ -287,6 +321,7 @@ impl Edit {
             next: highest.saturating_add(1),
             budget: 200_000,
             protected,
+            ends: None,
             preferred: BTreeSet::new(),
             touched: BTreeSet::new(),
         }
@@ -297,6 +332,31 @@ impl Edit {
         self.budget =
             self.budget.checked_sub(1).ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
         Ok(())
+    }
+
+    /// Resolve an endpoint, reusing pin and anchor positions while a pass keeps them.
+    fn position(&self, end: WireEndpoint) -> Option<Point> {
+        match (end, &self.ends) {
+            (WireEndpoint::Junction(id), _) => self.project.junctions.get(&id).copied(),
+            (_, Some(ends)) => *ends.borrow_mut().entry(end).or_insert_with(|| self.project.endpoint_position(end)),
+            (_, None) => self.project.endpoint_position(end),
+        }
+    }
+
+    /// [`Project::wire_path`] through [`Self::position`].
+    fn route(&self, wire: &Wire) -> Vec<Point> {
+        let [Some(from), Some(to)] = wire.endpoints.map(|end| self.position(end)) else {
+            return Vec::new();
+        };
+        super::wire_path(wire, from, to)
+    }
+
+    /// The box holding [`Self::route`] without building it; `None` when the route is empty.
+    fn route_box(&self, wire: &Wire) -> Option<(Point, Point)> {
+        let [Some(from), Some(to)] = wire.endpoints.map(|end| self.position(end)) else {
+            return None;
+        };
+        Some(super::route_bounds(wire, from, to))
     }
 
     /// Allocate monotonically within the native format's exact integer range.
@@ -465,37 +525,34 @@ impl Edit {
     }
 
     /// Find the first positive overlap involving edited geometry in stable wire/leg order.
-    /// Unchanged pairs are skipped by index instead of walking the quadratic pair set.
+    /// Unchanged pairs are skipped by index instead of walking the quadratic pair set, and
+    /// pairs whose route boxes do not meet cannot overlap, so their legs are never compared.
+    /// Each route is resolved at most once per call, and only when its box meets another's.
     fn next_overlap(&mut self) -> Result<Option<(u64, u64, Point, Point)>, CommandError> {
-        let paths: Vec<_> = self.project.wires.iter().map(|w| (w.ordinal, self.project.wire_path(w))).collect();
-        let edited: BTreeSet<_> = paths.iter().enumerate().filter_map(|(i, (id, _))| self.touched.contains(id).then_some(i)).collect();
-        for (i, (a, pa)) in paths.iter().enumerate() {
-            if self.touched.contains(a) {
-                for (b, pb) in paths.iter().skip(i + 1) {
-                    if let Some((p, q)) = self.path_overlap(pa, pb)? {
-                        return Ok(Some((*a, *b, p, q)));
+        let wires = self.project.wires.clone();
+        let edited: Vec<usize> = wires.iter().enumerate().filter_map(|(i, w)| self.touched.contains(&w.ordinal).then_some(i)).collect();
+        let Some(&last) = edited.last() else { return Ok(None) };
+        let boxes: Vec<_> = wires.iter().map(|wire| self.route_box(wire)).collect();
+        let mut paths: Vec<Option<Vec<Point>>> = vec![None; wires.len()];
+        // Untouched wires after the last edited one have no later edited partner.
+        for i in 0..=last {
+            let Some(own) = boxes[i] else { continue };
+            let touched = self.touched.contains(&wires[i].ordinal);
+            let first_edited = edited.partition_point(|&j| j <= i);
+            let count = if touched { wires.len() - i - 1 } else { edited.len() - first_edited };
+            for step in 0..count {
+                let j = if touched { i + 1 + step } else { edited[first_edited + step] };
+                if !boxes[j].is_some_and(|other| super::boxes_meet(own, other)) {
+                    continue;
+                }
+                for k in [i, j] {
+                    if paths[k].is_none() {
+                        paths[k] = Some(self.route(&wires[k]));
                     }
                 }
-            } else {
-                for &j in edited.range(i + 1..) {
-                    let (b, pb) = &paths[j];
-                    if let Some((p, q)) = self.path_overlap(pa, pb)? {
-                        return Ok(Some((*a, *b, p, q)));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Compare two relevant routes within the shared budget. The caller preserves stable
-    /// pair order while skipping pairs in which neither wire participated in this edit.
-    fn path_overlap(&mut self, a: &[Point], b: &[Point]) -> Result<Option<(Point, Point)>, CommandError> {
-        for x in a.windows(2) {
-            for y in b.windows(2) {
-                self.compare()?;
-                if let Some(pair) = overlap(x, y) {
-                    return Ok(Some(pair));
+                let (Some(pa), Some(pb)) = (&paths[i], &paths[j]) else { continue };
+                if let Some((p, q)) = path_overlap(&mut self.budget, pa, pb)? {
+                    return Ok(Some((wires[i].ordinal, wires[j].ordinal, p, q)));
                 }
             }
         }
@@ -505,38 +562,66 @@ impl Edit {
     /// Remove identical runs, preserving the earlier ID. Other parallel edges reject the
     /// candidate without dropping paths. Tail cleanup waits until all overlaps are resolved,
     /// so another participating endpoint can still protect a merged transit identity.
+    /// Routes are built only for a wire joining an identity to itself and for wires that
+    /// share their endpoint pair, which a healed sheet has none of.
     fn deduplicate(&mut self) -> Result<(), CommandError> {
-        let mut seen = BTreeMap::new();
+        let wires = self.project.wires.clone();
+        // Endpoint pair -> the first wire's index and, once compared, its oriented route.
+        let mut seen: HashMap<(WireEndpoint, WireEndpoint), Kept> = HashMap::with_capacity(wires.len());
         let mut remove = BTreeSet::new();
-        for wire in self.project.wires.iter() {
+        for (index, wire) in wires.iter().enumerate() {
             let [a, b] = wire.endpoints;
-            let mut path = self.project.wire_path(wire);
-            simplify(&mut path);
-            if path.len() < 2 && a == b {
-                remove.insert(wire.ordinal);
-                continue;
-            }
             if a == b {
+                let mut path = self.route(wire);
+                simplify(&mut path);
+                if path.len() < 2 {
+                    remove.insert(wire.ordinal);
+                    continue;
+                }
                 return Err(CommandError::InvalidParams("healing would create a closed wire loop".into()));
             }
-            if a > b {
-                path.reverse();
-            }
-            let key = (a.min(b), a.max(b));
-            if let Some((old, kept)) = seen.get(&key) {
-                if old != &path {
-                    return Err(CommandError::InvalidParams("healing would create different parallel routes between the same endpoints".into()));
+            match seen.entry((a.min(b), a.max(b))) {
+                Entry::Vacant(slot) => {
+                    slot.insert((index, None));
                 }
-                if self.preferred.contains(&wire.ordinal) {
-                    self.preferred.insert(*kept);
+                Entry::Occupied(mut slot) => {
+                    let (kept, old) = slot.get_mut();
+                    let kept = *kept;
+                    let old = old.get_or_insert_with(|| self.oriented_route(&wires[kept]));
+                    if *old != self.oriented_route(wire) {
+                        return Err(CommandError::InvalidParams("healing would create different parallel routes between the same endpoints".into()));
+                    }
+                    if self.preferred.contains(&wire.ordinal) {
+                        self.preferred.insert(wires[kept].ordinal);
+                    }
+                    remove.insert(wire.ordinal);
                 }
-                remove.insert(wire.ordinal);
-            } else {
-                seen.insert(key, (path, wire.ordinal));
             }
         }
-        Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| !remove.contains(&w.ordinal));
+        if !remove.is_empty() {
+            Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| !remove.contains(&w.ordinal));
+        }
         Ok(())
+    }
+
+    /// A wire's simplified route from its lower endpoint identity to its higher one.
+    fn oriented_route(&self, wire: &Wire) -> Vec<Point> {
+        let mut path = self.route(wire);
+        simplify(&mut path);
+        if wire.endpoints[0] > wire.endpoints[1] {
+            path.reverse();
+        }
+        path
+    }
+
+    /// The junction IDs at the ends of touched wires.
+    fn touched_junctions(&self, wires: &[Wire]) -> BTreeSet<u64> {
+        wires
+            .iter()
+            .filter(|wire| self.touched.contains(&wire.ordinal))
+            .flat_map(|wire| wire.endpoints)
+            .filter_map(|end| if let WireEndpoint::Junction(id) = end { Some(id) } else { None })
+            .collect()
     }
 
     /// Remove redundant straight-through degree-two junctions touched by the edit, retaining
@@ -545,18 +630,21 @@ impl Edit {
     fn collapse(&mut self) -> Result<(), CommandError> {
         for _ in 0..128 {
             let mut joined = None;
+            // Only an unmarked junction at an end of a touched wire qualifies; index just those.
+            let wires = self.project.wires.clone();
+            let candidates = self.touched_junctions(&wires);
             let mut adjacent = BTreeMap::<u64, Vec<&Wire>>::new();
-            for wire in self.project.wires.iter() {
+            for wire in wires.iter() {
                 for end in wire.endpoints {
-                    if let WireEndpoint::Junction(id) = end {
+                    if let WireEndpoint::Junction(id) = end
+                        && candidates.contains(&id)
+                        && !self.project.no_connect_ends.contains(&id)
+                    {
                         adjacent.entry(id).or_default().push(wire);
                     }
                 }
             }
             for (id, edges) in adjacent {
-                if self.project.no_connect_ends.contains(&id) {
-                    continue;
-                }
                 let node = WireEndpoint::Junction(id);
                 if edges.len() != 2 || !edges.iter().any(|w| self.touched.contains(&w.ordinal)) {
                     continue;
@@ -566,11 +654,11 @@ impl Edit {
                     .checked_sub(1)
                     .ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
                 let (a, b) = (edges[0], edges[1]);
-                let mut pa = self.project.wire_path(a);
+                let mut pa = self.route(a);
                 if a.endpoints[0] == node {
                     pa.reverse();
                 }
-                let mut pb = self.project.wire_path(b);
+                let mut pb = self.route(b);
                 if b.endpoints[1] == node {
                     pb.reverse();
                 }
@@ -619,15 +707,25 @@ impl Edit {
     /// the shortcut. Never pass another corner/endpoint, move a pin, or join a separate crossing.
     /// IDs and endpoint identities stay fixed; only the participating paths and junction move.
     fn straighten_return(&mut self) -> Result<bool, CommandError> {
+        // Only a junction at an end of a touched wire has a touched neighbor; index just those.
+        let candidates = self.touched_junctions(&self.project.wires.clone());
+        if candidates.is_empty() {
+            return Ok(false);
+        }
         let mut adjacent = BTreeMap::<u64, Vec<usize>>::new();
         for (index, wire) in self.project.wires.iter().enumerate() {
             for end in wire.endpoints {
-                if let WireEndpoint::Junction(id) = end {
+                if let WireEndpoint::Junction(id) = end
+                    && candidates.contains(&id)
+                {
                     adjacent.entry(id).or_default().push(index);
                 }
             }
         }
         for index in 0..self.project.wires.len() {
+            if !self.project.wires[index].endpoints.iter().any(|end| matches!(end, WireEndpoint::Junction(id) if candidates.contains(id))) {
+                continue;
+            }
             let wire = self.project.wires[index].clone();
             for end in wire.endpoints {
                 let WireEndpoint::Junction(id) = end else { continue };
@@ -635,7 +733,7 @@ impl Edit {
                 if !neighbors.iter().any(|&i| self.touched.contains(&self.project.wires[i].ordinal)) {
                     continue;
                 }
-                let mut path = self.project.wire_path(&wire);
+                let mut path = self.route(&wire);
                 let reversed = wire.endpoints[0] == end;
                 if reversed {
                     path.reverse();
@@ -648,7 +746,7 @@ impl Edit {
                 for &other in neighbors.iter().filter(|&&other| other != index) {
                     self.compare()?;
                     let neighbor = &self.project.wires[other];
-                    let mut route = self.project.wire_path(neighbor);
+                    let mut route = self.route(neighbor);
                     let reverse = neighbor.endpoints[0] == end;
                     if reverse {
                         route.reverse();
@@ -695,12 +793,13 @@ impl Edit {
 
     /// Normalize touched routes and their positive overlaps in a bounded, deterministic candidate.
     pub fn heal(mut self) -> Result<Project, CommandError> {
+        self.ends = Some(RefCell::default());
         let ids: Vec<_> = self.touched.iter().copied().collect();
         for id in ids {
             let Some(index) = self.project.wires.iter().position(|w| w.ordinal == id) else {
                 continue;
             };
-            let original = self.project.wire_path(&self.project.wires[index]);
+            let original = self.route(&self.project.wires[index]);
             let mut path = original.clone();
             simplify(&mut path);
             loops::erase_path_loops(&mut path, &mut self.budget)?;
@@ -729,6 +828,7 @@ impl Edit {
                 self.deduplicate()?;
                 self.project.prune_junctions();
                 self.project.sheet_mut().connectivity = Arc::default();
+                self.ends = None;
                 return Ok(self.project);
             };
             let (ap, aq) = self.cut_pair(a, p, q)?;
@@ -782,10 +882,18 @@ impl Project {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
         let mut edit = Edit::new(self, revision);
-        // Index the earlier routes once: a per-wire scan of `before` is quadratic on every drag frame.
-        let earlier: BTreeMap<u64, &Wire> = before.wires.iter().map(|wire| (wire.ordinal, wire)).collect();
+        // Find each earlier route once: a per-wire scan of `before` is quadratic on every drag
+        // frame. Wires are kept in ID order; any other order falls back to an index. Only
+        // wires that changed or whose ends may have moved are routed and compared.
+        let sorted = before.wires.is_sorted_by_key(|wire| wire.ordinal);
+        let index: BTreeMap<u64, &Wire> = if sorted { BTreeMap::new() } else { before.wires.iter().map(|wire| (wire.ordinal, wire)).collect() };
+        let earlier = |id: u64| {
+            if sorted { before.wires.binary_search_by_key(&id, |wire| wire.ordinal).ok().map(|i| &before.wires[i]) } else { index.get(&id).copied() }
+        };
+        let ends = super::MovedEnds::between(before, self);
         for wire in self.wires.iter() {
-            if earlier.get(&wire.ordinal).is_none_or(|old| *old != wire || before.wire_path(old) != self.wire_path(wire)) {
+            let old = earlier(wire.ordinal);
+            if ends.may_reroute(old, wire) && old.is_none_or(|old| old != wire || before.wire_path(old) != self.wire_path(wire)) {
                 edit.touched.insert(wire.ordinal);
             }
         }
