@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use pcbcraft_altium_ascii::framing::Records;
+use pcbcraft_altium_ascii::inventory::take_inventory;
 
 #[path = "../fuzz/check.rs"]
 mod check;
@@ -25,12 +26,18 @@ fn inputs(directory: &str) -> Vec<(String, Vec<u8>)> {
     inputs
 }
 
-/// Seeds satisfy the fuzz property.
+/// Seeds satisfy the fuzz property, and valid seeds reach the record checks.
 #[test]
 fn seeds_satisfy_the_fuzz_property() {
     let seeds = inputs("seeds");
     assert!(seeds.len() >= 5, "the synthetic seeds are missing");
-    for (_, data) in &seeds {
+    let catalog = check::catalog();
+    for (name, data) in &seeds {
+        if name != "small-limits" {
+            let (dialect, limits, file) = check::split(data);
+            let inventory = take_inventory(file, dialect, limits, &catalog).unwrap_or_else(|error| panic!("seed {name} must frame cleanly: {error}"));
+            assert!(inventory.records >= 2, "seed {name} must frame at least two records");
+        }
         check::check(data);
     }
 }
