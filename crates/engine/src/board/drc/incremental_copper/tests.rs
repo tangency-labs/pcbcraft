@@ -188,28 +188,57 @@ fn same_session_projections_cannot_replace_current_short_findings() {
     }
 }
 
-/// The ordinary linear query accepts a zone's board, but cannot report the zone's filled copper.
+/// The ordinary linear query accepts a legally authored zone's board, but the incremental
+/// checker refuses it without replacing its prior result or changing the open project.
 #[test]
 fn zone_board_cannot_start_or_replace_copper_report() {
     let mut session = routed_fixture();
     let mut check = CopperCheck::new(capture(&session)).unwrap();
     let previous = check.report().clone();
-    let previous_revision = check.authority().revision();
+    let authority = check.authority().clone();
+    assert!(authority.is_current(&session));
     let target = view(&session).target;
     let layer = copper_layers(&session)[0];
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = &registry["nets"][0]["anchor"];
+    assert!(!anchor.is_null(), "fixture needs a live schematic net");
+    let revision = session.revision();
+    assert!(view(&session).zones().is_empty());
     apply(
         &mut session,
         crate::board::zones::ADD_ZONE,
-        json!({"target": target, "layer": layer, "points": [
+        json!({"board": target.board, "target": {"kind": "derived", "anchor": anchor}, "layer": layer, "points": [
             point(80_000_000, 80_000_000), point(85_000_000, 80_000_000),
             point(85_000_000, 85_000_000), point(80_000_000, 85_000_000)
         ]}),
     );
+    assert_eq!(session.revision(), revision + 1);
+    let zones = view(&session).zones();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0].layer, layer);
+    assert_eq!(view(&session).zone_net_state(zones[0].net), "active");
+    // Leave a meaningful Redo entry as well as the committed zone's Undo entry.
+    add_track(&mut session, layer, 90_000_000);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&session).zones().len(), 1);
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    assert!(history.0 > 0 && history.1 > 0);
     assert!(matches!(CopperCheck::new(capture(&session)), Err(CommandError::Unavailable(_))));
     assert!(matches!(check.update(capture(&session)), Err(CommandError::Unavailable(_))));
     assert_eq!(check.report(), &previous);
-    assert_eq!(check.authority().revision(), previous_revision);
+    assert!(check.authority().same_open_board(&authority));
+    assert_eq!(check.authority().revision(), authority.revision());
+    assert_eq!(check.authority().rules(), authority.rules());
+    assert_eq!(check.authority().clearance_nm(), authority.clearance_nm());
     assert!(!check.authority().is_current(&session));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    let after = session.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&after, &snapshot));
+    assert_eq!(encode_documents(after).unwrap(), bytes);
 }
 
 /// Authored arcs refuse canonical capture rather than appearing as missing straight copper.
