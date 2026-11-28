@@ -9,7 +9,7 @@ use super::{
     materials::{Material, Source},
     setup::BoardSetup,
 };
-use pcbcraft_units::{MAX_LENGTH_NM, Unit, parse_length, quantity::validate_quantity};
+use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MIL, NM_PER_MM, quantity::validate_quantity};
 use serde::{Deserialize, Serialize, de::DeserializeSeed as _};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -617,14 +617,14 @@ impl FabricationProfile {
 
     /// Decode and validate a portable fabrication profile JSON document.
     ///
-    /// Rejects oversized payloads, duplicate object keys, unsupported versions or fields,
-    /// non-canonical units, invalid calendar dates, local-path or credential locators and
-    /// contradictory constraint combinations.
+    /// Rejects oversized payloads, positional records, duplicate object keys, unsupported
+    /// versions or fields, non-canonical units, invalid calendar dates, local-path or credential
+    /// locators and contradictory constraint combinations.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_PROFILE_BYTES {
             return Err("Fabrication profile exceeds 1 MiB.".into());
         }
-        reject_duplicate_keys(bytes)?;
+        check_json_shape(bytes)?;
         let Keyed(profile) = serde_json::from_slice::<Keyed<Self>>(bytes).map_err(|e| e.to_string())?;
         profile.validate()?;
         Ok(profile)
@@ -671,8 +671,9 @@ impl FabricationProfile {
     }
 }
 
-/// Convert a human-authored length with an explicit unit (`nm`, `um`, `µm`, `mm`, `mil`, `in`)
-/// into canonical whole nanometres. Bare numbers without a unit and unknown units are refused.
+/// Convert a human-authored decimal length with an explicit unit (`nm`, `um`, `µm`, `mm`,
+/// `mil`, `in`) into whole nanometres, with exact half ties rounded away from zero.
+/// Bare numbers without a unit and unknown units are refused.
 pub fn parse_profile_length(text: &str) -> Result<i64, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -689,64 +690,43 @@ pub fn parse_profile_length(text: &str) -> Result<i64, String> {
         return Err("Profile length requires an explicit unit (nm, um, mm, mil or in).".into());
     }
     let lower = unit.to_lowercase();
-    match lower.as_str() {
-        "mil" | "mils" | "th" | "thou" | "mm" | "in" | "\"" => parse_length(trimmed, Unit::Mm).map_err(|e| e.to_string()),
-        "nm" => parse_scaled_nm(negative, number, 1),
-        "um" | "µm" | "μm" => parse_scaled_nm(negative, number, 1_000),
-        _ => Err(format!("Unknown length unit \"{unit}\". Use nm, um, mm, mil or in.")),
-    }
+    let nm_per_unit = match lower.as_str() {
+        "nm" => 1,
+        "um" | "µm" | "μm" => 1_000,
+        "mm" => NM_PER_MM,
+        "mil" | "mils" | "th" | "thou" => NM_PER_MIL,
+        "in" | "\"" => 1_000 * NM_PER_MIL,
+        _ => return Err(format!("Unknown length unit \"{unit}\". Use nm, um, mm, mil or in.")),
+    };
+    parse_scaled_nm(negative, number, nm_per_unit)
 }
 
-/// Parse a non-negative decimal string scaled by `nm_per_unit` (`1` for `nm`, `1_000` for `um`)
-/// using exact integer arithmetic with round-half-away-from-zero to whole nanometres.
+/// Scale an unsigned decimal exactly by a supported unit's integer nanometre factor, then
+/// round once before applying the sign. Fractional precision does not enlarge the accumulator.
 fn parse_scaled_nm(negative: bool, number: &str, nm_per_unit: i64) -> Result<i64, String> {
     if !number.bytes().any(|b| b.is_ascii_digit()) {
         return Err("Enter a number before the length unit.".into());
     }
-    let (whole_str, frac_str) = match number.split_once('.') {
-        Some((whole, frac)) => {
-            if frac.contains('.') {
-                return Err("Enter a valid decimal number before the length unit.".into());
-            }
-            (whole, frac)
-        }
-        None => (number, ""),
-    };
-    if !whole_str.bytes().chain(frac_str.bytes()).all(|b| b.is_ascii_digit()) {
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
         return Err("Enter a valid decimal number before the length unit.".into());
     }
-    let scale = u128::try_from(nm_per_unit).map_err(|_| "Invalid length scale.")?;
-    let limit = u128::try_from(MAX_LENGTH_NM).map_err(|_| "Invalid length limit.")?;
-    let mut total: u128 = 0;
-    for byte in whole_str.bytes() {
-        let digit = u128::from(byte - b'0');
-        total =
-            total.checked_mul(10).and_then(|v| v.checked_add(digit)).ok_or_else(|| "Length is outside the supported nanometre range.".to_owned())?;
-        if total > limit {
-            return Err("Length is outside the supported nanometre range.".into());
-        }
+    let outside = "Length is outside the supported nanometre range.";
+    let whole_nm = if whole.is_empty() { 0 } else { whole.parse::<i64>().map_err(|_| outside)? };
+    let whole_nm = whole_nm.checked_mul(nm_per_unit).ok_or(outside)?;
+
+    // Long multiplication from the least significant fractional digit. Only the carry into
+    // whole nanometres and the first decimal digit affect rounding. The carry is always less
+    // than nm_per_unit, so each product is strictly below ten times the largest unit factor.
+    let mut carry = 0;
+    let mut first_decimal = 0;
+    for byte in fraction.bytes().rev() {
+        let product = i64::from(byte - b'0') * nm_per_unit + carry;
+        carry = product / 10;
+        first_decimal = product % 10;
     }
-    total = total.checked_mul(scale).ok_or_else(|| "Length is outside the supported nanometre range.".to_owned())?;
-    let frac_places: usize = if nm_per_unit == 1_000 { 3 } else { 0 };
-    let mut frac_scale = scale;
-    let mut round_up = false;
-    for (index, byte) in frac_str.bytes().enumerate() {
-        let digit = u128::from(byte - b'0');
-        if index < frac_places {
-            frac_scale /= 10;
-            total = total.checked_add(digit * frac_scale).ok_or_else(|| "Length is outside the supported nanometre range.".to_owned())?;
-        } else if index == frac_places {
-            round_up = digit >= 5;
-            break;
-        }
-    }
-    if round_up {
-        total = total.checked_add(1).ok_or_else(|| "Length is outside the supported nanometre range.".to_owned())?;
-    }
-    if total > limit {
-        return Err("Length is outside the supported nanometre range.".into());
-    }
-    let nm = i64::try_from(total).map_err(|_| "Length is outside the supported nanometre range.")?;
+    let rounded_fraction = carry + i64::from(first_decimal >= 5);
+    let nm = whole_nm.checked_add(rounded_fraction).filter(|&nm| nm <= MAX_LENGTH_NM).ok_or(outside)?;
     Ok(if negative { -nm } else { nm })
 }
 
@@ -998,29 +978,60 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
     }
 }
 
-/// Reject duplicate JSON object keys anywhere in the payload before typed decoding.
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+/// Check raw shape before typed validation can turn a positional record into a keyed one.
+fn check_json_shape(bytes: &[u8]) -> Result<(), String> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    UniqueKeys.deserialize(&mut de).map_err(|e| e.to_string())?;
+    JsonShape::Profile.deserialize(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())
 }
 
-/// Stateless seed that walks a JSON document and rejects repeated keys in any object.
-struct UniqueKeys;
+/// Duplicate keys are refused everywhere. The shared BoardSetup types also need a raw shape
+/// check here because their native reader permits positional Serde structs.
+#[derive(Clone, Copy)]
+enum JsonShape {
+    /// Outer profile fields enforce keyed records via `Keyed` and field deserializers.
+    Profile,
+    /// An embedded setup value that cannot be a JSON array.
+    SetupValue,
+    /// A declared setup list, whose elements cannot themselves be arrays.
+    SetupList,
+}
 
-impl<'de> serde::de::DeserializeSeed<'de> for UniqueKeys {
-    type Value = ();
-
-    /// Inspect the next JSON value for duplicate object keys.
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(UniqueKeysVisitor)
+impl JsonShape {
+    /// Arrays inside `OfferedStackup::setup` are reserved for the named BoardSetup collections.
+    /// Both `BoardSetup::layers` and `UserLayerGroup::layers` are lists; the typed reader checks
+    /// their elements (layer records and UUID strings, respectively) and rejects unknown fields.
+    fn field(self, key: &str) -> Self {
+        if matches!(self, Self::Profile) {
+            return if key == "setup" { Self::SetupValue } else { Self::Profile };
+        }
+        match key {
+            "layers"
+            | "materials"
+            | "strata"
+            | "layer_groups"
+            | "plies"
+            | "tg"
+            | "dielectric"
+            | "thermal_conductivity"
+            | "cte"
+            | "dielectric_strength"
+            | "cti" => Self::SetupList,
+            _ => Self::SetupValue,
+        }
     }
 }
 
-/// Visitor paired with [`UniqueKeys`] to validate object-key uniqueness recursively.
-struct UniqueKeysVisitor;
+impl<'de> serde::de::DeserializeSeed<'de> for JsonShape {
+    type Value = ();
 
-impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
+    /// Inspect the raw JSON value without buffering a second document tree.
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for JsonShape {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1051,9 +1062,16 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
         Ok(())
     }
 
-    /// Walk every array element so objects nested inside arrays are checked too.
+    /// Walk declared lists; inside a setup, refuse arrays standing in for records.
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(UniqueKeys)?.is_some() {}
+        let element = match self {
+            Self::Profile => Self::Profile,
+            Self::SetupList => Self::SetupValue,
+            Self::SetupValue => {
+                return Err(serde::de::Error::custom("Expected a keyed JSON object, not a positional array, in offered stackup setup."));
+            }
+        };
+        while seq.next_element_seed(element)?.is_some() {}
         Ok(())
     }
 
@@ -1061,10 +1079,11 @@ impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            let shape = self.field(&key);
             if !seen.insert(key.clone()) {
                 return Err(serde::de::Error::custom(format!("Duplicate JSON key \"{key}\".")));
             }
-            map.next_value_seed(UniqueKeys)?;
+            map.next_value_seed(shape)?;
         }
         Ok(())
     }

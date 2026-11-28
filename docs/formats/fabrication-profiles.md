@@ -21,14 +21,16 @@ adoption, rule-floor resolution and DRC checks belong to later slices; see the
   exponent spellings (such as `100000.0` or `1e5`) are refused.
 - Dimensionless aspect ratios use exact canonical decimal text in unit `"1"` (validated through
   [shared quantities and units](quantity-units.md)), strictly greater than `0` and at most `100`.
-- `parse_profile_length` converts human-entered lengths with an explicit unit (`nm`, `um`, `µm`,
-  `mm`, `mil`, `mils`, `th`, `thou`, `in`, `"`) into canonical nanometres, preserving
-  `1 mil = 25,400 nm` and `100 mil = 2.54 mm` exactly, and refuses bare numbers without a unit.
+- `parse_profile_length` converts human-entered decimal lengths with an explicit unit (`nm`, `um`,
+  `µm`, `μm`, `mm`, `mil`, `mils`, `th`, `thou`, `in`, `"`) into canonical nanometres and refuses
+  bare numbers. It scales the decimal exactly and rounds once to the nearest whole nanometre, with
+  half ties away from zero. For example, both `124.5 nm` and `0.0001245 mm` become `125 nm`.
 - Unknown fields (`deny_unknown_fields`), explicit `null` on optional fields and duplicate JSON
   object keys at any nesting depth are refused on decode.
-- The document and every record inside it (provenance, units, constraint groups, via capabilities,
-  permitted spans, offered stackups and their embedded setup) must be keyed JSON objects; positional
-  JSON arrays standing in for a record are refused on decode.
+- The document and every record inside it must be keyed JSON objects, including records nested in
+  an offered stackup's embedded setup (for example, material pins and provenance). JSON arrays are
+  used for lists, not for positional records. This restriction is specific to the profile codec;
+  it does not change the native board reader.
 - Omitted fields remain unspecified (`None`). Explicit `0` on clearances or annular ring is distinct
   from omission and is preserved on round-trip export.
 

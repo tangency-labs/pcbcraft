@@ -249,6 +249,33 @@ fn unit_validation_rejects_noncanonical_units_and_parses_explicit_lengths() {
     assert!(parse_profile_length("1000000000001 nm").unwrap_err().contains("supported nanometre range"));
 }
 
+/// Equivalent explicit units round identically just below, at and just above a half-nm tie.
+/// Include the old binary64 millimetre failure, negative ties, non-power-of-ten scales and range edges.
+#[test]
+fn explicit_length_units_share_exact_half_nanometre_rounding() {
+    for (inputs, expected) in [
+        (["124.499 nm", "0.124499 um", "0.000124499 mm"], 124),
+        (["124.5 nm", "0.1245 um", "0.0001245 mm"], 125),
+        (["124.501 nm", "0.124501 um", "0.000124501 mm"], 125),
+        (["-124.5 nm", "-0.1245 μm", "-0.0001245 mm"], -125),
+        (["63.4746 nm", ".002499 mil", ".000002499 in"], 63),
+        (["+63.5 nm", ".0025 THOU", ".0000025\""], 64),
+        (["63.5254 nm", ".002501 mils", ".000002501 in"], 64),
+        (["-63.5 nm", "-.0025 th", "-.0000025 in"], -64),
+    ] {
+        for text in inputs {
+            assert_eq!(parse_profile_length(text), Ok(expected), "{text}");
+        }
+    }
+    assert_eq!(parse_profile_length(".002499999999999999999999999999999999999999999999 mil"), Ok(63));
+    assert_eq!(parse_profile_length(".002500000000000000000000000000000000000000000001 mil"), Ok(64));
+    assert_eq!(parse_profile_length("1000000.000000499999 mm"), Ok(MAX_LENGTH_NM));
+    assert_eq!(parse_profile_length("-1000000.000000499999 mm"), Ok(-MAX_LENGTH_NM));
+    for text in ["1000000.0000005 mm", "-1000000.0000005 mm", "9223372036854775807 in"] {
+        assert!(parse_profile_length(text).unwrap_err().contains("supported nanometre range"), "{text}");
+    }
+}
+
 /// Format version, identity, calendar dates, payload bounds, strict types and duplicate keys are enforced.
 #[test]
 fn identity_format_dates_size_and_duplicate_keys_are_enforced() {
@@ -679,8 +706,8 @@ fn positional_at(base: &Value, pointer: &str, fields: &[&str]) -> Value {
     candidate
 }
 
-/// The document and every nested record (provenance, units, constraint groups, via capabilities,
-/// spans, offered stackups and their setup) decode only from keyed objects, never positional arrays.
+/// The profile root, nested records and records inside the embedded setup accept only keyed
+/// objects. The native setup reader still accepts its existing positional material encodings.
 #[test]
 fn positional_json_arrays_are_refused_for_the_document_and_every_nested_record() {
     let base = full_synthetic_profile_json();
@@ -752,6 +779,39 @@ fn positional_json_arrays_are_refused_for_the_document_and_every_nested_record()
         let candidate = positional_at(&base, pointer, fields);
         let error = FabricationProfile::decode(&canonical_bytes(&candidate)).unwrap_err();
         assert!(error.contains("a keyed JSON object"), "positional record at {pointer:?} must be refused, got {error:?}");
+    }
+
+    let setup_pointer = "/offered_stackups/0/setup";
+    let setup = base.pointer(setup_pointer).unwrap();
+    let native: BoardSetup = serde_json::from_slice(&canonical_bytes(setup)).unwrap();
+    for (pointer, fields) in
+        [("/stackup/strata/1/construction/material", &["id", "revision"][..]), ("/materials/0/source", &["document", "revision", "locator"][..])]
+    {
+        let candidate = positional_at(&base, &format!("{setup_pointer}{pointer}"), fields);
+        let candidate_setup = candidate.pointer(setup_pointer).unwrap();
+        let decoded: BoardSetup = serde_json::from_slice(&canonical_bytes(candidate_setup)).unwrap();
+        assert_eq!(decoded, native, "native BoardSetup behaviour at {pointer}");
+        assert_decode_err_contains(&candidate, "a keyed JSON object");
+    }
+
+    // A declared record list (plies) and UUID list (group membership) remain legal arrays.
+    let mut with_lists = base.clone();
+    let stackup = &mut with_lists.pointer_mut(setup_pointer).unwrap()["stackup"];
+    let pin = stackup["strata"][1]["construction"]["material"].clone();
+    stackup["strata"][1]["construction"] = json!({
+        "kind": "prepreg",
+        "plies": [{"id": "aaaabbbb-cccc-dddd-eeee-ffff00000003", "material": pin}]
+    });
+    let front_copper = stackup["strata"][0]["layer"].clone();
+    stackup["layer_groups"] = json!([{
+        "id": "aaaabbbb-cccc-dddd-eeee-ffff00000004", "name": "Front signals", "layers": [front_copper]
+    }]);
+    FabricationProfile::decode(&canonical_bytes(&with_lists)).unwrap();
+    for (pointer, fields) in
+        [("/stackup/strata/1/construction/plies/0/material", &["id", "revision"][..]), ("/stackup/layer_groups/0", &["id", "name", "layers"][..])]
+    {
+        let candidate = positional_at(&with_lists, &format!("{setup_pointer}{pointer}"), fields);
+        assert_decode_err_contains(&candidate, "a keyed JSON object");
     }
 
     // Raw text roots: an empty or positional top-level array is never a profile document.
