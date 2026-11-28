@@ -6,6 +6,7 @@
 //! last legal point. A final pass replaces runs of corners with elbows where they are clear.
 mod alternatives;
 mod approach;
+mod neck_down;
 mod portals;
 mod tidy;
 
@@ -132,12 +133,7 @@ impl<'a> Walker<'a> {
         let at_head = Contour::capsule(request.head, request.head, half);
         let objects = query;
         let head_candidates = query.candidates(&at_head, &layers)?;
-        let (origin, origin_layer, origin_width) = if request.mode != super::Mode::Walkaround {
-            super::shove::pickup_geometry(request)
-        } else {
-            let (origin, layer) = request.origin.unwrap_or((request.head, request.layer));
-            (origin, layer, request.width_nm)
-        };
+        let (origin, origin_layer, origin_width) = super::shove::pickup_geometry(request);
         let at_origin = Contour::capsule(origin, origin, origin_width as f64 / 2.);
         let candidates = if (origin, origin_layer, origin_width) == (request.head, request.layer, request.width_nm) {
             head_candidates
@@ -262,6 +258,11 @@ impl<'a> Walker<'a> {
     /// an obstructed walkaround cursor's clearance boundary. All searches retain the original
     /// pickup intent and global budget; a nearby boundary stays explicitly blocked.
     pub(super) async fn run_target(&mut self, request: &Request) -> Result<Plan, Stop> {
+        if request.mode == super::Mode::Walkaround
+            && let Some(plan) = self.neck_down(request).await?
+        {
+            return Ok(plan);
+        }
         let first = match self.run(request).await {
             Ok(plan) if plan.outcome == Outcome::Reached || plan.start_blocked => return Ok(plan),
             Err(Stop::Failed(error)) => return Err(Stop::Failed(error)),
@@ -374,6 +375,7 @@ impl<'a> Walker<'a> {
             replacements: Vec::new(),
             shove: None,
             points,
+            narrowed: None,
             outcome,
             blocker,
             collisions: Default::default(),

@@ -3175,6 +3175,16 @@
             "maxItems": 65536,
             "type": "array"
           },
+          "segment_widths_nm": {
+            "items": {
+              "maximum": 10000000,
+              "minimum": 10000,
+              "type": "integer"
+            },
+            "maxItems": 255,
+            "minItems": 1,
+            "type": "array"
+          },
           "via_diameter_nm": {
             "maximum": 10000000,
             "minimum": 50001,

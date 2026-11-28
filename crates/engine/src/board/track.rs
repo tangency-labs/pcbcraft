@@ -1410,6 +1410,14 @@ struct RouteAddition {
     layer: Uuid,
     points: Vec<Point>,
     changes: Vec<LayerChange>,
+    segment_widths_nm: Option<Vec<i64>>,
+}
+
+/// Normalize an integer-valued JSON number in the native track-width range. JSON Schema's
+/// `integer` includes representations such as `200000.0`.
+pub(crate) fn segment_width(value: &Value) -> Option<i64> {
+    let width = value.as_f64()?;
+    (width.fract() == 0. && (MIN_WIDTH_NM as f64..=MAX_WIDTH_NM as f64).contains(&width)).then_some(width as i64)
 }
 
 /// Parse a route's ordered points and layer changes, counting even a final-vertex via
@@ -1438,8 +1446,26 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
         }
         (previous, current) = (change.at, change.layer);
     }
+    let segment_widths_nm = params
+        .get("segment_widths_nm")
+        .map(|value| {
+            value
+                .as_array()
+                .and_then(|widths| widths.iter().map(segment_width).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| CommandError::InvalidParams("Invalid segment widths.".into()))
+        })
+        .transpose()?;
+    if let Some(widths) = &segment_widths_nm {
+        if widths.len() != points.len() - 1 {
+            return Err(CommandError::InvalidParams("Give one segment width per consecutive point pair.".into()));
+        }
+        let min = project.board.rules.as_ref().map_or_else(super::rules::Values::default, |rules| rules.values).min_track_width_nm;
+        if widths.iter().any(|&width| width < min) {
+            return Err(CommandError::InvalidParams("Segment widths cannot weaken the board minimum.".into()));
+        }
+    }
     validate_counts(project.board.tracks.len() + points.len() - 1, project.board.vias.len() + changes.len()).map_err(CommandError::InvalidParams)?;
-    Ok(RouteAddition { layer, points, changes })
+    Ok(RouteAddition { layer, points, changes, segment_widths_nm })
 }
 
 /// Edit a private candidate without publishing. Refuse inevitable count overflow before
@@ -1466,7 +1492,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let effective = project.board.rules.as_ref().map_or_else(super::rules::Values::default, |rules| rules.values);
     let needs_defaults = match command {
         ADD_TRACKS => {
-            params.get("width_nm").is_none()
+            (params.get("width_nm").is_none() && params.get("segment_widths_nm").is_none())
                 || (params.get("layer_changes").and_then(Value::as_array).is_some_and(|changes| !changes.is_empty())
                     && (params.get("via_diameter_nm").is_none() || params.get("via_drill_nm").is_none()))
         }
@@ -1497,11 +1523,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
-    if let Some(RouteAddition { mut layer, points, changes }) = route {
-        let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
-        let width_nm = match &policy {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(effective.preferred_track_width_nm),
+    if let Some(RouteAddition { mut layer, points, changes, segment_widths_nm }) = route {
+        let widths = if let Some(widths) = segment_widths_nm {
+            widths
+        } else {
+            let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
+            let width = match &policy {
+                Some(policy) => policy.track_width(explicit_width)?,
+                None => explicit_width.unwrap_or(effective.preferred_track_width_nm),
+            };
+            vec![width; points.len() - 1]
         };
         let size = |name| -> Result<i64, CommandError> {
             if params.get(name).is_none() {
@@ -1524,7 +1555,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             (size("via_diameter_nm")?, size("via_drill_nm")?)
         };
         let mut changes = changes.iter().peekable();
-        for (index, pair) in points.windows(2).enumerate() {
+        for (index, (pair, width_nm)) in points.windows(2).zip(widths).enumerate() {
             if let Some(change) = changes.next_if(|change| change.at == index) {
                 layer = change.layer;
                 let id = crate::fresh_id()?;

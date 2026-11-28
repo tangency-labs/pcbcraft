@@ -16,7 +16,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, ViaMove},
+        route::{Mode, NarrowedLeg, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -56,6 +56,10 @@ struct Draft {
     /// The layer the next segment will run on.
     layer: String,
     points: Vec<Point>,
+    /// Captured widths once the path has a narrowed leg; one width per fixed segment.
+    segment_widths: Option<Vec<i64>>,
+    /// Final vertex of each auto-narrowed step, whose two generated splits are not clicks.
+    narrowed_steps: Vec<usize>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -63,6 +67,47 @@ struct Draft {
     /// Source-contact via policy remains attached to this draft's revision. A track can start
     /// with unresolved via defaults, but each actual via must resolve them before changing layer.
     via_rules: Option<Arc<Applied>>,
+}
+
+impl Draft {
+    /// Extend this path's captured widths with the current width and any certified exception.
+    fn widths(&self, points: usize, width: i64, narrowed: Option<NarrowedLeg>) -> Option<Vec<i64>> {
+        if self.segment_widths.is_none() && narrowed.is_none() {
+            return None;
+        }
+        let prefix = self.points.len().saturating_sub(1);
+        let mut widths = self.segment_widths.clone().unwrap_or_else(|| vec![width; prefix]);
+        widths.resize(points.saturating_sub(1), width);
+        if let Some(leg) = narrowed {
+            widths[prefix + leg.index] = leg.width_nm;
+        }
+        Some(widths)
+    }
+
+    /// Adopt only the resolved planner geometry, retaining widths across later gestures.
+    fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) {
+        self.segment_widths = self.widths(points.len(), width, narrowed);
+        if narrowed.is_some() {
+            self.narrowed_steps.push(points.len() - 1);
+        }
+        self.points = points;
+    }
+
+    /// Remove a clicked vertex and its automatic split vertices as a single routing step.
+    fn back_vertex(&mut self) {
+        if self.narrowed_steps.last().is_some_and(|end| *end + 1 == self.points.len()) {
+            self.narrowed_steps.pop();
+            self.points.truncate(self.points.len() - 3);
+        } else {
+            self.points.pop();
+        }
+        if let Some(widths) = &mut self.segment_widths {
+            widths.truncate(self.points.len().saturating_sub(1));
+        }
+        if self.narrowed_steps.is_empty() {
+            self.segment_widths = None;
+        }
+    }
 }
 
 /// The layer each segment of a `points`-vertex path runs on, starting on `start` and switching at
@@ -83,10 +128,9 @@ fn segment_layers<'a>(start: &'a str, changes: &'a [(usize, String)], points: us
 /// A route submitted this frame, painted until the next pass sees the engine's result.
 #[derive(Clone, Debug)]
 struct Committed {
-    width_nm: i64,
     via_diameter_nm: i64,
     via_drill_nm: i64,
-    segments: Vec<(String, Point, Point)>,
+    segments: Vec<(String, Point, Point, i64)>,
     vias: Vec<Point>,
 }
 
@@ -802,13 +846,24 @@ fn add(state: &mut State, draft: Draft) -> Option<Command> {
     state.retry_route = Some(draft.clone());
     let layers = segment_layers(&draft.start, &draft.changes, draft.points.len());
     state.committed = Some(Committed {
-        width_nm: state.width_nm,
         via_diameter_nm: state.via_diameter_nm,
         via_drill_nm: state.via_drill_nm,
-        segments: draft.points.windows(2).zip(&layers).map(|(pair, layer)| ((*layer).to_owned(), pair[0], pair[1])).collect(),
+        segments: draft
+            .points
+            .windows(2)
+            .zip(&layers)
+            .enumerate()
+            .map(|(i, (pair, layer))| {
+                let width = draft.segment_widths.as_ref().map_or(state.width_nm, |widths| widths[i]);
+                ((*layer).to_owned(), pair[0], pair[1], width)
+            })
+            .collect(),
         vias: draft.changes.iter().map(|(at, _)| draft.points[*at]).collect(),
     });
     let mut params = json!({"layer":draft.start,"width_nm":state.width_nm,"points":draft.points,"expected_revision":draft.source.revision});
+    if let Some(widths) = draft.segment_widths {
+        params["segment_widths_nm"] = json!(widths);
+    }
     if draft.mode != Mode::Walkaround {
         params["replacements"] = json!(draft.replacements);
         if !draft.via_moves.is_empty() {
@@ -1003,13 +1058,8 @@ pub(super) fn interact(
                 out.error = Some(error.to_string());
                 return out;
             }
-            state.committed = Some(Committed {
-                width_nm: state.width_nm,
-                via_diameter_nm: state.via_diameter_nm,
-                via_drill_nm: state.via_drill_nm,
-                segments: Vec::new(),
-                vias: vec![at],
-            });
+            state.committed =
+                Some(Committed { via_diameter_nm: state.via_diameter_nm, via_drill_nm: state.via_drill_nm, segments: Vec::new(), vias: vec![at] });
             let mut params =
                 json!({"at":at,"via_diameter_nm":state.via_diameter_nm,"via_drill_nm":state.via_drill_nm,"expected_revision":source.revision});
             if let Some(target) = &state.via_target {
@@ -1087,7 +1137,7 @@ pub(super) fn interact(
                 draft.layer = draft.changes.last().map_or_else(|| draft.start.clone(), |(_, layer)| layer.clone());
                 out.switch_layer = Some(draft.layer.clone());
             } else {
-                draft.points.pop();
+                draft.back_vertex();
                 if draft.points.is_empty() {
                     state.draft = None;
                 }
@@ -1198,6 +1248,8 @@ pub(super) fn interact(
                             start: layer.to_owned(),
                             layer: layer.to_owned(),
                             points: vec![at],
+                            segment_widths: None,
+                            narrowed_steps: Vec::new(),
                             changes: Vec::new(),
                             clearance_nm,
                             via_rules,
@@ -1584,13 +1636,13 @@ pub(super) fn paint(
         }
     }
     if let Some(committed) = &state.committed {
-        for (layer, a, b) in &committed.segments {
+        for (layer, a, b, width) in &committed.segments {
             if !hidden.contains(layer) {
-                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, committed.width_nm));
+                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, *width));
                 pcbcraft_chrome::board::track(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
-                    width_px(camera, rect, committed.width_nm),
+                    width_px(camera, rect, *width),
                     pcbcraft_chrome::Tokens::get().text_dim,
                     false,
                     true,
@@ -1703,6 +1755,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             && Some(draft.layer.as_str()) == active
         {
             let mut params = json!({"board":view.target.board,"layer":draft.start,"width_nm":state.width_nm,"points":path,"expected_revision":draft.source.revision});
+            if let Some(widths) = draft.widths(path.len(), state.width_nm, plan.narrowed) {
+                params["segment_widths_nm"] = json!(widths);
+            }
             if draft.mode != Mode::Walkaround {
                 params["replacements"] = json!(plan.replacements);
                 if !plan.via_moves.is_empty() {
@@ -1775,7 +1830,7 @@ pub(super) fn paint_draft(
         (at, contact.is_some())
     });
     if let Some(draft) = &state.draft {
-        let path = state.planning.preview(draft, state.width_nm);
+        let (path, widths) = state.planning.preview(draft, state.width_nm);
         let mut changes = draft.changes.clone();
         if let Some(next) = state.planning.via_layer()
             && path.len() > 1
@@ -1787,17 +1842,17 @@ pub(super) fn paint_draft(
         }
         let layers = segment_layers(&draft.start, &changes, path.len());
         let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width = width_px(camera, rect, state.width_nm);
+        let width_at = |i| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
-        for pair in path.windows(2) {
-            pcbcraft_chrome::board::routing_clearance(painter, [pair[0], pair[1]], width, clearance);
+        for (i, pair) in path.windows(2).enumerate() {
+            pcbcraft_chrome::board::routing_clearance(painter, [pair[0], pair[1]], width_at(i), clearance);
         }
         for (index, _) in &changes {
             pcbcraft_chrome::board::routing_clearance(painter, [path[*index]; 2], via_width.max(4.0), clearance);
         }
-        for (pair, layer) in path.windows(2).zip(layers) {
-            pcbcraft_chrome::board::track(painter, [pair[0], pair[1]], width, layer_color(view, appearance, layer), false, true);
+        for (i, (pair, layer)) in path.windows(2).zip(layers).enumerate() {
+            pcbcraft_chrome::board::track(painter, [pair[0], pair[1]], width_at(i), layer_color(view, appearance, layer), false, true);
         }
         for (index, _) in &changes {
             pcbcraft_chrome::board::via(painter, path[*index], via_width / 2., width_px(camera, rect, state.via_drill_nm) / 2., false, true, None);

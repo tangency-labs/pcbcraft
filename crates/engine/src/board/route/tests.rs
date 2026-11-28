@@ -12,7 +12,7 @@ use crate::{
         geometry::Contour,
         track::{SET_COPPER_LOCKED, tests::copper_layers, tests::routed_fixture, tests::view},
     },
-    persistence::encode_documents,
+    persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
 
@@ -137,7 +137,13 @@ fn assert_posture(plan: &Plan, posture: Posture) {
 /// Returns the new tracks' addresses.
 fn commit_and_agree(s: &mut Session, plan: &Plan, layer: Uuid, width_nm: i64) -> BTreeSet<String> {
     let before: BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
-    add(s, ADD_TRACKS, json!({"layer":layer,"width_nm":width_nm,"points":plan.points}));
+    let mut params = json!({"layer":layer,"width_nm":width_nm,"points":plan.points});
+    if let Some(leg) = plan.narrowed {
+        let mut widths = vec![width_nm; plan.points.len() - 1];
+        widths[leg.index] = leg.width_nm;
+        params["segment_widths_nm"] = json!(widths);
+    }
+    add(s, ADD_TRACKS, params);
     let added: BTreeSet<String> = view(s).tracks().iter().filter(|t| !before.contains(&t.id)).map(|t| t.id.to_string()).collect();
     assert_eq!(added.len(), plan.points.len() - 1);
     let report = view(s).check_design(view(s).effective_rules().values);
@@ -704,6 +710,114 @@ fn previous_route_goes_around_new_unconnected_copper() {
         assert!(gap_to(&s, &replanned, &obstacle) >= 200000.);
         commit_and_agree(&mut s, &replanned, r.layer, r.width_nm);
     }
+}
+
+/// Two command-placed 0805s; the facing pads leave 0.25 mm of unoccupied copper span.
+fn neck_down_board(min_track_width_nm: i64, clearance_nm: i64) -> Session {
+    let mut s = Session::default();
+    add(&mut s, "project.new", json!({"create_board":true}));
+    for (i, x) in [-1_575_000, 1_575_000].into_iter().enumerate() {
+        add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        add(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":0}));
+    }
+    add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = view(&s).target.board;
+    add(
+        &mut s,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            clearance_nm, min_track_width_nm, preferred_track_width_nm:300_000, ..Default::default()
+        }}),
+    );
+    s
+}
+
+/// At exact clearance on both pads, report only the constrained leg; widening the path one
+/// nanometre earlier or later would clip a rounded pad corner. The three legs are a single edit.
+#[test]
+fn command_necks_down_only_through_the_two_pad_gap() {
+    let mut s = neck_down_board(200_000, 25_000);
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let params = json!({"layer":layer,"from":from,"to":to,"expected_revision":rev});
+    let report = s.execute(PLAN_ROUTE, &params).unwrap();
+    assert_eq!(report["route_plan"]["narrowed"], json!({"index":1,"width_nm":200_000}));
+    let mut req = request(&s, from, to);
+    req.width_nm = 300_000;
+    let planned = plan(&s, &req);
+    assert_eq!(planned.outcome, Outcome::Reached);
+    assert_eq!(planned.points, vec![from, p(0, -684_351), p(0, 684_351), to]);
+    assert_eq!(report["route_plan"]["points"], json!(planned.points));
+    let mut reverse = request(&s, to, from);
+    reverse.width_nm = req.width_nm;
+    assert_eq!(plan(&s, &reverse).points, planned.points.iter().copied().rev().collect::<Vec<_>>());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let after = commit_and_agree(&mut s, &planned, layer, req.width_nm);
+    assert_eq!(after.len(), 3);
+    let mut widths: Vec<_> = view(&s).tracks().iter().map(|track| (track.start.y_nm, track.width_nm)).collect();
+    widths.sort_unstable();
+    assert_eq!(widths.into_iter().map(|(_, width)| width).collect::<Vec<_>>(), vec![300_000, 200_000, 300_000]);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// No narrowing is reported when the preferred width already clears, the minimum no longer
+/// fits by one nanometre per edge, or the caller cannot afford the extra probes.
+#[test]
+fn command_neck_down_does_not_relax_clearance_or_the_minimum() {
+    for (min, clearance, width, budget) in [
+        (200_000, 25_000, 200_000, DEFAULT_BUDGET),
+        (200_000, 25_001, 300_000, DEFAULT_BUDGET),
+        (200_001, 25_000, 300_000, DEFAULT_BUDGET),
+        (200_000, 25_000, 300_000, 1),
+    ] {
+        let mut s = neck_down_board(min, clearance);
+        let layer = copper_layers(&s)[0];
+        let response =
+            s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":p(0,-3_000_000),"to":p(0,3_000_000),"width_nm":width,"budget":budget})).unwrap();
+        assert!(response["route_plan"].get("narrowed").is_none());
+        assert!(response["route_plan"]["probes"].as_u64().unwrap() <= budget as u64);
+    }
+}
+
+/// An explicit mixed-width route must have one width per leg, a current revision, and widths
+/// at least the board minimum. Refusals leave the formerly empty editor history untouched.
+#[test]
+fn command_refuses_invalid_segment_widths_without_an_edit() {
+    let fixture = neck_down_board(200_000, 25_000);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let revision = s.revision();
+    let layer = copper_layers(&s)[0];
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let points = [p(0, -3_000_000), p(0, -684_351), p(0, 684_351), p(0, 3_000_000)];
+    for (widths, expected) in [
+        (json!([300_000, 200_000]), Some(revision)),
+        (json!([300_000, 199_999, 300_000]), Some(revision)),
+        (json!([300_000, 200_000.5, 300_000]), Some(revision)),
+        (json!([300_000, 200_000, 300_000]), Some(revision + 1)),
+        (json!([300_000, 200_000, 300_000]), None),
+    ] {
+        let mut params = json!({"layer":layer,"points":points,"segment_widths_nm":widths});
+        if let Some(expected) = expected {
+            params["expected_revision"] = json!(expected);
+        }
+        assert!(s.execute(ADD_TRACKS, &params).is_err());
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000.0,300_000],"expected_revision":revision}))
+        .unwrap();
+    assert!(view(&s).tracks().iter().any(|track| track.width_nm == 200_000));
 }
 
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.

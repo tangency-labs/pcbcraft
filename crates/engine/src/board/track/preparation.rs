@@ -227,6 +227,9 @@ impl Session {
         }
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
+        if command == ADD_TRACKS && params.get("segment_widths_nm").is_some() && params.get("expected_revision").is_none() {
+            return Err(CommandError::InvalidParams("Segment widths require expected_revision.".into()));
+        }
         if (command == RESHAPE_TRACKS && params.get("mode").is_some() || params["via_moves"].as_array().is_some_and(|moves| !moves.is_empty()))
             && params.get("expected_revision").is_none()
         {
@@ -677,10 +680,12 @@ impl CopperEditJob {
                                 reject_short(CommandError::InvalidParams("This copper would connect distinct intended nets.".into()))?;
                             }
                             if let Some(policy) = context.rules_for(&item.name).filter(|policy| policy.has_dimensions()) {
-                                if let Some(track) = view.tracks().iter().find(|track| track.id == id) {
+                                if let Some(track) =
+                                    view.tracks().binary_search_by_key(&id, |track| track.id).ok().and_then(|index| view.tracks().get(index))
+                                {
                                     policy.track_width(Some(track.width_nm))?;
                                 }
-                                if let Some(via) = view.vias().iter().find(|via| via.id == id) {
+                                if let Some(via) = view.vias().binary_search_by_key(&id, |via| via.id).ok().and_then(|index| view.vias().get(index)) {
                                     policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
                                 }
                             }

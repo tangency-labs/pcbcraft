@@ -51,6 +51,22 @@ feed `pcb.add_tracks` (or its preparation job) with the same `layer` and
 whole route in one undo step. The solver adds no saved data and needs no format
 change.
 
+A straight walkaround approach through a gap between two opposing pads can use
+one narrower middle leg rather than detour. Both shoulders keep the requested
+width up to the last legal whole-nanometre point at each end. The middle uses
+an applicable minimum width only if all three legs pass the ordinary clearance,
+connectivity and board-edge checks together. If those checks fail, walkaround
+tries its usual detour; it never reduces clearance. This does not apply to bent
+approaches, single obstacles, area rules or shove.
+
+A narrowed result reports `narrowed: {"index": 1, "width_nm": 200000}` (example).
+`index` addresses the leg from `points[index]` to `points[index + 1]`. To commit,
+pass the returned points and one `segment_widths_nm` value per point pair to
+`pcb.add_tracks`, using the reported narrower width at that index and the plan's
+`width_nm` elsewhere. This optional array overrides the uniform width and
+requires the revision used for the plan as `expected_revision`. Width validation
+and publication use the same transaction as ordinary routes.
+
 If the first approach stops before a legal target, the planner makes one bounded
 attempt from the target back toward the head. It retains the original pickup’s
 net/island intent and shares the same global probe budget. Only a fully reached,
@@ -135,8 +151,10 @@ through vias, publishes through the existing prepared `pcb.add_tracks` transacti
 with one undo entry. Escape, focus/view release, hidden or changed active layers,
 size changes, shared edits and project replacement revoke pending adoption.
 
-Validation extends the fixed vertices with the current eligible plan and checks a
-pending via at the last adopted point. Returning to the fixed head can produce a
+The canvas draws a narrowed leg at its planned width and reports that width in
+the route status. Backspace removes the generated split vertices together with
+the clicked vertex that introduced them. Validation extends the fixed vertices
+with the current eligible plan and checks a pending via at the last adopted point. Returning to the fixed head can produce a
 one-point plan while an older, longer preview remains visible; that preview is
 display-only and does not determine the validated path or via location.
 
