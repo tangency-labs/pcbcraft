@@ -16,6 +16,53 @@ pub(crate) fn rules_schema() -> Value {
     json!({"type":"object","properties":fields,"additionalProperties":false})
 }
 
+/// Lowercase hyphenated class UUID, the spelling the engine writes. One spelling per class
+/// ensures JSON object keys cannot duplicate one UUID in different cases or forms.
+pub(super) const CLASS_ID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])";
+
+/// Sparse class-to-class clearances keyed by the other class's UUID; references are checked
+/// against the catalog when the edit is validated.
+pub(crate) fn clearances_schema() -> Value {
+    let (min, max) = Property::ClearanceNm.range();
+    let mut key = crate::non_nil_uuid_schema();
+    key["pattern"] = json!(CLASS_ID_PATTERN);
+    json!({
+        "type": "object",
+        "maxProperties": MAX_CLASSES - 1,
+        "propertyNames": key,
+        "additionalProperties": {"type": "integer", "minimum": min, "maximum": max}
+    })
+}
+
+/// Parse typed class-to-class clearances, refusing non-canonical UUID keys, nil IDs,
+/// out-of-range values, and excess entries. Accepts integer-valued JSON numbers (such as
+/// `6000000.0`) at the command boundary to match the published `integer` schema; saved native
+/// documents keep strict integer syntax via `unique_clearances`.
+pub(crate) fn parse_clearances(value: &Value) -> Result<Clearances, CommandError> {
+    let object = value.as_object().ok_or_else(|| CommandError::InvalidParams("Class-to-class clearances must be an object.".into()))?;
+    if object.len() >= MAX_CLASSES {
+        return Err(CommandError::InvalidParams("Class-to-class clearances require non-nil class UUIDs within the catalog limit.".into()));
+    }
+    let (min, max) = Property::ClearanceNm.range();
+    let mut entries = Clearances::new();
+    for (key, raw) in object {
+        let id = Uuid::parse_str(key)
+            .ok()
+            .filter(|id| !id.is_nil() && id.hyphenated().to_string() == *key)
+            .ok_or_else(|| CommandError::InvalidParams("Class-to-class clearance keys must be non-nil lowercase hyphenated UUIDs.".into()))?;
+        let Some(spacing) = crate::board::assembly_profile::integer(raw) else {
+            return Err(CommandError::InvalidParams(format!("Class-to-class clearance must be integer nanometres from {min} to {max}.")));
+        };
+        if !(min..=max).contains(&spacing) {
+            return Err(CommandError::InvalidParams(format!("Class-to-class clearance must be integer nanometres from {min} to {max}.")));
+        }
+        if entries.insert(id, spacing).is_some() {
+            return Err(CommandError::InvalidParams("Duplicate class-to-class clearance.".into()));
+        }
+    }
+    Ok(entries)
+}
+
 /// Explicit sets may be empty; repetitions are rejected at the command boundary.
 pub(crate) fn set_schema() -> Value {
     json!({"type":"array","maxItems":MAX_CLASSES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
@@ -50,6 +97,14 @@ impl Session {
             if catalog.get(id).is_none() {
                 return Err(CommandError::NotFound("Unknown net class.".into()));
             }
+            let referrers = catalog.clearance_referrers(id);
+            if !referrers.is_empty() {
+                let ids: Vec<_> = referrers.iter().map(Uuid::to_string).collect();
+                return Err(CommandError::InvalidParams(format!(
+                    "The class is named by class-to-class clearances in {}; change those classes before removal.",
+                    ids.join(", ")
+                )));
+            }
             let referenced = registry.records.iter().any(|record| record.class_bindings.iter().any(|binding| binding.class == id));
             if let Some(value) = params.get("rebind") {
                 let replacement: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -76,20 +131,24 @@ impl Session {
             validate_name(&name).map_err(CommandError::InvalidParams)?;
             let rules: Rules = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
             validate_rules(&rules).map_err(CommandError::InvalidParams)?;
-            let revision = if command == CREATE {
-                1
+            // Omitted on update keeps the existing entries; an explicit {} clears them.
+            let supplied = params.get("clearance_to").map(parse_clearances).transpose()?;
+            let (revision, clearance_to) = if command == CREATE {
+                (1, supplied.unwrap_or_default())
             } else {
                 let previous = catalog.get(id).ok_or_else(|| CommandError::NotFound("Unknown net class.".into()))?;
-                if previous.name == name && previous.rules == rules {
+                let clearance_to = supplied.unwrap_or_else(|| previous.clearance_to.clone());
+                if previous.name == name && previous.rules == rules && previous.clearance_to == clearance_to {
                     return Ok(());
                 }
-                previous.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Class revision exhausted.".into()))?
+                (previous.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Class revision exhausted.".into()))?, clearance_to)
             };
             let authored_intent = catalog.get(id).map(|class| class.authored_intent.clone()).unwrap_or_default();
             catalog.definitions.retain(|class| class.id != id);
-            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent });
+            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, clearance_to });
         }
         catalog.definitions.sort_by_key(|class| class.id);
+        catalog.format = catalog.required_format().into();
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate =
             if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
@@ -103,7 +162,16 @@ impl Session {
         if candidate.net_registry.has_class_bindings() {
             candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
         }
-        self.change(candidate)
+        let (candidate, highest) = self.prepare_change(candidate)?;
+        let candidate = self.retain_allocation_watermark(Arc::new(candidate));
+        if command != REMOVE {
+            // Net classes live in project.json, which the board-size preflight does not cover.
+            // Check the native writer's exact limits before publishing so a saved project always
+            // reopens.
+            crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
+        }
+        self.publish_change(candidate, highest);
+        Ok(())
     }
 
     /// Return catalog/resolution data even when MCP suppresses full project inspection. Omitted

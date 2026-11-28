@@ -107,6 +107,14 @@ meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
 
+For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearance),
+`net_classes.create` and `net_classes.update` accept optional `clearance_to`,
+and pair results include `class_pairs` only when an entry applies.
+`net_classes.remove` refuses to remove a class named by another class's
+`clearance_to` even with `rebind`, which only rebinds net assignments. Because
+the refusal applies only to these new references, the command API stays at
+version 1.
+
 ### Stating a version
 
 Pass optional `version` to `execute` to pin the `command_api_version` from
