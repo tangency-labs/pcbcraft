@@ -375,6 +375,46 @@ fn unroute_connection_cuts_unlocked_copper_and_reports_scoped_locks() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A locked arm segment that still joins the pads after the cut is kept, the unlocked arm
+/// copper is removed, and no ratsnest edge is reported because the pads stay connected.
+#[test]
+fn unroute_connection_removes_unlocked_arm_while_a_lock_keeps_pads_joined() {
+    let Tee { mut session, mut args, front, tip, junction, arm, net, .. } = tee();
+    session.apply(DELETE_TRACKS, &json!({"tracks":[arm],"expected_revision":session.revision()})).unwrap();
+    // The long segment starts on the pad contour and crosses the pad, so the walk reaches the
+    // pad through it first; the short spur only touches the pad and the long segment.
+    let above = Point { x_nm: tip.x_nm, y_nm: tip.y_nm + 400_000 };
+    route(&mut session, front, &[tip, above]).unwrap();
+    route(&mut session, front, &[above, junction]).unwrap();
+    let tracks = view(&session).tracks();
+    let spur = tracks.iter().find(|track| track.start == tip && track.end == above).unwrap().id;
+    let long = tracks.iter().find(|track| track.start == above && track.end == junction).unwrap().id;
+    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[long],"locked":true,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    args["expected_revision"] = json!(revision);
+    args["dry_run"] = json!(true);
+    let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(preview["removed"], json!({"tracks":[spur],"vias":[]}));
+    assert_eq!(preview["kept"], json!([{"id":long,"reason":"locked"}]));
+    assert_eq!(preview["unrouted"], json!([]));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(applied["removed"], preview["removed"]);
+    assert_eq!(applied["kept"], preview["kept"]);
+    assert_eq!(applied["unrouted"], json!([]));
+    assert_eq!(session.revision(), revision + 1);
+    let board = view(&session);
+    assert!(board.tracks().iter().any(|track| track.id == long && track.locked));
+    assert!(!board.tracks().iter().any(|track| track.id == spur));
+    assert!(board.ratsnest().unwrap().lines.iter().all(|line| line.net != net));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// With no candidate to build, report-only apply must still yield for every lock entry.
 #[test]
 fn kept_reports_yield_per_lock_for_both_unroute_commands() {
