@@ -60,6 +60,15 @@ still lose the reply to a committed edit; inspect before retrying. See [package
 completion](../libraries/symbol-schema.md#complete-loose-packages) for the matching and
 electrical restrictions.
 
+On a board with relations, Preview and Apply check relation references the same
+way as other board edits, after the nets are reconciled. Package completion has
+no relation review, so a relation that would need a remap or would lose a
+reference refuses the command with `unavailable` and `details.reason`
+`remap_required` or `would_lose`; `details.rows` lists the relations. A short
+in a changed copper island that holds a relation's footprint refuses it with
+`affected_short`. Nothing is edited. Delete the listed relations, complete the
+packages, then add the relations again.
+
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per
 `component-…` ID, so a multi-unit part is one row and all its units show the
