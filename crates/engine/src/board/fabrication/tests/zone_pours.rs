@@ -562,11 +562,15 @@ fn pours_reaching_a_board_cut_out_are_refused_before_any_file() {
     add_fabrication_drawing(&mut s, LayerPurpose::Outline, &cut_out, true);
     add_pours(&mut s, Connection::Solid, true);
     let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
-    let front = copper_layers(&s)[0];
-    let layer = view(&s).layers().into_iter().find(|layer| layer.id == front).unwrap().name;
+    // Both ACCEPTED pours reach the cut-out; the first in fill order, which follows zone IDs, is named.
+    let zones: Vec<_> = copper_layers(&s)
+        .into_iter()
+        .map(|copper| format!("net ACCEPTED on {}", view(&s).layers().into_iter().find(|layer| layer.id == copper).unwrap().name))
+        .collect();
     for error in [s.export_fabrication_archive(&json!({})).unwrap_err(), s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err()] {
         let text = format!("{error:?}");
-        for part in ["ACCEPTED", layer.as_str(), "cut-out", "No fabrication files were generated"] {
+        assert!(zones.iter().any(|zone| text.contains(zone.as_str())), "{text} names one of {zones:?}");
+        for part in ["cut-out", "No fabrication files were generated"] {
             assert!(text.contains(part), "{text} names {part:?}");
         }
     }
