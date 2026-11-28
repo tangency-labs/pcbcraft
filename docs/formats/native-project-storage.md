@@ -318,6 +318,11 @@ enrich or upgrade an older baseline. Formats 1/2 omit the new field and retain
 their previous bytes on no-op saves. Older apps reject format 3 instead of
 discarding its metadata; no enclosing board/project vocabulary changes.
 
+Pinless mechanical components carry an empty terminal list and an empty package
+mapping. Each numbered pad in their assigned footprint is recorded as explicitly
+unconnected. The component participates in footprint review without contributing
+an electrical terminal to any accepted net.
+
 Accepted baseline format `pcbcraft-board-baseline/4` retains formats 1–3 and
 requires a bounded nonempty `display_name` on each accepted net. This freezes
 generated reference/pin text and project-wide occurrence qualification separately
@@ -597,7 +602,7 @@ advance the footprint format.
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
-| `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One full pinned physical footprint copy, including provenance, copper lands and finished holes |
+| `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
 UUID must agree. Version 6 supports 1–64 ordered sheets with non-nil,
@@ -608,8 +613,11 @@ reference allocation and board placements remain shared project data. The existi
 project-wide object and geometry bounds apply across all sheets.
 
 `sheet.create`, `sheet.rename` and `sheet.delete` are revision-checked project
-commands. Deletion removes the sheet’s components and associated board footprints
-atomically, and cannot remove the last sheet. Schematic editing commands and
+commands. Deletion removes the sheet’s placements and retires components that
+have no placements on remaining sheets. The board removes footprints for those
+components immediately if they are outside the accepted baseline. Accepted
+footprints stay pending a [reviewed update](../pcb/single-board-update.md#initializing-accepted-state).
+The project must retain at least one sheet. Schematic editing commands and
 footprint placement take an explicit `sheet` UUID when more than one sheet exists;
 unknown or ambiguous targets never fall back to another sheet. A view’s active
 sheet belongs to user-local presentation state and is never saved in `project.json`.
@@ -674,8 +682,8 @@ encoder retries with compact records.
 
 ### Current sheet records
 
-The native writer uses sheet/10 for all sheets and retains the sheet UUID and
-registered path. Every sheet has `net_labels`, `labels`, `subsheets`,
+The native writer retains the sheet UUID and registered path. It writes sheet/10
+for ordinary sheets and sheet/11 for sheets with explicit parent pin positions. Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -686,14 +694,16 @@ saved without the opening migration.
 
 A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
 record in the existing `net_labels` array. This record is valid in sheet formats
-/3–/10, which have that array. Adding or removing it never selects a format or
-changes the normal migration to sheet/10. Builds without bus-label support refuse
+/3–/11, which have that array. Adding or removing it does not change which sheet
+format the writer selects. Builds without bus-label support refuse
 the record rather than reading it as a different label style.
 
 The first desktop Save or browser Download rewrites older sheets at the same
 paths even when their records are unchanged. Later unchanged saves preserve
-the exact bytes. Removing optional records or using Undo and Redo keeps the
-sheet/10 header.
+the exact bytes. Edits, Undo and Redo retain the header while the presence of
+explicit parent pin positions stays the same. Deleting the last explicit pin
+position writes sheet/10 on the next save, and undoing that deletion restores
+sheet/11 on the next save.
 
 #### Historical appearance and generated legs
 
@@ -1027,6 +1037,17 @@ height; explicit resizing refuses a rectangle smaller than current pin clearance
 `schematic.resize_sheet` accepts a complete origin/width/height rectangle and
 commits it atomically, preserving all endpoint identities. Right-side pins follow
 the authored width while vertical slots remain stable.
+
+Sheet/11 can record an explicit `parent_pin` on a hierarchical label. Its
+`edge` is `left`, `right`, `top` or `bottom`, and `offset_nm` measures
+from the top on vertical edges or from the left on horizontal edges. This
+preserves pin locations imported from KiCad, including locations outside the
+native pin slots. The pin moves with its parent symbol and follows its edge
+when the symbol is resized. An optional label `orientation` (`left`, `right`,
+`up` or `down`) controls where the child-side glyph extends from its wire anchor
+independently of electrical direction. The optional `imported_aliases` list
+holds IDs of repeated anchors on the same sheet, so renaming the port also
+renames those anchors. Sheets without explicit pin positions still use sheet/10.
 
 A stored `{"label":<id>}` endpoint addresses a child label; `{"sheet_pin":<id>}`
 addresses its distinct parent-side pin. Both resolve only within their owning
@@ -1659,6 +1680,13 @@ converter below creates a separate copy of the immediately previous split layout
 
 The oldest readable split project entry-point format is `pcbcraft-project/5`,
 in project folders and `.pc` packages. `pcbcraft-cli --help` reports this limit.
+
+A project saved by a newer PCBCraft is refused by name before any other check.
+When the entry point, instance, sheet or board document, a pinned symbol or
+footprint copy, or a packed manifest carries a format number above the newest
+this build reads, Open reports `<path>: saved by a newer PCBCraft in format
+<format>; this version reads formats up to <newest>.` and leaves the project files unchanged.
+Retired or skipped older numbers keep their own refusal.
 
 The fixed `project.json` filename identifies the new unpacked layout, and packed
 projects use `pcbcraft-container/3`. Existing split document schema versions

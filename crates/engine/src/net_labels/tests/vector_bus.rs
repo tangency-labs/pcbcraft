@@ -247,11 +247,10 @@ fn bus_labels_can_be_placed_and_moved_over_wires() {
 }
 
 /// A bus label is an optional record in a sheet's net-label array, never a format of its own.
-/// Current sheets round-trip unchanged, and reading the oldest sheet format with net labels (/3)
-/// preserves the bus when rewriting it in the current format. Removing the bus restores the
-/// plain current-format sheet bytes.
+/// Ordinary current sheets round-trip unchanged, and reading the oldest sheet format with net
+/// labels (/3) preserves the bus when rewriting it. Removing the bus restores the plain sheet bytes.
 #[test]
-fn bus_labels_round_trip_in_the_lowest_and_highest_sheet_formats() {
+fn bus_labels_round_trip_in_legacy_and_ordinary_current_sheets() {
     let mut s = session();
     let main = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", main.id());
@@ -259,13 +258,13 @@ fn bus_labels_round_trip_in_the_lowest_and_highest_sheet_formats() {
     apply(&mut s, ADD, json!({"sheet":main.id(),"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":-20*G}));
     let bus = s.project().unwrap().for_sheet(main).unwrap().net_labels().last().unwrap().object_id();
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    let highest: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    let current: Value = serde_json::from_slice(&documents[&path]).unwrap();
     let before: Value = serde_json::from_slice(&plain).unwrap();
-    assert_eq!(highest["format"], persistence::CURRENT_SHEET_FORMAT);
-    assert_eq!(highest["format"], before["format"], "a bus label never selects the sheet format");
+    assert_eq!(current["format"], persistence::CURRENT_SHEET_FORMAT);
+    assert_eq!(current["format"], before["format"], "a bus label never selects the sheet format");
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
 
-    let mut legacy = highest.clone();
+    let mut legacy = current.clone();
     legacy["format"] = json!("pcbcraft-sheet/3");
     legacy.as_object_mut().unwrap().remove("page");
     let mut older = documents.clone();
@@ -278,7 +277,7 @@ fn bus_labels_round_trip_in_the_lowest_and_highest_sheet_formats() {
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 
     let mut malformed = documents;
-    let mut broken = highest;
+    let mut broken = current;
     let labels = broken["net_labels"].as_array_mut().unwrap();
     let record = labels.iter_mut().find(|label| label["style"] == "bus").unwrap();
     record["name"] = json!("D[0..64]");

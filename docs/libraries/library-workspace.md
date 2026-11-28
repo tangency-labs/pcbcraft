@@ -1,5 +1,7 @@
 # Parts Library workspace scope (#315)
 
+[![Parts Library with the built-in source selected, search filtered to resistor 0603, and its footprint preview.](../book/images/parts-library.png)](../book/images/parts-library.png)
+
 The implementation follows the browse and orderable-parts renders supplied by
 @travle1 in [#315](https://github.com/tangency-labs/pcbcraft/issues/315). Their
 composition is the reference; the running application's pinned Craft controls,
@@ -9,7 +11,7 @@ type, colors, spacing and interaction states define the visual treatment.
 | --- | --- |
 | Shell | Fifth available workspace, shared workspace picker and ribbon, Browser, Preview, pane headers and native window actions. It opens without a project and supports mixed splits with definition editors. |
 | Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
-| Browser | Built-in and Libraries groups; source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. Missing and failed registrations remain visible with diagnostics. |
+| Browser | Built-in and Libraries groups; source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. The Browser header menu expands or collapses all branches. Missing and failed registrations remain visible with diagnostics. |
 | Library list | Search and Type choice, selected source name/location/license, count, selectable rows, Type, Category, Packages, Orderable and revision columns. Generic parts expand to show their orderable parts and counts. Category records remain dependency metadata rather than a fifth tree row. |
 | Orderable list | Flat view of the same manufacturer records, with Manufacturer, Part number, Generic part, Package, Value, Datasheet and Rev columns. Search includes manufacturer and part number. |
 | Preview | Actual native symbol/footprint geometry or a record summary, identity and revision, license and provenance, category/units, packages and pin mappings, orderable parts/specifications, the authored description, keywords and labeled links of generic parts, available revisions and exact dependencies. Missing dependencies and quarantined conflicts remain explicit. |

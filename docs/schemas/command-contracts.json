@@ -649,6 +649,64 @@
         "type": "object"
       }
     },
+    "library.preview_pin_table": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "delimiter": {
+            "enum": [
+              "auto",
+              "comma",
+              "tab",
+              "semicolon"
+            ],
+            "type": "string"
+          },
+          "has_header": {
+            "type": "boolean"
+          },
+          "mapping": {
+            "additionalProperties": false,
+            "properties": {
+              "electrical_type": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "number": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "side": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unit": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "text": {
+            "maxLength": 262144,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
     "library.remove_source": {
       "params": {
         "additionalProperties": false,
@@ -2162,6 +2220,19 @@
         "type": "object"
       }
     },
+    "nets.sheet_overview": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "parameter.list": {
       "params": {
         "additionalProperties": false,
@@ -2243,6 +2314,133 @@
         "required": [
           "scope",
           "name",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "part.set_fields": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "edits": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "component": {
+                  "pattern": "^component-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "fields": {
+                  "additionalProperties": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "name": {
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "value": {
+                            "maxLength": 2048,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "value"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxProperties": 64,
+                  "type": "object"
+                },
+                "footprint": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "definition": {
+                      "type": "string"
+                    },
+                    "definition_revision": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "library": {
+                      "type": "string"
+                    },
+                    "mapping": {
+                      "additionalProperties": {
+                        "oneOf": [
+                          {
+                            "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                            "type": "string"
+                          },
+                          {
+                            "items": {
+                              "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                              "type": "string"
+                            },
+                            "maxItems": 128,
+                            "minItems": 1,
+                            "type": "array",
+                            "uniqueItems": true
+                          }
+                        ]
+                      },
+                      "maxProperties": 1024,
+                      "minProperties": 1,
+                      "type": "object"
+                    },
+                    "unconnected_pads": {
+                      "items": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      },
+                      "maxItems": 1024,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "library",
+                    "definition",
+                    "definition_revision",
+                    "mapping"
+                  ],
+                  "type": "object"
+                },
+                "reference": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "component"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "edits",
           "expected_revision"
         ],
         "type": "object"
@@ -3518,6 +3716,19 @@
         "required": [
           "plan_token"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.check_assembly": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -6076,6 +6287,9 @@
               }
             },
             "type": "object"
+          },
+          "preserve_contacts": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -10404,6 +10618,24 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "project.import_kicad_schematic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 8388608,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
         "type": "object"
       }
     },

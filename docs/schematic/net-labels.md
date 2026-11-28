@@ -24,11 +24,14 @@ the preview. E opens an existing label's properties.
 M picks up the complete label, R rotates it and Delete removes it. A held drag
 moves the complete label; cancellation leaves the document unchanged.
 
+[![Place net label form with Net name, Scope, Rotation, and Place controls.](../book/images/label-form.png)](../book/images/label-form.png)
+
 A local or global text label, or a definition-declared power terminal, connects
 exact coincident pins and every wire segment through its anchor, so either contact
-at a crossing joins all routes there. A [bus label](#buses) is not a contact. Wire legs referencing the same electrical endpoint, such
-as a junction or symbol terminal, also connect without a named contact; a geometric
-crossing alone creates no connection.
+at a crossing joins all routes there. A [bus label](#buses) is not a contact.
+Wire legs referencing the same electrical endpoint, such as a junction or symbol
+terminal, also connect without a named contact; a geometric crossing alone creates
+no connection.
 Connected movement of a local or global label retains touching wires, with fixed
 pins connected by a wire leg. Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching

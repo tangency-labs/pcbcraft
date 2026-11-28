@@ -15,8 +15,16 @@ and enter a name and direction. The label exposes a matching pin on the parent's
 sheet symbol automatically. Draw a wire to the pointed label anchor or parent
 pin with **W**; an ordinary click also starts a wire at an unconnected anchor.
 Parent wires and child wires then belong to one project electrical net. Repeated
-names on other sheets do not connect them. The Net Inspector lists the active sheet's endpoints after resolving named connections across the project; complete
-cross-sheet groups are available through project inspection. See
+names on other sheets do not connect them. The Net Inspector lists the active sheet's endpoints after resolving named connections across the project.
+Its **Across sheets** section lists every net that reaches more than one sheet:
+each sheet's page number and name, and the links that carry the net across sheets
+there (global label, power symbol, hierarchical label, sheet pin, or a shared
+terminal of a part whose units sit on several sheets). The active sheet is highlighted, and the search box
+also matches sheet names. The list is read-only and follows edits, Undo and
+reopening. Matching local names alone do not join sheets. The overview omits
+nets that stay on one sheet.
+Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
+occurrence; while repeated instances are refused, every sheet has exactly one. See
 [named nets and power symbols](net-labels.md) for local/global names and supplies.
 
 Names are case-sensitive and unique within a child. Label properties (**E** while
@@ -41,8 +49,11 @@ child without changing paths or references.
 **Remove Sheet Symbol** detaches the child to the project root and removes parent
 wires directly attached to its pins, preserving everything inside the child.
 **Delete Hierarchical Label** removes that label, its parent pin and wires
-directly attached to either. Deleting the child through the Browser also removes
-its placements and associated board footprints; its own children become roots.
+directly attached to either. Deleting the child through the Browser removes
+its placements, and its children become top-level sheets. Parts with symbols on
+remaining sheets keep their footprints. When a part loses its last placed symbol,
+its footprint is removed immediately if it is outside the board’s accepted state.
+Accepted footprints stay pending a [reviewed PCB update](../pcb/single-board-update.md#initializing-accepted-state).
 Each operation is atomic and undoable. Save/reopen preserves hierarchy and
 connectivity in folders and packed projects; see the [storage contract](../formats/native-project-storage.md#hierarchical-sheet-records).
 
