@@ -582,7 +582,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             closed: true,
             exact: true,
             reference: false,
-            height: Default::default(),
+            height: g.height_band(),
         })
         .collect();
     for artwork in &definition.artwork {

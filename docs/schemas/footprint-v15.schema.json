@@ -19,7 +19,11 @@
     "name": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/name" },
     "license": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/license" },
     "source": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/source" },
-    "graphics": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/graphics" },
+    "graphics": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/graphic_rectangle" }
+    },
     "artwork": {
       "type": "array",
       "minItems": 1,
@@ -38,6 +42,22 @@
     "height": { "type": "integer", "minimum": 0, "maximum": 100000000 },
     "has_height": {
       "anyOf": [{ "required": ["height_min_nm"] }, { "required": ["height_max_nm"] }]
+    },
+    "graphic_rectangle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["purpose", "center", "width_nm", "height_nm", "rotation"],
+      "properties": {
+        "purpose": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/purpose" },
+        "center": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point" },
+        "width_nm": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size" },
+        "height_nm": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size" },
+        "rotation": { "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation" },
+        "height_min_nm": { "$ref": "#/$defs/height" },
+        "height_max_nm": { "$ref": "#/$defs/height" }
+      },
+      "if": { "$ref": "#/$defs/has_height" },
+      "then": { "properties": { "purpose": { "const": "courtyard" } } }
     },
     "artwork": {
       "type": "object",

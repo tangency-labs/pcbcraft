@@ -2522,6 +2522,87 @@ mod tests {
         );
     }
 
+    /// Edit the bundled format-1 rectangle without redrawing it. Reopen the standalone
+    /// export through the native library loader and use it in the real board DRC.
+    #[test]
+    fn legacy_courtyard_rectangle_height_edit_round_trips_into_drc() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL};
+        use serde_json::{Value, json};
+
+        let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/footprints/resistor-0402.json"));
+        let legacy: Value = serde_json::from_slice(bytes).unwrap();
+        let definition = serde_json::from_slice(bytes).unwrap();
+        let fork = Item::from_footprint(&definition).unwrap();
+        let rect = legacy["graphics"].as_array().unwrap().iter().position(|g| g["purpose"] == "courtyard").unwrap();
+
+        let mut app = PcbApp::default();
+        let id = app.library_editors.open(fork, false).unwrap();
+        app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        crate::tests::click(&mut h, "Select courtyard");
+        for (label, text) in [("Minimum height (mm)", "0.2"), ("Maximum height (mm)", "0.8")] {
+            h.get_by_label(label).click();
+            h.run();
+            h.get_by_label(label).type_text(text);
+            h.run();
+        }
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        let exported = doc.session.snapshot().export_native().unwrap();
+        assert_eq!(exported["format"], "pcbcraft-footprint/15");
+        let mut expected = legacy["graphics"].clone();
+        expected[rect]["height_min_nm"] = json!(200_000);
+        expected[rect]["height_max_nm"] = json!(800_000);
+        assert_eq!(exported["graphics"], expected, "only the bounds change; no rectangle is redrawn or duplicated");
+        assert_eq!(exported.get("artwork"), legacy.get("artwork"));
+
+        let overlaps = |mut low: Value| {
+            let mut raised = exported.clone();
+            for (definition, name) in [(&mut low, "low"), (&mut raised, "raised")] {
+                definition["id"] = json!(name);
+                definition["library"] = json!("height-regression");
+            }
+            raised["graphics"][rect]["height_min_nm"] = json!(800_000);
+            raised["graphics"][rect]["height_max_nm"] = json!(2_000_000);
+            let manifest = json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":"height-regression",
+                "name":"Height regression","license":legacy["license"]});
+            let mut s = pcbcraft_engine::Session::default();
+            s.apply("project.new", &json!({"create_board":true})).unwrap();
+            s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+            s.execute(
+                "library.load_source",
+                &json!({"source":"height-regression","documents":{
+                "library.json":manifest.to_string(),"footprints/low.json":low.to_string(),"footprints/raised.json":raised.to_string()}}),
+            )
+            .unwrap();
+            let restored = s.libraries().footprint("height-regression", "low", low["revision"].as_u64().unwrap().try_into().unwrap()).unwrap();
+            let reopened = Item::edit_footprint(&restored).unwrap().export_native().unwrap();
+            assert_eq!(reopened["graphics"], low["graphics"]);
+            for x in [0, 20_000_000] {
+                s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            }
+            let components: Vec<_> = s.project().unwrap().components().map(|component| component.id()).collect();
+            for (component, definition) in components.iter().zip([&low, &raised]) {
+                s.apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":component,"library":definition["library"],"definition":definition["id"],
+                    "definition_revision":definition["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+                )
+                .unwrap();
+            }
+            s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+            for (component, x) in components.iter().zip([0, 500_000]) {
+                s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            }
+            let report = s.check_design(&json!({})).unwrap();
+            report["violations"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "courtyard_overlap").count()
+        };
+        assert_eq!(overlaps(legacy.clone()), 1, "unbanded fixture shares vertical space with the raised part");
+        assert_eq!(overlaps(exported.clone()), 0, "the same rectangles now only touch in Z");
+    }
+
     /// Loading a valid saved footprint with a 500 nm courtyard stroke lets a Properties vertex
     /// edit succeed while preserving the 500 nm stroke, whereas explicit stroke changes to 500 nm
     /// and new courtyard artwork with a 500 nm stroke are still rejected with the range message.

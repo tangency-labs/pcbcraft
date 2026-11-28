@@ -28,11 +28,13 @@ impl Draft {
             value["courtyard_required"] = json!(item.courtyard_required);
         }
         // Absent heights are shown as empty fields; an empty field keeps the height unset.
-        if let Some(artwork) = value.get_mut("artwork").and_then(Value::as_object_mut)
-            && artwork.get("purpose").and_then(Value::as_str) == Some("courtyard")
-        {
-            artwork.entry("height_min_nm").or_insert(Value::Null);
-            artwork.entry("height_max_nm").or_insert(Value::Null);
+        for key in ["graphic", "artwork"] {
+            if let Some(outline) = value.get_mut(key).and_then(Value::as_object_mut)
+                && outline.get("purpose").and_then(Value::as_str) == Some("courtyard")
+            {
+                outline.entry("height_min_nm").or_insert(Value::Null);
+                outline.entry("height_max_nm").or_insert(Value::Null);
+            }
         }
         if let Some(pad) = value.get_mut("pad").and_then(Value::as_object_mut) {
             pad.entry("corner_radius_nm").or_insert(json!(0));

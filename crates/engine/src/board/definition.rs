@@ -146,33 +146,33 @@ impl Artwork {
 
     /// The vertical space this artwork claims, defaulting to the whole space above the board.
     pub fn height_band(&self) -> HeightBand {
-        HeightBand { min_nm: self.height_min_nm.unwrap_or(0), max_nm: self.height_max_nm }
+        HeightBand::from_bounds(self.height_min_nm, self.height_max_nm)
     }
 
     /// Whether either height bound is recorded.
     pub fn has_height(&self) -> bool {
         self.height_min_nm.is_some() || self.height_max_nm.is_some()
     }
+}
 
-    /// Heights are only meaningful on courtyards, must lie between the board surface and
-    /// [`MAX_HEIGHT_NM`], and the minimum must not exceed the maximum.
-    fn validate_height(&self) -> Result<(), String> {
-        if !self.has_height() {
-            return Ok(());
-        }
-        if self.purpose != GraphicPurpose::Courtyard {
-            return Err("only courtyard artwork may carry a height band".into());
-        }
-        if [self.height_min_nm, self.height_max_nm].into_iter().flatten().any(|height| !(0..=MAX_HEIGHT_NM).contains(&height)) {
-            return Err("courtyard heights must be between 0 and 100 mm".into());
-        }
-        if let (Some(min), Some(max)) = (self.height_min_nm, self.height_max_nm)
-            && min > max
-        {
-            return Err("courtyard minimum height must not exceed its maximum height".into());
-        }
-        Ok(())
+/// Heights are only meaningful on courtyards, must lie between the board surface and
+/// [`MAX_HEIGHT_NM`], and the minimum must not exceed the maximum.
+fn validate_courtyard_height(purpose: GraphicPurpose, min: Option<i64>, max: Option<i64>) -> Result<(), String> {
+    if min.is_none() && max.is_none() {
+        return Ok(());
     }
+    if purpose != GraphicPurpose::Courtyard {
+        return Err("only courtyard graphics may carry a height band".into());
+    }
+    if [min, max].into_iter().flatten().any(|height| !(0..=MAX_HEIGHT_NM).contains(&height)) {
+        return Err("courtyard heights must be between 0 and 100 mm".into());
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err("courtyard minimum height must not exceed its maximum height".into());
+    }
+    Ok(())
 }
 
 /// A vertical extent above the board surface, in nanometers. `max_nm` of `None` is unlimited.
@@ -183,6 +183,10 @@ pub struct HeightBand {
 }
 
 impl HeightBand {
+    fn from_bounds(min: Option<i64>, max: Option<i64>) -> Self {
+        Self { min_nm: min.unwrap_or(0), max_nm: max }
+    }
+
     /// Whether the band is the default from the board surface up without limit.
     pub fn is_default(self) -> bool {
         self == Self::default()
@@ -239,6 +243,23 @@ pub struct GraphicRect {
     pub width_nm: i64,
     pub height_nm: i64,
     pub rotation: u16,
+    /// Lowest occupied height of a courtyard rectangle; absent means the board surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_min_nm: Option<i64>,
+    /// Highest occupied height of a courtyard rectangle; absent means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_max_nm: Option<i64>,
+}
+
+impl GraphicRect {
+    /// The vertical space this rectangle claims when used as a courtyard.
+    pub fn height_band(&self) -> HeightBand {
+        HeightBand::from_bounds(self.height_min_nm, self.height_max_nm)
+    }
+
+    fn has_height(&self) -> bool {
+        self.height_min_nm.is_some() || self.height_max_nm.is_some()
+    }
 }
 
 /// A physical silkscreen centerline. Ink width and pad clearance come from board settings.
@@ -486,7 +507,7 @@ impl FootprintDefinition {
 
     /// Whether the definition records a courtyard height band or requires a courtyard.
     pub(crate) fn has_height_content(&self) -> bool {
-        self.courtyard_required || self.artwork.iter().any(Artwork::has_height)
+        self.courtyard_required || self.artwork.iter().any(Artwork::has_height) || self.graphics.iter().any(GraphicRect::has_height)
     }
 
     /// Whether any courtyard outline is drawn, as a rectangle or as artwork.
@@ -550,7 +571,10 @@ impl FootprintDefinition {
         }
         self.validate_format()?;
         for artwork in &self.artwork {
-            artwork.validate_height()?;
+            validate_courtyard_height(artwork.purpose, artwork.height_min_nm, artwork.height_max_nm)?;
+        }
+        for graphic in &self.graphics {
+            validate_courtyard_height(graphic.purpose, graphic.height_min_nm, graphic.height_max_nm)?;
         }
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());

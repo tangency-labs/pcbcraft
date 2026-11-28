@@ -162,7 +162,7 @@ fn definition(id: &str, graphics: Vec<GraphicRect>, artwork: Vec<Artwork>) -> Fo
 }
 
 fn courtyard_rect(cx: i64, cy: i64, width_nm: i64, height_nm: i64) -> GraphicRect {
-    GraphicRect { purpose: GraphicPurpose::Courtyard, center: p(cx, cy), width_nm, height_nm, rotation: 0 }
+    GraphicRect { purpose: GraphicPurpose::Courtyard, center: p(cx, cy), width_nm, height_nm, rotation: 0, height_min_nm: None, height_max_nm: None }
 }
 
 fn courtyard_art(geometry: Geometry) -> Artwork {

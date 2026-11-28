@@ -127,7 +127,7 @@ fn courtyard_height_min_above_max_refused() {
         ),
         (banded(GraphicPurpose::Courtyard, 1_000_000, Some(-1), None), "courtyard heights must be between 0 and 100 mm"),
         (banded(GraphicPurpose::Courtyard, 1_000_000, None, Some(MAX_HEIGHT_NM + 1)), "courtyard heights must be between 0 and 100 mm"),
-        (banded(GraphicPurpose::Silkscreen, 1_000_000, Some(0), Some(1_000_000)), "only courtyard artwork may carry a height band"),
+        (banded(GraphicPurpose::Silkscreen, 1_000_000, Some(0), Some(1_000_000)), "only courtyard graphics may carry a height band"),
     ] {
         let mut definition = base.clone();
         definition.artwork.push(artwork.clone());
@@ -141,6 +141,35 @@ fn courtyard_height_min_above_max_refused() {
         let insert = crate::authoring::Action::Insert { primitive: crate::authoring::Primitive::Artwork { artwork } };
         assert!(editor.execute(editor.revision(), insert).is_err());
         assert_eq!(editor.snapshot(), before);
+    }
+}
+
+#[test]
+fn courtyard_rectangle_heights_use_current_format_and_validate_like_artwork() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    let legacy = write_saved(&definition).unwrap();
+    let idx = definition.graphics.iter().position(|g| g.purpose == GraphicPurpose::Courtyard).unwrap();
+    assert_eq!(write_saved(&read_saved(&legacy).unwrap()).unwrap(), legacy);
+    let legacy_value: Value = serde_json::from_slice(&legacy).unwrap();
+    assert!(legacy_value["graphics"][idx].get("height_min_nm").is_none());
+    assert!(legacy_value["graphics"][idx].get("height_max_nm").is_none());
+
+    definition.graphics[idx].height_max_nm = Some(1_200_000);
+    assert!(write_saved(&definition).unwrap_err().contains("for a courtyard height band or requirement"));
+    definition.format = CURRENT_FORMAT.into();
+    let banded = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&banded).unwrap(), definition);
+    let mut value: Value = serde_json::from_slice(&banded).unwrap();
+    value["format"] = json!(LEGACY_FORMAT);
+    assert!(read_saved(&serde_json::to_vec(&value).unwrap()).is_err());
+    for (key, invalid, message) in [
+        ("purpose", json!("fabrication"), "only courtyard graphics may carry a height band"),
+        ("height_min_nm", json!(1_200_001), "courtyard minimum height must not exceed its maximum height"),
+        ("height_max_nm", json!(-1), "courtyard heights must be between 0 and 100 mm"),
+    ] {
+        let mut value: Value = serde_json::from_slice(&banded).unwrap();
+        value["graphics"][idx][key] = invalid;
+        assert_eq!(read_saved(&serde_json::to_vec(&value).unwrap()).unwrap_err(), message);
     }
 }
 

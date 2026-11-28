@@ -419,14 +419,14 @@ and `/11`. These checks follow the actual slot geometry in the pinned definition
 
 ### Courtyard heights and required courtyards
 
-A courtyard artwork object may record `height_min_nm` and `height_max_nm`, the
-vertical space the part claims above the board surface. Both are optional
-integers from 0 to 100 mm. An absent minimum means the board surface and an
-absent maximum means no limit, so a courtyard without either field claims all
-the space above the board, as before. The minimum must not exceed the maximum;
-equal values are allowed. Only courtyard artwork may carry a height. A footprint
-may draw several courtyard outlines with different bands, for example a low
-body and a raised part above it.
+A courtyard rectangle in `graphics` or a courtyard object in `artwork` may
+record `height_min_nm` and `height_max_nm`, the vertical space the part claims
+above the board surface. Both are optional integers from 0 to 100 mm. An absent
+minimum means the board surface and an absent maximum means no limit, so a
+courtyard without either field claims all the space above the board, as before.
+The minimum must not exceed the maximum; equal values are allowed. Graphics for
+other purposes cannot carry a height band. A footprint may draw several courtyard
+outlines with different bands, for example a low body and a raised part above it.
 
 Design checking reports two same-side courtyards only when their outlines
 overlap in plan and their bands share a positive thickness. Bands that only
