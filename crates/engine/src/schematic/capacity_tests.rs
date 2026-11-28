@@ -11,6 +11,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod connectivity_timing;
+
 /// Resistors in one row; each row carries the same number of wires.
 const ROW: usize = 32;
 /// Rows on each sheet; four sheets reach both aggregate limits.
@@ -30,13 +32,19 @@ fn row_y(row: usize) -> i64 {
     (row as i64 - ROWS as i64 / 2) * PITCH_Y
 }
 
+/// Place the starter row on the first sheet, without wires.
+fn place_first_row(session: &mut Session) -> Result<(), crate::CommandError> {
+    for index in 0..ROW {
+        let params = json!({"definition":"resistor","x_nm":row_x(index),"y_nm":row_y(0),"expected_revision":session.revision()});
+        session.apply(PLACE_SYMBOL, &params)?;
+    }
+    Ok(())
+}
+
 /// One row of resistors chained pin 2 to the next pin 1, with a stub at the first pin:
 /// `ROW` symbols and `ROW` wires.
 fn first_row(session: &mut Session) {
-    for index in 0..ROW {
-        let params = json!({"definition":"resistor","x_nm":row_x(index),"y_nm":row_y(0),"expected_revision":session.revision()});
-        session.apply(PLACE_SYMBOL, &params).unwrap();
-    }
+    assert!(place_first_row(session).is_ok());
     let project = session.project().unwrap().clone();
     let symbols = project.symbols();
     for pair in symbols.windows(2) {
