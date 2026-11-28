@@ -84,6 +84,9 @@
   symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
   the other side's dielectric model) do not reach a solver. Even with complete supported inputs,
   the command currently returns `unsupported`: this interface does not yet ship a numeric solver.
+  The result's `model` identifies the solver assigned to the evaluation, even when missing inputs
+  prevent it from running. An optional `model` input is returned separately as `requested_model`;
+  it does not select a solver or change the reported range or accuracy.
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

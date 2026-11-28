@@ -72,6 +72,7 @@ use schematic::{
     MAX_CENTER_NM, MAX_SYMBOLS, PartInstance, Point, SymbolDefinition, SymbolPlacement, Terminal, Wire, WireEndpoint,
     wiring::{Connectivity, MAX_WIRES},
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 /// Undo steps kept. The oldest is dropped past this.
@@ -239,6 +240,10 @@ enum ParamKind {
     RuleLength,
     BoardRules,
     ImpedanceSelector,
+    ImpedanceTopology,
+    ImpedanceMode,
+    ImpedanceReferenceLayers,
+    ImpedanceTarget,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -428,6 +433,12 @@ impl ParamKind {
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
+            Self::ImpedanceTopology => json!({"type":"string","enum":board::impedance::Topology::ALL}),
+            Self::ImpedanceMode => json!({"type":"string","enum":board::impedance::CalculationMode::ALL}),
+            Self::ImpedanceReferenceLayers => {
+                json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::ImpedanceTarget => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
             Self::ImpedanceSelector => json!({
                 "type":"object",
                 "properties":{
@@ -872,6 +883,18 @@ impl ParamKind {
                 .ok_or("must identify a class by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
+            Self::ImpedanceTopology => Err("must name a transmission-line topology"),
+            Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
+            Self::ImpedanceMode => Err("must be forward, inverse_width or inverse_gap"),
+            Self::ImpedanceReferenceLayers => value
+                .as_array()
+                .filter(|ids| (1..=2).contains(&ids.len()) && ids.iter().all(Value::is_string))
+                .and_then(|_| Vec::<uuid::Uuid>::deserialize(value).ok())
+                .filter(|ids| ids.iter().all(|id| !id.is_nil()) && (ids.len() == 1 || ids[0] != ids[1]))
+                .map(|_| ())
+                .ok_or("must contain one or two distinct non-nil reference layer UUIDs"),
+            Self::ImpedanceTarget => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
             Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must be a dielectric report selector object"),
@@ -2394,19 +2417,24 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "reference_layers",
                 required: true,
-                summary: "One or two reference copper layer UUIDs from board setup",
-                kind: ParamKind::TrackIds,
+                summary: "One reference copper layer UUID for microstrip or two for stripline",
+                kind: ParamKind::ImpedanceReferenceLayers,
             },
-            Param { name: "topology", required: true, summary: "Transmission-line topology identifier", kind: ParamKind::Text },
-            Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::Text },
+            Param { name: "topology", required: true, summary: "Transmission-line topology identifier", kind: ParamKind::ImpedanceTopology },
+            Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::ImpedanceMode },
             Param { name: "width_nm", required: false, summary: "Trace width in integer nanometers", kind: ParamKind::RuleLength },
             Param { name: "gap_nm", required: false, summary: "Differential spacing in integer nanometers", kind: ParamKind::RuleLength },
-            Param { name: "target_z0_milliohm", required: false, summary: "Target single-ended impedance in milliohms", kind: ParamKind::RuleLength },
+            Param {
+                name: "target_z0_milliohm",
+                required: false,
+                summary: "Positive single-ended impedance target in milliohms",
+                kind: ParamKind::ImpedanceTarget,
+            },
             Param {
                 name: "target_zdiff_milliohm",
                 required: false,
-                summary: "Target differential impedance in milliohms",
-                kind: ParamKind::RuleLength,
+                summary: "Positive differential impedance target in milliohms",
+                kind: ParamKind::ImpedanceTarget,
             },
             Param {
                 name: "selector",
@@ -2414,7 +2442,12 @@ const CATALOG: &[Command] = &[
                 summary: "Explicit dielectric report selector conditions",
                 kind: ParamKind::ImpedanceSelector,
             },
-            Param { name: "model", required: false, summary: "Optional solver model name", kind: ParamKind::Text },
+            Param {
+                name: "model",
+                required: false,
+                summary: "Optional caller model preference; reported as requested_model without selecting a solver",
+                kind: ParamKind::Text,
+            },
         ],
     },
     Command {

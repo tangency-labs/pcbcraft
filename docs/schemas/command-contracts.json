@@ -3864,6 +3864,11 @@
             "type": "integer"
           },
           "mode": {
+            "enum": [
+              "forward",
+              "inverse_width",
+              "inverse_gap"
+            ],
             "type": "string"
           },
           "model": {
@@ -3872,9 +3877,12 @@
           "reference_layers": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
-            "maxItems": 65536,
+            "maxItems": 2,
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
@@ -3925,16 +3933,24 @@
             "type": "string"
           },
           "target_z0_milliohm": {
-            "maximum": 987300000,
-            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "minimum": 1,
             "type": "integer"
           },
           "target_zdiff_milliohm": {
-            "maximum": 987300000,
-            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "minimum": 1,
             "type": "integer"
           },
           "topology": {
+            "enum": [
+              "surface_microstrip",
+              "embedded_microstrip",
+              "symmetric_stripline",
+              "asymmetric_stripline",
+              "edge_coupled_microstrip",
+              "edge_coupled_stripline"
+            ],
             "type": "string"
           },
           "width_nm": {

@@ -39,6 +39,16 @@ pub enum Topology {
 }
 
 impl Topology {
+    /// All wire-level topology choices, serialized for command discovery.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::SurfaceMicrostrip,
+        Self::EmbeddedMicrostrip,
+        Self::SymmetricStripline,
+        Self::AsymmetricStripline,
+        Self::EdgeCoupledMicrostrip,
+        Self::EdgeCoupledStripline,
+    ];
+
     /// Whether this geometry requires two bracketing reference layers rather than one.
     pub fn requires_two_references(self) -> bool {
         matches!(self, Self::SymmetricStripline | Self::AsymmetricStripline | Self::EdgeCoupledStripline)
@@ -57,6 +67,11 @@ pub enum CalculationMode {
     Forward,
     InverseWidth,
     InverseGap,
+}
+
+impl CalculationMode {
+    /// All wire-level evaluation modes, serialized for command discovery.
+    pub(crate) const ALL: [Self; 3] = [Self::Forward, Self::InverseWidth, Self::InverseGap];
 }
 
 /// Outcome of an impedance evaluation. Numeric answers exist only when status is `ok`.
@@ -126,6 +141,7 @@ pub struct ImpedanceRequest {
     pub target_zdiff_milliohm: Option<u64>,
     #[serde(default)]
     pub selector: DielectricSelector,
+    /// Caller-supplied model preference for provenance only; does not select the solver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -239,7 +255,11 @@ pub struct ImpedanceResult {
     pub label: String,
     pub topology: Topology,
     pub mode: CalculationMode,
+    /// Solver assigned to the evaluation, even if missing inputs prevented it from running.
     pub model: String,
+    /// Caller-supplied model preference, separate from solver provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
     pub range: ValidityRange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accuracy_stated: Option<AccuracyClaim>,
@@ -324,6 +344,7 @@ impl ImpedanceSolver for UnimplementedModelSolver {
             topology: inputs.topology,
             mode: inputs.mode,
             model: self.name().to_owned(),
+            requested_model: None,
             range: self.validity_range(),
             accuracy_stated: self.accuracy_claim(),
             z0_ohm: None,
@@ -356,6 +377,9 @@ fn validate_request(request: &ImpedanceRequest) -> Result<(), CommandError> {
     }
     if request.reference_layers.contains(&request.signal_layer) {
         return Err(CommandError::InvalidParams("signal_layer cannot also be a reference layer".into()));
+    }
+    if request.target_z0_milliohm == Some(0) || request.target_zdiff_milliohm == Some(0) {
+        return Err(CommandError::InvalidParams("impedance targets must be positive milliohms".into()));
     }
     match request.mode {
         CalculationMode::Forward => {
@@ -698,7 +722,8 @@ fn unresolved_result(
         label: UNVERIFIED_LABEL.to_owned(),
         topology: request.topology,
         mode: request.mode,
-        model: request.model.clone().unwrap_or_else(|| solver.name().to_owned()),
+        model: solver.name().to_owned(),
+        requested_model: request.model.clone(),
         range: solver.validity_range(),
         accuracy_stated: solver.accuracy_claim(),
         z0_ohm: None,
@@ -715,7 +740,8 @@ fn unresolved_result(
 ///
 /// Missing stackup setup, missing copper/dielectric thickness, missing or ambiguous Dk reports,
 /// and mixed-ply dielectric gaps with no combining rule return `CalculationStatus::Unresolved`
-/// with no numeric impedance, width or gap.
+/// with no numeric impedance, width or gap. The supplied solver determines the model attribution;
+/// the optional request preference is reported separately and never selects the solver.
 pub fn calculate_impedance(
     setup: Option<&BoardSetup>,
     request: &ImpedanceRequest,
@@ -849,7 +875,10 @@ pub fn calculate_impedance(
         dk_millionths,
         provenance,
     };
-    Ok(solver.solve(&resolved))
+    let mut result = solver.solve(&resolved);
+    result.model = solver.name().to_owned();
+    result.requested_model.clone_from(&request.model);
+    Ok(result)
 }
 
 #[derive(Deserialize)]

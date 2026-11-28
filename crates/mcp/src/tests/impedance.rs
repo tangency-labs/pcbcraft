@@ -3,7 +3,7 @@
 use pcbcraft_engine::{
     INITIALIZE_BOARD_SETUP, Session, SessionScope,
     board::{
-        impedance::{CALCULATE_IMPEDANCE, UNVERIFIED_LABEL},
+        impedance::{CALCULATE_IMPEDANCE, ImpedanceSolver, UNVERIFIED_LABEL, UnimplementedModelSolver},
         setup::Stratum,
     },
 };
@@ -60,6 +60,7 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
         "topology": "surface_microstrip",
         "mode": "forward",
         "width_nm": 300_000,
+        "model": "Hammerstad-Jensen 1980",
     });
 
     let snapshot = editor.snapshot().unwrap();
@@ -76,6 +77,8 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
     assert_eq!(headless_reply["impedance"]["status"], "unresolved");
     assert_eq!(headless_reply["impedance"]["unverified"], true);
     assert_eq!(headless_reply["impedance"]["label"], UNVERIFIED_LABEL);
+    assert_eq!(headless_reply["impedance"]["model"], UnimplementedModelSolver.name());
+    assert_eq!(headless_reply["impedance"]["requested_model"], "Hammerstad-Jensen 1980");
     assert!(headless_reply["impedance"].get("z0_ohm").is_none());
     assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);
 

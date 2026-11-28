@@ -312,6 +312,7 @@ impl ImpedanceSolver for StubRangeSolver {
                 topology: inputs.topology,
                 mode: inputs.mode,
                 model: self.name().to_owned(),
+                requested_model: None,
                 range: ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: Some(false) },
                 accuracy_stated: self.accuracy_claim(),
                 z0_ohm: None,
@@ -331,6 +332,7 @@ impl ImpedanceSolver for StubRangeSolver {
             topology: inputs.topology,
             mode: inputs.mode,
             model: self.name().to_owned(),
+            requested_model: None,
             range: ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: Some(true) },
             accuracy_stated: self.accuracy_claim(),
             z0_ohm: Some(50.0),
@@ -369,10 +371,12 @@ fn pluggable_solver_interface_supports_ok_and_out_of_range_unsupported() {
         target_z0_milliohm: None,
         target_zdiff_milliohm: None,
         selector: DielectricSelector { frequency_hz: Some(1_000_000_000), ..Default::default() },
-        model: None,
+        model: Some("caller preference".to_owned()),
     };
     let ok = calculate_impedance(setup, &in_range_req, &StubRangeSolver).unwrap();
     assert_eq!(ok.status, CalculationStatus::Ok);
+    assert_eq!(ok.model, StubRangeSolver.name());
+    assert_eq!(ok.requested_model.as_deref(), Some("caller preference"));
     assert_eq!(ok.trust, ResultTrust::Estimated);
     assert!(ok.unverified);
     assert_eq!(ok.label, UNVERIFIED_LABEL);
@@ -456,6 +460,63 @@ fn forward_request(signal_layer: Uuid, reference_layers: Vec<Uuid>, topology: To
         target_zdiff_milliohm: None,
         selector: DielectricSelector { report_index: Some(0), ..Default::default() },
         model: None,
+    }
+}
+
+/// A caller name never claims model provenance, with or without resolved solver inputs.
+#[test]
+fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
+    let mut session = complete_stack(2);
+    let layers = copper_layers(session.project().unwrap().board_setup().unwrap());
+    let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    request.model = Some("Hammerstad-Jensen 1980".to_owned());
+    let mut params = serde_json::to_value(request).unwrap();
+    for (selector, status) in [(json!({"frequency_hz": 1}), "unresolved"), (json!({"report_index": 0}), "unsupported")] {
+        params["selector"] = selector;
+        let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+        let result = &reply["impedance"];
+        assert_eq!(result["status"], status);
+        assert_eq!(result["model"], UnimplementedModelSolver.name());
+        assert_eq!(result["requested_model"], "Hammerstad-Jensen 1980");
+        assert_eq!(result["range"]["checked"], false);
+        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm", "accuracy_stated"] {
+            assert!(result.get(output).is_none(), "{status}: unexpected {output}");
+        }
+    }
+    params.as_object_mut().unwrap().remove("model");
+    let omitted = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert!(omitted["impedance"].get("requested_model").is_none());
+}
+
+/// Discovery parameter validation accepts the published boundaries and rejects values outside them.
+#[test]
+fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
+    let command = crate::command(CALCULATE_IMPEDANCE).unwrap();
+    let layers = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let params = json!({
+        "signal_layer": layers[0], "reference_layers": [layers[1]],
+        "topology": "surface_microstrip", "mode": "inverse_width", "target_z0_milliohm": 1,
+    });
+    assert!(crate::check_params(command, &params).is_ok());
+    let mut stripline = params.clone();
+    stripline["topology"] = json!("edge_coupled_stripline");
+    stripline["mode"] = json!("inverse_gap");
+    stripline["reference_layers"] = json!([layers[1], layers[2]]);
+    stripline["target_zdiff_milliohm"] = json!(1_000_000_000_u64);
+    assert!(crate::check_params(command, &stripline).is_ok());
+    for (field, value) in [
+        ("topology", json!("unknown")),
+        ("mode", json!("reverse")),
+        ("reference_layers", json!([])),
+        ("reference_layers", json!([layers[1], layers[2], layers[3]])),
+        ("reference_layers", json!([layers[1], layers[1]])),
+        ("reference_layers", json!([Uuid::nil()])),
+        ("target_z0_milliohm", json!(0)),
+        ("target_zdiff_milliohm", json!(-1)),
+    ] {
+        let mut invalid = params.clone();
+        invalid[field] = value;
+        assert!(matches!(crate::check_params(command, &invalid), Err(CommandError::InvalidParams(_))), "{invalid}");
     }
 }
 
