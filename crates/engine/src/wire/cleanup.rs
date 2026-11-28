@@ -34,8 +34,8 @@ const MAX_CHANNELS: i64 = 256;
 const CROSSING_COST: i64 = 30;
 /// What one bend costs, in grid steps of extra length.
 const BEND_COST: i64 = 10;
-/// Most candidate-to-neighbor route comparisons in one cleanup, so a dense selection is
-/// refused instead of stalling the caller.
+/// Most checks of a route leg against a neighboring wire point, obstacle, pin contact or
+/// named anchor in one cleanup, so a dense selection is refused instead of stalling the caller.
 const WORK_BUDGET: usize = 64_000_000;
 /// Rounds over the selection. Later rounds let a wire use room an earlier reroute freed.
 const PASSES: usize = 3;
@@ -216,6 +216,21 @@ impl Scene {
         Self { obstacles, contacts, anchors }
     }
 
+    /// The part of the scene a route inside the box `low..=high` can meet: obstacles reaching
+    /// into the box, and contacts and anchors inside it. Scoring a route that stays inside the
+    /// box against this part gives the same result as scoring it against the whole scene.
+    fn within(&self, low: Point, high: Point) -> Self {
+        let inside = |at: &Point| low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm;
+        let reaches = |obstacle: &Obstacle| {
+            obstacle.low.x_nm <= high.x_nm && obstacle.high.x_nm >= low.x_nm && obstacle.low.y_nm <= high.y_nm && obstacle.high.y_nm >= low.y_nm
+        };
+        Self {
+            obstacles: self.obstacles.iter().copied().filter(reaches).collect(),
+            contacts: self.contacts.iter().copied().filter(inside).collect(),
+            anchors: self.anchors.iter().copied().filter(inside).collect(),
+        }
+    }
+
     /// The named anchors a route runs through, in scene order.
     fn held(&self, path: &[Point]) -> Vec<Point> {
         self.anchors.iter().copied().filter(|at| path_contains_point(path, *at)).collect()
@@ -309,18 +324,17 @@ impl Project {
                 if current.len() < 2 || current[0] == current[current.len() - 1] {
                     continue;
                 }
-                // Only routes reaching into the box of every candidate can touch or cross one.
-                let reach = bounds(current.iter().copied()).map(|(low, high)| {
-                    let margin = (CHANNEL_MARGIN + 1) * GRID_NM;
-                    (
-                        Point { x_nm: low.x_nm.saturating_sub(margin), y_nm: low.y_nm.saturating_sub(margin) },
-                        Point { x_nm: high.x_nm.saturating_add(margin), y_nm: high.y_nm.saturating_add(margin) },
-                    )
-                });
+                // Every candidate stays inside this box, so only routes, obstacles, contacts
+                // and anchors reaching into it can touch or cross one.
+                let Some((low, high)) = bounds(current.iter().copied()) else { continue };
+                let margin = (CHANNEL_MARGIN + 1) * GRID_NM;
+                let (min, max) = (
+                    Point { x_nm: low.x_nm.saturating_sub(margin), y_nm: low.y_nm.saturating_sub(margin) },
+                    Point { x_nm: high.x_nm.saturating_add(margin), y_nm: high.y_nm.saturating_add(margin) },
+                );
                 let near = |route: &[Point]| {
-                    bounds(route.iter().copied()).zip(reach).is_some_and(|((low, high), (min, max))| {
-                        low.x_nm <= max.x_nm && high.x_nm >= min.x_nm && low.y_nm <= max.y_nm && high.y_nm >= min.y_nm
-                    })
+                    bounds(route.iter().copied())
+                        .is_some_and(|(low, high)| low.x_nm <= max.x_nm && high.x_nm >= min.x_nm && low.y_nm <= max.y_nm && high.y_nm >= min.y_nm)
                 };
                 let others: Vec<&[Point]> = routes
                     .iter()
@@ -328,18 +342,28 @@ impl Project {
                     .filter(|(other, route)| *other != index && route.len() >= 2 && near(route))
                     .map(|(_, route)| route.as_slice())
                     .collect();
-                let kept = scene.score(current, &others);
-                let held = scene.held(current);
+                let local = scene.within(min, max);
                 let candidates = candidates(current[0], current[current.len() - 1], current);
-                // Charged per pair of legs compared; a candidate has at most three legs.
+                // Charged before scoring: one scan of the scene for the box, then every leg
+                // against every nearby wire point, obstacle, contact and anchor. A candidate
+                // has at most three legs.
                 let legs = candidates.len().saturating_mul(3).saturating_add(current.len());
-                let around = others.iter().map(|other| other.len()).sum::<usize>().saturating_add(scene.anchors.len());
-                budget = budget.checked_sub(legs.saturating_mul(around)).ok_or_else(dense)?;
+                let around = others
+                    .iter()
+                    .map(|other| other.len())
+                    .sum::<usize>()
+                    .saturating_add(local.obstacles.len())
+                    .saturating_add(local.contacts.len())
+                    .saturating_add(local.anchors.len());
+                let scanned = scene.obstacles.len().saturating_add(scene.contacts.len()).saturating_add(scene.anchors.len());
+                budget = budget.checked_sub(legs.saturating_mul(around).saturating_add(scanned)).ok_or_else(dense)?;
+                let kept = local.score(current, &others);
+                let held = local.held(current);
                 // The current route wins ties, then the earliest candidate.
                 let best = candidates
                     .into_iter()
-                    .filter(|path| scene.held(path) == held)
-                    .map(|path| (scene.score(&path, &others), path))
+                    .filter(|path| local.held(path) == held)
+                    .map(|path| (local.score(&path, &others), path))
                     .filter(|(score, _)| !score.blocked && *score < kept)
                     .min_by_key(|(score, _)| *score);
                 if let Some((_, path)) = best {

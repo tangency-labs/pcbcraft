@@ -11,12 +11,13 @@ tracks are not affected.
    and choose **Clean Up Wire…** for that wire alone.
 3. Review the bend and crossing counts and the **Before** and **After** drawings.
    Both drawings frame the same part of the sheet, with the redrawn wires
-   highlighted.
+   highlighted. A junction is drawn as a dot; wires that only cross have none.
 4. Choose **Clean Up** to apply, or **Cancel** to leave the sheet as it is.
 
 Applying is one undo step and keeps the wires selected. When cleanup finds no
 better route, the review says so and offers no **Clean Up**. If the project or
-view changed while the review was open, choose **Clean Up Wires…** again.
+view changed while the review was open, choose **Cancel**, then choose
+**Clean Up Wires…** again.
 
 ## Commands
 
@@ -70,10 +71,11 @@ gives the same result in the preview, the command and every client.
 
 ## Limits
 
-- Routes have at most two bends. A connection that needs more keeps its drawing.
+- Cleanup only tries routes with at most two bends. A connection that needs more
+  keeps its drawing.
 - Label boxes use an estimated name width and ignore an authored text offset.
 - Hierarchical label text and symbol field text are not treated as obstacles.
-- The drawings in the review omit named-net labels and are left out for a sheet too
-  large to draw; the counts are still shown.
+- The drawings in the review are left out for a sheet too large to draw; the counts
+  are still shown.
 - Crossings that need a symbol to move or a wire to become a label stay; the
   preview's `after.crossings` shows how many remain.

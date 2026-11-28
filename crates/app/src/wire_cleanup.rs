@@ -17,7 +17,7 @@ use serde_json::json;
 const DRAWING_HEIGHT: f32 = 200.0;
 
 /// Shown in place of Clean Up once the review no longer matches its view or revision.
-const STALE: &str = "View or project changed; choose Clean Up Wires again to continue.";
+const STALE: &str = "View or project changed. Cancel, then choose Clean Up Wires again.";
 
 /// The engine's plan with a drawing of the sheet before and after it.
 #[derive(Debug)]

@@ -20,6 +20,11 @@ struct Symbol {
 pub(crate) struct Thumbnail {
     symbols: Vec<Symbol>,
     wires: Vec<Vec<Pos2>>,
+    /// Where three or more wire ends meet. A crossing without a junction is not listed, so
+    /// the two stay distinguishable.
+    junctions: Vec<Pos2>,
+    /// Local and global net labels, each with whether a wire or pin touches its anchor.
+    net_labels: Vec<(pcbcraft_engine::net_labels::Label, bool)>,
     blocks: Vec<(Rect, String)>,
     labels: Vec<(Pos2, String, pcbcraft_engine::hierarchy::Direction, pcbcraft_engine::schematic::PinOrientation)>,
     /// The sheet's paper and its frame lines, in grid steps. Frame texts are too small to read
@@ -76,6 +81,18 @@ impl Thumbnail {
             }
             wires.push(path);
         }
+        let ends = wires::junction_ends(project);
+        let junctions = project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|ends| *ends >= 3)).map(|(_, at)| grid_pos(at)).collect();
+        let attached = crate::net_labels::attached(project);
+        let mut net_labels = Vec::new();
+        for label in project.net_labels() {
+            points += label.name.len();
+            if points > MAX_POINTS {
+                return None;
+            }
+            bounds = bounds.union(Rect::from_pos(grid_pos(label.at)));
+            net_labels.push((label.clone(), attached.contains(&label.id)));
+        }
         let blocks = project
             .sheet_symbols()
             .iter()
@@ -103,12 +120,12 @@ impl Thumbnail {
         if let Some((sheet, _)) = &paper {
             bounds = bounds.union(*sheet);
         }
-        Some(Self { symbols, wires, blocks, labels, paper, bounds })
+        Some(Self { symbols, wires, junctions, net_labels, blocks, labels, paper, bounds })
     }
 
     /// An empty saved schematic has its own placeholder rather than pretending a load failed.
     pub(crate) fn is_empty(&self) -> bool {
-        self.symbols.is_empty() && self.wires.is_empty() && self.blocks.is_empty() && self.labels.is_empty()
+        self.symbols.is_empty() && self.wires.is_empty() && self.net_labels.is_empty() && self.blocks.is_empty() && self.labels.is_empty()
     }
 
     /// Fit saved geometry and paper in the card using the resolved personal appearance, like
@@ -139,6 +156,8 @@ impl Thumbnail {
     }
 
     /// Paint the part of the drawing inside `frame`, in grid steps, fitted to `rect`.
+    /// Junction dots scale with the drawing. Net labels follow the canvas zoom threshold for
+    /// label text, so a card that fits a whole sheet stays free of unreadable names.
     fn paint_frame(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance, frame: Rect, emphasized: &[Vec<Point>]) {
         if self.is_empty() || !rect.is_positive() {
             return;
@@ -168,6 +187,21 @@ impl Thumbnail {
         }
         for (at, name, direction, orientation) in &self.labels {
             crate::hierarchy::paint_label(&painter, screen(*at), name, *direction, *orientation, step, t.schematic_wire);
+        }
+        if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
+            for (label, attached) in &self.net_labels {
+                pcbcraft_chrome::net_label::paint_with_text(
+                    &painter,
+                    screen(grid_pos(label.at)),
+                    &label.name,
+                    crate::net_labels::visual(label.style),
+                    label.rotation,
+                    step,
+                    t.text,
+                    *attached,
+                    crate::net_labels::visual_text(label, step).as_ref(),
+                );
+            }
         }
         for symbol in &self.symbols {
             let placement = &symbol.placement;
@@ -200,6 +234,11 @@ impl Thumbnail {
                 Stroke::new(2.0 * theme::SCHEMATIC_PREVIEW_STROKE, t.accent),
             ));
         }
+        // Dots go on top so a junction on an emphasized route stays visible.
+        let dot = (theme::SCHEMATIC_JUNCTION_RADIUS * step / theme::SCHEMATIC_GRID_SPACING).max(theme::SCHEMATIC_PREVIEW_STROKE);
+        for at in &self.junctions {
+            painter.circle_filled(screen(*at), dot, t.schematic_wire);
+        }
     }
 }
 
@@ -228,6 +267,47 @@ mod tests {
         assert!(!preview.is_empty());
         assert!(preview.bounds.is_finite());
         assert_eq!(preview.blocks[0].1, "Child");
+    }
+
+    /// A review drawing marks the junction of three wire ends with one dot, leaves a plain
+    /// crossing unmarked and shows local and global net labels by name.
+    #[test]
+    fn focused_drawing_marks_junctions_and_shows_net_labels() {
+        let p = |x: i64, y: i64| Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Review"})).unwrap();
+        // The branch splits the trunk at (5, 0), where three ends then meet; the last wire
+        // only crosses the trunk.
+        let draw = |session: &mut Session, from: serde_json::Value, to: Point| {
+            session.apply(pcbcraft_engine::DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+        };
+        draw(&mut session, json!(p(0, 0)), p(10, 0));
+        let trunk = session.project().unwrap().wires()[0].id();
+        draw(&mut session, json!({"wire":trunk,"at":p(5, 0)}), p(5, 5));
+        draw(&mut session, json!(p(2, -3)), p(2, 3));
+        for (name, style, at) in [("SIG", "local", p(8, 0)), ("VBUS", "global", p(5, 5))] {
+            let params = json!({"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+            session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+        }
+        let preview = Thumbnail::new(session.project().unwrap()).unwrap();
+        assert_eq!(preview.junctions, [grid_pos(p(5, 0))]);
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::fonts::install(&ctx);
+        ctx.begin_pass(egui::RawInput::default());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        preview.paint_focused(&ctx.layer_painter(egui::LayerId::background()), rect, Default::default(), &[p(0, -3), p(10, 5)], &[]);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert_eq!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Circle(_))).count(), 1);
+        let text: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains(&"SIG") && text.contains(&"VBUS"), "{text:?}");
     }
 
     /// Home previews use saved visibility and optional field content rather than reconstructing

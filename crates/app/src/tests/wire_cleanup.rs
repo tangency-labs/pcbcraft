@@ -65,7 +65,7 @@ fn cleanup_review_stops_offering_a_stale_plan() {
     h.state_mut().session.apply(DRAW_WIRE, &far).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::WireCleanup(_)));
-    h.get_by_label("View or project changed; choose Clean Up Wires again to continue.");
+    h.get_by_label("View or project changed. Cancel, then choose Clean Up Wires again.");
     h.get_by_label("Bends: 4 → 0");
     assert!(h.get_by_label("Clean Up").accesskit_node().is_disabled());
 }
