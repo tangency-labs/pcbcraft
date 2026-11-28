@@ -22,6 +22,8 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
+    #[cfg(not(target_arch = "wasm32"))]
     RemoveRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
     ClearRecent,
@@ -69,6 +71,10 @@ impl PcbApp {
             rows.push(("home:save_as", "Save As…", key(&SAVE_AS), can_save, Some(Action::SaveAs)));
         }
         let first_save = 3;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.project().is_none() {
+            rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
+        }
         rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
         let first_app = rows.len();
         rows.push(("home:preferences", "Preferences", ui.ctx().format_shortcut(&COMMAND_COMMA), true, Some(Action::Preferences)));
@@ -79,7 +85,12 @@ impl PcbApp {
             if index == first_save || index == first_app {
                 home::separator(ui);
             }
-            if home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled).clicked() {
+            let response = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(picked, Some(Action::Recovery)) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &response, id, enabled);
+            }
+            if response.clicked() {
                 *action = picked;
             }
         }
@@ -197,6 +208,8 @@ impl PcbApp {
             Action::ClearRecent => self.files.recent.clear(),
             #[cfg(not(target_arch = "wasm32"))]
             Action::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Recovery => self.open_recovery_offer(ctx),
         }
     }
 }

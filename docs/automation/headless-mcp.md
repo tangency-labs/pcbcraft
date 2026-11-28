@@ -296,3 +296,26 @@ stay fixed, and the entire group is one undo step. Duplicate/unknown, already
 placed, excluded or pending assignments refuse the whole command. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
+
+## Headless recovery
+
+`pcbcraft-cli recovery list [PROJECT_UUID]` prints JSON with entry IDs, project
+UUIDs when known and modification times. `pcbcraft-cli recovery accept ENTRY_ID`
+opens the selected entry as an unsaved session on stdio MCP; it never changes
+its original project. Closing this session keeps the entry. Use
+`pcbcraft-cli recovery discard ENTRY_ID` to remove it explicitly.
+
+To make these decisions through MCP, start `pcbcraft-cli mcp --recovery`. This
+opts an empty headless session into the local recovery store. Discover and run
+`project.recovery_list` (optional `project_id`), `project.recover` (`id`) and
+`project.recovery_discard` (`id`) through `list_commands` and `execute`.
+The session can edit, so discovery reports `scope: "edit"`; `--recovery` cannot be
+combined with `--read-only` or `--project`.
+`project.recover` refuses to replace any open project and reports whether it
+could only recover part of the journal. By default it includes the recovered
+session inspection. Pass `inspect: false` to get the revision and recovery
+metadata without inspecting the project. A claimed entry cannot be discarded
+while its recovered session is running. Ordinary headless and connected MCP
+sessions do not expose the store. See the [storage and failure rules][recovery].
+
+[recovery]: ../formats/native-project-storage.md#opening-abandoned-work

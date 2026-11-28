@@ -1,0 +1,159 @@
+//! The opt-in headless adapter for the same recovery operations used at desktop startup.
+
+use std::path::PathBuf;
+
+use pcbcraft_engine::{SessionScope, command_api, error_codes::ErrorCode};
+use pcbcraft_mcp::{Backend, Failure, Headless};
+use pcbcraft_storage::recovery::{
+    self, Stop,
+    offer::{self, Claim},
+};
+use serde_json::{Value, json};
+
+/// A disposable headless editor. Recovery can only start in an empty session and the original
+/// entry remains locked until the session ends. Closing this session never deletes the entry.
+pub(super) struct Workspace {
+    dir: PathBuf,
+    headless: Headless,
+    _source: Option<Claim>,
+}
+
+/// Recovery metadata that does not require inspecting the recovered design.
+pub(super) struct Opened {
+    pub(super) partial: bool,
+    commands_replayed: usize,
+}
+
+impl Workspace {
+    /// Resolve the same per-user store used at desktop startup.
+    pub(super) fn new() -> Result<Self, String> {
+        let dir = recovery::default_dir().ok_or("No recovery folder is configured; set PCBCRAFT_RECOVERY_DIR.")?;
+        Ok(Self { dir, headless: Headless::default(), _source: None })
+    }
+
+    /// List metadata without opening a saved project or decoding a recovery snapshot.
+    pub(super) fn list(&self, project_id: Option<&str>) -> Result<Value, String> {
+        let entries = offer::list(&self.dir, project_id)?;
+        Ok(json!({"entries": entries}))
+    }
+
+    /// Open a separate in-memory session without overwriting or consuming the source. Refuse
+    /// to replace any project, so an agent cannot lose outstanding in-memory edits this way.
+    pub(super) fn accept(&mut self, id: &str) -> Result<Opened, String> {
+        if self._source.is_some() || self.headless.has_project() {
+            return Err("Recovery requires an empty session. Start a separate recovery session.".into());
+        }
+        let (claim, recovered) = offer::recover(&self.dir, id)?;
+        let partial = !matches!(recovered.stop, None | Some(Stop::OtherSnapshot));
+        self.headless = Headless::with_project(recovered.project);
+        self._source = Some(claim);
+        Ok(Opened { partial, commands_replayed: recovered.commands.len() })
+    }
+
+    /// Discard exactly the selected abandoned entry; a live owner always causes refusal.
+    pub(super) fn discard(&self, id: &str) -> Result<(), String> {
+        offer::discard(&self.dir, id)
+    }
+}
+
+impl Backend for Workspace {
+    /// Route direct command calls through the same catalog and execution as the MCP tools.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        match method {
+            "engine.commands" => self.command_catalog().map(|(commands, _)| commands),
+            "engine.execute" => self.execute(params).map(|(result, _)| result),
+            _ => self.headless.call(method, params),
+        }
+    }
+
+    /// Extend only the opt-in catalog, preserving the serving headless API metadata.
+    fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
+        let (mut commands, metadata) = self.headless.command_catalog()?;
+        let items = commands.as_array_mut().ok_or("Headless command discovery returned no catalog.")?;
+        items.extend([
+            descriptor(offer::LIST, "List recovery entries", "List unlocked recovery entries, optionally for one project UUID.", "project_id", false),
+            descriptor(
+                offer::RECOVER,
+                "Recover project",
+                "Open one entry as an unsaved session without replacing the saved project or deleting the entry.",
+                "id",
+                true,
+            ),
+            descriptor(
+                offer::DISCARD,
+                "Discard recovery",
+                "Permanently remove the selected abandoned entry without touching the saved project.",
+                "id",
+                true,
+            ),
+        ]);
+        Ok((commands, metadata))
+    }
+
+    /// Use the current command API for recovery IDs. Delegate every other command and its
+    /// warnings to Headless; the wrapper must not reinterpret an ordinary request.
+    fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        let Some(id @ (offer::LIST | offer::RECOVER | offer::DISCARD)) = request.get("command").and_then(Value::as_str) else {
+            return self.headless.execute(request);
+        };
+        command_api::check_version(id, request.get("version").unwrap_or(&Value::Null), command_api::COMMAND_API_VERSION)?;
+        let inputs = request.get("params").unwrap_or(&Value::Null);
+        let invalid = |message| Failure::new(ErrorCode::InvalidParams, message);
+        let result = if id == offer::LIST {
+            self.list(argument(inputs, "project_id", false).map_err(invalid)?)?
+        } else {
+            let entry = argument(inputs, "id", true).map_err(invalid)?.ok_or_else(|| invalid("Missing recovery id.".into()))?;
+            if id == offer::RECOVER {
+                let opened = self.accept(entry)?;
+                let mut result = serde_json::Map::new();
+                result.insert("unsaved".into(), json!(true));
+                result.insert("partial".into(), json!(opened.partial));
+                result.insert("recovery_commands_replayed".into(), json!(opened.commands_replayed));
+                if request.get("inspect").and_then(Value::as_bool) == Some(false) {
+                    result.insert("revision".into(), json!(self.headless.revision()));
+                } else {
+                    result.insert("session".into(), self.headless.call("project.inspect", json!({}))?);
+                }
+                Value::Object(result)
+            } else {
+                self.discard(entry)?;
+                json!({"discarded": true})
+            }
+        };
+        Ok((result, Vec::new()))
+    }
+
+    /// Report the wrapped session's fixed edit scope, as an ordinary headless session does.
+    fn scope(&self) -> Option<SessionScope> {
+        self.headless.scope()
+    }
+
+    /// Distinguish explicit local recovery access from normal headless or live MCP.
+    fn describe(&self) -> String {
+        "a headless recovery session with access to the local recovery folder, not a live editor".into()
+    }
+}
+
+/// Describe one host command in the same shape that `list_commands` and `describe_command` use.
+fn descriptor(id: &str, title: &str, summary: &str, key: &str, required: bool) -> Value {
+    let required = if required { vec![key] } else { Vec::new() };
+    json!({"id": id, "title": title, "summary": summary,
+        "params": {"type": "object", "properties": {(key): {"type": "string"}}, "required": required, "additionalProperties": false}})
+}
+
+/// Refuse malformed or unknown inputs before any filesystem decision; omitted optional input
+/// is allowed so `project.recovery_list` can find all entries.
+fn argument<'a>(inputs: &'a Value, key: &str, required: bool) -> Result<Option<&'a str>, String> {
+    if inputs.is_null() && !required {
+        return Ok(None);
+    }
+    let object = inputs.as_object().ok_or("Recovery command parameters must be an object.")?;
+    if object.keys().any(|name| name != key) {
+        return Err(format!("Recovery command only accepts `{key}`."));
+    }
+    match object.get(key) {
+        None if !required => Ok(None),
+        Some(value) => value.as_str().map(Some).ok_or_else(|| format!("`{key}` must be a string.")),
+        None => Err(format!("Recovery command needs `{key}`.")),
+    }
+}

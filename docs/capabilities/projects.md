@@ -16,6 +16,9 @@
   requests](../formats/native-project-storage.md#recovery-snapshots-and-timed-saves) in the recovery store, off
   by default or at 1, 5 or 10 minute intervals, with bounded retention and documented I/O failure
   limits.
+- [Startup and headless recovery
+  decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
+  explicitly discard an abandoned entry.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
@@ -27,7 +30,8 @@
 
 ### Remaining scope
 
-- Local recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browser recovery and local saved-version history; recovery tracking:
+  [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
 
 ## Navigation
 

@@ -597,7 +597,7 @@ fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
         });
         settings::hint(
             ui,
-            "Keeps a copy of unsaved work in a recovery folder outside the project, renewed at this interval and right after a slow change. Off keeps nothing. Copies left by earlier sessions are removed after 14 days. Restoring a copy after a crash is not available yet.",
+            "Keeps a copy of unsaved work in a recovery folder outside the project, renewed at this interval and right after a slow change. Off keeps nothing. Copies left by earlier sessions are removed after 14 days. Desktop startup offers abandoned recovery entries without changing saved projects.",
         );
     });
     settings::section(ui, "Project", |ui| {

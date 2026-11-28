@@ -133,6 +133,16 @@ impl Headless {
     pub(crate) fn with_command_api(api_version: u32, deprecations: &'static [Deprecation]) -> Self {
         Self { api_version, deprecations, ..Self::default() }
     }
+
+    /// Check occupancy without inspecting or traversing the open project.
+    pub fn has_project(&self) -> bool {
+        self.session.project().is_some()
+    }
+
+    /// Return the current session revision without inspecting the project.
+    pub fn revision(&self) -> u64 {
+        self.session.revision()
+    }
 }
 
 impl Backend for Headless {

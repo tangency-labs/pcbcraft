@@ -8,11 +8,20 @@ use pcbcraft_mcp::{
     live::{Remote, TOKEN_ENV},
 };
 
+mod recovery;
+
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
+       pcbcraft-cli mcp --recovery
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
+                        --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
+       pcbcraft-cli recovery list [PROJECT_UUID]
+       pcbcraft-cli recovery accept ENTRY_ID
+                        Open an unsaved recovery copy and serve MCP on stdin and stdout.
+       pcbcraft-cli recovery discard ENTRY_ID
+                        Permanently remove just the specified recovery entry.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -47,6 +56,14 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, options @ ..] if command == "recovery" => {
+            let Some(action) = recovery_options(options) else {
+                eprintln!("{}", usage());
+                return ExitCode::from(2);
+            };
+            recovery_command(action)
+        }
+        [command, flag] if command == "mcp" && flag == "--recovery" => recovery::Workspace::new().and_then(|workspace| serve(Box::new(workspace))),
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -114,6 +131,44 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Resu
         println!("  left out or changed: {note} ({count}×)");
     }
     Ok(())
+}
+
+enum RecoveryAction<'a> {
+    List(Option<&'a std::ffi::OsStr>),
+    Accept(&'a std::ffi::OsStr),
+    Discard(&'a std::ffi::OsStr),
+}
+
+/// Match recovery CLI options before opening the store so usage errors exit with code 2.
+fn recovery_options(options: &[OsString]) -> Option<RecoveryAction<'_>> {
+    match options {
+        [action] if action == "list" => Some(RecoveryAction::List(None)),
+        [action, project] if action == "list" => Some(RecoveryAction::List(Some(project))),
+        [action, id] if action == "accept" => Some(RecoveryAction::Accept(id)),
+        [action, id] if action == "discard" => Some(RecoveryAction::Discard(id)),
+        _ => None,
+    }
+}
+
+/// Use the same decisions as the desktop and opt-in MCP. Accept delegates subsequent
+/// inspection and editing to a new stdio session, with no automatic write or discard.
+fn recovery_command(action: RecoveryAction<'_>) -> Result<(), String> {
+    let mut workspace = recovery::Workspace::new()?;
+    match action {
+        RecoveryAction::List(None) => workspace.list(None).map(|entries| println!("{entries}")),
+        RecoveryAction::List(Some(project)) => {
+            workspace.list(Some(project.to_str().ok_or("Expected a project UUID.")?)).map(|entries| println!("{entries}"))
+        }
+        RecoveryAction::Accept(id) => {
+            let opened = workspace.accept(id.to_str().ok_or("Expected a recovery entry ID.")?)?;
+            if opened.partial {
+                eprintln!("Recovered the last readable state; some later changes could not be recovered.");
+            }
+            eprintln!("Recovery opened without saving; serving MCP on stdin and stdout.");
+            serve(Box::new(workspace))
+        }
+        RecoveryAction::Discard(id) => workspace.discard(id.to_str().ok_or("Expected a recovery entry ID.")?),
+    }
 }
 
 /// Read headless options in either order, refusing duplicates and all live-only options.

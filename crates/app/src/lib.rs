@@ -78,6 +78,8 @@ mod project_files;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery_offer;
 mod render_workspace;
 mod requirement_input;
 mod ribbon;
@@ -318,6 +320,8 @@ enum Dialog {
     NewLibrary(library_editors::publishing::NewLibrary),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
+    #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
     OpenLocation,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
@@ -433,6 +437,8 @@ pub struct PcbApp {
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery: recovery_offer::Startup,
 }
 
 /// The Schematic workspace's ribbon tabs, in order.
@@ -523,8 +529,8 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 
 impl PcbApp {
     /// Start on Home with no project loaded, restoring settings and desktop recent paths.
-    /// Restoring history does not read project files.
-    /// Successful New/Open actions enter the workspace; cancelling them leaves Home visible.
+    /// Recent history does not read project files. Desktop startup independently scans for
+    /// abandoned recovery entries without delaying Home.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Home uses custom fonts on its first frame; installing during that frame is too late.
         pcbcraft_chrome::install(&cc.egui_ctx);
@@ -548,6 +554,8 @@ impl PcbApp {
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             files: project_files::ProjectFiles::with_recent(cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref()),
+            #[cfg(not(target_arch = "wasm32"))]
+            recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
                 cc.storage.and_then(|s| s.get_string(ASSISTANT_LAYOUT_KEY)).as_deref(),
@@ -2822,6 +2830,8 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Recovery => self.recovery_dialog(ctx),
             Dialog::Preferences(mut window) => {
                 let shortcuts = shortcut_list(ctx, self.preferences.navigation);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3032,12 +3042,21 @@ impl PcbApp {
                     self.message = None;
                     self.file_notice = Some(self.files.open_notice());
                 }
-                project_files::Update::Message(text) => self.file_notice = Some(text),
+                project_files::Update::Message(text) => {
+                    // On desktop this outcome is a completed save, not a picker cancel.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !self.files.dirty(&self.session) {
+                        self.recovery.saved(&self.session, ctx);
+                    }
+                    self.file_notice = Some(text);
+                }
                 project_files::Update::Error(error) => self.message = Some(error),
             }
             self.repaint_editors(ctx);
         }
         self.finish_waiting(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_startup_recovery(ctx);
     }
 
     /// Native timers must run even when the window has no paint pass.
@@ -3432,6 +3451,7 @@ impl eframe::App for PcbApp {
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
         self.autosave.finish(&mut self.session, approved);
+        self.recovery.finish_cleanup();
     }
 }
 

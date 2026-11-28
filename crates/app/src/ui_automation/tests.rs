@@ -2051,3 +2051,104 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Home's recovery entry and the startup recovery modal expose stable targets for listing,
+/// confirmation, discard, pagination and recovery without duplicate row handles.
+#[test]
+fn named_recovery_controls_list_discard_paginate_and_recover() {
+    use pcbcraft_engine::{Session, persistence::encode_documents};
+    use pcbcraft_storage::recovery::{EditJournal, new_entry_id};
+
+    let store = tempfile::tempdir().unwrap();
+    let make_entry = |name: &str| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": name})).unwrap();
+        let project = session.snapshot().unwrap();
+        let id = new_entry_id(&project);
+        drop(EditJournal::create(store.path(), &id, encode_documents(project).unwrap()).unwrap());
+        id
+    };
+    let wait_recovery = |h: &mut Harness<'_, PcbApp>| {
+        while h.state().recovery.busy() {
+            h.state_mut().recovery.wait_for_job();
+            h.run();
+        }
+    };
+
+    let first_id = make_entry("First recovered");
+    let second_id = make_entry("Second recovered");
+
+    let mut h = ready();
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.state_mut().recovery.set_test_dir(store.path().to_owned());
+    h.run();
+
+    let home_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:recovery"})).unwrap();
+    let names: Vec<_> = home_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(names, vec!["home:recovery"]);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::Recovery));
+
+    let dialog_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:"})).unwrap();
+    let dialog_names: Vec<_> = dialog_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    for expected in [
+        format!("startup_recovery:entry:{first_id}:recover"),
+        format!("startup_recovery:entry:{first_id}:discard"),
+        format!("startup_recovery:entry:{second_id}:recover"),
+        format!("startup_recovery:entry:{second_id}:discard"),
+        "startup_recovery:refresh".into(),
+        "startup_recovery:keep".into(),
+    ] {
+        assert!(dialog_names.contains(&expected.as_str()), "missing {expected} in {dialog_names:?}");
+    }
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    let confirm_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"startup_recovery:confirm_"})).unwrap();
+    let confirm_names: Vec<_> = confirm_handles["handles"].as_array().unwrap().iter().filter_map(|item| item["name"].as_str()).collect();
+    assert!(confirm_names.contains(&"startup_recovery:confirm_discard"));
+    assert!(confirm_names.contains(&"startup_recovery:confirm_back"));
+
+    click_handle(&mut h, "startup_recovery:confirm_back");
+    assert!(store.path().join(format!("{second_id}.pc")).is_file());
+
+    click_handle(&mut h, &format!("startup_recovery:entry:{second_id}:discard"));
+    click_handle(&mut h, "startup_recovery:confirm_discard");
+    wait_recovery(&mut h);
+    assert!(!store.path().join(format!("{second_id}.pc")).exists());
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().home);
+
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    click_handle(&mut h, &format!("startup_recovery:entry:{first_id}:recover"));
+    wait_recovery(&mut h);
+    assert!(!h.state().home);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().session.project().unwrap().name, "First recovered");
+    assert!(h.state().files.dirty(&h.state().session));
+    assert!(store.path().join(format!("{first_id}.pc")).is_file());
+
+    h.state_mut().session.close_project();
+    h.state_mut().show_home();
+    h.run();
+    for index in 0..6 {
+        make_entry(&format!("Extra {index}"));
+    }
+    click_handle(&mut h, "home:recovery");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:next");
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:next"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:previous");
+    click_handle(&mut h, "startup_recovery:refresh");
+    wait_recovery(&mut h);
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"startup_recovery:previous"}})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "startup_recovery:keep");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}

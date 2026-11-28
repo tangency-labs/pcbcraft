@@ -3867,6 +3867,24 @@ impl HistoryEntry {
     }
 }
 
+/// A validated snapshot prepared for opening in an empty session. The host can prepare it
+/// on a file worker, then install it without scanning project objects on the UI thread.
+#[derive(Debug)]
+pub struct PreparedOpen {
+    project: Arc<Project>,
+    highest: u64,
+}
+
+impl PreparedOpen {
+    /// Reserve numeric IDs and normalize the sheet projection before crossing to the UI.
+    pub fn for_empty_session(project: Arc<Project>) -> Self {
+        let project = Project::with_allocation_watermark(project, None);
+        let highest = project.highest_id();
+        let project = if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) };
+        Self { project, highest }
+    }
+}
+
 /// The open project and its history. Editor views share this authority; headless MCP owns a
 /// separate session. Window placement and navigation are not part of the project history.
 #[derive(Debug)]
@@ -3952,15 +3970,31 @@ impl Session {
     /// A sheet projection is normalized to the first sheet without changing authored documents.
     /// Restoring this live project's older content retains its adopted allocation watermark.
     pub fn open_snapshot(&mut self, project: Arc<Project>) {
+        let project = self.retain_allocation_watermark(project);
+        let highest = project.highest_id();
+        let project = if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) };
+        self.install_open(PreparedOpen { project, highest });
+    }
+
+    /// Install a worker-prepared opening without replacing an existing project or its watermark.
+    /// Retain the session's monotonic revision, observer, libraries and runtime identity.
+    pub fn open_prepared_if_empty(&mut self, prepared: PreparedOpen) -> bool {
+        if self.project.is_some() {
+            return false;
+        }
+        self.install_open(prepared);
+        true
+    }
+
+    /// Install the prepared project and reset session-local history and caches.
+    fn install_open(&mut self, PreparedOpen { project, highest }: PreparedOpen) {
         self.clearance_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
-        let project = self.retain_allocation_watermark(project);
-        let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
-        self.project = Some(if project.sheet_index == 0 { project } else { Arc::new(Project { sheet_index: 0, ..Project::clone(&project) }) });
+        self.project = Some(project);
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;

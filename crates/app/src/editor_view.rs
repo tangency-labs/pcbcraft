@@ -988,11 +988,15 @@ impl EditorView {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
             }
-            let placed: std::collections::BTreeSet<_> =
-                self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
-            self.board.selection.retain(|id| placed.contains(id));
-            if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
-                self.board.reference = Default::default();
+            // A freshly bound view has neither selection. Do not enumerate the whole PCB
+            // just to prune an empty selection and reference.
+            if !self.board.selection.is_empty() || self.board.reference.selected.is_some() {
+                let placed: std::collections::BTreeSet<_> =
+                    self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
+                self.board.selection.retain(|id| placed.contains(id));
+                if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
+                    self.board.reference = Default::default();
+                }
             }
             let board = self.board.target.and_then(|target| project.board_view(target));
             if snapshot_changed
