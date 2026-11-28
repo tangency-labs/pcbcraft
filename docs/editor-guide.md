@@ -1132,7 +1132,8 @@ PCBcraft saves and verifies the archive, switches to it, and keeps the original
 folder by default. Select **Move original folder to Trash** if you want to retire
 the folder after archiving. If the folder is in a Git working tree, contains other
 files, or has changed on disk, PCBcraft saves the archive and explains why it
-kept the original folder.
+kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
+for example on a network drive, is also kept instead of being deleted.
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
