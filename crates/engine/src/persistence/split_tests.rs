@@ -613,9 +613,31 @@ fn newer_document_formats_are_refused_as_newer() {
     assert_eq!(packed_refusals.0, packed_refusals.1);
 }
 
+/// Drive test encoder steps to completion, returning an error if the call limit is exhausted.
+fn bounded_document_steps(label: &str, max_calls: usize, mut step: impl FnMut() -> Result<Option<Documents>, String>) -> Result<Documents, String> {
+    for _ in 0..max_calls {
+        if let Some(encoded) = step()? {
+            return Ok(encoded);
+        }
+    }
+    Err(format!("{label} did not finish within {max_calls} calls"))
+}
+
+/// An encoder that keeps yielding without completing is rejected at the call limit.
+#[test]
+fn bounded_document_steps_rejects_a_stalled_encoder() {
+    let mut calls = 0;
+    let stalled = bounded_document_steps("stalled save", 3, || {
+        calls += 1;
+        Ok(None)
+    });
+    assert_eq!(stalled, Err("stalled save did not finish within 3 calls".to_owned()));
+    assert_eq!(calls, 3);
+}
+
 /// Generated-leg matching indexes sheet wires and scans legs within the step batch budget,
-/// finishes the observed stepped save within a fixed call limit, cancels cleanly mid-leg, and
-/// matches full encode and decode round-trip byte for byte.
+/// cancels cleanly mid-leg, and preserves bytes across bounded small and large batches and a
+/// decode round trip.
 #[test]
 fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut s = session();
@@ -644,7 +666,13 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let leg_count = legs.len();
     sheet_data.generated_legs = Arc::new(legs);
 
-    let expected = encode_documents(snapshot.clone()).unwrap();
+    // Leave headroom for later phases to stream the same records, but bound every full save.
+    let max_calls = 512 + 8 * (wire_count + leg_count);
+    let encode_reference = |label, project| {
+        let mut encoder = DocumentsEncoder::new(project);
+        bounded_document_steps(label, max_calls, || encoder.step(256)).unwrap()
+    };
+    let expected = encode_reference("large-batch reference save", snapshot.clone());
     let sheet_path = sheet(&expected);
     let parsed_sheet: Value = serde_json::from_slice(&expected[&sheet_path]).unwrap();
     assert_eq!(parsed_sheet["generated_legs"].as_array().unwrap().len(), live_count);
@@ -661,13 +689,8 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut draining: Option<usize> = None;
     let mut drain_steps = 0_usize;
     let mut drains_finished = 0_usize;
-    // Leave headroom for later phases to stream the same records, but fail if any phase stalls.
-    let max_calls = 512 + 8 * (wire_count + leg_count);
-    let mut calls = 0;
-    let incremental = loop {
-        assert!(calls < max_calls, "stepped save did not finish within {max_calls} calls");
-        calls += 1;
-        let encoded = encoder.step(budget).unwrap();
+    let incremental = bounded_document_steps("observed stepped save", max_calls, || {
+        let encoded = encoder.step(budget)?;
         budget = batch;
         let progress = encoder.generated_leg_scan_progress();
         if let Some(remaining) = draining.take() {
@@ -682,8 +705,8 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
                 }
             }
         }
-        if let Some(encoded) = encoded {
-            break encoded;
+        if encoded.is_some() {
+            return Ok(encoded);
         }
         if let Some((phase, cursor, indexed, matched)) = progress {
             match phase {
@@ -716,7 +739,9 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
                 phase => panic!("generated-leg scan reported unexpected phase {phase}"),
             }
         }
-    };
+        Ok(None)
+    })
+    .unwrap();
     assert!(wire_index_steps >= 6, "wire indexing should span multiple bounded steps");
     assert!(leg_match_steps >= 6, "generated-leg matching should span multiple bounded steps");
     assert_eq!(drains_finished, 1, "the wire index drain should finish exactly once");
@@ -739,12 +764,12 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     }
     assert!(paused_mid_leg, "encoder should yield mid-leg before finishing phase 24");
     drop(cancelled);
-    assert_eq!(encode_documents(snapshot).unwrap(), expected);
+    assert_eq!(encode_reference("post-cancellation save", snapshot), expected);
 
     // Decode uses the indexed wire lookup and round-trips byte-for-byte.
     let reopened = decode_documents(&expected).unwrap();
     assert_eq!(reopened.sheets[0].generated_legs.len(), live_count);
-    assert_eq!(encode_documents(reopened).unwrap(), expected);
+    assert_eq!(encode_reference("reopened snapshot save", reopened), expected);
 }
 
 /// Native board copper serialization stays within the caller's step budget across arrays,
