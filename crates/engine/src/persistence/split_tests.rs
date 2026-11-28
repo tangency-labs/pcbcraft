@@ -614,7 +614,8 @@ fn newer_document_formats_are_refused_as_newer() {
 }
 
 /// Generated-leg matching indexes sheet wires and scans legs within the step batch budget,
-/// cancels cleanly mid-leg, and matches full encode and decode round-trip byte for byte.
+/// finishes the observed stepped save within a fixed call limit, cancels cleanly mid-leg, and
+/// matches full encode and decode round-trip byte for byte.
 #[test]
 fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut s = session();
@@ -660,7 +661,12 @@ fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
     let mut draining: Option<usize> = None;
     let mut drain_steps = 0_usize;
     let mut drains_finished = 0_usize;
+    // Leave headroom for later phases to stream the same records, but fail if any phase stalls.
+    let max_calls = 512 + 8 * (wire_count + leg_count);
+    let mut calls = 0;
     let incremental = loop {
+        assert!(calls < max_calls, "stepped save did not finish within {max_calls} calls");
+        calls += 1;
         let encoded = encoder.step(budget).unwrap();
         budget = batch;
         let progress = encoder.generated_leg_scan_progress();
