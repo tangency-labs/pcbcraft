@@ -175,7 +175,9 @@ impl Pours {
 /// that reaches one.
 fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
     let outline = view.outline_edges();
-    let components = outline.closed_components();
+    let Some(components) = outline.closed_components() else {
+        return Err("Copper pour export does not support curved Board Outline drawings.".into());
+    };
     if components.len() < 2 {
         return Ok(Vec::new());
     }

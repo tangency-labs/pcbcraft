@@ -233,10 +233,10 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
-selection if removing a locked track or via would be required. Board fragments
-with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
+selection if removing a locked track or via would be required. Without curved
+drawings, filled silkscreen polygons or higher-format pinned definitions, board fragments with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
 targets, which require `pcbcraft-clipboard/4` and can also carry copper locks.
-A board fragment whose circuit embeds a rated schematic fragment uses the board
+Without curved drawings or filled silkscreen polygons, a board fragment whose circuit embeds a rated schematic fragment uses the board
 format `pcbcraft-clipboard/9`, or `/11` when it also carries plated slots.
 Both formats can carry the previously supported board content.
 Older readers do not support the newer envelopes. Via assignments are scoped to
@@ -284,11 +284,11 @@ Copy/Cut return portable `clipboard` text even with `inspect:false`; MCP does no
 operate the system clipboard. Mixed cuts and deletes create one undo step.
 Removing physical objects retains their schematic counterparts.
 
-Board fragments with physical graphic strokes use `pcbcraft-clipboard/2` and
-preserve each `stroke_nm` and layer role. Fragments without stroked graphics
-retain version 1. Version 2 is distinguished by `kind`, independently of the
-existing hierarchical schematic payload. Both board versions are read; older
-clients reject the new payload rather than dropping its widths.
+When no other feature selects a newer envelope, board fragments with physical
+graphic strokes use `pcbcraft-clipboard/2` and preserve each `stroke_nm` and
+layer role; fragments without strokes use version 1. Version 2 is distinguished
+by `kind`, independently of the hierarchical schematic payload. Both board
+versions remain readable.
 
 A `kind: "board"` envelope carries exact placed native packages and pad maps,
 physical geometry, used layer identities/roles, and one native schematic
@@ -297,7 +297,7 @@ connected named-net boundaries and related excluded native power annotations;
 it does not flatten sheets or carry unrelated components. Source and destination
 projects need no shared library installation. The same 8 MiB bound applies.
 Pinned footprint geometry and device supply ranges select the clipboard format
-in each editor.
+below; the board column assumes no filled silkscreen polygons or curved drawings.
 
 | Copied features | Schematic | Board |
 | --- | --- | --- |
@@ -308,6 +308,13 @@ in each editor.
 
 Paste restores the holes as part of the pinned footprint and the ratings as
 part of the pinned device definition.
+
+When copied board drawings carry circular-arc edges, the board envelope uses
+`pcbcraft-clipboard/13` and transforms arc centers with paste position and
+rotation. This override retains filled silkscreen polygons (which otherwise use
+`pcbcraft-clipboard/12`) and any of the pinned definitions above. Without
+curved drawings the existing board envelope choices still apply; schematic
+formats are unchanged. Older readers refuse `/13`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

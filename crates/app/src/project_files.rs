@@ -13,9 +13,7 @@ use inspection::Finished;
 use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
-    persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
-    },
+    persistence::{CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path},
 };
 
 /// Desktop working folders and portable archives use the same split documents.
@@ -53,7 +51,7 @@ fn has_document_format(documents: &Documents, path: &str, expected: &str) -> boo
 /// Reuse the full source only when its managed documents use current write formats.
 fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
+        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
 }
@@ -66,6 +64,7 @@ fn retain_unchanged_documents(
     canonical: &Documents,
     original: &Documents,
     old_board: Option<&str>,
+    old_board_format: &str,
     new_board: Option<&str>,
 ) -> Result<(), String> {
     let current = has_document_format(original, ENTRY_POINT, CURRENT_PROJECT_FORMAT);
@@ -76,7 +75,7 @@ fn retain_unchanged_documents(
         }
         let (comparison, source) = if Some(path.as_str()) == new_board {
             let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
+            if !has_document_format(original, source, old_board_format) {
                 continue;
             }
             (canonical_board.as_deref().unwrap_or(path), source)

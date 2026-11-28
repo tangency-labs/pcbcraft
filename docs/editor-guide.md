@@ -892,6 +892,18 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
+Board drawings also support exact circular-arc edges (such as rounded corners or
+two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+edge clearance against the circular arcs, not their chords. For containment it
+uses the same sweeps and closes quantized joins with a radial step of at most
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+currently displays, hit-tests and fits curved drawings using their straight
+chords and moves them as whole shapes, preserving and translating their arc
+centers. Fabrication export refuses curved drawings on any layer. Exact and
+display 3D substrate generation refuse curved **Board Outline** drawings only;
+curved artwork elsewhere does not block a valid straight substrate.
+Copper zone fill is unavailable with a curved closed **Board Outline**, including
+curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or

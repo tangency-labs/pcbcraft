@@ -34,6 +34,7 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
             closed: true,
             filled: polygon.filled,
             stroke_nm: polygon.stroke_nm,
+            arcs: Vec::new(),
         };
         let before = drawings.items.len();
         let mut collapsed = false;
@@ -51,6 +52,7 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
                         closed: true,
                         filled: true,
                         stroke_nm: None,
+                        arcs: Vec::new(),
                     });
                 }
                 if drawings.items[before..].iter().any(|piece| piece.validate().is_err()) {

@@ -706,6 +706,7 @@ impl BoardView<'_> {
     /// because its net is unavailable, is refused before any output file is generated.
     /// Outputs include an independent non-plated drill file only when the board has such holes.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
+    /// Refuses boards containing curved drawings until native arc Gerber output is supported.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
@@ -747,6 +748,9 @@ impl BoardView<'_> {
             && board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots())
         {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
+        }
+        if self.drawings().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err("Fabrication output does not yet support curved drawings; no manufacturing files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();

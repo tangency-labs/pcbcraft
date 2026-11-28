@@ -2955,6 +2955,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -2965,6 +3012,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "filled": {
+            "type": "boolean"
           },
           "layer": {
             "format": "uuid",
@@ -2991,7 +3041,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
+            "maxItems": 2048,
             "minItems": 2,
             "type": "array"
           },
@@ -9615,6 +9665,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -9629,6 +9726,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "filled": {
+            "type": "boolean"
           },
           "points": {
             "items": {
@@ -9651,7 +9751,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
+            "maxItems": 2048,
             "minItems": 2,
             "type": "array"
           },
