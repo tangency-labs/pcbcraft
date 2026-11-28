@@ -513,7 +513,8 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     );
     let _ = definition.as_object_mut().ok_or("expected a footprint definition object")?.remove("orientation");
     let historical = edited(&fixture, |_| definition.to_string());
-    assert!(check(&Capture::from_documents(&historical, &catalog)?).is_clean());
+    let capture = Capture::from_documents(&historical, &catalog).map_err(|error| error.to_string())?;
+    assert!(check(&capture).is_clean());
     Ok(())
 }
 
