@@ -1,9 +1,12 @@
 //! Exterior solder mask and silkscreen geometry in the board's display frame.
 
+use std::collections::BTreeSet;
+
 use pcbcraft_board_solid::{board1_xy, display_outline};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, GraphicPurpose},
+        fill::subtract_display_openings,
         setup::{LayerPurpose, Side},
         view::{BoardView, CopperLayers, FootprintView, PadView},
     },
@@ -44,9 +47,13 @@ pub(super) fn visit(
     let stock = display_outline(board)?;
     let footprints: Vec<_> = board.footprints().collect();
     let drawings = board.drawings();
-    let drills =
-        copper::round_drills(board, &footprints).into_iter().map(|(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?;
-    let ink_stock = if selected.iter().any(|layer| layer.purpose == LayerPurpose::Silkscreen) { Some(cut(&stock, &drills)?) } else { None };
+    let drills = copper::round_drills(board, &footprints);
+    let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
+    let drill_openings = if selected.iter().any(|layer| layer.purpose == LayerPurpose::Mask) {
+        drills.iter().map(|&(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     for side in [Side::Front, Side::Back] {
         let mask = selected.iter().any(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(side));
         let silk = selected.iter().any(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side));
@@ -56,7 +63,7 @@ pub(super) fn visit(
         let silk_z = face + sign * copper_offset_mm * 3.0;
         if mask {
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
-            let mut openings = drills.clone();
+            let mut openings = drill_openings.clone();
             for footprint in &footprints {
                 for pad in footprint.pads.iter().filter(|pad| outer_pad(pad, footprint, side, copper_layer)) {
                     if let Some(contour) = pad.copper_contour() {
@@ -72,21 +79,23 @@ pub(super) fn visit(
             }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, &mut emit)?;
         }
-        if silk && let Some(stock) = &ink_stock {
+        if silk {
             for artwork in footprints
                 .iter()
                 .flat_map(|footprint| footprint.graphics.iter())
                 .filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side)
             {
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
-                    visit_ink(stroke, stock, silk_z, side, &mut emit)?;
+                    let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, &mut emit)?;
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
-                    visit_ink(stroke, stock, silk_z, side, &mut emit)?;
+                    let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, &mut emit)?;
                 }
             }
         }
@@ -129,14 +138,19 @@ fn cut(stock: &Regions, openings: &[Regions]) -> Result<Regions> {
     if let Some(result) = stock.subtract_enclosed(openings)? {
         return Ok(result);
     }
+    if let Ok(result) = subtract_display_openings(stock, openings.to_vec()) {
+        return Ok(result);
+    }
     stock.boolean(&Regions::union_all(openings)?, Operation::Difference)
 }
 
-/// Keep ink inside the drilled outline. Fully supported strokes avoid the clipping kernel.
-fn visit_ink(stroke: Regions, stock: &Regions, z: f64, side: Side, emit: &mut impl FnMut(Material, [Vec3; 3])) -> Result<()> {
-    let Some(bounds) = stroke.bounds_nm() else { return Ok(()) };
-    let material = if stock.covers_box(bounds)? { stroke } else { stroke.boolean(stock, Operation::Intersection)? };
-    visit_region(&material, z, side, Material::Silkscreen, emit)
+/// Clip ink to the outline, then subtract only nearby round drills. Using the already
+/// drilled face as an operand would send unrelated holes through every stroke Boolean.
+fn clip_ink(stroke: Regions, stock: &Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<Regions> {
+    let Some(bounds) = stroke.bounds_nm() else { return Ok(stroke) };
+    let mut material = if stock.covers_box(bounds)? { stroke } else { stroke.boolean(stock, Operation::Intersection)? };
+    copper::subtract_drills(&mut material, drills, max_drill)?;
+    Ok(material)
 }
 
 /// Emit a planar layer in millimetres, reversing the bottom face's winding.
@@ -158,4 +172,20 @@ fn visit_region(regions: &Regions, z: f64, side: Side, material: Material, emit:
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clipping ink locally must still remove drills and the portion outside the outline.
+    #[test]
+    fn silkscreen_stays_inside_stock_and_outside_drills() {
+        let stock = Regions::polygon(&[[-1_000_000, -500_000], [1_000_000, -500_000], [1_000_000, 500_000], [-1_000_000, 500_000]]).unwrap();
+        let ink = Regions::rounded_core(&[[-1_500_000, 0], [1_500_000, 0]], 150_000.0).unwrap();
+        let clipped = clip_ink(ink, &stock, &BTreeSet::from([([0, 0], 300_000)]), 300_000).unwrap();
+        assert_eq!(clipped.contains([0, 0]).unwrap(), Some(false));
+        assert_eq!(clipped.contains([-1_250_000, 0]).unwrap(), Some(false));
+        assert_eq!(clipped.contains([750_000, 0]).unwrap(), Some(true));
+    }
 }

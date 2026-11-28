@@ -178,7 +178,7 @@ fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diame
 }
 
 /// Every intersecting round drill remains air, including holes centered at a track endpoint.
-fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<()> {
+pub(super) fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<()> {
     let Some(bounds) = copper.bounds_nm() else { return Ok(()) };
     for &(point, diameter) in nearby_drills(drills, bounds, max_drill) {
         if overlaps_circle(bounds, point, diameter) {
