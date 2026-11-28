@@ -158,16 +158,26 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
+The `no_connect` rule's `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key. The `undriven_input`
+rule returns `result.undriven_input_check` with one warning per resolved net
+that connects at least one input but no driving pin. Both inputs and drivers
+use the selected alternate pin function when present, otherwise the primary
+function. Output, bidirectional, tri-state, open-collector, open-emitter and
+power-output types count as drivers. The warning includes the net and its
+receiving pins. Unwired inputs are left to `no_connect`; nets without inputs
+do not trigger this rule. Counts remain exact when details are truncated
+(up to 256 warnings and 64 receiving pins per warning). Two runs on one
 revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
 Redo it returns `status: "stale"` and `report_revision`, with no findings.
 In both cases `rerun` names the command to run next. Closing or opening a
-project discards the report. The ERC dialog shows the same report and allows
-live MCP to read it while the dialog is open; edits remain blocked by the dialog.
+project discards the report. The ERC dialog shows the same report, with
+navigable no-connect rows and an undriven-input warning count. The command
+result includes the net and receiving-pin details for those warnings. Live MCP
+can read the report while the dialog is open; edits remain blocked by the dialog.
 
 ## Explicit net-class rules
 

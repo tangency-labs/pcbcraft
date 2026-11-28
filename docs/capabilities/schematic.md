@@ -155,10 +155,14 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; the symmetric default [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
-is defined as engine data, while per-net type-conflict/power-driver evaluation, project storage, GUI grid editing and incremental scheduling remain
-with #47/#245/#243.
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect
+check and warns about resolved nets with an input but no driving pin, using
+each pin's selected function or its primary type if no alternate is selected.
+The dialog shows the undriven-input warning count; the [command result](../automation/board-commands.md#electrical-rules-check)
+also lists the affected nets and receiving pins. The symmetric default
+[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is defined as
+engine data; type conflicts, power-driver checks, project storage, GUI grid
+editing and incremental scheduling remain with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

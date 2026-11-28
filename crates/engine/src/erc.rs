@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub mod conflict_table;
+pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -40,8 +41,11 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The undriven-input rule: reports nets with `input` pins and no driving pin.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, UNDRIVEN_INPUT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -53,12 +57,19 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate nets whose `input` pins lack any driving pin.
+fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The undriven-input evaluator's report.
+    UndrivenInputCheck(undriven_input::Report),
 }
 
 impl RuleResult {
@@ -66,6 +77,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
         }
     }
 
@@ -73,6 +85,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
         }
     }
 
@@ -80,6 +93,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::UndrivenInputCheck(_) => None,
+        }
+    }
+
+    /// This result as the undriven-input report, when it is the undriven-input rule's result.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -124,6 +146,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 }
 

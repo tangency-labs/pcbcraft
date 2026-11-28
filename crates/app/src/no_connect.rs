@@ -9,8 +9,8 @@ use pcbcraft_engine::{
 };
 use serde_json::json;
 
-/// The ERC dialog remembers only the view that asked for it. Its findings are always the
-/// session's one ERC report, the same results MCP reads, so the two cannot disagree.
+/// The ERC dialog remembers only the view that asked for it. Its summary and rows are
+/// drawn from the session's one ERC report, which MCP also reads.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
@@ -311,15 +311,21 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
-        let rows = report.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+        let report = ran.as_ref().filter(|_| current).map(|(report, _)| report.as_ref());
+        let rows = report.and_then(erc::Report::no_connect).map(|report| self.no_connect_rows(report)).unwrap_or_default();
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+                (_, Some(report)) => {
+                    ui.label(shell::dim(format!("Revision {} · {}", report.revision, erc::NO_CONNECT.title)));
+                    let no_connect = report.no_connect();
+                    if let Some(check) = no_connect {
+                        ui.label(format!("No-connect markers: {} · Findings: {}", check.total_markers, check.total_findings));
+                    }
+                    if let Some(check) = report.undriven_input() {
+                        ui.label(format!("{}: {} (warnings)", erc::UNDRIVEN_INPUT.title, check.total_findings));
+                    }
+                    if report.total_findings == 0 && no_connect.is_none_or(|check| check.total_markers == 0) {
                         ui.label("No problems found.");
                     }
                 }
@@ -334,7 +340,7 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            if let Some(report) = report
+            if let Some(report) = report.and_then(erc::Report::no_connect)
                 && report.truncated
             {
                 ui.label(format!(

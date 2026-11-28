@@ -1031,6 +1031,54 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     h.get_by_label("Run again");
 }
 
+/// Analyze → ERC must not report an all-clear for two fully wired inputs without a driver,
+/// even though the no-connect rule has nothing to show.
+#[test]
+fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
+    use pcbcraft_engine::{CONNECT_PINS, library::sources};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"input-pin","revision":1,"name":"Input pin",
+        "reference_prefix":"U","default_value":"Input",
+        "terminals":[{"id":"1","electrical_type":"input"}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    app.run(sources::LOAD, &json!({"source":"custom","documents":{"library.json":library.to_string(),"symbols/input.json":symbol.to_string()}}));
+    let definition = app.session.libraries().latest_symbol("erc-fixture", "input-pin").unwrap();
+    for x_nm in [0, 12_700_000] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let symbols = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.no_connect().unwrap().total_findings, 0);
+    assert_eq!(report.total_findings, 1);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Undriven input nets: 1 (warnings)");
+    assert!(h.query_by_label("No problems found.").is_none());
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    assert!(h.query_by_label("Undriven input nets: 1 (warnings)").is_none());
+    assert!(h.query_by_label("No problems found.").is_none());
+}
+
 /// A schematic with nothing to report says so plainly instead of showing an empty list.
 #[test]
 fn erc_dialog_empty_state_says_no_problems_found() {
