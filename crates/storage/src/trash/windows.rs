@@ -44,6 +44,8 @@ pub(super) fn recycle_directory(path: &Path, timeout: Duration) -> Result<(), St
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // CREATE_NO_WINDOW: the desktop app has no console, so PowerShell would otherwise flash one.
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let mut child = command.spawn().map_err(|e| format!("Could not start the Recycle Bin operation: {e}"))?;
     // Drain stderr on its own thread so long PowerShell errors can't fill the pipe and stall the
     // helper until the timeout. The thread ends when the process exits or is killed.
