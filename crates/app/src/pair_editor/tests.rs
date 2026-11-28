@@ -257,12 +257,14 @@ fn large_chooser_project() -> Arc<Project> {
         .unwrap();
     let mut docs = bytes(h.state()).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
+    let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
     let component = root["components"][0].clone();
     let symbol = sheet["symbols"][0].clone();
     let wire = sheet["wires"][0].clone();
-    let record = root["net_registry"]["records"][0].clone();
+    let record = instances["net_registry"]["records"][0].clone();
     for i in 0_u64..997 {
         let base = 10_000 + i * 5;
         let grid_index = i64::try_from(i).unwrap();
@@ -293,18 +295,19 @@ fn large_chooser_project() -> Arc<Project> {
         identity["generated_number"] = json!(i + 100);
         identity["primary"]["object"] = json!(base);
         identity["fallbacks"] = json!([]);
-        root["net_registry"]["records"].as_array_mut().unwrap().push(identity);
+        instances["net_registry"]["records"].as_array_mut().unwrap().push(identity);
     }
     for i in 0_u128..249 {
-        root["net_registry"]["pairs"].as_array_mut().unwrap().push(json!({
+        instances["net_registry"]["pairs"].as_array_mut().unwrap().push(json!({
             "id":Uuid::from_u128(10_000+i),"positive":Uuid::from_u128(2*i+1),"negative":Uuid::from_u128(2*i+2),"name":format!("Pair {i:03}")
         }));
     }
     for field in ["records", "pairs"] {
-        root["net_registry"][field].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        instances["net_registry"][field].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     }
     root["numeric_id_high_water"] = json!(10_000 + 5 * 997);
     docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&root).unwrap());
+    docs.insert(instances_path, serde_json::to_vec(&instances).unwrap());
     docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
     decode_documents(&docs).unwrap()
 }
@@ -410,12 +413,14 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
     }
     let mut docs = bytes(&app).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
+    let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
     for (sheet_idx, target) in sheets.iter().enumerate() {
         let sheet_path = format!("sheets/{}.json", target.id());
         let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
         let seed_label = sheet["net_labels"][0].clone();
         let seed_label_id = seed_label["id"].as_u64().unwrap();
-        let seed_record = root["net_registry"]["records"]
+        let seed_record = instances["net_registry"]["records"]
             .as_array()
             .unwrap()
             .iter()
@@ -439,14 +444,20 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
             identity["generated_number"] = json!(global_idx + 100);
             identity["primary"]["object"] = json!(label_id);
             identity["fallbacks"] = json!([]);
-            root["net_registry"]["records"].as_array_mut().unwrap().push(identity);
+            instances["net_registry"]["records"].as_array_mut().unwrap().push(identity);
         }
         docs.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
     }
-    root["net_registry"]["records"].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    instances["net_registry"]["records"].as_array_mut().unwrap().sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     root["numeric_id_high_water"] = json!(20_000 + 1_000);
     docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&root).unwrap());
-    let project = decode_documents(&docs).unwrap();
+    docs.insert(instances_path, serde_json::to_vec(&instances).unwrap());
+    let decoded = decode_documents(&docs).unwrap();
+    // `decode_documents` validates `net_registry` via `GraphBuilder`, which populates
+    // `overview_interfaces`. Use a legal no-op preview clone to reset `named_graph`, then warm
+    // `named_graph` alone so `overview_interfaces` starts genuinely cold.
+    let first_label = decoded.net_labels()[0].clone();
+    let project = Arc::new(decoded.preview_net_label(first_label.id, first_label.at, first_label.rotation).unwrap());
     let _ = project.electrical_connectivity();
     project
 }
