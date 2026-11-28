@@ -188,7 +188,8 @@ respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. The envelope records definition identity,
+plated slots. A footprint draft with a courtyard height or the courtyard
+requirement uses `pcbcraft-library-item/14` until both are removed. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512

@@ -2765,4 +2765,58 @@ mod tests {
             );
         }
     }
+
+    /// The height fields of the polygon courtyard panel (`show_courtyard_heights`), the panel
+    /// generated and hand-drawn outlines use, set a band on Apply without moving a vertex or
+    /// changing the stroke. Emptying both fields and applying again removes the saved keys.
+    /// The draft envelope follows the band, from `/1` to `/14` and back.
+    #[test]
+    fn polygon_courtyard_panel_sets_and_clears_the_height_band() {
+        use pcbcraft_engine::authoring::Primitive;
+        let (mut h, id, cy_id) = harness_with_generated_courtyard();
+        let artwork_of = |h: &Harness<'_, PcbApp>| {
+            let snap = h.state().library_editors.documents[&id].session.snapshot();
+            let Primitive::Artwork { artwork } = &snap.objects[&cy_id] else { panic!("expected courtyard artwork") };
+            (artwork.clone(), serde_json::to_value(snap.as_ref()).unwrap())
+        };
+        let (before, envelope) = artwork_of(&h);
+        assert!(courtyard::courtyard_polygon(&Primitive::Artwork { artwork: before.clone() }).is_some(), "a closed polygon outline");
+        assert_eq!((before.height_min_nm, before.height_max_nm), (None, None));
+        assert_eq!(envelope["format"], "pcbcraft-library-item/1");
+        assert!(
+            h.get_by_label("Minimum height (mm)").rect().min.y < h.get_by_label("Maximum height (mm)").rect().min.y,
+            "Minimum height must render above Maximum height in the polygon panel"
+        );
+        let revision = h.state().library_editors.documents[&id].session.revision();
+
+        type_into(&mut h, "Minimum height (mm)", "0.2");
+        type_into(&mut h, "Maximum height (mm)", "0.8");
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        assert_eq!(doc.session.revision(), revision + 1, "one undoable edit");
+        assert!(doc.session.can_undo());
+        let (banded, envelope) = artwork_of(&h);
+        assert_eq!((banded.height_min_nm, banded.height_max_nm), (Some(200_000), Some(800_000)));
+        assert_eq!(banded.graphic, before.graphic, "points and stroke stay as drawn");
+        assert_eq!(banded.purpose, before.purpose);
+        assert_eq!(envelope["format"], "pcbcraft-library-item/14");
+
+        for label in ["Minimum height (mm)", "Maximum height (mm)"] {
+            h.get_by_label(label).click();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.key_press(egui::Key::Backspace);
+            h.run();
+        }
+        crate::tests::click(&mut h, "Apply");
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.error, None);
+        assert_eq!(doc.session.revision(), revision + 2);
+        let (cleared, envelope) = artwork_of(&h);
+        assert_eq!(cleared, before, "the band is gone and nothing else changed");
+        let saved = &envelope["objects"][cy_id.to_string()]["artwork"];
+        assert!(saved.get("height_min_nm").is_none() && saved.get("height_max_nm").is_none(), "{saved}");
+        assert_eq!(envelope["format"], "pcbcraft-library-item/1");
+    }
 }

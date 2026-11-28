@@ -209,6 +209,7 @@ fn banded_slot_footprints_keep_slot_envelopes_and_the_fabrication_refusal() {
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
     let item = editor.snapshot();
     assert_eq!(item.footprint().unwrap().format, crate::board::definition::CURRENT_FORMAT);
+    assert_eq!(serde_json::to_value(item.as_ref()).unwrap()["format"], "pcbcraft-library-item/14");
     let mut session = place(&item, "Synthetic banded slotted package");
     check_placed(&session);
     let id = view(&session).footprints().next().unwrap().id;

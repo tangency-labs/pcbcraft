@@ -412,6 +412,116 @@ fn courtyard_band_with_slot_and_npth_round_trips() {
     assert!(read_saved(&serde_json::to_vec(&downgraded).unwrap()).is_err());
 }
 
+/// Editable footprint drafts use `pcbcraft-library-item/14` only while they record a courtyard
+/// height band or requirement. Drafts without them keep `/1`, `/3` or `/4` and their bytes,
+/// and height content under an older envelope label is refused on decode, as an older
+/// reader refuses the unknown fields.
+#[test]
+fn courtyard_height_drafts_take_their_own_library_item_format() {
+    use crate::authoring::{Action, Item, Kind, Primitive, Session as Editor};
+    const REFUSED: &str = "Invalid or oversized native library item.";
+    let format_of = |item: &Item| serde_json::from_slice::<Value>(&item.encode().unwrap()).unwrap()["format"].clone();
+    let relabel_refused = |item: &Item, labels: &[&str]| {
+        let value = serde_json::to_value(item).unwrap();
+        for label in labels {
+            let mut relabelled = value.clone();
+            relabelled["format"] = json!(label);
+            assert_eq!(Item::decode(&serde_json::to_vec(&relabelled).unwrap()).unwrap_err(), REFUSED, "{label}");
+        }
+    };
+    // Revision counters advance with every edit; everything else must return to the old bytes.
+    let content = |item: &Item| {
+        let mut value: Value = serde_json::from_slice(&item.encode().unwrap()).unwrap();
+        value.as_object_mut().unwrap().retain(|key, _| key != "revision" && key != "allocation");
+        value
+    };
+    let metadata = |item: &Item, courtyard_required| Action::Metadata {
+        name: item.name.clone(),
+        license: item.license.clone(),
+        source: item.source.clone(),
+        reference_prefix: item.reference_prefix.clone(),
+        default_value: item.default_value.clone(),
+        symbol_settings: None,
+        footprint_reference: None,
+        courtyard_required,
+    };
+
+    let original = basic_components("resistor-0402").unwrap();
+    let mut editor = Editor::new(Item::edit_footprint(&original).unwrap(), true).unwrap();
+    let plain = editor.snapshot();
+    assert_eq!(format_of(&plain), "pcbcraft-library-item/1");
+    assert!(!String::from_utf8(plain.encode().unwrap()).unwrap().contains("height_"));
+    relabel_refused(&plain, &["pcbcraft-library-item/14"]);
+
+    // A band on the existing courtyard rectangle needs the new envelope, and clearing it
+    // returns the draft to its old format and bytes.
+    let (rect_id, rect) = plain
+        .objects
+        .iter()
+        .find_map(|(id, primitive)| match primitive {
+            Primitive::Outline { graphic } if graphic.purpose == GraphicPurpose::Courtyard => Some((*id, graphic.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let mut raised = rect.clone();
+    raised.height_min_nm = Some(200_000);
+    raised.height_max_nm = Some(800_000);
+    editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: raised } }).unwrap();
+    let banded = editor.snapshot();
+    assert_eq!(format_of(&banded), "pcbcraft-library-item/14");
+    assert_eq!(Item::decode(&banded.encode().unwrap()).unwrap(), *banded);
+    relabel_refused(&banded, &["pcbcraft-library-item/1", "pcbcraft-library-item/3", "pcbcraft-library-item/4"]);
+    editor.execute(editor.revision(), Action::Replace { object: rect_id, primitive: Primitive::Outline { graphic: rect } }).unwrap();
+    assert_eq!(format_of(&editor.snapshot()), "pcbcraft-library-item/1");
+    assert_eq!(content(&editor.snapshot()), content(&plain));
+
+    // The requirement flag alone selects the same envelope, and clearing it restores the old one.
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(true))).unwrap();
+    let required = editor.snapshot();
+    assert_eq!(format_of(&required), "pcbcraft-library-item/14");
+    assert_eq!(serde_json::to_value(required.as_ref()).unwrap()["courtyard_required"], true);
+    assert_eq!(Item::decode(&required.encode().unwrap()).unwrap(), *required);
+    relabel_refused(&required, &["pcbcraft-library-item/1"]);
+    editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(false))).unwrap();
+    assert_eq!(content(&editor.snapshot()), content(&plain));
+
+    // Holes and slots keep their envelopes until a band appears; the new envelope carries them
+    // all, and removing the band falls back to the hole format.
+    let mut holes = (*original).clone();
+    holes.format = CURRENT_FORMAT.into();
+    holes.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 });
+    let mut slotted = holes.clone();
+    let pad = &mut slotted.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    for (definition, hole_format) in [(holes, "pcbcraft-library-item/3"), (slotted, "pcbcraft-library-item/4")] {
+        let mut editor = Editor::new(Item::edit_footprint(&definition).unwrap(), true).unwrap();
+        let before = editor.snapshot();
+        assert_eq!(format_of(&before), hole_format);
+        let artwork = banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000));
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+        let with_band = editor.snapshot();
+        assert_eq!(format_of(&with_band), "pcbcraft-library-item/14");
+        assert_eq!(Item::decode(&with_band.encode().unwrap()).unwrap(), *with_band);
+        assert_eq!(with_band.footprint().unwrap().has_plated_slots(), definition.has_plated_slots());
+        relabel_refused(&with_band, &[hole_format]);
+        let added = *with_band.objects.keys().find(|id| !before.objects.contains_key(*id)).unwrap();
+        editor.execute(editor.revision(), Action::Delete { objects: vec![added] }).unwrap();
+        assert_eq!(content(&editor.snapshot()), content(&before));
+    }
+
+    // Symbols never use the footprint height envelope.
+    let mut symbol = serde_json::to_value(Item::new(Kind::Symbol).unwrap()).unwrap();
+    symbol["format"] = json!("pcbcraft-library-item/14");
+    assert_eq!(Item::decode(&serde_json::to_vec(&symbol).unwrap()).unwrap_err(), REFUSED);
+}
+
 /// Load an authored fixture and place its mapped component. Route tests optionally connect
 /// terminal 1 to a real schematic net before accepting the board's source.
 fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Session {

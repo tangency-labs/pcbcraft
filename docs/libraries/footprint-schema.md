@@ -385,6 +385,8 @@ other fields or project state.
 Editable authoring documents retain `pcbcraft-library-item/1` when there are no
 non-plated holes or plated slots. A draft with only round holes uses
 `pcbcraft-library-item/3`; any slot moves it to `pcbcraft-library-item/4`.
+A courtyard height band or `courtyard_required` moves the draft to
+`pcbcraft-library-item/14`, which also carries both hole types.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -412,7 +414,8 @@ Formats 1, 4, 5 and 6 refuse an orientation statement. Opening a newly exported
 definition requires a reader that supports footprint format 15. Older
 readers refuse unknown footprint versions.
 
-Slot-bearing editor drafts use `pcbcraft-library-item/4`. Schematic and board
+Slot-bearing editor drafts use `pcbcraft-library-item/4`, or `/14` when they also
+record courtyard height content. Schematic and board
 clipboard envelopes carrying slots use `pcbcraft-clipboard/7` and `/8`
 respectively. With device supply ranges in the same fragment, they use `/10`
 and `/11`. These checks follow the actual slot geometry in the pinned definition.
@@ -443,8 +446,14 @@ when it has pads and draws no courtyard. The field is written only when true.
 A format 15 footprint without pads needs at least one non-plated hole.
 Earlier readers refuse format 15 rather than silently dropping a height.
 Removing every band and the flag omits those fields from the next export but
-keeps the current footprint format. Drafts and clipboard envelopes keep their
-existing format numbers; their embedded definitions carry their own formats.
+keeps the current footprint format. Clipboard envelopes keep their existing
+format numbers, because the footprint definitions they embed carry their own
+formats. Editable library-item drafts embed primitives rather than definitions,
+so a draft that records a band or the requirement is saved as
+`pcbcraft-library-item/14`, and earlier readers refuse it rather than dropping
+the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3` or `/4`
+and their bytes, and removing the last band and the flag returns a draft to
+that format.
 
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their

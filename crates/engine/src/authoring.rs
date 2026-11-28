@@ -34,6 +34,8 @@ const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
 const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
+/// Footprint drafts with a courtyard height band or a courtyard requirement, plus any supported holes.
+const COURTYARD_HEIGHT_FORMAT: &str = "pcbcraft-library-item/14";
 const HISTORY: usize = 64;
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
@@ -679,8 +681,24 @@ impl Item {
         }
     }
 
+    /// Whether the draft records a courtyard height band or requires a courtyard; only
+    /// [`COURTYARD_HEIGHT_FORMAT`] carries these fields.
+    fn has_courtyard_height_content(&self) -> bool {
+        self.courtyard_required
+            || self.objects.values().any(|object| match object {
+                Primitive::Artwork { artwork } => artwork.has_height(),
+                Primitive::Outline { graphic } => graphic.has_height(),
+                _ => false,
+            })
+    }
+
     /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
+    /// Courtyard height content takes its own format, which also carries every hole type, so
+    /// drafts without it keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.has_courtyard_height_content() {
+            return COURTYARD_HEIGHT_FORMAT;
+        }
         let mut format = FORMAT;
         for object in self.objects.values() {
             match object {
@@ -853,9 +871,16 @@ impl Item {
         let limit = self.max_objects();
         if !matches!(
             self.format.as_str(),
-            FORMAT | MULTI_UNIT_FORMAT | NPTH_FORMAT | SLOT_FORMAT | PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT
+            FORMAT
+                | MULTI_UNIT_FORMAT
+                | NPTH_FORMAT
+                | SLOT_FORMAT
+                | PIN_FUNCTION_FORMAT
+                | EXACT_SYMBOL_FORMAT
+                | SHARED_CONTACT_FORMAT
+                | COURTYARD_HEIGHT_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT))
+            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | COURTYARD_HEIGHT_FORMAT))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
