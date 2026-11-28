@@ -320,6 +320,33 @@ fn a_footprint_is_assigned_to_selected_parts_with_their_default_mapping() {
     assert!(rows.iter().all(|row| row.footprint.as_ref().is_none_or(|footprint| footprint.definition == "resistor-0402")));
 }
 
+/// A footprint edit that keeps a row's package keeps the pads that package leaves unconnected,
+/// so the row is unchanged instead of refused.
+#[test]
+fn a_footprint_edit_keeping_the_package_keeps_its_unconnected_pads() {
+    let mut h = editor();
+    let project = h.state().session.project().unwrap();
+    let package = project.footprint_catalog().into_iter().find(|package| package.id == "header-1x03-254").unwrap();
+    let component = project.components().find(|part| part.reference() == "R3").unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,
+            "mapping":{"1":"1","2":"2"},"unconnected_pads":["3"],"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    open(&mut h);
+    row(&mut h, "R3", Modifiers::NONE);
+    field(&mut h, "Footprint");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Footprint").click();
+    h.run();
+    h.get_by_label_contains("basic-components / header-1x03-254").click();
+    h.run();
+    click(&mut h, "Preview change to 1 selected");
+    assert!(h.query_by_label("The selected components already have this value.").is_some(), "the unchanged package was not kept as it is");
+}
+
 /// Give the component with this reference one custom field through the shared edit command.
 fn set_field(h: &mut Harness<'_, PcbApp>, reference: &str, id: &str, name: &str, value: &str) {
     let component = h.state().session.project().unwrap().components().find(|part| part.reference() == reference).unwrap().id();

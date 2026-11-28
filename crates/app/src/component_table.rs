@@ -185,8 +185,9 @@ impl Table {
     }
 
     /// Build one `part.set_fields` row per target that sets the chosen column to the typed value.
-    /// An empty value removes a field; a footprint takes the catalog default mapping, or matching
-    /// terminal and pad numbers, and the engine judges whether that mapping fits.
+    /// An empty value removes a field; a footprint keeps a row's saved mapping and unconnected pads
+    /// for the same package, else takes the catalog default mapping or matching terminal and pad
+    /// numbers, and the engine judges whether that mapping fits.
     fn edits(&self, project: &Project, rows: &[&ComponentRow], column: &Column) -> Result<Vec<Value>, String> {
         let value = self.value.trim();
         let footprint = match column {
@@ -207,17 +208,19 @@ impl Table {
                     Column::Value => edit["value"] = json!(value),
                     Column::Footprint => {
                         let definition = footprint.as_ref().ok_or("Choose a footprint to assign.")?;
-                        let mapping = project.default_footprint_mapping(&row.component, definition).unwrap_or_else(|| {
-                            project
+                        // A reused saved mapping is only valid with the pads it leaves unconnected.
+                        let (mapping, unconnected) = project.default_footprint_choice(&row.component, definition).unwrap_or_else(|| {
+                            let numbers = project
                                 .components()
                                 .find(|part| part.id() == row.component)
                                 .map(|part| {
                                     part.definition.pins().iter().map(|pin| (pin.number.clone(), PadIds::from(pin.number.as_str()))).collect()
                                 })
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            (numbers, Vec::new())
                         });
                         edit["footprint"] = json!({"library":definition.library,"definition":definition.id,
-                            "definition_revision":definition.revision,"mapping":mapping});
+                            "definition_revision":definition.revision,"mapping":mapping,"unconnected_pads":unconnected});
                     }
                     Column::Standard(id) => {
                         let name = row
