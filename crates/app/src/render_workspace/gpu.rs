@@ -8,6 +8,7 @@ use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::{Camera, vec::Bounds};
 use solidcraft_viewport_gpu::view::{Frame, GpuScene, GpuTarget, Renderer, SceneSlot};
+use uuid::Uuid;
 
 pub(super) type Pipeline = Arc<Mutex<Renderer>>;
 
@@ -20,12 +21,12 @@ pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
 }
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
-pub(super) fn scene(mesh: BoardMesh, board: BoardView<'_>, thickness_nm: i64) -> Result<(Bounds, GpuScene), String> {
+pub(super) fn scene(mesh: BoardMesh, board: BoardView<'_>, thickness_nm: i64, isolated: Option<Uuid>) -> Result<(Bounds, GpuScene), String> {
     use super::scene::{self, Material};
     let mut gpu = GpuScene::default();
     let substrate = gpu.color(Material::Substrate.rgba());
     let copper = gpu.color(Material::Copper.rgba());
-    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, |material, points, normal| {
+    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, isolated, |material, points, normal| {
         let color = match material {
             Material::Substrate => substrate,
             Material::Copper => copper,

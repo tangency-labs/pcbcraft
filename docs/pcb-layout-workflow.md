@@ -126,7 +126,7 @@ On desktop, choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. **Browse…**
 chooses another board in the open project without switching the layout pane.
 
-[![The native 3D render workspace with the LED flasher substrate, holes and surface tracks in an isometric view.](book/images/board-3d.png)](book/images/board-3d.png)
+[![The 3D render workspace showing the LED flasher's assembled board, drilled pads and surface copper, with Layers in the View ribbon.](book/images/board-3d.png)](book/images/board-3d.png)
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
 along a board axis or return to the isometric view. **Fit** frames the board in
@@ -142,8 +142,14 @@ Vulkan or Metal adapter.
 The preview shows the substrate from a closed Board Outline, including cutouts
 and supported round through holes. It uses the declared finished stackup
 thickness or displays a nominal 1.6 mm when no thickness is specified.
-Exterior tracks and through-via rings are visible on the corresponding
-board faces. Pads, silkscreen, component models and STEP export are later parts of
+The board faces show straight exterior tracks, footprint pads and through-via rings.
+Open **View → Layers** and choose a copper layer to inspect its tracks and
+pads by themselves. The substrate and standalone via rings are hidden in
+this view, while round holes still cut through the copper. Inner layers use
+an evenly spaced preview depth. Choose **Board surfaces** to restore the
+assembled preview. The choice applies only to that pane and keeps its camera.
+
+Silkscreen, component models and STEP export are tracked in
 [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
 
 The preview and STEP substrate use the same board/1 frame, with Z = 0 at

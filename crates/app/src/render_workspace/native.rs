@@ -1,4 +1,4 @@
-use super::{gpu, raytrace};
+use super::{copper, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui};
@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
+    pub(super) isolated: Option<Uuid>,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -63,8 +65,10 @@ struct Mesh {
 #[derive(Default)]
 pub(crate) struct State {
     target: Option<BoardTarget>,
+    isolated: Option<Uuid>,
     request: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
+    empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
     key: u64,
@@ -122,13 +126,14 @@ impl std::fmt::Debug for State {
 impl State {
     /// Copy the board and camera into another pane with independent input and GPU resources.
     pub(crate) fn fork(&self) -> Self {
-        Self { target: self.target, camera: self.camera, fit: self.fit, ..Self::default() }
+        Self { target: self.target, isolated: self.isolated, camera: self.camera, fit: self.fit, ..Self::default() }
     }
 
     /// Retarget only this view. Clear displayed geometry until the new target is ready.
     fn set_target(&mut self, target: BoardTarget) {
         if self.target != Some(target) {
             self.target = Some(target);
+            self.isolated = None;
             self.request = None;
             self.mesh = None;
             self.error = None;
@@ -137,6 +142,17 @@ impl State {
             self.fit();
         } else if self.error.take().is_some() {
             self.request = None;
+        }
+    }
+
+    /// Invalidate mesh and ray-traced frames immediately while retaining the current camera.
+    fn set_layer(&mut self, isolated: Option<Uuid>) {
+        if self.isolated != isolated {
+            self.isolated = isolated;
+            self.request = None;
+            self.mesh = None;
+            self.error = None;
+            self.trace.clear_frames();
         }
     }
 
@@ -149,6 +165,7 @@ impl State {
     pub(crate) fn inspect(&self) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
+            "isolated_layer": self.isolated,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -210,7 +227,7 @@ impl Worker {
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&project, request.target)?;
+                    let mesh = build(&project, request)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
@@ -246,10 +263,10 @@ impl Worker {
 }
 
 /// Resolve the captured board and keep SolidCore errors local to this preview.
-fn build(project: &Project, target: BoardTarget) -> Result<Mesh, String> {
-    let board = project.board_view(target).ok_or("This board is no longer available.")?;
-    let (board_mesh, thickness) = display_board(board, 10_000).map_err(|err| err.to_string())?;
-    let (bounds, scene) = gpu::scene(board_mesh, board, thickness.nm())?;
+fn build(project: &Project, request: Request) -> Result<Mesh, String> {
+    let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
+    let (board_mesh, thickness) = display_board(board, copper::CHORD_NM).map_err(|err| err.to_string())?;
+    let (bounds, scene) = gpu::scene(board_mesh, board, thickness.nm(), request.isolated)?;
     Ok(Mesh { bounds, thickness, scene })
 }
 
@@ -317,6 +334,7 @@ impl PcbApp {
             match result {
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
+                    state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
                     if let Some(pipeline) = pipeline {
@@ -444,6 +462,10 @@ impl PcbApp {
         let id = self.views.active.id();
         let Some(state) = self.views.active.render.as_ref() else { return };
         let selected = state.target;
+        let isolated = state.isolated;
+        let layers: Vec<_> = selected
+            .and_then(|target| self.session.project()?.board_view(target))
+            .map_or_else(Vec::new, |board| copper::layers(board).into_iter().map(|layer| (layer.id, layer.name.as_str())).collect());
         let available = self.render_worker.raytrace.available();
         let enabled = state.trace.enabled;
         let toggle = RibbonTool {
@@ -460,12 +482,26 @@ impl PcbApp {
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
             tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
             toggle,
+            RibbonTool { active: isolated.is_some(), ..tool(ToolIcon::Track, "Layers", "Choose the copper layer to inspect", !layers.is_empty()) },
         ];
         let mut action = None;
+        let mut layer_action = None;
+        let mut layer_popup = None;
         let response =
             workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group(ui, "Board", &tools)
+                action = workspace::ribbon_group_with_popups(ui, "Board", &tools, &[], |_, index, trigger| {
+                    if index == 3 {
+                        layer_popup = Some((egui::Popup::default_response_id(trigger), trigger.clicked()));
+                        layer_action = chrome::layer_menu(trigger, isolated, &layers);
+                    }
+                });
             });
+        if let Some(layer) = layer_action
+            && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
+        {
+            state.set_layer(layer);
+            self.repaint_editors(ui.ctx());
+        }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         }
@@ -486,6 +522,12 @@ impl PcbApp {
                     state.trace.error = Some(error);
                 }
             }
+            Some(3) => {
+                if let Some((popup, false)) = layer_popup {
+                    egui::Popup::open_id(ui.ctx(), popup);
+                    ui.ctx().request_repaint();
+                }
+            }
             _ => {}
         }
     }
@@ -501,9 +543,13 @@ impl PcbApp {
         {
             state.set_target(target);
         }
-        let board_name =
-            snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))).map(|board| board.name().to_owned());
-        let current = state.target.map(|target| Request { view: id, target, revision: self.session.revision() });
+        let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
+        let layer_name =
+            state.isolated.and_then(|id| copper::layers(board?).into_iter().find(|layer| layer.id == id)).map(|layer| layer.name.as_str());
+        if layer_name.is_none() {
+            state.set_layer(None);
+        }
+        let current = state.target.map(|target| Request { view: id, target, revision: self.session.revision(), isolated: state.isolated });
         if let (Some(request), Some(project)) = (current, snapshot.as_ref())
             && state.request != current
         {
@@ -566,8 +612,16 @@ impl PcbApp {
                 }
                 ui.ctx().request_repaint();
             }
-            if let Some(name) = &board_name {
-                workspace::canvas_heading(&painter, canvas, Rect::NOTHING, navigator, name, "", [tokens.text, tokens.text_dim]);
+            if let Some(board) = board {
+                workspace::canvas_heading(
+                    &painter,
+                    canvas,
+                    Rect::NOTHING,
+                    navigator,
+                    board.name(),
+                    layer_name.unwrap_or(""),
+                    [tokens.text, tokens.text_dim],
+                );
             }
             if *thickness == Thickness::NominalFallback {
                 painter.text(
@@ -580,6 +634,7 @@ impl PcbApp {
             }
             let trace = &mut state.trace;
             if trace.enabled
+                && !state.empty
                 && trace.error.is_none()
                 && let (Some(request), Some(project)) = (current, snapshot)
             {
@@ -590,7 +645,9 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, project, now);
             }
-            if let Some(error) = &trace.error {
+            if state.empty {
+                chrome::render_notice(ui, canvas, "This layer has no tracks or pads.", false);
+            } else if let Some(error) = &trace.error {
                 chrome::render_notice(ui, canvas, error, false);
             } else if trace.pending
                 && trace.submitted.is_some()
@@ -717,7 +774,7 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{click, harness, queue_click};
+    use crate::tests::{click, harness, queue_click, resistor_with_board_at_origin};
     use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         Session,
@@ -774,6 +831,53 @@ mod tests {
         assert_eq!(trace.settle_remaining(settled), None);
     }
 
+    /// Select pads, a buried track, and an empty layer through the ribbon without editing the board.
+    #[test]
+    fn copper_layers_isolate_pads_and_tracks_without_refitting() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1024., 760.));
+        resistor_with_board_at_origin(&mut h);
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers":4,"expected_revision":session.revision()})).unwrap();
+        outline(session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        session.apply(
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            &json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        ).unwrap();
+        let project = session.project().unwrap();
+        let [front, inner, empty, _] = copper::layers(project.boards().next().unwrap())[..] else { panic!("expected four copper layers") };
+        let [front, inner, empty] = [front, inner, empty].map(|layer| (layer.id, layer.name.clone()));
+        session.apply(
+            "pcb.add_tracks",
+            &json!({"layer":inner.0,"width_nm":350_000,"points":[{"x_nm":-4_000_000,"y_nm":2_000_000},{"x_nm":4_000_000,"y_nm":2_000_000}],"expected_revision":session.revision()}),
+        ).unwrap();
+        h.run();
+        let before = h.state().session.inspect();
+        click(&mut h, "Choose workspace");
+        queue_click(&mut h, "3D render");
+        wait_for_preview(&mut h);
+        let camera = h.state().views.active.render.as_ref().unwrap().camera;
+
+        for (choice, expected_empty) in [(front, false), (inner, false), (empty, true)] {
+            click(&mut h, "Choose the copper layer to inspect");
+            queue_click(&mut h, &choice.1);
+            wait_for_preview(&mut h);
+            let state = h.state().views.active.render.as_ref().unwrap();
+            assert_eq!(state.request.unwrap().isolated, Some(choice.0));
+            assert_eq!(state.fork().isolated, Some(choice.0));
+            assert!(state.error.is_none(), "{:?}", state.error);
+            assert_eq!(state.empty, expected_empty);
+            assert_eq!(state.camera, camera);
+        }
+        click(&mut h, "Choose the copper layer to inspect");
+        queue_click(&mut h, "Board surfaces");
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert_eq!(state.request.unwrap().isolated, None);
+        assert!(!state.empty);
+        assert_eq!(h.state().session.inspect(), before);
+    }
+
     /// Build an offset board with a cutout and a drill, then exercise opening, Browse and undo.
     #[test]
     fn workspace_previews_the_board_and_recovers_after_undo() {
@@ -794,6 +898,18 @@ mod tests {
         h.run();
         let before = h.state().session.inspect();
         let target = h.state().session.project().unwrap().board_target().unwrap();
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        let drill_vertices = |chord| {
+            let (mesh, _) = display_board(board, chord).unwrap();
+            mesh.positions_nm
+                .into_iter()
+                .filter(|&[x, y, z]| z == 0 && (((x - 12_000_001) as f64).hypot((y + 6_000_003) as f64) - 1_500_000.).abs() <= 1.)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        let coarse = drill_vertices(10_000);
+        assert!(coarse >= 12);
+        assert!(drill_vertices(copper::CHORD_NM) >= 2 * coarse);
 
         click(&mut h, "Choose workspace");
         // The preview spinner repaints until the worker finishes. Step through the click

@@ -4,6 +4,7 @@ use pcbcraft_engine::board::view::BoardView;
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub(super) enum Material {
@@ -21,13 +22,14 @@ impl Material {
     }
 }
 
-/// Visit exterior copper and substrate in millimeters relative to the board center.
+/// Visit the full board or one copper layer in millimeters relative to the board center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
 pub(super) fn visit(
     mesh: BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
+    isolated: Option<Uuid>,
     mut emit: impl FnMut(Material, [Vec3; 3], Vec3),
 ) -> Result<Bounds, String> {
     let positions: Vec<_> = mesh.positions_nm.into_iter().map(|[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
@@ -36,22 +38,21 @@ pub(super) fn visit(
         bounds.add(p);
     }
     let center = bounds.center();
-    let mut has_substrate = false;
     let mut append = |material, points: [Vec3; 3]| {
         let [a, b, c] = points.map(|p| p - center);
         if let Some(normal) = (b - a).cross(c - a).normalized() {
-            if matches!(material, Material::Substrate) {
-                has_substrate = true;
-            }
             emit(material, [a, b, c], normal);
         }
     };
-    for triangle in mesh.triangles {
-        append(Material::Substrate, triangle.map(|i| positions[i as usize]));
-    }
-    super::copper::visit(board, thickness_nm, copper_offset_mm, |points| append(Material::Copper, points)).map_err(|err| err.to_string())?;
-    if !has_substrate {
+    if mesh.triangles.is_empty() {
         return Err("The Board Outline produced no renderable faces.".into());
     }
+    if isolated.is_none() {
+        for triangle in mesh.triangles {
+            append(Material::Substrate, triangle.map(|i| positions[i as usize]));
+        }
+    }
+    super::copper::visit(board, thickness_nm, copper_offset_mm, isolated, |points| append(Material::Copper, points))
+        .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }

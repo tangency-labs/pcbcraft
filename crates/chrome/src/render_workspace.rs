@@ -1,11 +1,33 @@
 //! Shared presentation for the board render workspace.
-use egui::{Context, Pos2, Rect, Ui};
+use egui::{Context, Pos2, Rect, Response, Ui};
 use solidcraft_ui_kit::view_compass::{self, Compass, ViewAxes};
 use std::hash::Hash;
 
 use crate::workspace::{TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
+
+/// Show the board and layer choices in the standard ribbon menu. An explicit click
+/// on the current choice still closes the popup through the shared menu row.
+pub fn layer_menu<K: Copy + Eq>(trigger: &Response, selected: Option<K>, layers: &[(K, &str)]) -> Option<Option<K>> {
+    egui::Popup::menu(trigger)
+        .frame(crate::menu::frame())
+        .show(|ui| {
+            ui.set_min_width(crate::Tokens::get().control_height * 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut choice = crate::MenuItem::new("Board surfaces").choice(selected.is_none()).show(ui).then_some(None);
+            crate::menu::separator(ui);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for &(id, name) in layers {
+                    if crate::MenuItem::new(name).choice(selected == Some(id)).show(ui) {
+                        choice = Some(Some(id));
+                    }
+                }
+            });
+            choice
+        })
+        .and_then(|response| response.inner)
+}
 
 /// Draw and handle the shared compass, keeping its dragging separate from canvas input.
 pub fn compass(ui: &mut Ui, rect: Rect, axes: [[f64; 3]; 3], drag: &mut Drag) -> (Option<ViewAction>, Option<view_compass::OrbitStep>) {

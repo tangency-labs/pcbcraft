@@ -212,11 +212,11 @@ fn image_size(aspect: f32, edge: f32) -> [u32; 2] {
 fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Result<ProductScene, String> {
     cancel.check().map_err(|err| err.to_string())?;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
-    let (mesh, thickness) = pcbcraft_board_solid::display_board(board, 10_000).map_err(|err| err.to_string())?;
+    let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
     let mut substrate = Mesh::default();
     let mut copper = Mesh::default();
     let mut bounds = Aabb3::EMPTY;
-    scene::visit(mesh, board, thickness.nm(), super::copper::RAYTRACE_OFFSET_MM, |material, points, normal| {
+    scene::visit(mesh, board, thickness.nm(), super::copper::RAYTRACE_OFFSET_MM, request.isolated, |material, points, normal| {
         let output = match material {
             Material::Substrate => &mut substrate,
             Material::Copper => &mut copper,
@@ -231,7 +231,10 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
         }
     })?;
     cancel.check().map_err(|err| err.to_string())?;
-    let mut meshes = vec![material_mesh(Material::Substrate, substrate)?];
+    let mut meshes = Vec::new();
+    if !substrate.triangles.is_empty() {
+        meshes.push(material_mesh(Material::Substrate, substrate)?);
+    }
     if !copper.triangles.is_empty() {
         meshes.push(material_mesh(Material::Copper, copper)?);
     }
@@ -346,7 +349,7 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
 fn material_mesh(material: Material, mesh: Mesh) -> Result<ProductMesh, String> {
     let (name, metallic, roughness) = match material {
         Material::Substrate => ("Board substrate", 0.0, 0.72),
-        Material::Copper => ("Exterior copper", 1.0, 0.28),
+        Material::Copper => ("Copper", 1.0, 0.28),
     };
     let [r, g, b, _] = material.rgba();
     let [x, y, z] = [r, g, b].map(srgb8_to_linear);
@@ -382,7 +385,7 @@ mod tests {
         session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
         let project = session.snapshot().unwrap();
         let copy = Arc::new((*project).clone());
-        let request = Request { view: ViewId(0), target: project.board_target().unwrap(), revision: session.revision() };
+        let request = Request { view: ViewId(0), target: project.board_target().unwrap(), revision: session.revision(), isolated: None };
         let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
         assert!(entry.matches(request, &Arc::clone(&project)));
         assert!(!entry.matches(request, &copy));
@@ -401,7 +404,7 @@ mod tests {
             .map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sensor-node.pc"), std::path::PathBuf::from);
         println!("Board fixture: {}", path.display());
         let project = pcbcraft_storage::preview(&path).unwrap();
-        let request = Request { view: ViewId(0), target: project.boards().next().unwrap().target, revision: 0 };
+        let request = Request { view: ViewId(0), target: project.boards().next().unwrap().target, revision: 0, isolated: None };
         let started = std::time::Instant::now();
         let scene = build_scene(&project, request, &CancelToken::default()).unwrap();
         println!("Board scene build: {:?}", started.elapsed());

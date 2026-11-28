@@ -1,36 +1,113 @@
-//! Derived exterior copper for the 3D board view, in the same frame as the substrate.
+//! Derived copper surfaces for the 3D board view, in the same frame as the substrate.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_engine::board::{
-    setup::{LayerPurpose, Side},
-    view::BoardView,
+    definition::CopperBinding,
+    setup::{Layer, Side, Stratum},
+    view::{BoardView, CopperLayers, FootprintView},
 };
 use pcbcraft_geometry::{
     Result,
     planar::{DisplayMesh, Operation, Regions},
 };
 use solidcore_record::Vec3;
+use uuid::Uuid;
 
 const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
-const CHORD_NM: i64 = 5_000;
+/// Maximum chord error for round details in both the laminate and copper.
+pub(super) const CHORD_NM: i64 = 1_000;
 
-/// Add surface-track copper and both annular lands of through vias. Inner-layer tracks have
-/// no visible surface. Subtract nearby round drills from tracks so they cannot close a hole.
-pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, mut emit: impl FnMut([Vec3; 3])) -> Result<()> {
-    let faces: BTreeMap<_, _> =
-        board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).filter_map(|layer| Some((layer.id, layer.side?))).collect();
-    let drills = round_drills(board);
+/// Named copper records in physical order, including layers without copper objects.
+pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
+    let Some(setup) = board.setup() else { return Vec::new() };
+    setup
+        .stackup()
+        .strata
+        .iter()
+        .filter_map(|stratum| {
+            let Stratum::Copper { layer, .. } = stratum else { return None };
+            setup.layers().iter().find(|record| record.id == *layer)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Face {
+    side: Side,
+    z: f64,
+}
+
+/// Emit exterior copper or one isolated layer. Inspections hide standalone via lands
+/// while leaving the openings through any tracks and pads present on that layer.
+pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, isolated: Option<Uuid>, mut emit: impl FnMut([Vec3; 3])) -> Result<()> {
+    let front = Face { side: Side::Front, z: offset_mm };
+    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
+    let stack = layers(board);
+    let faces: BTreeMap<_, _> = stack
+        .iter()
+        .enumerate()
+        .filter_map(|(index, layer)| {
+            if isolated.is_some_and(|id| id != layer.id) {
+                return None;
+            }
+            let face = match layer.side {
+                Some(Side::Front) => front,
+                Some(Side::Back) => back,
+                None if isolated.is_some() => {
+                    let fraction = index as f64 / (stack.len() - 1) as f64;
+                    Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction }
+                }
+                None => return None,
+            };
+            Some((layer.id, face))
+        })
+        .collect();
+    let footprints: Vec<_> = board.footprints().collect();
+    let drills = round_drills(board, &footprints);
+    let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
 
     for track in board.tracks() {
-        let Some(side) = faces.get(&track.layer).copied() else { continue };
+        let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
-        subtract_drills(&mut copper, &drills)?;
-        visit_face(&copper.display_mesh(CHORD_NM)?, side, thickness_nm, offset_mm, &mut emit);
+        subtract_drills(&mut copper, &drills, max_drill)?;
+        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+    }
+
+    for footprint in footprints {
+        for pad in footprint.pads {
+            let Some(contour) = pad.copper_contour() else { continue };
+            let (core, radius) = contour.rounded_core();
+            let sides: Vec<_> = match pad.copper_layers {
+                Some(CopperLayers::Resolved { layers, .. }) => layers.iter().filter_map(|id| faces.get(id).copied()).collect(),
+                Some(CopperLayers::Unconfigured { binding }) if isolated.is_none() => match binding {
+                    CopperBinding::AllCopper => vec![front, back],
+                    CopperBinding::ComponentSide => vec![if footprint.bottom { back } else { front }],
+                },
+                _ => Vec::new(),
+            };
+            if sides.is_empty() {
+                continue;
+            }
+            let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
+            subtract_drills(&mut copper, &drills, max_drill)?;
+            if let Some(slot) = pad.plated_slot {
+                let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
+                copper = copper.boolean(&opening, Operation::Difference)?;
+            }
+            let mesh = copper.display_mesh(CHORD_NM)?;
+            for face in sides {
+                visit_face(&mesh, face, &mut emit);
+            }
+        }
+    }
+
+    if isolated.is_some() {
+        return Ok(());
     }
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
@@ -41,11 +118,11 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, mut
         let dims = (via.diameter_nm, via.drill_nm);
         let radius = via.diameter_nm as f64 * 0.5;
         let envelope = [at[0] as f64 - radius, at[1] as f64 - radius, at[0] as f64 + radius, at[1] as f64 + radius];
-        let overlaps =
-            drills.iter().any(|(point, diameter)| (*point, *diameter) != (at, via.drill_nm) && overlaps_circle(envelope, *point, *diameter));
+        let overlaps = nearby_drills(&drills, envelope, max_drill)
+            .any(|(point, diameter)| (*point, *diameter) != (at, via.drill_nm) && overlaps_circle(envelope, *point, *diameter));
         let mesh = if overlaps {
             let mut copper = Regions::circle(at, via.diameter_nm)?;
-            subtract_drills(&mut copper, &drills)?;
+            subtract_drills(&mut copper, &drills, max_drill)?;
             copper.display_mesh(CHORD_NM)?
         } else {
             let mesh = match meshes.entry(dims) {
@@ -61,19 +138,19 @@ pub(super) fn visit(board: BoardView<'_>, thickness_nm: i64, offset_mm: f64, mut
             }
             mesh
         };
-        for side in [Side::Front, Side::Back] {
-            visit_face(&mesh, side, thickness_nm, offset_mm, &mut emit);
+        for face in [front, back] {
+            visit_face(&mesh, face, &mut emit);
         }
     }
     Ok(())
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.
-fn round_drills(board: BoardView<'_>) -> BTreeSet<([i64; 2], i64)> {
+fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
     let vias = board.vias().iter().map(|via| (board1_xy(via.at), via.drill_nm));
-    let footprint_drills = board.footprints().flat_map(|footprint| {
-        let pads = footprint.pads.into_iter().filter_map(|pad| Some((board1_xy(pad.center), pad.drill_nm?)));
-        let holes = footprint.non_plated_holes.into_iter().map(|hole| (board1_xy(hole.center), hole.diameter_nm));
+    let footprint_drills = footprints.iter().flat_map(|footprint| {
+        let pads = footprint.pads.iter().filter_map(|pad| Some((board1_xy(pad.center), pad.drill_nm?)));
+        let holes = footprint.non_plated_holes.iter().map(|hole| (board1_xy(hole.center), hole.diameter_nm));
         pads.chain(holes)
     });
     vias.chain(footprint_drills).collect()
@@ -86,10 +163,18 @@ fn overlaps_circle(bounds: [f64; 4], point: [i64; 2], diameter: i64) -> bool {
     x + r >= bounds[0] && y + r >= bounds[1] && x - r <= bounds[2] && y - r <= bounds[3]
 }
 
-/// Every intersecting drill is air on the face, including holes centered at a track endpoint.
-fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2], i64)>) -> Result<()> {
+/// Limit drill candidates by their sorted center X, expanded by the largest drill radius.
+fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> impl Iterator<Item = &([i64; 2], i64)> {
+    let radius = max_diameter as f64 * 0.5;
+    let left = (bounds[0] - radius).floor() as i64;
+    let right = (bounds[2] + radius).ceil() as i64;
+    drills.range(([left, i64::MIN], i64::MIN)..=([right, i64::MAX], i64::MAX))
+}
+
+/// Every intersecting round drill remains air, including holes centered at a track endpoint.
+fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<()> {
     let Some(bounds) = copper.bounds_nm() else { return Ok(()) };
-    for &(point, diameter) in drills {
+    for &(point, diameter) in nearby_drills(drills, bounds, max_drill) {
         if overlaps_circle(bounds, point, diameter) {
             *copper = copper.boolean(&Regions::circle(point, diameter)?, Operation::Difference)?;
         }
@@ -97,17 +182,13 @@ fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2], i64)>) -> 
     Ok(())
 }
 
-/// Map an oriented planar copper face onto the board surface and keep the underside winding outward.
-fn visit_face(mesh: &DisplayMesh, side: Side, thickness_nm: i64, offset_mm: f64, emit: &mut impl FnMut([Vec3; 3])) {
-    let z = match side {
-        Side::Front => offset_mm,
-        Side::Back => -thickness_nm as f64 * MM_PER_NM - offset_mm,
-    };
+/// Place a copper face at its display depth with consistent outer-face winding.
+fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut([Vec3; 3])) {
     for &[a, b, c] in &mesh.triangles {
-        let indices = if side == Side::Front { [a, b, c] } else { [a, c, b] };
+        let indices = if face.side == Side::Front { [a, b, c] } else { [a, c, b] };
         emit(indices.map(|i| {
             let [x, y] = mesh.vertices_nm[i as usize];
-            Vec3::new(x * MM_PER_NM, y * MM_PER_NM, z)
+            Vec3::new(x * MM_PER_NM, y * MM_PER_NM, face.z)
         }));
     }
 }
@@ -120,7 +201,7 @@ mod tests {
     #[test]
     fn a_track_ending_at_a_via_leaves_the_drill_open() {
         let mut copper = Regions::rounded_core(&[[-1_000_000, 0], [0, 0]], 200_000.0).unwrap();
-        subtract_drills(&mut copper, &BTreeSet::from([([0, 0], 300_000)])).unwrap();
+        subtract_drills(&mut copper, &BTreeSet::from([([0, 0], 300_000)]), 300_000).unwrap();
         assert_eq!(copper.contains([0, 0]).unwrap(), Some(false));
         assert_eq!(copper.contains([-500_000, 0]).unwrap(), Some(true));
     }
