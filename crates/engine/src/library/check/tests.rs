@@ -928,8 +928,8 @@ fn command_document_schema_requires_manifest_only_for_nonempty_maps() {
     for (case, params, accepted) in [
         ("draft only", json!({"documents":{},"item":item.as_ref()}), true),
         ("manifest only", json!({"documents":{"library.json":manifest}}), true),
-        ("footprint without manifest", json!({"documents":{(path):text}}), false),
-        ("same footprint with manifest", json!({"documents":{"library.json":manifest,(path):text}}), true),
+        ("footprint without manifest", json!({"documents":{(path.as_str()):text}}), false),
+        ("same footprint with manifest", json!({"documents":{"library.json":manifest,(path.as_str()):text}}), true),
         ("category without manifest", json!({"documents":{"categories/a.json":"{}"}}), false),
         ("same category with manifest", json!({"documents":{"library.json":manifest,"categories/a.json":"{}"}}), true),
     ] {
