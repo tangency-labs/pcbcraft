@@ -11,14 +11,19 @@ use super::{
 };
 use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MIL, NM_PER_MM, quantity::validate_quantity};
 use serde::{Deserialize, Serialize, de::DeserializeSeed as _};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
 
-/// Maximum portable fabrication profile payload, bounded before parsing or writing.
+/// Maximum portable fabrication profile payload in bytes, enforced on incoming input before
+/// parsing and on canonical pretty-printed JSON export (including its trailing newline).
 pub const MAX_PROFILE_BYTES: usize = 1_048_576;
+/// Error returned when an incoming profile payload exceeds [`MAX_PROFILE_BYTES`] before parsing.
+const INPUT_SIZE_ERROR: &str = "Fabrication profile exceeds 1 MiB.";
+/// Error returned when canonical pretty JSON export (with trailing newline) exceeds [`MAX_PROFILE_BYTES`].
+const CANONICAL_SIZE_ERROR: &str = "Fabrication profile exceeds 1 MiB in canonical JSON.";
 /// Current portable fabrication profile format identifier.
 pub const CURRENT_FORMAT: &str = "pcbcraft-fabrication-profile/1";
 /// Canonical length unit stored in portable fabrication profiles.
@@ -617,12 +622,12 @@ impl FabricationProfile {
 
     /// Decode and validate a portable fabrication profile JSON document.
     ///
-    /// Rejects oversized payloads, positional records, duplicate object keys, unsupported
-    /// versions or fields, non-canonical units, invalid calendar dates, local-path or credential
-    /// locators and contradictory constraint combinations.
+    /// Rejects incoming payloads or canonical exports over 1 MiB, positional records, duplicate
+    /// object keys, unsupported versions or fields, non-canonical units, invalid calendar dates,
+    /// local-path or credential locators and contradictory constraint combinations.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_PROFILE_BYTES {
-            return Err("Fabrication profile exceeds 1 MiB.".into());
+            return Err(INPUT_SIZE_ERROR.into());
         }
         check_json_shape(bytes)?;
         let Keyed(profile) = serde_json::from_slice::<Keyed<Self>>(bytes).map_err(|e| e.to_string())?;
@@ -632,17 +637,20 @@ impl FabricationProfile {
 
     /// Export this fabrication profile in canonical pretty JSON with a trailing newline.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        if bytes.len() > MAX_PROFILE_BYTES {
-            return Err("Fabrication profile exceeds 1 MiB.".into());
-        }
-        Ok(bytes)
+        self.validate_fields()?;
+        self.write_canonical_bounded(Vec::new())
     }
 
-    /// Validate identity, metadata, canonical units, provenance, constraints and offered stackups.
+    /// Validate identity, metadata, canonical units, provenance, constraints, offered stackups
+    /// and the canonical 1 MiB export bound.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_fields()?;
+        self.write_canonical_bounded(std::io::sink())?;
+        Ok(())
+    }
+
+    /// Validate all structural and domain fields prior to checking or writing canonical output.
+    fn validate_fields(&self) -> Result<(), String> {
         if self.format != CURRENT_FORMAT || self.id.is_nil() || self.revision == 0 {
             return Err("Unsupported or invalid fabrication profile identity or format version.".into());
         }
@@ -668,6 +676,51 @@ impl FabricationProfile {
             }
         }
         Ok(())
+    }
+
+    /// Write canonical pretty JSON with a trailing newline, failing immediately past 1 MiB.
+    fn write_canonical_bounded<W: Write>(&self, inner: W) -> Result<W, String> {
+        let mut writer = BoundedWriter::new(inner, MAX_PROFILE_BYTES);
+        if let Err(err) = serde_json::to_writer_pretty(&mut writer, self) {
+            return Err(if writer.exceeded { CANONICAL_SIZE_ERROR.into() } else { err.to_string() });
+        }
+        if let Err(err) = writer.write_all(b"\n") {
+            return Err(if writer.exceeded { CANONICAL_SIZE_ERROR.into() } else { err.to_string() });
+        }
+        Ok(writer.inner)
+    }
+}
+
+/// Streaming `Write` adapter that stops once written bytes would exceed `limit`.
+struct BoundedWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl<W: Write> BoundedWriter<W> {
+    /// Wrap `inner` with an inclusive byte ceiling of `limit`.
+    fn new(inner: W, limit: usize) -> Self {
+        Self { inner, written: 0, limit, exceeded: false }
+    }
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    /// Forward `buf` unless doing so would push the cumulative byte count past `limit`.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written.checked_add(buf.len()).is_none_or(|next| next > self.limit) {
+            self.exceeded = true;
+            return Err(std::io::Error::other(CANONICAL_SIZE_ERROR));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+
+    /// Flush the wrapped writer.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 

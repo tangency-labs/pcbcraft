@@ -899,3 +899,146 @@ fn via_land_geometry_and_offered_stackup_limits_are_enforced() {
     over_cap["offered_stackups"] = stackups(MAX_OFFERED_STACKUPS as u128 + 1);
     assert_decode_err_contains(&over_cap, "supports at most 32 offered stackups");
 }
+
+/// Build a valid profile fixture with 32 offered stackups and the requested per-offer material
+/// counts, trimming `trim_first_last_locator` ASCII bytes from offer 0's final material locator.
+fn large_offered_stackups_profile_json(material_counts: &[usize], trim_first_last_locator: usize) -> Value {
+    let front_layer = Uuid::from_u128(2);
+    let back_layer = Uuid::from_u128(3);
+    let stackup_id = Uuid::from_u128(4);
+    let dielectric_id = Uuid::from_u128(5);
+    let locator_prefix = "https://example.invalid/";
+    let max_locator_fill = 1024 - locator_prefix.len();
+    let document = "D".repeat(200);
+    let revision = "R".repeat(80);
+    let offered: Vec<Value> = material_counts
+        .iter()
+        .enumerate()
+        .map(|(offer_index, &mat_count)| {
+            let materials: Vec<Value> = (0..mat_count)
+                .map(|mat_index| {
+                    let trim = if offer_index == 0 && mat_index + 1 == mat_count { trim_first_last_locator } else { 0 };
+                    let locator = format!("{locator_prefix}{}", "L".repeat(max_locator_fill - trim));
+                    json!({
+                        "id": Uuid::from_u128(100 + mat_index as u128),
+                        "revision": 1,
+                        "name": "Laminate",
+                        "source": {
+                            "document": document,
+                            "revision": revision,
+                            "locator": locator
+                        }
+                    })
+                })
+                .collect();
+            json!({
+                "id": Uuid::from_u128(200 + offer_index as u128),
+                "name": format!("Option {offer_index:02}"),
+                "setup": {
+                    "materials": materials,
+                    "layers": [
+                        {"id": front_layer, "name": "Front", "purpose": "copper", "side": "front"},
+                        {"id": back_layer, "name": "Back", "purpose": "copper", "side": "back"}
+                    ],
+                    "stackup": {
+                        "id": stackup_id,
+                        "strata": [
+                            {"kind": "copper", "layer": front_layer},
+                            {
+                                "kind": "dielectric",
+                                "id": dielectric_id,
+                                "construction": {
+                                    "kind": "core",
+                                    "material": {"id": Uuid::from_u128(100), "revision": 1}
+                                }
+                            },
+                            {"kind": "copper", "layer": back_layer}
+                        ]
+                    }
+                }
+            })
+        })
+        .collect();
+    json!({
+        "format": CURRENT_FORMAT,
+        "id": Uuid::from_u128(1),
+        "revision": 1,
+        "name": "Boundary Profile",
+        "version_date": "2026-11-28",
+        "provenance": {"document": "Synthetic Capability Spec"},
+        "units": {"length": "nm", "ratio": "1"},
+        "constraints": {},
+        "offered_stackups": offered
+    })
+}
+
+/// Import, validation, construction and canonical export agree on the 1 MiB canonical size bound:
+/// a compact input at exact 1,048,576 canonical bytes imports and exports unchanged, while compact
+/// inputs expanding to 1,048,577 bytes (trailing newline boundary) or well past 1 MiB are refused.
+#[test]
+fn compact_import_and_canonical_export_share_the_one_mib_bound() {
+    let mut counts = vec![20; MAX_OFFERED_STACKUPS];
+    counts[0] = 22;
+    let untrimmed = large_offered_stackups_profile_json(&counts, 0);
+    let excess = canonical_bytes(&untrimmed).len().checked_sub(MAX_PROFILE_BYTES).unwrap();
+    assert!(excess > 0 && excess < 900, "unexpected untrimmed excess {excess}");
+
+    // Exact canonical boundary (1,048,576 bytes including trailing newline): compact import,
+    // validation, programmatic construction and canonical export all succeed and round-trip.
+    let at_cap = large_offered_stackups_profile_json(&counts, excess);
+    let compact_at_cap = serde_json::to_vec(&at_cap).unwrap();
+    assert!(compact_at_cap.len() < MAX_PROFILE_BYTES);
+    assert_eq!(canonical_bytes(&at_cap).len(), MAX_PROFILE_BYTES);
+    let decoded = FabricationProfile::decode(&compact_at_cap).unwrap();
+    decoded.validate().unwrap();
+    let exported = decoded.encode().unwrap();
+    assert_eq!(exported.len(), MAX_PROFILE_BYTES);
+    assert_eq!(FabricationProfile::decode(&exported).unwrap(), decoded);
+    let constructed = FabricationProfile::new(
+        decoded.name.clone(),
+        decoded.version_date.clone(),
+        decoded.provenance.clone(),
+        decoded.constraints.clone(),
+        decoded.offered_stackups.clone(),
+    )
+    .unwrap();
+    assert_eq!(constructed.encode().unwrap().len(), MAX_PROFILE_BYTES);
+
+    // One byte beyond the canonical boundary (1,048,577 bytes, tripping on the trailing newline)
+    // while still well under 1 MiB in compact form: decode, validate, encode and new all refuse.
+    let just_over_cap = large_offered_stackups_profile_json(&counts, excess - 1);
+    let canonical_just_over = canonical_bytes(&just_over_cap);
+    assert_eq!(canonical_just_over.len(), MAX_PROFILE_BYTES + 1);
+    let raw_over_err = FabricationProfile::decode(&canonical_just_over).unwrap_err();
+    assert!(raw_over_err.contains("exceeds 1 MiB"), "{raw_over_err}");
+    let compact_just_over = serde_json::to_vec(&just_over_cap).unwrap();
+    assert!(compact_just_over.len() < MAX_PROFILE_BYTES);
+    let decode_err = FabricationProfile::decode(&compact_just_over).unwrap_err();
+    assert!(decode_err.contains("exceeds 1 MiB"), "{decode_err}");
+
+    let mut mutated = decoded.clone();
+    mutated.name.push('x');
+    let validate_err = mutated.validate().unwrap_err();
+    let encode_err = mutated.encode().unwrap_err();
+    let new_err = FabricationProfile::new(
+        mutated.name.clone(),
+        mutated.version_date.clone(),
+        mutated.provenance.clone(),
+        mutated.constraints.clone(),
+        mutated.offered_stackups.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(validate_err, decode_err);
+    assert_eq!(encode_err, decode_err);
+    assert_eq!(new_err, decode_err);
+
+    // Compact payload still below 1 MiB whose pretty body exceeds 1 MiB mid-serialization
+    // (32 offers x 22 materials): refused consistently on decode.
+    let wide_counts = vec![22; MAX_OFFERED_STACKUPS];
+    let wide_over = large_offered_stackups_profile_json(&wide_counts, 0);
+    let compact_wide = serde_json::to_vec(&wide_over).unwrap();
+    assert!(compact_wide.len() < MAX_PROFILE_BYTES);
+    assert!(canonical_bytes(&wide_over).len() > MAX_PROFILE_BYTES);
+    let wide_err = FabricationProfile::decode(&compact_wide).unwrap_err();
+    assert_eq!(wide_err, decode_err);
+}

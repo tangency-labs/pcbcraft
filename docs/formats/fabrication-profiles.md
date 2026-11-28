@@ -13,7 +13,11 @@ adoption, rule-floor resolution and DRC checks belong to later slices; see the
 
 ## Canonical units and strict decoding
 
-- Payloads are bounded to 1 MiB (`MAX_PROFILE_BYTES = 1_048_576`) before parsing or export.
+- Incoming payloads are bounded to 1 MiB (`MAX_PROFILE_BYTES = 1_048_576`) before parsing, and
+  canonical pretty-printed JSON exports (including the trailing newline) are bounded to the same
+  1 MiB limit. `decode`, `validate`, `new` and `encode` all enforce this canonical export bound,
+  so a compact input that expands past 1 MiB in canonical JSON is refused on import rather than
+  yielding a non-exportable profile.
 - Every profile declares explicit canonical storage units: `units.length` must be `"nm"` and
   `units.ratio` must be `"1"`. Display units (`mm`, `mil`, `in`, `um`, `%`) are refused in saved
   files.
