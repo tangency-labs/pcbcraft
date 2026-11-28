@@ -5595,6 +5595,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::PartMetadata) {
+            // Name the broken field rule rather than only saying the metadata is invalid.
+            param.kind.validate(value).map_err(|shape| {
+                serde_json::from_value::<schematic::fields::Metadata>(value.clone())
+                    .ok()
+                    .and_then(|metadata| metadata.validate().err())
+                    .unwrap_or_else(|| shape.to_owned())
+            })
         } else {
             param.kind.validate(value).map_err(str::to_owned)
         };
