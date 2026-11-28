@@ -2270,6 +2270,21 @@ fn design_check_report_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// The command surface validates and returns filtered findings without project edits.
+#[test]
+fn design_check_filters_are_available_through_mcp() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
+    let report = body(&run(&mut server, json!({"kind":"no_outline"})));
+    assert_eq!(report["revision"], created["revision"]);
+    assert_eq!(report["design_check"]["total"], 1);
+    assert_eq!(report["design_check"]["violations"][0]["kind"], "no_outline");
+    let report = body(&run(&mut server, json!({"kind":"no_outline","net":"N1"})));
+    assert_eq!(report["design_check"]["total"], 0);
+    assert_eq!(run(&mut server, json!({"kind":"not_a_kind"}))["isError"], true);
+}
+
 /// The read-only assembly orientation report also survives suppressed project inspection.
 #[test]
 fn assembly_check_report_survives_suppressed_project_inspection() {

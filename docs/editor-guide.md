@@ -873,7 +873,13 @@ same engine checker in cooperative batches. Live MCP `pcb.check_design` waits fo
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. Both the
 card and headless report list at most 1,000 violations, while `counts` and `total`
-cover every finding.
+cover every finding that matches the active filters. In the card, choose a **Kind**,
+enter an exact case-sensitive **Net** name, or use both, then choose **Apply filters**.
+Empty **Net** and **All kinds** restore the full report. Use **Next finding** or
+**Previous finding** to step through the listed matches without wrapping. When either
+button has keyboard focus, Down goes to the next finding and Up to the previous one.
+The card and status bar mark filtered results explicitly; zero matches does not mean
+the board is clean.
 These rule values are fixed defaults until net classes and board rules arrive (#77);
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.

@@ -68,7 +68,13 @@ behavior and other refusal cases.
 representative `at` point and `items`), `counts` per kind and the `total`, listing at
 most 1000 findings. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
-maximums downward. The report includes per-property `sources`. Kinds are `short`,
+maximums downward. Optional `kind` (for example `"clearance"`) and `net` (an exact,
+case-sensitive net name) restrict the report, not the rules or checks that run. A
+net matches either involved copper object's snapshot membership or a named net in
+the finding; findings without a matching net are excluded. The filters combine
+with AND. The report counts all matching findings before applying the 1000-row
+limit. A filtered total of zero is not a clean-board result. The report includes
+per-property `sources`. Kinds include `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one

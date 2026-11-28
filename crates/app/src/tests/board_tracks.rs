@@ -1882,6 +1882,31 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
 }
 
+/// The card shows only the chosen kind and keyboard stepping focuses the matching marker.
+#[test]
+fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "All kinds");
+    click(&mut h, "Unconnected");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("No outline · The board has no closed Board Outline").is_none());
+    assert!(h.query_by_label_contains("DRC 1 matching (filtered)").is_some());
+    let board = h.state().views.active.board.target;
+    let focused = |h: &Harness<'_, PcbApp>| h.state().views.active.board.drc.markers(board).iter().any(|(_, focused)| *focused);
+    assert!(!focused(&h));
+    h.get_by_label("Next finding").focus();
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    assert!(focused(&h));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Keep a legal routed connection while accepting two independently named schematic nets.
 /// Every fixture edit uses the same engine commands as the app and MCP.
 fn shorted_routable<'a>() -> Harness<'a, PcbApp> {

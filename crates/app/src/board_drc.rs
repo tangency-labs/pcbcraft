@@ -27,6 +27,8 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
+    draft: Filter,
+    applied: Filter,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -42,11 +44,26 @@ impl Default for Drc {
             rect: Rect::NOTHING,
             result: None,
             focus: None,
+            draft: Filter::default(),
+            applied: Filter::default(),
             queue: Default::default(),
             generation: 0,
             waiting: false,
             notice: None,
         }
+    }
+}
+
+/// Per-view report criteria, independent of the board's saved rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Filter {
+    kind: Option<Kind>,
+    net: String,
+}
+
+impl Filter {
+    fn active(&self) -> bool {
+        self.kind.is_some() || !self.net.is_empty()
     }
 }
 
@@ -60,6 +77,38 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+}
+
+const KINDS: &[Kind] = &[
+    Kind::Clearance,
+    Kind::Short,
+    Kind::TrackWidth,
+    Kind::ViaDiameter,
+    Kind::ViaDrill,
+    Kind::AnnularRing,
+    Kind::Unconnected,
+    Kind::NoOutline,
+    Kind::AmbiguousOutline,
+    Kind::OutsideBoard,
+    Kind::EdgeClearance,
+    Kind::CourtyardOverlap,
+    Kind::ZoneNetUnavailable,
+    Kind::ZoneDisconnected,
+    Kind::ZoneFillUnavailable,
+    Kind::NetClassConflict,
+    Kind::ViaNetUnresolved,
+    Kind::UnsupportedNetClasses,
+    Kind::UnsupportedGeometry,
+];
+
+/// Move one row without wrapping; starting without a selection enters at the corresponding end.
+fn step_index(focus: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    match (focus, forward) {
+        (None, true) => (len > 0).then_some(0),
+        (None, false) => len.checked_sub(1),
+        (Some(index), true) => index.checked_add(1).filter(|&next| next < len),
+        (Some(index), false) => index.checked_sub(1).filter(|&next| next < len),
+    }
 }
 
 /// A short human label for each finding kind.
@@ -90,7 +139,18 @@ fn label(kind: Kind) -> &'static str {
 impl Drc {
     /// Capture read-only checker work without preparing geometry on the interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
-        let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
+        let mut params = serde_json::json!({"board":target.board});
+        if let Some(kind) = self.draft.kind {
+            params["kind"] = serde_json::json!(kind);
+        }
+        if !self.draft.net.is_empty() {
+            params["net"] = serde_json::json!(&self.draft.net);
+        }
+        let job = session.design_check_job(&params).map_err(|e| e.to_string())?;
+        if self.applied != self.draft {
+            self.result = None;
+            self.applied = self.draft.clone();
+        }
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
@@ -158,6 +218,9 @@ impl Drc {
         match &self.result {
             Some(ran) if Some(ran.source.target()) == board => {
                 let stale = if ran.source.revision() == revision && !ran.outdated { "" } else { " (out of date)" };
+                if self.applied.active() {
+                    return format!("DRC {} matching (filtered){stale}", ran.report.total);
+                }
                 match ran.report.total {
                     0 => format!("DRC clean{stale}"),
                     1 => format!("DRC 1 issue{stale}"),
@@ -210,6 +273,19 @@ impl Drc {
                     close = true;
                 }
             });
+            properties::select(ui, "Kind", ui.id().with("drc_filter_kind"), self.draft.kind.map_or("All kinds", label), |ui| {
+                ui.selectable_value(&mut self.draft.kind, None, "All kinds");
+                for &kind in KINDS {
+                    ui.selectable_value(&mut self.draft.kind, Some(kind), label(kind));
+                }
+            });
+            properties::text_hint(ui, "Net", &mut self.draft.net, "All nets (exact name)");
+            if self.draft != self.applied {
+                if pcbcraft_chrome::controls::button(ui, "Apply filters").clicked() {
+                    action = Action::Rerun;
+                }
+                ui.label(shell::dim("Results do not reflect unapplied filters."));
+            }
             if self.waiting {
                 if let Some(progress) = self.queue.progress() {
                     ui.label(progress.stage);
@@ -229,9 +305,14 @@ impl Drc {
             if !current {
                 ui.label(shell::dim("The board changed since this check. Run again to refresh."));
             }
+            let navigable = current && !self.waiting;
             ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
             let report = &ran.report;
-            if report.total == 0 {
+            if self.applied.active() {
+                let kind = self.applied.kind.map_or("All kinds", label);
+                let net = if self.applied.net.is_empty() { "All nets" } else { &self.applied.net };
+                ui.label(format!("{} matching (filtered) · {kind} · {net}", report.total));
+            } else if report.total == 0 {
                 ui.label("No problems found with the current rules.");
             } else {
                 let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
@@ -244,10 +325,36 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             )));
+            let mut scroll_to = None;
+            let len = report.violations.len();
+            ui.add_enabled_ui(navigable && len > 0, |ui| {
+                ui.horizontal(|ui| {
+                    let previous = pcbcraft_chrome::controls::button(ui, "Previous finding");
+                    let next = pcbcraft_chrome::controls::button(ui, "Next finding");
+                    let keyboard = previous.has_focus() || next.has_focus();
+                    let backward =
+                        previous.clicked() || (keyboard && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)));
+                    let forward =
+                        next.clicked() || (keyboard && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
+                    if matches!(action, Action::None)
+                        && (backward || forward)
+                        && let Some(index) = step_index(self.focus, len, !backward)
+                        && let Some(violation) = report.violations.get(index)
+                    {
+                        self.focus = Some(index);
+                        scroll_to = Some(index);
+                        action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                    }
+                });
+            });
             egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
                 for (index, violation) in report.violations.iter().enumerate() {
                     let text = format!("{} · {}", label(violation.kind), violation.message);
-                    if ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text)).clicked() {
+                    let row = ui.add_enabled(navigable, egui::Button::selectable(self.focus == Some(index), text));
+                    if scroll_to == Some(index) {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
                         self.focus = Some(index);
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
@@ -275,6 +382,45 @@ mod tests {
     use super::*;
     use pcbcraft_engine::Session;
     use serde_json::json;
+    /// Each traversal visits the visible rows once, in order, with no wrap or empty-list selection.
+    #[test]
+    fn stepping_visits_each_matching_row_once_in_both_directions() {
+        for (forward, expected) in [(true, vec![0, 1, 2]), (false, vec![2, 1, 0])] {
+            let mut focus = None;
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                focus = step_index(focus, 3, forward);
+                seen.extend(focus);
+            }
+            assert_eq!(seen, expected);
+            assert_eq!(step_index(focus, 3, forward), None);
+            assert_eq!(step_index(None, 0, forward), None);
+        }
+    }
+
+    /// A filtered zero is never shown as a clean board, and clearing restores the full result.
+    #[test]
+    fn filtered_total_is_explicit_and_unfiltered_check_restores_findings() {
+        let mut session = Session::default();
+        assert!(session.apply("project.new", &json!({"create_board":true})).is_ok());
+        let Some(target) = session.project().and_then(|project| project.board_target()) else { panic!("fixture board missing") };
+        let mut drc = Drc::default();
+        drc.draft = Filter { kind: Some(Kind::Clearance), net: "N1".into() };
+        assert!(drc.run(&session, target).is_ok());
+        for _ in 0..100 {
+            drc.poll(&session, Some(target));
+        }
+        assert_eq!(drc.status(Some(target), session.revision()), "DRC 0 matching (filtered)");
+        assert!(drc.markers(Some(target)).is_empty());
+        drc.draft = Filter::default();
+        assert!(drc.run(&session, target).is_ok());
+        for _ in 0..100 {
+            drc.poll(&session, Some(target));
+        }
+        assert_eq!(drc.status(Some(target), session.revision()), "DRC 1 issue");
+        assert_eq!(drc.markers(Some(target)).len(), 1);
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {

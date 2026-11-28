@@ -2730,6 +2730,13 @@ const CATALOG: &[Command] = &[
         summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
         params: &[
             BOARD,
+            Param { name: "kind", required: false, summary: "Only report findings of this serialized kind, e.g. clearance", kind: ParamKind::Text },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Only report findings involving this exact case-sensitive net name",
+                kind: ParamKind::Text,
+            },
             Param {
                 name: "clearance_nm",
                 required: false,

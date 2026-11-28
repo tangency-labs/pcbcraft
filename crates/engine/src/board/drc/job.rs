@@ -39,7 +39,7 @@ impl Session {
     /// project serialization, authored changes or an undo entry.
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
-        let (view, effective) = self.design_check_inputs(params)?;
+        let (view, effective, filter) = self.design_check_inputs(params)?;
         let target = view.target;
         let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
@@ -63,7 +63,7 @@ impl Session {
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
-            found: Findings::default(),
+            found: Findings { filter, ..Findings::default() },
             courtyards: Vec::new(),
             report: None,
             zone_worker,
@@ -178,6 +178,7 @@ impl CheckJob {
             }
             3 => {
                 if let Some(g) = &self.geometry {
+                    self.found.filter.prepare(view, g);
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }

@@ -18,9 +18,9 @@ use super::{
     view::BoardView,
 };
 use crate::{CommandError, Session, schematic::Point};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 /// Check the addressed board against explicit rules; returns a report and edits nothing.
@@ -40,7 +40,7 @@ const MAX_LISTED: usize = 1000;
 pub use super::rules::Values as Rules;
 
 /// What a violation is about. The serialized names are stable for MCP clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// An authored zone refers to a retired or unresolved persistent net.
@@ -120,7 +120,45 @@ pub struct Report {
     pub total: usize,
 }
 
-/// Count every finding while retaining only the first canonical report page. The sequence
+/// Restrict the report, not the geometry or rules that the checker evaluates.
+#[derive(Default)]
+struct Filter {
+    kind: Option<Kind>,
+    net: Option<String>,
+    net_items: HashSet<String>,
+}
+
+impl Filter {
+    /// Resolve matching item identities once from the checked snapshot, not display messages.
+    fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry) {
+        let Some(name) = self.net.as_deref() else { return };
+        let intent = view.project().board_intent_memberships();
+        let memberships: HashSet<_> = intent.names.iter().filter_map(|(&id, label)| (label == name).then_some(id)).collect();
+        self.net_items = geometry
+            .items
+            .iter()
+            .filter(|item| item.net.as_deref() == Some(name) || item.intended_nets.iter().any(|id| memberships.contains(id)))
+            .map(|item| item.name.clone())
+            .chain(
+                view.zones()
+                    .iter()
+                    .filter(|zone| intent.ids.get(&zone.net).is_some_and(|id| memberships.contains(id)))
+                    .map(|zone| zone.id.to_string()),
+            )
+            .collect();
+    }
+
+    /// Both criteria must match; either involved item can match an exact net name.
+    fn matches(&self, finding: &Violation) -> bool {
+        self.kind.is_none_or(|kind| finding.kind == kind)
+            && self
+                .net
+                .as_deref()
+                .is_none_or(|name| finding.items.iter().any(|item| self.net_items.contains(item)) || finding.nets.iter().any(|net| net.name == name))
+    }
+}
+
+/// Count every matching finding while retaining only the first canonical report page. The sequence
 /// breaks equal-key ties in discovery order, matching the synchronous stable sort.
 #[derive(Default)]
 struct Findings {
@@ -128,11 +166,15 @@ struct Findings {
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    filter: Filter,
 }
 
 impl Findings {
-    /// Retain bounded detail without losing totals; board-level outline findings are reported once.
+    /// Retain bounded matching detail without losing totals; board-level outline findings are reported once.
     fn push(&mut self, violation: Violation) {
+        if !self.filter.matches(&violation) {
+            return;
+        }
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
             return;
         }
@@ -282,13 +324,13 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective)
+        self.check_design_resolved(effective, Filter::default())
     }
 
-    /// Sync and incremental checks retain identical request provenance and object policy.
-    fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
+    /// Sync and incremental checks retain identical request provenance, filtering and object policy.
+    fn check_design_resolved(self, effective: super::rules::Effective, filter: Filter) -> Report {
         let rules = effective.values;
-        let mut found = Findings::default();
+        let mut found = Findings { filter, ..Findings::default() };
         if let Err(message) = self.require_linear_copper() {
             found.push(Violation {
                 kind: Kind::UnsupportedGeometry,
@@ -305,6 +347,7 @@ impl BoardView<'_> {
             return found.finish(rules, effective.sources);
         }
         let geometry = BoardGeometry::new(self);
+        found.filter.prepare(self, &geometry);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
@@ -869,8 +912,8 @@ impl BoardView<'_> {
 impl Session {
     /// Validate the board address and rules, then report findings without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective)))
+        let (view, effective, filter) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_design_resolved(effective, filter)))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -879,8 +922,8 @@ impl Session {
         self.design_check_inputs(params).map(drop)
     }
 
-    /// The board view and rule overrides a design check reads, with the check's errors.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective), CommandError> {
+    /// Resolve the board, request-local rule overrides and optional report filters.
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Filter), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -889,10 +932,20 @@ impl Session {
         if overrides.is_null() {
             overrides = json!({});
         }
+        let mut filter = Filter::default();
         if let Some(fields) = overrides.as_object_mut() {
             fields.remove("board");
+            if let Some(value) = fields.remove("kind") {
+                filter.kind = Some(serde_json::from_value(value).map_err(|_| CommandError::InvalidParams("kind must be a DRC finding kind".into()))?);
+            }
+            if let Some(value) = fields.remove("net") {
+                let name =
+                    value.as_str().filter(|name| !name.trim().is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control));
+                filter.net =
+                    Some(name.ok_or_else(|| CommandError::InvalidParams("net must be a nonblank net name of at most 200 characters".into()))?.into());
+            }
         }
-        Ok((view, view.resolve_rules(&overrides)?))
+        Ok((view, view.resolve_rules(&overrides)?, filter))
     }
 }
 

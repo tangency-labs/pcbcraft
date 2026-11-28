@@ -69,6 +69,59 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
+/// A named pad's clearance matches independently of the unnamed track. Sync and resumable
+/// execution must agree exactly, including totals and the selected row instances.
+#[test]
+fn kind_and_exact_net_filter_match_checker_counts() -> Result<(), CommandError> {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )?;
+    let revision = s.revision();
+    let board = view(&s).target;
+    let all = s.check_design(&json!({"board":board.board,"kind":"clearance"}))?;
+    assert_eq!(all["total"], 2);
+    let params = json!({"board":board.board,"kind":"clearance","net":"ACCEPTED"});
+    let expected = s.check_design(&params)?;
+    assert_eq!(expected["total"], 1);
+    assert_eq!(expected["counts"], json!({"clearance":1}));
+    let Some(rows) = expected["violations"].as_array() else { panic!("report needs a violations array") };
+    assert_eq!(rows.len(), 1);
+    assert!(all["violations"].as_array().is_some_and(|all| all.contains(&rows[0])));
+    let unmatched = s.check_design(&json!({"board":board.board,"kind":"clearance","net":"accepted"}))?;
+    assert_eq!(unmatched["total"], 0);
+    let mut job = s.design_check_job(&params)?;
+    for _ in 0..2000 {
+        if job.step(7) {
+            assert_eq!(json!(job.take_report()), expected);
+            assert_eq!(s.revision(), revision);
+            return Ok(());
+        }
+    }
+    panic!("fixture checker did not finish within the step budget");
+}
+
+/// Filtering occurs before the row cap, so an earlier kind cannot crowd matching findings out.
+#[test]
+fn matching_total_includes_rows_beyond_the_report_cap() {
+    let mut found = Findings { filter: Filter { kind: Some(Kind::Clearance), ..Filter::default() }, ..Findings::default() };
+    for x_nm in 0..=MAX_LISTED as i64 {
+        for kind in [Kind::Short, Kind::Clearance] {
+            found.push(Violation { kind, message: String::new(), at: Point { x_nm, y_nm: 0 }, items: Vec::new(), nets: Vec::new() });
+        }
+    }
+    let report = found.finish(Rules::default(), BTreeMap::new());
+    assert_eq!(report.total, MAX_LISTED + 1);
+    assert_eq!(report.violations.len(), MAX_LISTED);
+    assert_eq!(report.counts, BTreeMap::from([(Kind::Clearance, MAX_LISTED + 1)]));
+    assert!(report.violations.iter().all(|row| row.kind == Kind::Clearance));
+}
+
 /// A routed connection between pads of one net is not a clearance finding, and routing it
 /// removes its unconnected item.
 #[test]
