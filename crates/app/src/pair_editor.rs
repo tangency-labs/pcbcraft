@@ -308,5 +308,7 @@ impl PcbApp {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+// Two attributes so Clippy's `allow-*-in-tests` settings recognise the module as test code.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests;
