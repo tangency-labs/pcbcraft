@@ -145,6 +145,7 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
 
     let before = session.snapshot().unwrap();
     let revision_before = session.revision();
+    let history_before = (session.undo.len(), session.redo.len());
     let sheet = sheets[0].sheet.to_string();
     let symbol =
         session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","sheet":sheet,"x_nm":0,"y_nm":row_y(ROWS),"expected_revision":revision_before}));
@@ -159,6 +160,7 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);
+    assert_eq!((session.undo.len(), session.redo.len()), history_before);
 }
 
 /// A sheet holds exactly the net-label limit, built from pasted columns, and saves and reloads.
@@ -202,13 +204,17 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(over.validate_net_labels().unwrap_err(), "sheet exceeds the named-label limit");
 
     let before = session.snapshot().unwrap();
-    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()});
+    let revision_before = session.revision();
+    let history_before = (session.undo.len(), session.redo.len());
+    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":revision_before});
     let refused = session.apply(net_labels::ADD, &extra).unwrap_err();
     assert!(matches!(refused, crate::CommandError::CapExceeded(ref reason) if reason.contains(&format!("{MAX_LABELS} named labels"))), "{refused}");
     assert!(
         matches!(paste_column(&mut session, MAX_LABELS / COLUMN, "_extra"), Err(crate::CommandError::CapExceeded(ref reason)) if reason == "pasted objects exceed project limits")
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision_before);
+    assert_eq!((session.undo.len(), session.redo.len()), history_before);
 
     session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
     let second = session.project().unwrap().sheets().nth(1).unwrap().target;

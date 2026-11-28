@@ -77,6 +77,7 @@ fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
                         });
                     }
                     if num == 0 && leg == 2 {
+                        assert!(tap_pin.x_nm < at.x_nm);
                         assert_eq!(tap_pin.y_nm, at.y_nm);
                         branch = Some((junction, [from, to]));
                     }
