@@ -12,7 +12,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 mod departure;
+mod preview_cache;
 mod targets;
+pub(crate) use preview_cache::PreviewKey;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,8 @@ pub(crate) struct Draft {
     target_cache: RefCell<targets::Cache>,
     /// Last wire-appearance derivation, reused across camera-only repaints of the same snapshot.
     appearance_cache: RefCell<AppearanceCache>,
+    /// Last drag preview, rebuilt only when the gesture's snapped inputs change.
+    preview_cache: RefCell<preview_cache::PreviewCache>,
     pub(crate) horizontal_first: bool,
     pub(crate) finish_requested: bool,
 }
@@ -52,6 +56,7 @@ impl Default for Draft {
         Self {
             target_cache: RefCell::default(),
             appearance_cache: RefCell::default(),
+            preview_cache: RefCell::default(),
             corners: Vec::new(),
             horizontal_first: true,
             finish_requested: false,
@@ -87,6 +92,14 @@ impl Draft {
             cache.appearances = Rc::clone(&appearances);
         }
         appearances
+    }
+
+    /// Return the drag preview for `key` over the committed `base` at `revision`, reusing the
+    /// last candidate while those inputs are unchanged. Pointer events that stay on one snapped
+    /// point then repaint without rerunning the engine's whole-sheet healing; a changed input,
+    /// snapshot or revision builds a fresh candidate with `build`.
+    pub(crate) fn preview(&self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
+        self.preview_cache.borrow_mut().get(base, revision, key, build)
     }
 
     /// Resolve the frozen corners and current leg, retracting self-overlap with the same

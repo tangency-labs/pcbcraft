@@ -532,6 +532,47 @@ fn dragging_an_explicitly_selected_wire_moves_it_whole() {
     assert_eq!(routes(&h), vec![vec![grid(-8, 2), grid(8, 2), grid(8, 8)]]);
 }
 
+/// Repaints at one snapped drag position reuse the preview instead of rerunning whole-sheet
+/// healing; a changed position, revision or snapshot builds again, and a refused candidate is
+/// remembered as refused.
+#[test]
+fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
+    let h = harness();
+    let project = h.state().session.project().unwrap().clone();
+    let revision = h.state().session.revision();
+    let draft = super::Draft::default();
+    let builds = std::cell::Cell::new(0);
+    let key =
+        |x: i64| super::PreviewKey::Symbol { id: "symbol-1".into(), to: grid(x, 0), turns: 0, mirrored: false, disconnect: false, auto_heal: true };
+    let build = || {
+        builds.set(builds.get() + 1);
+        Some(pcbcraft_engine::Project::clone(&project))
+    };
+
+    let first = draft.preview(&project, revision, key(1), build).unwrap();
+    let again = draft.preview(&project, revision, key(1), build).unwrap();
+    assert_eq!(builds.get(), 1, "the same snapped inputs must reuse the candidate");
+    assert!(std::ptr::eq(first.wires(), again.wires()));
+
+    draft.preview(&project, revision, key(2), build);
+    assert_eq!(builds.get(), 2, "a new snapped position builds a new candidate");
+    draft.preview(&project, revision + 1, key(2), build);
+    assert_eq!(builds.get(), 3, "a new revision builds a new candidate");
+    let mut session = pcbcraft_engine::Session::default();
+    session.apply("project.new", &json!({"name":"Other"})).unwrap();
+    let other = session.project().unwrap().clone();
+    draft.preview(&other, revision + 1, key(2), build);
+    assert_eq!(builds.get(), 4, "another committed snapshot builds a new candidate");
+
+    let refused = || {
+        builds.set(builds.get() + 1);
+        None
+    };
+    assert!(draft.preview(&project, revision, key(3), refused).is_none());
+    assert!(draft.preview(&project, revision, key(3), refused).is_none());
+    assert_eq!(builds.get(), 5, "a refused position is not rebuilt on every repaint");
+}
+
 /// The paint cache reuses one derivation for the same committed snapshot and revision, sharing
 /// the reference-counted map instead of copying its entries. It never stores a preview snapshot
 /// and recomputes once the document revision moves on.
