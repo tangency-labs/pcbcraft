@@ -51,7 +51,7 @@ impl Column {
             Self::Value => "Value".into(),
             Self::Footprint => "Footprint".into(),
             Self::Standard(id) => FIXED_FIELDS.iter().chain(&STANDARD).find(|(key, _)| key == id).map_or(*id, |(_, name)| *name).into(),
-            Self::Named(name) => name.clone(),
+            Self::Named(name) => custom_label(name),
         }
     }
 
@@ -64,6 +64,17 @@ impl Column {
             Self::Standard(id) => row.fields.get(*id).map_or("", |field| field.value.as_str()),
             Self::Named(name) => named(row, name).map_or("", |(_, field)| field.value.as_str()),
         }
+    }
+}
+
+/// A custom field's readable name, marked when a standard column has the same name so the
+/// header, the field choice and the preview tell the two apart.
+fn custom_label(name: &str) -> String {
+    let lower = name.to_lowercase();
+    if FIXED_FIELDS.iter().chain(&STANDARD).any(|(_, label)| label.to_lowercase() == lower) {
+        format!("{name} (custom field)")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -152,7 +163,8 @@ fn change_text(value: &Value) -> String {
     }
 }
 
-/// The preview's name for a changed field: its own name when it carries one.
+/// The preview's name for a changed field: its own name when it carries one, marked as a
+/// column header is for a custom field named like a standard one.
 fn change_field(change: &Value) -> String {
     let field = change["field"].as_str().unwrap_or_default();
     let named = [&change["new"], &change["old"]].into_iter().find_map(|value| value.get("name").and_then(Value::as_str));
@@ -160,6 +172,7 @@ fn change_field(change: &Value) -> String {
         ("reference", _) => "Reference".into(),
         ("value", _) => "Value".into(),
         ("footprint", _) => "Footprint".into(),
+        (id, Some(name)) if !STANDARD.iter().any(|(key, _)| *key == id) => custom_label(name),
         (_, Some(name)) => name.into(),
         (id, None) => id.into(),
     }

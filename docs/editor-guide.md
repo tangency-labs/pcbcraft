@@ -524,7 +524,9 @@ the circuit into view and **Nets** to open the Net Inspector.
 **Analyze → Reports → Fields** opens a table of every physical component, one row
 each: a multi-unit part is one row. Columns show the reference, value, footprint,
 manufacturer, part number and datasheet, then the description and custom fields used in
-the project, grouped by name. The filter keeps rows whose cells contain every typed word;
+the project, grouped by name. A custom field named like a standard column, such as a custom
+**Manufacturer**, shows as **Manufacturer (custom field)** in its header, the **Field** list
+and the preview. The filter keeps rows whose cells contain every typed word;
 clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
 and sort change only the display, never the saved project. Click a row to select it,
 **Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose

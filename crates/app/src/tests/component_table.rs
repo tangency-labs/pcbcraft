@@ -350,17 +350,29 @@ fn custom_fields_differing_only_in_non_ascii_case_share_one_column_and_edit_in_p
     assert_eq!(part.metadata.fields.values().filter(|field| field.name.to_lowercase() == "étage").count(), 1, "no second field was added");
 }
 
-/// A custom field named like a standard column is its own field choice: editing it changes
-/// that field and never writes the standard one.
+/// A custom field named like a standard column is its own field choice, told apart from the
+/// standard one in the header, the field picker and the preview: editing it changes that field
+/// and never writes the standard one.
 #[test]
 fn a_custom_field_named_like_a_standard_column_is_edited_as_itself() {
+    const CUSTOM: &str = "Manufacturer (custom field)";
     let mut h = editor();
     set_field(&mut h, "R4", "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "Manufacturer", "Custom Co");
     open(&mut h);
+    assert_eq!(h.query_all_by_label(CUSTOM).count(), 1, "the custom column header is marked");
+    assert_eq!(h.query_all_by_label("Manufacturer").count(), 1, "the standard column header keeps its name");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Field").click();
+    h.run();
+    assert_eq!(h.query_all_by_label(CUSTOM).count(), 2, "the picker lists the custom field apart");
+    assert_eq!(h.query_all_by_label("Manufacturer").count(), 2, "the picker lists the standard field by its own name");
+    h.key_press(egui::Key::Escape);
+    h.run();
     row(&mut h, "R4", Modifiers::NONE);
-    field(&mut h, "Manufacturer");
+    field(&mut h, CUSTOM);
     value(&mut h, "New Co");
+    let shown = h.query_all_by_label(CUSTOM).count();
     click(&mut h, "Preview change to 1 selected");
+    assert_eq!(h.query_all_by_label(CUSTOM).count(), shown + 1, "the preview names the custom field");
     click(&mut h, "Apply");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     assert_eq!(field_of(&h, "R4", "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d").as_deref(), Some("New Co"));
