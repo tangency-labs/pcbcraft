@@ -22,17 +22,18 @@ use std::sync::{
 /// 22 units per byte (about 738 M units at 32 MiB), and `measure_native_limit_*` asserts that.
 ///
 /// Release measurements of full 32 MiB sources (the ignored `measure_native_limit_*` tests)
-/// charged 18.74 u/B for compact 1:1 terminal-to-pad maps, 16.50 for packages listing every pad
-/// as unconnected, 8.23 for symbol-less packages, 2.34 for compact 1,024-pad footprints and 1.46
-/// for pretty-printed 32×32 BGAs; the slowest check took 3.6 s and the check itself raised
-/// resident memory by at most 1,173 MiB (the 1:1 maps, measured as the peak minus the resident
-/// size at a peak reset just before the check, so the process baseline and the 32 MiB source text
-/// the caller already holds are excluded). `measure_native_limit_long_identity_packages` measures
-/// the longest identities the formats allow (64-character IDs, 128-byte file names, a symbol from
-/// another library). Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
-/// every full 32 MiB native source—including desktop folder checks that cannot split a folder—and
-/// leaves at least 335 M units for drafts and referenced catalog definitions (roughly 900
-/// distinct 1,024-pad catalog footprints at about 375,000 units each), which bounds catalog fan-out amplification.
+/// charged 18.71 u/B for compact 1:1 terminal-to-pad maps, 16.41 for packages listing every pad
+/// as unconnected, 6.61 for parts with the longest identities the formats allow (64-character
+/// IDs, 128-byte file names, 64 packages per part and a symbol from another library), 4.54 for
+/// symbol-less packages, 2.34 for compact 1,024-pad footprints and 1.46 for pretty-printed 32×32
+/// BGAs; the slowest check took 2.6 s and the check itself raised resident memory by at most
+/// 1,172 MiB (the 1:1 maps, measured as the peak minus the resident size at a peak reset just
+/// before the check, so the process baseline and the 32 MiB source text the caller already holds
+/// are excluded). Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
+/// every full 32 MiB native source, including desktop folder checks that cannot split a folder,
+/// and leaves at least 335 M units for drafts and referenced catalog definitions (roughly 900
+/// distinct 1,024-pad catalog footprints at about 375,000 units each), which bounds catalog
+/// fan-out amplification.
 pub(super) const MAX_WORK: usize = 32 * super::super::sources::MAX_SOURCE_BYTES;
 /// Upper bound on compact report bytes, including repeated subjects and occurrence lists.
 pub(super) const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;

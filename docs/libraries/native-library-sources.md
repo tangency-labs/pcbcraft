@@ -406,10 +406,9 @@ per byte, about 738 million units at 32 MiB. Any library that loads natively
 therefore fits in one check, including desktop **Check library** on a
 registered folder, with at least 335 million units left for the catalog
 definitions it references (roughly 900 distinct 1,024-pad footprints). In
-release builds, full 32 MiB libraries used at most 18.74 work units per byte
-(packages mapping each of 1,024 terminals to its own pad); a folder with
-64-character IDs, 128-byte file names and a symbol from another library is
-measured separately. Checks took at most 3.6 seconds and
+release builds, full 32 MiB libraries used at most 18.71 work units per byte
+(packages mapping each of 1,024 terminals to its own pad) and 6.61 with the
+longest IDs and file names the formats allow. Checks took at most 2.6 seconds and
 added at most 1.2 GB of resident memory beyond what the process already held
 when the check started (the library text and the process baseline).
 Exceeding either
