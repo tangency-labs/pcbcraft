@@ -198,7 +198,7 @@ mod tests {
     /// adapter and reports defects instead of refusing the whole folder.
     #[test]
     fn check_folder_handles_bga_folder_exceeding_old_work_budget() {
-        use pcbcraft_engine::{Session, authoring::publishing, board::definition::CURRENT_FORMAT};
+        use pcbcraft_engine::{Session, authoring::publishing};
         use serde_json::json;
         use std::fs;
 
@@ -228,7 +228,7 @@ mod tests {
                 })
                 .collect();
             serde_json::to_string_pretty(&json!({
-                "format": CURRENT_FORMAT,
+                "format": "pcbcraft-footprint/7",
                 "library": "bga-folder",
                 "id": id,
                 "revision": 1,

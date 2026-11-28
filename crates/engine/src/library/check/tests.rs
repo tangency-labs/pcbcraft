@@ -1691,7 +1691,11 @@ fn numeric_1024_labels() -> Vec<String> {
 fn resident_kib() -> (u64, u64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let field = |name: &str| {
-        status.lines().find_map(|line| line.strip_prefix(name)).and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .unwrap_or(0)
     };
     (field("VmRSS:"), field("VmHWM:"))
 }
@@ -1718,7 +1722,6 @@ fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool)
     assert_eq!(report.is_clean(), expect_clean, "{case}");
     let pads: usize = capture.footprints().iter().map(|footprint| footprint.pads.len()).sum();
     let mappings: usize = capture.packages().iter().map(|package| package.mapping.len()).sum();
-    #[allow(clippy::cast_precision_loss)]
     let ratio = units as f64 / bytes as f64;
     eprintln!(
         "BENCH {case}: files={} bytes={bytes} footprints={} pads={pads} packages={} mappings={mappings} work_units={units} \
@@ -1735,7 +1738,8 @@ fn measure_native_library(case: &str, documents: &Documents, expect_clean: bool)
 /// Fill a library up to the native 32 MiB source limit with copies of one template document.
 fn fill_to_source_limit(documents: &mut Documents, dir: &str, template_id: &str, template: &str, width: usize) -> usize {
     let used: usize = documents.values().map(String::len).sum();
-    let count = ((crate::library::sources::MAX_SOURCE_BYTES - used) / (template.len() + 8)).min(MAX_FILES - documents.len());
+    let count = ((crate::library::sources::MAX_SOURCE_BYTES - used) / (template.len() + template.matches(template_id).count() * (width + 1)))
+        .min(MAX_FILES - documents.len());
     for i in 0..count {
         let id = format!("{template_id}-{i:0width$}");
         documents.insert(format!("{dir}/{id}.json"), template.replace(template_id, &id));
@@ -1749,7 +1753,7 @@ fn fill_to_source_limit(documents: &mut Documents, dir: &str, template_id: &str,
 fn measure_native_limit_pretty_bga_footprints() {
     let labels = bga_1024_labels();
     let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
-    fill_to_source_limit(&mut documents, "footprints", "bga", &bga_1024_footprint_json(LIBRARY, "bga", &labels, true, false), 4);
+    fill_to_source_limit(&mut documents, "footprints", "tplbga", &bga_1024_footprint_json(LIBRARY, "tplbga", &labels, true, false), 4);
     measure_native_library("pretty_bga_footprints", &documents, true);
 }
 
@@ -1759,7 +1763,7 @@ fn measure_native_limit_pretty_bga_footprints() {
 fn measure_native_limit_compact_footprints() {
     let labels = numeric_1024_labels();
     let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
-    fill_to_source_limit(&mut documents, "footprints", "fp", &bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false), 4);
+    fill_to_source_limit(&mut documents, "footprints", "tplfp", &bga_1024_footprint_json(LIBRARY, "tplfp", &labels, false, false), 4);
     measure_native_library("compact_numeric_footprints", &documents, true);
 }
 
@@ -1777,7 +1781,7 @@ fn measure_native_limit_one_to_one_parts() {
         ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels)),
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
-    fill_to_source_limit(&mut documents, "parts", "part", &bga_part_json(LIBRARY, "part", Some("sym"), "fp", packages, &full_map), 4);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", Some("sym"), "fp", packages, &full_map), 4);
     measure_native_library("one_to_one_numeric_parts", &documents, true);
 }
 
@@ -1800,8 +1804,8 @@ fn measure_native_limit_unconnected_pad_lists() {
         );
     }
     let part = json!({
-        "format": PART_FORMAT, "library": LIBRARY, "id": "part", "revision": 1, "name": "part",
-        "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "part", "locator": "part"},
+        "format": PART_FORMAT, "library": LIBRARY, "id": "tplpart", "revision": 1, "name": "tplpart",
+        "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "tplpart", "locator": "tplpart"},
         "symbol": {"library": LIBRARY, "id": "sym", "revision": 1}, "packages": packages
     })
     .to_string();
@@ -1810,7 +1814,7 @@ fn measure_native_limit_unconnected_pad_lists() {
         ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels[..1])),
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
-    fill_to_source_limit(&mut documents, "parts", "part", &part, 4);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &part, 4);
     measure_native_library("unconnected_pad_lists", &documents, true);
 }
 
@@ -1824,6 +1828,6 @@ fn measure_native_limit_symbolless_packages() {
         ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
         ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
     ]);
-    fill_to_source_limit(&mut documents, "parts", "part", &bga_part_json(LIBRARY, "part", None, "fp", MAX_PACKAGES, &json!({})), 4);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", None, "fp", MAX_PACKAGES, &json!({})), 4);
     measure_native_library("symbolless_packages", &documents, true);
 }
