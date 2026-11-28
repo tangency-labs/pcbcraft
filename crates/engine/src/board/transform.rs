@@ -304,7 +304,15 @@ impl Session {
         let project = self.open_project()?;
         if let Some((mut next, moved)) = alignment_candidate(project, params)? {
             super::track::carry_copper(project, &mut next, &moved)?;
-            self.change(next)?;
+            // Disclose the selected footprints and the fixed reference even when passed separately.
+            let poses = params["footprints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(params["reference_footprint"].as_str())
+                .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
+            self.change_with_native_poses(next, poses)?;
         }
         Ok(())
     }
@@ -427,7 +435,7 @@ impl Session {
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
         super::track::carry_copper(project, &mut next, &std::collections::BTreeSet::from([format!("footprint-{}", current.id)]))?;
-        self.change(next)?;
+        self.change_with_native_poses(next, [current.id])?;
         Ok(())
     }
 }
