@@ -135,6 +135,7 @@ struct KindBucket {
 }
 
 impl KindBucket {
+    /// Count every member while retaining only the first members that fit the report limit.
     fn push(&mut self, member: Member) {
         self.count += 1;
         if self.members.len() < MAX_FINDING_MEMBERS {
@@ -157,6 +158,7 @@ impl InterfaceOrder {
         if self.is_label { WireEndpoint::Label(self.label_id) } else { WireEndpoint::SheetPin(self.label_id) }
     }
 
+    /// Give label and sheet-pin ids separate namespaces in finding keys.
     fn key_token(self) -> String {
         if self.is_label { format!("label-{}", self.label_id) } else { format!("sheet-symbol-{}/label-{}", self.owner_id, self.label_id) }
     }
