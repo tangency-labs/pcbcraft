@@ -222,15 +222,15 @@ fn fabrication_review_charges_pour_sweep_work_to_the_mark_budget() {
 }
 
 /// A pour arc whose centre is its start point (I0J0) has no circle, so the review refuses it
-/// instead of drawing a line; a full circle with a radius is still drawn.
+/// instead of drawing a line; a quarter arc and a full circle with a radius are still drawn.
 #[test]
 fn fabrication_review_refuses_pour_arcs_without_radius() {
-    let pour = |arc: &str| {
-        format!(
-            "G75*\n%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX1000000Y0D01*\nG03*\n{arc}G01*\nX0Y1000000D01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n"
-        )
+    let read = |contour: &str| {
+        let pour = format!("G75*\n%TA.AperFunction,Conductor*%\nG36*\n{contour}G37*\n%TD.AperFunction*%\n");
+        Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &pour))]).bytes())
     };
-    let read = |arc: &str| Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &pour(arc)))]).bytes());
-    assert!(read("X1000000Y1000000I0J0D01*\n").unwrap_err().contains("arc without radius"));
-    assert!(read("X1000000Y0I0J500000D01*\nX1000000Y1000000D01*\n").is_ok());
+    let corner = |arc: &str| format!("X0Y0D02*\nX1000000Y0D01*\nG03*\n{arc}G01*\nX0Y0D01*\n");
+    assert!(read(&corner("X0Y1000000I0J0D01*\n")).unwrap_err().contains("arc without radius"));
+    assert!(read(&corner("X0Y1000000I-1000000J0D01*\n")).is_ok());
+    assert!(read("X1000000Y0D02*\nG03*\nX1000000Y0I-1000000J0D01*\nG01*\n").is_ok());
 }
