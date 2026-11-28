@@ -551,3 +551,32 @@ fn a_contacted_pad_net_wins_over_the_zone() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == id).unwrap().net_assignment, None);
     assert_eq!(view(&s).copper_nets().unwrap().get(&id), Some(&pad_net));
 }
+
+/// A via that takes a zone's net gets that net's class default size, the same via an explicit
+/// target for the net gives, even when the class limits exclude the board default. Explicit
+/// sizes that weaken the class limits stay refused.
+#[test]
+fn a_zone_net_via_takes_the_class_default_size() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    run(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Power via","rules":{"min_via_diameter_nm":800_000,"preferred_via_diameter_nm":1_000_000,"preferred_via_drill_nm":400_000}}),
+    )
+    .unwrap();
+    let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let revision = s.revision();
+    let weak = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-31_000_000,"y_nm":-30_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    assert!(weak.is_err(), "{weak:?}");
+    assert_eq!(s.revision(), revision);
+
+    let inherited = via(&mut s, None, -30_000_000);
+    let explicit = via(&mut s, Some(&target), -29_000_000);
+    let size = |id: Uuid| view(&s).vias().iter().find(|v| v.id == id).map(|v| (v.diameter_nm, v.drill_nm, v.net_assignment.map(|a| a.net))).unwrap();
+    assert_eq!(size(inherited), (1_000_000, 400_000, Some(net)));
+    assert_eq!(size(inherited), size(explicit));
+}

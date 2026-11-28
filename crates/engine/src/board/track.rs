@@ -1564,11 +1564,33 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     if command == ADD_VIA
         && promoted.is_none()
         && let Some(&via) = added.first()
+        && let Some(address) = super::via_nets::inherit_zone_net(&mut next, via)?
+        && needs_defaults
     {
-        super::via_nets::inherit_zone_net(&mut next, via)?;
+        size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
     Ok(CandidateEdit { candidate: Some(next), added, replacements })
+}
+
+/// Give a via that took a zone's net the default dimensions of that net's class policy, as an
+/// explicit target for the same net would. Dimensions the caller gave are checked against the
+/// policy rather than replaced; without class dimensions the board defaults stay.
+fn size_from_zone_net(next: &mut Project, via: Uuid, address: crate::nets::NetAddress, params: &Value) -> Result<(), CommandError> {
+    let resolved = next.resolve_net_assignment(address)?;
+    let Some(policy) = Some(super::class_rules::Applied { nets: vec![address], bindings: resolved.bindings, resolution: resolved.resolution })
+        .filter(|policy| policy.has_dimensions())
+    else {
+        return Ok(());
+    };
+    let explicit = |name| params.get(name).map(|_| param(params, name)).transpose();
+    let (diameter_nm, drill_nm) = policy.via_sizes(explicit("via_diameter_nm")?, explicit("via_drill_nm")?)?;
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    if let Some(placed) = board.vias.iter_mut().find(|v| v.id == via) {
+        (placed.diameter_nm, placed.drill_nm) = (diameter_nm, drill_nm);
+    }
+    let (mut tracks, mut vias) = (board.tracks.clone(), board.vias.clone());
+    validate(next, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)
 }
 
 /// Describe a route's layer changes for command clients.

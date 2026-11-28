@@ -108,23 +108,24 @@ impl BoardView<'_> {
 /// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
 /// already touches decides first: when it has a net, the via stays automatic. One distinct active
 /// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
-/// refuse the placement and name the nets, so the caller chooses one explicitly.
-pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<(), CommandError> {
+/// refuse the placement and name the nets, so the caller chooses one explicitly. Returns the
+/// assigned address, or `None` when the via stays automatic.
+pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
     let Some(at) = next.board.vias.iter().find(|v| v.id == via).map(|v| v.at) else {
-        return Ok(());
+        return Ok(None);
     };
     let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
     if nets.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let target = next.board_target().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     // Copper whose membership cannot be resolved keeps the automatic result: zones never guess.
     let Ok((_, contacted)) = view.copper_with_nets() else {
-        return Ok(());
+        return Ok(None);
     };
     if contacted.contains_key(&via) {
-        return Ok(());
+        return Ok(None);
     }
     let rows = next.inspect_net_registry().unwrap_or(Value::Null);
     let name = |net: Uuid| {
@@ -153,7 +154,7 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<(), Comm
     if let Some(placed) = board.vias.iter_mut().find(|v| v.id == via) {
         placed.net_assignment = Some(address);
     }
-    Ok(())
+    Ok(Some(address))
 }
 
 /// One node's intrinsic intent: pad membership or an active authored via target, never a name.
