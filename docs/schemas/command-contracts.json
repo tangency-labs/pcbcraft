@@ -9602,7 +9602,15 @@
                         "format": "uuid",
                         "type": "string"
                       },
+                      "reference_above_net": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
                       "reference_below": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "reference_below_net": {
                         "format": "uuid",
                         "type": "string"
                       },

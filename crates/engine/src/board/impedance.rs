@@ -1,4 +1,4 @@
-//! Board-owned impedance targets and declared layer dimensions. No solver or verification.
+//! Board-owned impedance targets, declared layer dimensions and reference mappings. No solver or verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::setup::{BoardSetup, Stratum};
-use crate::{CommandError, Project, Session};
+use crate::{CommandError, Project, Session, nets};
 
 /// Replace the board's impedance profile catalog, optionally as a dry run.
 pub const SET: &str = "pcb.set_impedance_profiles";
@@ -54,6 +54,8 @@ pub struct Dimensions {
 }
 
 /// One signal copper layer and at most one declared reference copper layer on each side.
+/// Each reference may also name the persistent net expected on it. The binding uses the
+/// net's UUID, never its display name, so renaming that net does not change the mapping.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Layer {
@@ -61,7 +63,11 @@ pub struct Layer {
     #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
     pub reference_above: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    pub reference_above_net: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
     pub reference_below: Option<Uuid>,
+    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    pub reference_below_net: Option<Uuid>,
     #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<Dimensions>,
 }
@@ -91,7 +97,7 @@ pub(crate) fn schema() -> Value {
             }},
             "layers":{"type":"array","maxItems":MAX_LAYERS,"items":{
                 "type":"object","additionalProperties":false,"required":["signal"],"properties":{
-                    "signal":uuid,"reference_above":uuid,"reference_below":uuid,
+                    "signal":uuid,"reference_above":uuid,"reference_above_net":uuid,"reference_below":uuid,"reference_below_net":uuid,
                     "dimensions":{"type":"object","additionalProperties":false,"required":["width_nm"],"properties":{"width_nm":dimension,"gap_nm":dimension}}
                 }
             }}
@@ -151,6 +157,12 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
             {
                 return Err(format!("impedance profile {name}: references must be copper above or below the signal layer as declared"));
             }
+            if [(row.reference_above, row.reference_above_net), (row.reference_below, row.reference_below_net)]
+                .into_iter()
+                .any(|(layer, net)| net.is_some_and(|id| id.is_nil() || layer.is_none()))
+            {
+                return Err(format!("impedance profile {name}: a reference net needs a non-nil UUID and a reference layer on the same side"));
+            }
             if let Some(dimensions) = &row.dimensions
                 && (!(1..=MAX_DIMENSION_NM).contains(&dimensions.width_nm)
                     || match (target.mode, dimensions.gap_nm) {
@@ -161,6 +173,34 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
             {
                 return Err(format!("impedance profile {name}: dimensions need a bounded positive width and a gap only for a differential pair"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Whether any layer row binds a reference net; only such catalogs need the reference-net board header.
+pub(crate) fn has_reference_nets(profiles: &[Profile]) -> bool {
+    profiles.iter().flat_map(|profile| &profile.layers).any(|row| row.reference_above_net.is_some() || row.reference_below_net.is_some())
+}
+
+/// Each bound reference net, with its profile name and the identity of its layer row and side.
+fn reference_nets(profiles: &[Profile]) -> impl Iterator<Item = (&str, (Uuid, Uuid, bool), Uuid)> {
+    profiles.iter().flat_map(|profile| {
+        profile.layers.iter().flat_map(move |row| {
+            [(true, row.reference_above_net), (false, row.reference_below_net)]
+                .into_iter()
+                .filter_map(move |(above, net)| net.map(|net| (profile.name.as_str(), (profile.id, row.signal, above), net)))
+        })
+    })
+}
+
+/// Require every bound reference net to be an identity in the project's net registry. Retired
+/// identities stay valid here, so deleting the plane's last label never makes a saved board
+/// unreadable; whether the net is still present on copper is not evaluated.
+pub(crate) fn validate_nets(profiles: &[Profile], registry: &nets::Registry) -> Result<(), String> {
+    for (name, _, net) in reference_nets(profiles) {
+        if registry.records.binary_search_by_key(&net, |record| record.id).is_err() {
+            return Err(format!("impedance profile {name}: reference nets must be persistent nets in this project"));
         }
     }
     Ok(())
@@ -190,6 +230,14 @@ impl Session {
         canonicalize(&mut profiles, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
         if profiles == project.board.impedance_profiles {
             return Ok(None);
+        }
+        validate_nets(&profiles, &project.net_registry).map_err(CommandError::InvalidParams)?;
+        // A binding kept from the current catalog may name a retired net; a new one must name a current net.
+        let kept: BTreeSet<_> = reference_nets(&project.board.impedance_profiles).map(|(_, side, net)| (side, net)).collect();
+        for (name, side, net) in reference_nets(&profiles) {
+            if !kept.contains(&(side, net)) && project.net_registry.record(net).is_none_or(|record| !matches!(record.state, nets::State::Active {})) {
+                return Err(CommandError::InvalidParams(format!("impedance profile {name}: a new reference net binding must name a current net")));
+            }
         }
         let mut project = project.clone();
         std::sync::Arc::make_mut(&mut project.board).impedance_profiles = profiles;

@@ -17,7 +17,8 @@
   assigns supported current nets and inspects effective values and conflicts without requiring a
   board.
 - Board-owned [impedance profiles](../automation/board-commands.md#impedance-profiles)
-  retain named targets and declared layer dimensions through native save/reopen.
+  retain named targets, declared layer dimensions and the net expected on each
+  reference layer (bound by net UUID, so renames keep it) through native save/reopen.
   The command supports dry run and Undo; no calculation or routing integration is implied.
 
 ### Remaining scope

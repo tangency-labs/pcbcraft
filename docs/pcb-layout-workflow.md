@@ -181,8 +181,10 @@ use the open board geometry, including edits before Save.
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 | Impedance profiles | [board/65](formats/native-project-storage.md#impedance-profile-records) | Targets and declared layer details, not calculated results |
+| Impedance reference nets | [board/67](formats/native-project-storage.md#impedance-profile-records) | Expected net per declared reference layer, bound by net UUID |
 
-Current saves use board/59 without impedance profiles and board/65 with them,
+Current saves use board/59 without impedance profiles, board/65 with them,
+and board/67 when a profile binds a reference net,
 even when no zone uses connection-based island removal. Board/43 and earlier
 supported boards load with that option off and adopt board/59 on Save.
 Subsequent no-op saves preserve current bytes. See the

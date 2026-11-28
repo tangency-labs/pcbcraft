@@ -117,8 +117,10 @@ stable UUID, name, target, and optional layer details as described in the
 [native storage contract](../formats/native-project-storage.md#impedance-profile-records).
 `dry_run: true` returns `revision`, `changed`, `before`, and `after` without
 editing. Apply replaces the catalog in one undo step; passing `[]` removes it.
-Inspect the addressed board's `impedance_profiles` for authored records. No
-calculation, routing rule, or electrical qualification is performed.
+Inspect the addressed board's `impedance_profiles` for authored records. A layer
+row may bind `reference_above_net` or `reference_below_net` to a current net's
+UUID from the project's net registry; renaming the net keeps the binding. No
+calculation, routing rule, return-path check, or electrical qualification is performed.
 
 ## Saved board defaults
 

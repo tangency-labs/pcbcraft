@@ -116,8 +116,10 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
-/// Current board header when a nonempty impedance profile catalog is present.
+/// Current board header when a nonempty impedance profile catalog binds no reference net.
 pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/65";
+/// Current board header when at least one impedance profile layer binds a reference net.
+pub const REFERENCE_NET_BOARD_FORMAT: &str = "pcbcraft-board/67";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1089,12 +1091,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     };
 
-    let impedance_format = board.format == IMPEDANCE_BOARD_FORMAT;
+    let reference_net_format = board.format == REFERENCE_NET_BOARD_FORMAT;
+    let impedance_format = reference_net_format || board.format == IMPEDANCE_BOARD_FORMAT;
     if impedance_format != board.impedance_profiles.is_some() || board.impedance_profiles.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!("board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} and a nonempty array."));
     }
     let mut impedance_profiles = board.impedance_profiles.take().unwrap_or_default();
-    // The impedance header is a strict extension of the ordinary current board envelope.
+    if reference_net_format != crate::board::impedance::has_reference_nets(&impedance_profiles) {
+        return Err(format!("board.json: impedance reference nets require {REFERENCE_NET_BOARD_FORMAT}, which requires at least one."));
+    }
+    // Both impedance headers are strict extensions of the ordinary current board envelope.
     if impedance_format {
         board.format = CURRENT_BOARD_FORMAT.into();
     }
@@ -1724,6 +1730,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
+    crate::board::impedance::validate_nets(&project_data.board.impedance_profiles, &project_data.net_registry)
+        .map_err(|error| format!("board.json: {error}"))?;
     if class_intent {
         for class in &project_data.net_classes.definitions {
             class
@@ -1858,7 +1866,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = IMPEDANCE_BOARD_FORMAT;
+    const NEWEST: &'static str = REFERENCE_NET_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2782,7 +2790,14 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
     crate::board::impedance::validate(&board.impedance_profiles, board.setup.as_ref())?;
-    let format = if board.impedance_profiles.is_empty() { CURRENT_BOARD_FORMAT } else { IMPEDANCE_BOARD_FORMAT };
+    crate::board::impedance::validate_nets(&board.impedance_profiles, &project.net_registry)?;
+    let format = if board.impedance_profiles.is_empty() {
+        CURRENT_BOARD_FORMAT
+    } else if crate::board::impedance::has_reference_nets(&board.impedance_profiles) {
+        REFERENCE_NET_BOARD_FORMAT
+    } else {
+        IMPEDANCE_BOARD_FORMAT
+    };
     write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
     if !board.impedance_profiles.is_empty() {
         bytes.write_all(b"  \"impedance_profiles\": [\n").map_err(|error| error.to_string())?;
