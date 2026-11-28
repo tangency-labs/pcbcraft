@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::Path;
 
-use pcbcraft_altium_ascii::framing::Records;
+use pcbcraft_altium_ascii::framing::{FrameError, Records};
 use pcbcraft_altium_ascii::inventory::take_inventory;
 
 #[path = "../fuzz/check.rs"]
@@ -42,10 +42,28 @@ fn seeds_satisfy_the_fuzz_property() {
     }
 }
 
-/// Found inputs satisfy the fuzz property.
+/// Found inputs satisfy the fuzz property, and named fixtures reach their intended errors.
 #[test]
 fn found_inputs_satisfy_the_fuzz_property() {
-    for (_, data) in inputs("regressions") {
+    const NAMED: [&str; 2] = ["cut-record", "property-without-value"];
+    let regressions = inputs("regressions");
+    for name in NAMED {
+        assert!(regressions.iter().any(|(candidate, _)| candidate == name), "missing regression fixture {name}");
+    }
+
+    let catalog = check::catalog();
+    for (name, data) in regressions {
+        if NAMED.contains(&name.as_str()) {
+            let (dialect, limits, file) = check::split(&data);
+            let result = take_inventory(file, dialect, limits, &catalog);
+            assert!(
+                matches!(
+                    (name.as_str(), &result),
+                    ("cut-record", Err(FrameError::Truncated { .. })) | ("property-without-value", Err(FrameError::PropertyWithoutValue { .. }))
+                ),
+                "unexpected framing result for regression fixture {name}: {result:?}"
+            );
+        }
         check::check(&data);
     }
 }
