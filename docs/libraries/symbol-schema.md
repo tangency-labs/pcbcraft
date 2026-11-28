@@ -16,6 +16,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/5` | [Version 5](../schemas/symbol-v5.schema.json) | Optional alternate functions on logical terminals |
 | `pcbcraft-symbol/6` | [Version 6](../schemas/symbol-v6.schema.json) | Exact pin coordinates and units that may have no terminals |
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
+| `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -37,7 +38,7 @@ library revision do not determine the pinned identity.
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
 for new definitions, with either one or several units. Editing or copying a
-version-6 or version-7 definition retains its format. The schema supports optional category,
+version-6, version-7 or version-8 definition retains its format. The schema supports optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
@@ -48,7 +49,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–7 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–8 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -60,6 +61,14 @@ single electrical contact and keep their own terminal IDs for footprint mapping.
 The contact moves with the unit, and its terminals are connected even without an
 attached wire. Coincidence between different placed symbols alone leaves their
 terminals separate.
+
+Version 8 keeps version 7 and widens the reach of a symbol from ±100 mm to
+±500 mm of its origin on each axis. The wider range applies to pin positions,
+the body end of each integrated pin lead and every drawing coordinate and
+radius. Lead length, text sizes and stroke widths keep their existing limits.
+Versions 1–7 keep the 100 mm reach, and builds that predate version 8 refuse
+version-8 files. The KiCad import writes version 8 only for a
+symbol with a pin beyond 100 mm, such as a tall single-unit microcontroller.
 
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
@@ -81,8 +90,8 @@ Alternates and their order belong to the shared terminal, not its individual uni
 Formats 1–4 refuse the field. Adding an alternate adopts the
 `pcbcraft-library-item/5` draft envelope, which that editor item retains after
 the last alternate is removed. Editing a version-6 definition uses
-`pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`.
-Both retain alternate functions.
+`pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
+editing version 8 uses `pcbcraft-library-item/8`. All three retain alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
