@@ -14,6 +14,16 @@ vias that follow the route's contacted net. Conflicting contacts do not choose
 an arbitrary net, and new geometry or reassignment that would join distinct
 intended nets is refused without a partial edit.
 
+A via placed without a chosen net inside authored zone outlines takes the
+zones' net as an explicit assignment when every zone containing its center, on
+any copper layer, belongs to one active net. Copper the via touches decides
+first: a via on a netted pad stays Automatic. When zones of different nets
+contain the point, or a zone's net is retired, missing or ambiguous, placement
+is refused with the net names and nothing changes; choose the via net in the
+ribbon (or pass `target` to `pcb.add_via`) and place it again. A via outside
+every zone keeps the behavior above. The assignment is intent only: an unfilled
+zone outline makes no copper connection.
+
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
 unconnected and is reported by DRC. Copper names, routing contacts, clearance
@@ -66,5 +76,6 @@ saved scopes are refused rather than silently reusing IDs; cross-project net
 remapping is not implemented. Native Undo/Redo and folder/archive codecs preserve
 authored intent, including unresolved historical targets.
 
-Zone-based selection (#370), filled-zone connections (#232), plane defaults
+An anchored chooser for overlapping zones and a preview of the zone that will
+be used (#370), filled-zone connections (#232), plane defaults
 (#263), stitching arrays and advanced via constructions remain separate work.

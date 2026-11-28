@@ -93,6 +93,30 @@ pub struct Zone {
     pub options: Options,
 }
 
+impl Zone {
+    /// Whether `at` lies inside the authored outline or on its edge, in exact integer arithmetic.
+    /// Counts crossings of a ray towards +x; an edge point counts as inside.
+    pub fn contains(&self, at: Point) -> bool {
+        let mut inside = false;
+        for (i, &a) in self.points.iter().enumerate() {
+            let b = self.points[(i + 1) % self.points.len()];
+            let on_edge = orient(a, b, at) == 0
+                && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm)
+                && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm);
+            if on_edge {
+                return true;
+            }
+            if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) {
+                let side = orient(a, b, at);
+                if (b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+}
+
 /// Integer orientation avoids floating-point tolerance and overflow at coordinate limits.
 fn orient(a: Point, b: Point, c: Point) -> i128 {
     (b.x_nm as i128 - a.x_nm as i128) * (c.y_nm as i128 - a.y_nm as i128) - (b.y_nm as i128 - a.y_nm as i128) * (c.x_nm as i128 - a.x_nm as i128)

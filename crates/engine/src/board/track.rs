@@ -1561,6 +1561,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if command == ADD_VIA
+        && promoted.is_none()
+        && let Some(&via) = added.first()
+    {
+        super::via_nets::inherit_zone_net(&mut next, via)?;
+    }
     protect_locked(project, &next)?;
     Ok(CandidateEdit { candidate: Some(next), added, replacements })
 }

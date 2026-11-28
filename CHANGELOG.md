@@ -2,6 +2,7 @@
 
 ## 0.1.0 (unreleased)
 
+- A via placed without a chosen net inside authored zones of one active net now takes that net, in the editor and through `pcb.add_via` (part of #370). Copper the via touches still decides first; zones of different nets, or a zone whose net is not active, refuse the placement with the net names so a net can be chosen explicitly. See [via net assignments](docs/pcb/via-net-assignments.md).
 - Edit references, values, component fields and footprint assignments on several components in one undo step through the shared `part.set_fields` command (#83). Rows are physical components, so a multi-unit part is one row; the whole edit is validated before anything changes, fields a row does not name are kept, and `dry_run` lists every field the edit would change. See [part commands](docs/automation/part-commands.md).
 - Rotating or mirroring a schematic symbol in place no longer moves a net label onto another of its pins. Labels stay where they are, so a label on one pin could end up on another and silently join that pin's net; the edit is now refused with a message naming the label and the pin.
 - Moving, rotating or mirroring schematic symbols no longer joins two nets when a wire that follows a moved pin would run through a net label or power symbol of another net. The edit is refused with a message naming the label, so the wire can be rerouted first.
