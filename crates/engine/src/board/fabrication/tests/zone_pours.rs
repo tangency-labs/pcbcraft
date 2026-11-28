@@ -493,6 +493,34 @@ fn clearance_read_back_from_the_files_matches_drc() {
     }
 }
 
+/// Two narrow foreign tracks 2 µm apart in Y under a 20 µm clearance rule: the horizontal
+/// cut-in from the first track's clearance lands 2 µm from a quarter point of the second one,
+/// where a split leaves an arc piece too short to keep. Written as its chord, that piece would
+/// put copper about 5 nm inside the clearance, beyond the fill's 2 nm reserve. The exported
+/// copper read back still meets the clearance rule: the same findings as DRC, which has none.
+#[test]
+fn a_cut_in_beside_a_quarter_point_keeps_the_clearance_in_the_file() {
+    let mut s = notched_board();
+    let authored = view(&s).effective_rules().values;
+    let rules = crate::board::rules::Values { clearance_nm: 20_000, ..authored };
+    s.apply(crate::SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    for (x, y) in [(15 * MM, 30 * MM), (17 * MM, 30 * MM + 2_000)] {
+        let points = [at(x, y), at(x + MM, y)];
+        s.apply(crate::board::track::ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":points,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    add_pours(&mut s, Connection::Solid, true);
+    let v = view(&s);
+    let report = v.check_design(rules);
+    let drc: BTreeSet<_> =
+        report.violations.iter().filter(|f| f.message == NET_CLEARANCE).map(|f| (f.items[0].clone(), f.items[1].clone())).collect();
+    assert!(drc.is_empty(), "{drc:?}");
+    let outputs = v.fabrication_outputs().unwrap();
+    let (objects, zones) = file_findings(&s, &outputs, rules.clearance_nm as f64);
+    assert_eq!((objects, zones), (drc, BTreeSet::new()), "the file keeps the {} nm rule", rules.clearance_nm);
+}
+
 /// Two exports of one board give identical bytes, also after the fill is recalculated.
 #[test]
 fn pour_exports_are_byte_identical() {
