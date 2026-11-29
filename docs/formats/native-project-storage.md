@@ -468,9 +468,9 @@ resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
-With no recipes, a save omits the field and keeps project/68. The existing export
-command does not consume recipes yet; no export path, generated files or release
-records are part of this document.
+With no recipes, a save omits the field and keeps project/68. Output Setup can
+use this configuration to generate a metric Gerber and drill package. Export
+paths, generated files and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
 

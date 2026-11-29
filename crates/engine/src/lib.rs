@@ -2814,8 +2814,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 copper, mask, paste, silkscreen and outline files and Excellon plated and, when present, non-plated drill files. Edits nothing; execute returns every file's name and text.",
-        params: &[BOARD],
+        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set. Returns each file's name and text without editing the project.",
+        params: &[
+            BOARD,
+            Param {
+                name: "configuration",
+                required: false,
+                summary: "Optional output recipe content selecting Gerber layers, drill, filename stem and origin for this run",
+                kind: ParamKind::OutputRecipeContent,
+            },
+        ],
     },
     Command {
         id: netlist::EXPORT_BOARD_NETLIST,
@@ -4398,12 +4406,13 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions), so they can run regardless
-    /// of copper geometry. State-specific setup diagnostics remain with handlers.
+    /// settings, and placements with their references and positions). Fabrication checks its
+    /// copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry = id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY);
+        let check_copper_geometry =
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
             && id != board::arc::SET_ARCS
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())

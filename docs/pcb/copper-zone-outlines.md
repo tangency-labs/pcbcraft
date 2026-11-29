@@ -134,7 +134,7 @@ promise a maximum duration for an individual native kernel operation.
 
 ## Fabrication output
 
-**Manufacture › Fabrication › Outputs** and `pcb.export_fabrication` write the
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
 zone's layer. Export never pours copper itself. While the fill for the current
 board is still being calculated, or after **Remove pours**, it is refused with a

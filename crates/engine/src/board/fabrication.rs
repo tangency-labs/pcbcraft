@@ -34,7 +34,8 @@ use super::{
     definition::{GraphicPurpose, PadShape},
     geometry::Contour,
     origin::{Frame, Resolved},
-    setup::{LayerPurpose, Side, Stratum},
+    output_recipe::{self, Content, Units},
+    setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, CopperLayers, PadView},
 };
 use crate::{CommandError, Session, schematic::Point};
@@ -46,6 +47,7 @@ use std::{
     fmt::Write as _,
     io::Write as _,
 };
+use uuid::Uuid;
 
 mod part_layers;
 pub mod review;
@@ -108,13 +110,22 @@ impl Artifact {
 pub struct Manifest {
     pub generator_version: String,
     pub files: Vec<Artifact>,
+    /// The member list was explicitly configured and may describe a partial package.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selected_outputs: bool,
+}
+
+/// Omit the selection marker from legacy default manifests.
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Manifest {
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
-    fn from_outputs(outputs: &[Output]) -> Self {
+    fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
+            selected_outputs,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -587,13 +598,12 @@ fn rounded(corners: &[Point; 4], radius: i64) -> Vec<Point> {
 
 /// Add explicit board artwork to its manufacturing surface. Documentation-only layers
 /// stay in the native board; copper is already represented by validated conductive tracks.
-fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>) {
+/// Plot authored artwork only from the selected source layers for this side and purpose.
+fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>, selection: Selection<'_>) {
     let layers = view.layers();
-    for drawing in view
-        .drawings()
-        .into_iter()
-        .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side))
-    {
+    for drawing in view.drawings().into_iter().filter(|drawing| {
+        layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
+    }) {
         let mut points = drawing.points;
         if drawing.closed
             && let Some(first) = points.first().copied()
@@ -630,6 +640,32 @@ fn unique_file_names(files: &mut [Output], copper_count: usize) {
     }
 }
 
+/// Whether a physical board layer is supported by the bare-board Gerber writer.
+pub fn supports_gerber_layer(layer: &Layer) -> bool {
+    matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Silkscreen | LayerPurpose::Outline)
+}
+
+/// A validated request against one board, or the legacy set of fabrication outputs.
+#[derive(Clone, Copy, Default)]
+struct Selection<'a>(Option<&'a Content>);
+
+impl Selection<'_> {
+    /// Default exports synthesize the standard surface files even if no such layer was authored.
+    fn purpose(self, layers: &[Layer], purpose: LayerPurpose, side: Option<Side>) -> bool {
+        self.0.is_none() || layers.iter().any(|layer| layer.purpose == purpose && layer.side == side && self.layer(layer.id))
+    }
+
+    /// A configured run includes only explicitly selected layer IDs.
+    fn layer(self, id: Uuid) -> bool {
+        self.0.is_none_or(|content| content.gerber_layers.contains(&id))
+    }
+
+    /// The drill choice includes plated and applicable non-plated files.
+    fn drill(self) -> bool {
+        self.0.is_none_or(|content| content.drill)
+    }
+}
+
 impl BoardView<'_> {
     /// Build every fabrication file for this board, in a fixed order. See [`Self::fabrication`].
     pub fn fabrication_outputs(self) -> Result<Vec<Output>, String> {
@@ -651,9 +687,37 @@ impl BoardView<'_> {
     /// Ambiguous routed copper does not acquire an arbitrary net name.
     /// A placed slot is refused until the plated machining output can preserve its geometry.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.require_linear_copper()?;
+        self.fabrication_selection(Selection::default())
+    }
+
+    /// Produce exactly the selected output kinds, with a consistent coordinate frame.
+    /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
+    fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
+        let layers = self.layers();
+        if let Some(content) = selection.0 {
+            if content.units != Units::Mm {
+                return Err("Gerber and drill generation currently supports millimeters. Choose Millimeters to generate this recipe.".into());
+            }
+            if content.assembly_profile.is_some() {
+                return Err(
+                    "Assembly profiles apply to assembly outputs. Clear the profile to generate Gerber and drill files from this recipe.".into()
+                );
+            }
+            for id in &content.gerber_layers {
+                let layer = layers.iter().find(|layer| layer.id == *id).ok_or_else(|| format!("The recipe's Gerber layer {id} is unavailable."))?;
+                if !supports_gerber_layer(layer) {
+                    return Err(format!("Gerber generation does not support the {} layer.", layer.name));
+                }
+            }
+        }
+        let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        if selection.0.is_none() || has_copper {
+            self.require_linear_copper()?;
+        }
         let board = &self.project().board;
-        if board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots()) {
+        if selection.drill()
+            && board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots())
+        {
             return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
@@ -665,32 +729,45 @@ impl BoardView<'_> {
             .iter()
             .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
             .collect();
-        let layers = self.layers();
+        let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
         let closed_outline: Vec<_> = self
             .drawings()
             .into_iter()
-            .filter(|drawing| drawing.closed && layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+            .filter(|drawing| {
+                drawing.closed
+                    && layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline && selection.layer(layer.id))
+            })
             .collect();
-        if closed_outline.is_empty() {
+        if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
-        let origin = self.placement_origin()?;
+        let origin = match selection.0.and_then(|content| content.origin) {
+            Some(anchor) => self.resolve_output_origin(anchor, super::origin::Source::OutputSetup)?,
+            None => self.placement_origin()?,
+        };
         let frame = origin.frame();
-        let outline_view =
-            OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?;
-        let plated = self.plated_drill_hits()?;
+        let outline_view = if profile_selected {
+            Some(OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?)
+        } else {
+            None
+        };
+        let (plated, non_plated) =
+            if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
-        let non_plated = self.non_plated_drill_hits()?;
-        let base = file_part(&self.project().name);
-        let routed_nets = RoutedNets::new(self);
+        let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
+        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
-        let pours = pours::Pours::new(self, frame, |net, layer| {
-            let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
-            match nets.zone(net).net.filter(|name| !name.is_empty()) {
-                Some(net) => format!("copper zone of net {net} on {layer}"),
-                None => format!("copper zone on {layer}"),
-            }
-        })?;
+        let pours = if has_copper {
+            pours::Pours::new(self, frame, |net, layer| {
+                let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
+                match nets.zone(net).net.filter(|name| !name.is_empty()) {
+                    Some(net) => format!("copper zone of net {net} on {layer}"),
+                    None => format!("copper zone on {layer}"),
+                }
+            })?
+        } else {
+            pours::Pours::default()
+        };
         let pads: Vec<_> = self
             .footprints()
             .flat_map(|footprint| {
@@ -719,6 +796,9 @@ impl BoardView<'_> {
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
+            if !selection.layer(*layer_id) {
+                continue;
+            }
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
@@ -756,23 +836,34 @@ impl BoardView<'_> {
         let front = order.first().copied();
         let back = order.last().copied().filter(|_| order.len() > 1);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
+            let surface = if side == "Top" { Side::Front } else { Side::Back };
+            if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
+                continue;
+            }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(if side == "Top" { Side::Front } else { Side::Back }));
+            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
+            let surface = if side == "Top" { Side::Front } else { Side::Back };
+            if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
+                continue;
+            }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole && layer.is_some_and(|layer| on(pad, layer))) {
                 gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(if side == "Top" { Side::Front } else { Side::Back }));
+            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
+            if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
+                continue;
+            }
             let mut silk = Gerber::new(frame);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
@@ -783,28 +874,33 @@ impl BoardView<'_> {
                     silk.stroke(&points, graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM), Some(ApertureFunction::Material));
                 }
             }
-            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side));
+            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side), selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: silk.finish(&format!("Legend,{position}"), "Positive", &frame_id) });
         }
 
         // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
-        let mut profile = Gerber::new(frame);
-        for drawing in closed_outline {
-            let mut points = drawing.points;
-            points.push(points[0]);
-            profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
+        if profile_selected {
+            let mut profile = Gerber::new(frame);
+            for drawing in closed_outline {
+                let mut points = drawing.points;
+                points.push(points[0]);
+                profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
+            }
+            files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
         }
-        files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
-
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
-        files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
-        if !non_plated.is_empty() {
-            files
-                .push(Output { name: format!("{base}-NPTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated) });
+        if selection.drill() {
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
+            if !non_plated.is_empty() {
+                files.push(Output {
+                    name: format!("{base}-NPTH.drl"),
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
+                });
+            }
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: Some(outline_view) })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
     /// Group via and plated pad drill hits by diameter.
@@ -910,12 +1006,17 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
 /// The same outputs give the same bytes. A reserved member name or encoding failure is an error.
 pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
+    zip_selection(outputs, false)
+}
+
+/// Pack outputs with the same member integrity records and an optional selection marker.
+fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     const MANIFEST_NAME: &str = "manifest.json";
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
         return Err(format!("{MANIFEST_NAME} is reserved for fabrication integrity records"));
     }
-    let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs)).map_err(|error| error.to_string())?;
+    let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs, selected_outputs)).map_err(|error| error.to_string())?;
     let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .system(zip::System::Unix)
@@ -940,22 +1041,29 @@ impl Session {
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
         let fabrication = self.fabrication(params)?;
-        Archive::new(&fabrication.files).map_err(CommandError::Unavailable)
+        let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
+        Ok(Archive { bytes })
     }
 
     /// Generate the addressed board's fabrication files and the origin they use, without editing.
     fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
         let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
+        let board = params.get("board").and_then(Value::as_str);
+        let configured_board = content.as_ref().map(|content| content.board.to_string());
+        let target = project.resolve_board(board.or(configured_board.as_deref()))?;
+        if content.as_ref().is_some_and(|content| content.board != target.board) {
+            return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
+        }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication().map_err(CommandError::Unavailable)
+        view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
     /// records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         let fabrication = self.fabrication(params)?;
-        let manifest = Manifest::from_outputs(&fabrication.files);
+        let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         Ok(json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
@@ -964,6 +1072,11 @@ impl Session {
             "manifest": manifest,
         }))
     }
+}
+
+/// A non-null configuration marks outputs as explicitly selected in the manifest.
+fn has_selection(params: &Value) -> bool {
+    params.get("configuration").is_some_and(|configuration| !configuration.is_null())
 }
 
 #[cfg(test)]
