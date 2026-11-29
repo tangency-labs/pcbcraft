@@ -49,12 +49,18 @@ impl Draft {
 
     /// Replace the generated technical details with `details` after the app state they describe
     /// changed, such as a project open completing while the form is open. Text the user added
-    /// around them is kept; details the user rewrote are left as they are.
+    /// around them is kept; details the user rewrote are left as they are. A refresh that would
+    /// take the details past [`MAX_FIELD`] also leaves them as they are, so it never cuts the
+    /// user's notes.
     pub fn refresh_details(&mut self, details: String) {
         let details = limited(&details, MAX_FIELD);
         if let Some(at) = self.details.find(&self.generated) {
-            self.details.replace_range(at..at + self.generated.len(), &details);
-            self.details = limited(&self.details, MAX_FIELD);
+            let mut refreshed = self.details.clone();
+            refreshed.replace_range(at..at + self.generated.len(), &details);
+            if refreshed.chars().count() > MAX_FIELD {
+                return;
+            }
+            self.details = refreshed;
         }
         self.generated = details;
     }
@@ -247,6 +253,21 @@ mod tests {
         draft.details = "Written by hand".into();
         draft.refresh_details("Screen: PCB Layout\nProject: open".into());
         assert_eq!(draft.details, "Written by hand");
+    }
+
+    /// A longer generated block that would push details at the limit past it leaves the
+    /// details as they were, so the user's notes are never cut; a later, shorter refresh
+    /// still finds the block and fits.
+    #[test]
+    fn a_refresh_that_would_not_fit_keeps_the_notes_whole() {
+        let mut draft = Draft::new("Screen: Home".into());
+        let notes = format!("\n{}", "n".repeat(MAX_FIELD - draft.details.chars().count() - 1));
+        draft.details.push_str(&notes);
+        assert_eq!(draft.details.chars().count(), MAX_FIELD);
+        draft.refresh_details("Screen: Footprint Editor".into());
+        assert_eq!(draft.details, format!("Screen: Home{notes}"));
+        draft.refresh_details("Screen: PCB".into());
+        assert_eq!(draft.details, format!("Screen: PCB{notes}"));
     }
 
     /// The details keep their characters but cannot close the fenced block early.
