@@ -53,7 +53,9 @@ folder stays by default. If the user chooses to move it to Trash, PCBcraft check
 the source under its save lock against the last known documents and all directory
 entries. Git working trees, extra files, symlinks and external edits prevent the
 move. If the archive is saved and the source move fails, the editor adopts the
-archive and reports the source outcome.
+archive and reports the source outcome. On Windows the move succeeds only when the
+Shell confirms a Recycle Bin entry; a folder on a drive without a Recycle Bin, such
+as a network drive or UNC path, is kept rather than deleted permanently.
 Regular `.DS_Store`, `Thumbs.db` and `desktop.ini` files are also left alone inside
 project subdirectories; they are not project documents and are never published
 or removed by a save. Other unknown files under `sheets/`, `library/` and `assets/` are refused.

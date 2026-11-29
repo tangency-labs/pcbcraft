@@ -87,6 +87,20 @@ Every workspace, including Home, the Parts Library and the symbol and footprint 
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
 
+**Report a bug**, **Help → Report an Issue…** and the report button in **About PCBCraft** open the same
+report form inside the app. Describe what happened, and optionally a summary, the steps to reproduce and the
+expected result. **Technical details** is filled in for you with the version, the desktop or browser host, the
+screen you are on (Home, or the workspace shown, such as Parts Library or 3D render) and whether a project is open; review and edit it before sharing.
+**Copy report** asks to copy the whole draft at any time. **Continue on GitHub** needs a description and asks
+your browser to open a new-issue form with the report filled in; no issue is created until you submit it there. A report too long for a
+link asks for the form with the title only and asks to copy the full report for you to paste. If either handoff
+is blocked, **Save report** keeps a Markdown copy on desktop or requests a browser download. The form shows the
+**Full report** after a handoff and stays open for another try. The report stays in the window that opened it and
+moves to the main window if its original window closes. A click outside the form
+keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
+draft and updates the generated details, and a held project action such as a delayed close waits until the
+form is closed. Neither action changes the open project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
@@ -428,6 +442,8 @@ or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
 these belong to the selected component without changing its library definition.
+Field names are unique without regard to case and cannot be Reference, Value or
+Footprint; **OK** keeps the form open and shows the reason when a name is refused.
 HTTP(S) values have an open-link control beside the input, including custom fields.
 **Add link** creates an additional named field for documentation, supplier pages or
 other web URLs. Each link opens independently, while **D** opens the saved
@@ -526,6 +542,28 @@ still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring
 the circuit into view and **Nets** to open the Net Inspector.
+
+### Component table
+
+**Analyze → Reports → Fields** opens a table of every physical component, one row
+each: a multi-unit part is one row. Columns show the reference, value, footprint,
+manufacturer, part number and datasheet, then the description and custom fields used in
+the project, grouped by name. A custom field named like a standard column, such as a custom
+**Manufacturer**, shows as **Manufacturer (custom field)** in its header, the **Field** list
+and the preview. The filter keeps rows whose cells contain every typed word;
+clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
+and sort change only the display, never the saved project. Click a row to select it,
+**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
+a **Field**, type the **New value** or pick a footprint. An empty value removes an
+optional field and its saved appearance on every unit. Reference and Value require
+nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
+hidden rows are never edited, and changing the filter, selection, field or value drops the
+preview. **Apply** commits the previewed edit as one undo step and
+**Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
+or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
+A footprint takes the catalog's default pin mapping, or matching terminal and pad numbers.
+The table reads `part.inspect_fields` and edits through `part.set_fields`, the
+[part commands](automation/part-commands.md) agents use.
 
 ## Project Browser and sheets
 
@@ -1140,7 +1178,8 @@ PCBcraft saves and verifies the archive, switches to it, and keeps the original
 folder by default. Select **Move original folder to Trash** if you want to retire
 the folder after archiving. If the folder is in a Git working tree, contains other
 files, or has changed on disk, PCBcraft saves the archive and explains why it
-kept the original folder.
+kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
+for example on a network drive, is also kept instead of being deleted.
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).

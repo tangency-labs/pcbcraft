@@ -65,6 +65,8 @@ pub(super) struct Edit {
     original: (String, String, u16),
     tab: Tab,
     error: Option<String>,
+    /// A new refusal is scrolled into view once; the form body can be taller than the dialog.
+    reveal_error: bool,
     focused: bool,
 }
 
@@ -84,6 +86,12 @@ enum LibraryAction {
 }
 
 impl Edit {
+    /// Keep the draft open with the refusal and bring it into view on the next frame.
+    fn refuse(&mut self, error: String) {
+        self.error = Some(error);
+        self.reveal_error = true;
+    }
+
     /// Keep pending changes distinguishable from a view-only inspection.
     fn changed(&self) -> bool {
         (&self.reference, &self.value, self.rotation) != (&self.original.0, &self.original.1, self.original.2)
@@ -177,6 +185,7 @@ impl PcbApp {
             tab: Tab::General,
             appearance_field: "reference".into(),
             error: None,
+            reveal_error: false,
             focused: false,
         })
     }
@@ -525,13 +534,16 @@ impl PcbApp {
                 }
             }
             if let Some(error) = &edit.error {
-                ui.label(shell::error(error));
+                let refusal = ui.label(shell::error(error));
+                if std::mem::take(&mut edit.reveal_error) {
+                    refusal.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
         apply |= action.primary;
         if let Some((terminal, function)) = pin_function {
             if !self.views.active.accepts(edit.source, &self.session) {
-                edit.error = Some("View or project changed; reopen symbol properties to continue.".into());
+                edit.refuse("View or project changed; reopen symbol properties to continue.".into());
                 self.dialog = Dialog::EditFields(Box::new(edit));
                 return;
             }
@@ -542,7 +554,7 @@ impl PcbApp {
                 }),
             );
             if let Some(error) = self.message.take() {
-                edit.error = Some(error);
+                edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
             } else if let Some(mut refreshed) = self.read_property_edit() {
                 refreshed.tab = Tab::Terminals;
@@ -554,21 +566,21 @@ impl PcbApp {
                 return;
             }
             if let Err(error) = self.apply_property_edit(&edit) {
-                edit.error = Some(error);
+                edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
             }
         } else if choose {
             self.begin_footprint_assignment(Some(edit.component));
         } else if let Some(library_action) = library_action {
             if !self.views.active.accepts(edit.source, &self.session) || edit.changed() {
-                edit.error = Some("View or project changed; reopen symbol properties to continue.".into());
+                edit.refuse("View or project changed; reopen symbol properties to continue.".into());
                 self.dialog = Dialog::EditFields(Box::new(edit));
             } else {
                 match library_action {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
-                            edit.error = Some(error);
+                            edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }
                     }

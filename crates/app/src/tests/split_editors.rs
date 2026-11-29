@@ -763,6 +763,29 @@ fn view_settings_support_cancel_apply_defaults_and_search() {
     assert!(h.query_by_label("Arrangement Views").is_none());
 }
 
+#[test]
+fn a_reopened_preferences_dropdown_takes_the_new_pick() {
+    use crate::tests::same_frame_click;
+    use preferences::SelectionFollow;
+
+    let mut h = split_harness();
+    click(&mut h, "View settings");
+    let dropdown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Follow selection mode").rect().center();
+    let at = dropdown(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("Other views follow primary").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
+    let search = h.get_by_label("Search settings").rect().center();
+    same_frame_click(&mut h, search);
+    let at = dropdown(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("All views").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both, "the reopened preferences list missed the pick");
+}
+
 /// Browser picks reveal complete wire paths in a stacked layout, inside the region left clear
 /// by panels. The receiver still owns neither the Browser pick nor the edit selection.
 #[test]
