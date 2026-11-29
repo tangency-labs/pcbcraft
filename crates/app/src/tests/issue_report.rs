@@ -151,6 +151,22 @@ fn the_handoff_claims_only_what_it_asked_and_keeps_the_full_report() {
     }
 }
 
+/// Saving preserves the complete formatted draft without opening GitHub or copying to the clipboard.
+#[test]
+fn the_issue_report_can_be_saved_without_clipboard_or_github() {
+    let mut h = harness();
+    h.state_mut().open_report();
+    h.run();
+    answer(&mut h, "What happened", &"Long report with Unicode \u{00e9}. ".repeat(120));
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("report not open") };
+    let expected = draft.text();
+    let (urls, clipboard) = click_and_collect(&mut h, "Save report");
+    assert!(urls.is_empty() && clipboard.is_empty());
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("save closed the report") };
+    assert_eq!(draft.saved_text.as_deref(), Some(expected.as_str()));
+    assert_eq!(draft.text(), expected);
+}
+
 /// A click on the dimmed backdrop keeps a filled draft open with its answers. Escape, like the
 /// Close button, is the explicit dismissal that discards it.
 #[test]

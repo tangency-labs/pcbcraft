@@ -229,14 +229,15 @@ export function downloadFabrication(bytes,name,type){
 }
 ")]
 extern "C" {
+    /// Ask the browser to download these bytes with the supplied filename and media type.
     #[wasm_bindgen(catch, js_name = downloadFabrication)]
-    fn download(bytes: &[u8], name: &str, media_type: &str) -> Result<(), JsValue>;
+    pub(super) fn request_download(bytes: &[u8], name: &str, media_type: &str) -> Result<(), JsValue>;
 }
 
 /// Request the captured ZIP through the browser bridge.
 #[cfg(all(target_arch = "wasm32", not(test)))]
 fn download_archive(name: &str, archive: &Archive) -> Result<Outcome, String> {
-    request_zip_download(name, archive, download)
+    request_zip_download(name, archive, request_download)
 }
 
 /// Hand the full capture to a single download request, without claiming a filesystem save.

@@ -1055,7 +1055,17 @@ impl PcbApp {
 
     /// Open a new report draft with technical details from the current screen.
     fn open_report(&mut self) {
-        self.dialog = Dialog::Report(Box::new(issue_report::Draft::new(self.report_details())));
+        let mut draft = issue_report::Draft::new(self.report_details());
+        draft.host = self.views.host;
+        self.dialog = Dialog::Report(Box::new(draft));
+    }
+
+    /// The editor window that owns the open reporter.
+    fn report_dialog_host(&self) -> Option<editor_layout::HostId> {
+        match &self.dialog {
+            Dialog::Report(draft) => Some(draft.host),
+            _ => None,
+        }
     }
 
     /// Technical details for a new report: version, host, screen and whether a project is open.
@@ -3049,6 +3059,7 @@ impl PcbApp {
         let integrated = std::mem::replace(&mut self.integrated_titlebar, integrated_titlebar);
         let enabled = !self.project_action_pending()
             && (main || (!self.home && !had_dialog))
+            && self.report_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled);
@@ -3088,6 +3099,7 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host())
+            .or_else(|| self.report_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);

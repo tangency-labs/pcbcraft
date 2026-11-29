@@ -2,6 +2,8 @@
 //! the user closes it, also after copying it or continuing to a prefilled GitHub issue form;
 //! nothing is submitted for them.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use egui::Ui;
 use pcbcraft_chrome::{controls, shell};
 
@@ -19,8 +21,9 @@ const MAX_SUMMARY: usize = 200;
 
 /// One report being written. Every field is the user's to edit, including the generated
 /// technical details.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct Draft {
+    pub(super) host: crate::editor_layout::HostId,
     pub summary: String,
     pub description: String,
     pub steps: String,
@@ -29,8 +32,12 @@ pub(crate) struct Draft {
     /// The technical details as the app last generated them, so a refresh can find and replace
     /// them inside text the user added to.
     generated: String,
-    /// What the last Copy or Continue did, shown under the actions.
-    pub notice: Option<&'static str>,
+    /// The outcome of the latest handoff, shown under the actions.
+    pub notice: Option<String>,
+    saving: Option<Receiver<Result<&'static str, String>>>,
+    /// Captures the exact file text without opening an OS picker during a UI test.
+    #[cfg(test)]
+    pub(super) saved_text: Option<String>,
 }
 
 /// What the dialog wants after this frame.
@@ -97,10 +104,76 @@ impl Draft {
         format!("{}\n\n{}", self.title(), self.body())
     }
 
+    /// Capture the current Markdown for an explicit save, independent of the clipboard.
+    fn save(&mut self, ctx: &egui::Context) {
+        let report = self.text();
+        let (send, receive) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        {
+            self.saved_text = Some(report);
+            let _ = send.send(Ok("Report saved as Markdown."));
+        }
+        #[cfg(all(not(test), not(target_arch = "wasm32")))]
+        {
+            let viewport = ctx.viewport_id();
+            let ctx = ctx.clone();
+            if let Err(error) = std::thread::Builder::new().name("issue-report-save".into()).spawn(move || {
+                let result = match rfd::FileDialog::new()
+                    .set_title("Save issue report")
+                    .set_file_name("PCBcraft-report.md")
+                    .add_filter("Markdown", &["md"])
+                    .save_file()
+                {
+                    Some(path) => save_report_to(&path, &report).map(|()| "Report saved as Markdown."),
+                    None => Ok("Report save canceled."),
+                };
+                let _ = send.send(result);
+                ctx.request_repaint_of(viewport);
+            }) {
+                self.notice = Some(format!("Could not start saving the report. {error}"));
+                return;
+            }
+        }
+        #[cfg(all(not(test), target_arch = "wasm32"))]
+        {
+            let result = crate::board_outputs::request_download(report.as_bytes(), "PCBcraft-report.md", "text/markdown;charset=utf-8")
+                .map(|()| "Asked your browser to download the Markdown report.")
+                .map_err(|error| format!("{error:?}"));
+            let _ = send.send(result);
+        }
+        self.saving = Some(receive);
+        self.notice = Some("Preparing to save the report.".into());
+        ctx.request_repaint();
+    }
+
+    /// Collect the save result without waiting for the native picker or filesystem.
+    fn poll_save(&mut self) {
+        let Some(receive) = &self.saving else { return };
+        let result = match receive.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("The save stopped before reporting a result.".into()),
+        };
+        self.saving = None;
+        self.notice = Some(result.map_or_else(|error| format!("Could not save the report. {error}"), str::to_owned));
+    }
+
     /// GitHub needs a description; copying works for any draft.
     pub fn can_continue(&self) -> bool {
         !self.description.trim().is_empty()
     }
+}
+
+/// Publish a complete local report. Cancellation is handled by the picker, and an existing
+/// destination is left intact even if it appeared after the picker closed.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_report_to(path: &std::path::Path, report: &str) -> Result<(), String> {
+    use std::io::Write;
+    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    file.write_all(report.as_bytes()).and_then(|()| file.as_file().sync_all()).map_err(|error| error.to_string())?;
+    file.persist_noclobber(path).map_err(|error| format!("Choose a new filename. {}", error.error))?;
+    Ok(())
 }
 
 /// Keep at most `limit` characters, cutting on a character boundary.
@@ -130,23 +203,28 @@ pub(crate) fn issue_url(title: &str, body: &str) -> (String, bool) {
 
 // The app only queues clipboard and browser requests; the host may refuse either without
 // telling it. The notices say what was asked, and the full report stays in the form.
-pub(crate) const COPIED: &str = "Asked to copy the report. If it does not paste, copy the full report below.";
-pub(crate) const OPENED: &str = "Asked your browser to open the GitHub form with this report filled in. If no tab opened, copy the full report below into a new issue. No issue is created until you submit the form.";
-pub(crate) const TOO_LONG: &str = "The report is too long for a link. Asked your browser to open the GitHub form with the title only, and asked to copy the report. If either did not happen, copy the full report below.";
+pub(crate) const COPIED: &str = "Asked to copy the report. If it does not paste, use Save report to keep a Markdown file.";
+pub(crate) const OPENED: &str = "Asked your browser to open the GitHub form with this report filled in. If no tab opened, save the report and open a new issue manually. No issue is created until you submit the form.";
+pub(crate) const TOO_LONG: &str = "The report is too long for a link. Asked your browser to open the GitHub form with the title only, and asked to copy the report. If either did not happen, use Save report to keep a Markdown file.";
 
 /// Show the report form in a modal. Copy works for any draft; Continue on GitHub needs a
 /// description and asks the browser to open the prefilled form, asking to copy the report too
-/// when it does not fit the link. After either, the complete report is shown for manual
+/// when it does not fit the link. Save report works independently of the clipboard.
+/// After any handoff, the complete report is shown for manual
 /// copying and the draft stays open. A backdrop click keeps it; Close or Escape discards it.
 /// Neither action touches the open project.
 pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
+    draft.poll_save();
     let mut close = false;
     let closing = shell::form_dialog_width(ctx, "issue_report", "Report an Issue", 520.0, |ui| {
         form(ui, draft);
         ui.horizontal_wrapped(|ui| {
             if controls::button(ui, "Copy report").clicked() {
                 ui.ctx().copy_text(draft.text());
-                draft.notice = Some(COPIED);
+                draft.notice = Some(COPIED.into());
+            }
+            if controls::enabled_button(ui, draft.saving.is_none(), "Save report").clicked() {
+                draft.save(ui.ctx());
             }
             if controls::enabled_button(ui, draft.can_continue(), "Continue on GitHub").clicked() {
                 let (url, complete) = issue_url(&draft.title(), &draft.body());
@@ -154,12 +232,12 @@ pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
                     ui.ctx().copy_text(draft.text());
                 }
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                draft.notice = Some(if complete { OPENED } else { TOO_LONG });
+                draft.notice = Some(if complete { OPENED } else { TOO_LONG }.into());
             }
             close = controls::button(ui, "Close").clicked();
         });
-        if let Some(notice) = draft.notice {
-            ui.label(shell::dim(notice));
+        if let Some(notice) = &draft.notice {
+            ui.label(shell::dim(notice.as_str()));
             // Read-only: the copy is rebuilt from the answers every frame, so edits here are dropped.
             let mut report = draft.text();
             let label = "Full report";
@@ -195,6 +273,20 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Save the exact Markdown bytes and leave a pre-existing destination untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_saved_report_contains_the_complete_markdown() {
+        let draft = Draft { description: "Wire ends jump \u{03a9}".into(), ..Draft::default() };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("report.md");
+        let report = draft.text();
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+        assert!(save_report_to(&path, "unexpected replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+    }
 
     /// Reserved, space, newline and non-ASCII characters are encoded byte by byte.
     #[test]
