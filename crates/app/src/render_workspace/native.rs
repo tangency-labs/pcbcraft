@@ -411,9 +411,10 @@ impl PcbApp {
         let Some((request, result)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
-            && request.source_is_current(&self.session)
         {
             match result {
+                // Fill state may return to this request before the pane draws again.
+                _ if !request.source_is_current(&self.session) => state.request = None,
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
                     state.displayed = Some(request);
@@ -836,7 +837,11 @@ impl PcbApp {
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
-            host.workspace_cards.extend([browser, layers_panel, filters_panel].into_iter().filter(Rect::is_positive));
+            let cards = [browser, layers_panel, filters_panel];
+            host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
+            if window_area.is_some() {
+                host.render_window_cards = Some((id, cards));
+            }
         }
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
@@ -1026,6 +1031,12 @@ mod tests {
             assert!(h.query_by_label("Board setup…").is_none());
             let filters = h.get_by_label("Collapse Visibility filters").rect();
             assert_eq!(render_pane.contains_rect(filters), placement == PanelPlacement::FocusedPane);
+            let pcb_cards = &h.state().views.view(pcb).unwrap().canvas_cards;
+            assert_eq!(
+                pcb_cards.iter().any(|card| card.contains(filters.center())),
+                placement == PanelPlacement::WindowEdges,
+                "only window-edge cards occlude the neighboring PCB canvas"
+            );
             click_canvas_at(&mut h, filters.center());
             assert_eq!(h.state().views.active.id(), render);
             let expand = h.get_by_label("Expand Visibility filters").rect().center();
@@ -1074,6 +1085,42 @@ mod tests {
         assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), authored);
     }
 
+    /// A successful fill preview must have displayed the requested mesh before checking its contents.
+    fn assert_preview_empty(h: &egui_kittest::Harness<'_, PcbApp>, expected_empty: bool) {
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(state.mesh.is_some());
+        assert_eq!(state.displayed, state.request);
+        assert_eq!(state.empty, expected_empty);
+    }
+
+    /// A stale result must release its request even when fill state returns to that request before the pane draws.
+    #[test]
+    fn rejected_fill_preview_can_be_requested_again() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let request = Request { fill_generation: None, ..state.request.unwrap() };
+        assert!(!request.source_is_current(&app.session), "the fill finished before the preview");
+        state.request = Some(request);
+        let (sender, receiver) = mpsc::channel();
+        sender.send((Err("superseded preview".into()), None)).unwrap();
+        app.render_worker.pending =
+            Some(PreviewJob { request, receiver, progress: Progress::new(&ctx, app.views.host, "Building board preview…") });
+        app.poll_render(&ctx);
+        app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
+        assert!(request.source_is_current(&app.session));
+        let state = app.views.active.render.as_ref().unwrap();
+        assert!(state.request.is_none());
+        assert!(state.error.is_none());
+        assert!(app.render_worker.pending.is_none());
+        wait_for_preview_matching(&mut h, |candidate| candidate == request);
+        assert_preview_empty(&h, false);
+    }
+
     /// A 3D-only pane follows completed and removed pours without an authored board revision.
     #[test]
     fn copper_pours_follow_the_fill_and_layer_visibility() {
@@ -1098,29 +1145,29 @@ mod tests {
         state.layers = Some(BTreeSet::from([layer]));
         state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
         wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
-        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, false);
 
         queue_click(&mut h, "Copper pours");
         wait_for_preview_matching(&mut h, |request| !request.visibility.pours);
-        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, true);
         queue_click(&mut h, "Copper pours");
         wait_for_preview_matching(&mut h, |request| request.visibility.pours);
-        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, false);
 
         let eye = format!("Show layer {name}");
         queue_click(&mut h, &eye);
         wait_for_preview_matching(&mut h, |request| request.visible_layers == 0);
-        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, true);
         queue_click(&mut h, &eye);
         wait_for_preview_matching(&mut h, |request| request.visible_layers != 0);
-        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, false);
 
         h.state_mut().queue_zone_unfill(&ctx, &json!({"board":target.board})).unwrap();
         wait_for_preview_matching(&mut h, |request| request.fill_generation.is_none());
-        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, true);
         h.state_mut().queue_zone_refill(&ctx, &json!({"board":target.board})).unwrap();
         wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some_and(|ready| ready != generation));
-        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+        assert_preview_empty(&h, false);
         assert_eq!(h.state().session.revision(), revision);
     }
 

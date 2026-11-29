@@ -168,6 +168,7 @@ impl EditorViews {
                     },
                     rects: Vec::new(),
                     workspace_cards: Vec::new(),
+                    render_window_cards: None,
                 },
             );
         }
@@ -1497,11 +1498,21 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
         }
+        let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
+            previous_render_cards = host.render_window_cards.take();
             host.workspace_cards.clear();
             if project_focus {
                 host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
+        }
+        // Use the same coverage regardless of which pane paints first.
+        if !focused_pane
+            && let Some((owner, cards)) = previous_render_cards
+            && owner == self.views.active.id()
+            && panes.iter().any(|(id, _)| *id == owner)
+        {
+            covered.extend(cards.into_iter().filter(Rect::is_positive));
         }
         for (id, rect) in panes {
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
@@ -1700,6 +1711,10 @@ impl PcbApp {
                 let text_area = Rect::from_x_y_ranges(area.x_range(), f32::NEG_INFINITY..=f32::INFINITY);
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
+        }
+        if self.views.hosts.get(&self.views.host).and_then(|host| host.render_window_cards) != previous_render_cards {
+            // Coverage consumers see changed 3D card bounds on the next frame.
+            ui.ctx().request_repaint();
         }
         self.sync_library_focus();
         if !self.views.pending_reveal.is_empty() {
