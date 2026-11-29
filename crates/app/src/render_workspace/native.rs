@@ -552,9 +552,10 @@ impl PcbApp {
         }
     }
 
-    /// Present the current read-only snapshot. A busy worker never blocks pane navigation.
+    /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId) {
         let host = self.views.host;
+        let focused = self.views.active.id() == id;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -568,13 +569,17 @@ impl PcbApp {
             return;
         }
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
-        let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
-        let (browser, toggle, board_choice) =
-            chrome::boards_card(ui, panel_id.with("browser"), canvas, state.browser_collapsed, &boards, state.target);
-        state.browser_collapsed ^= toggle;
-        if let Some(target) = board_choice {
-            state.set_target(target);
-            ui.ctx().request_repaint();
+        let mut browser = Rect::NOTHING;
+        if focused {
+            let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
+            let (rect, toggle, board_choice) =
+                chrome::boards_card(ui, panel_id.with("browser"), canvas, state.browser_collapsed, &boards, state.target);
+            browser = rect;
+            state.browser_collapsed ^= toggle;
+            if let Some(target) = board_choice {
+                state.set_target(target);
+                ui.ctx().request_repaint();
+            }
         }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);
@@ -596,7 +601,7 @@ impl PcbApp {
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
         let mut filters_panel = Rect::NOTHING;
-        if board.is_some() {
+        if focused && board.is_some() {
             let mut panel_area = canvas;
             panel_area.min.y = navigator.bottom();
             let available_height = panel_area.height().max(0.);
@@ -908,6 +913,47 @@ mod tests {
         session
             .apply(ADD_DRAWING, &json!({"layer":layer, "points":points, "closed":true, "stroke_nm":250_000, "expected_revision":session.revision()}))
             .unwrap();
+    }
+
+    /// PCB and 3D cards take turns with focus and stay within their own split pane.
+    #[test]
+    fn split_board_and_render_panels_follow_focus() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1600., 900.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.browser.open = true;
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let render = app.views.active.id();
+        let pcb = app.views.open_beside(render).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.activate_editor(&ctx, render);
+        app.place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
+        h.get_by_label("Board substrate");
+        h.get_by_label("Collapse Visibility filters");
+        assert!(h.query_by_label("Board setup…").is_none());
+
+        h.state_mut().activate_editor(&ctx, pcb);
+        h.run();
+        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
+        assert!(h.query_by_label("Board substrate").is_none());
+        assert!(h.query_by_label("Collapse Visibility filters").is_none());
+        let host = &h.state().views.hosts[&h.state().views.host];
+        let pane = host.rects.iter().find(|(id, _)| *id == pcb).unwrap().1;
+        assert!(!host.project_cards.is_empty());
+        for card in &host.project_cards {
+            assert!(pane.expand(1.0).contains_rect(*card), "card {card:?} escaped PCB pane {pane:?}");
+        }
+        assert!(h.state().views.view(render).unwrap().render.as_ref().unwrap().mesh.is_some());
+
+        h.state_mut().activate_editor(&ctx, render);
+        h.run();
+        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
+        h.get_by_label("Board substrate");
+        assert!(h.state().views.hosts[&h.state().views.host].project_cards.is_empty());
     }
 
     #[test]

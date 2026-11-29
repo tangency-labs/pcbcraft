@@ -1396,14 +1396,15 @@ impl PcbApp {
 
     /// Render split and detached panes with one document header each. A single main canvas
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
-    /// that owns its context and scroll area. Shared project panels use the host edges and
-    /// address the focused view. Each definition pane owns its Browser and Properties.
+    /// that owns its context and scroll area. Shared project panels address the focused view.
+    /// In a mixed host they stay inside the focused project pane. Each definition pane owns
+    /// its Browser and Properties.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
             .hosts
             .get(&self.views.host)
-            .is_some_and(|host| host.layout.views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
+            .is_some_and(|host| host.layout.visible_views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
         if self.session.project().is_none() && !has_auxiliary {
             self.canvas(ui);
             return;
@@ -1421,7 +1422,8 @@ impl PcbApp {
         let headers = panes.len() > 1 || (!crate::IN_BROWSER && self.views.host != self.views.main);
         self.editor_drag_targets(ui, &panes);
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !has_auxiliary || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
-        let area = editor::panel_area(area, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let panel_bounds = if has_auxiliary && project_focus { panel_rects.first().copied().unwrap_or(area) } else { area };
+        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
