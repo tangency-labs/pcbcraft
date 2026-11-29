@@ -89,6 +89,8 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheets with free text notes, with or without explicit parent pin positions.
+pub(super) const TEXT_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -361,6 +363,8 @@ struct SheetDocument {
     page: Option<crate::sheets::page::Record>,
     #[serde(default, deserialize_with = "present")]
     parameters: Option<crate::parameters::Parameters>,
+    #[serde(default, deserialize_with = "present")]
+    texts: Option<Vec<crate::sheet_text::Text>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -853,10 +857,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let text_sheet = sheet.format == TEXT_SHEET_FORMAT;
+        let current = explicit_pins || text_sheet || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        if (explicit_pins && !has_pin_positions) || (has_pin_positions && !explicit_pins && !text_sheet) {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or 12, and format 11 requires a position",
+                reference.file
+            ));
+        }
+        if text_sheet != sheet.texts.as_ref().is_some_and(|texts| !texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 12, and format 12 requires a text note", reference.file));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -867,7 +878,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | TEXT_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -964,6 +975,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         for block in metadata.subsheets.iter() {
             validate_id(&mut hierarchy_ids, block.id)?;
         }
+        let mut texts = sheet.texts.take().unwrap_or_default();
+        texts.sort_by_key(|text| text.id);
+        for text in &texts {
+            validate_id(&mut hierarchy_ids, text.id)?;
+        }
+        metadata.texts = Arc::new(texts);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -995,6 +1012,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
+    metadata.validate_texts()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1626,6 +1644,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 no_connect_ends: Arc::new(ends.into_iter().collect()),
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
+                texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1834,7 +1853,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = TEXT_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2362,6 +2381,14 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, &id)?;
                         self.cursor = id;
                     } else {
+                        self.finish_sheet_texts()?;
+                    }
+                }
+                SHEET_TEXTS => {
+                    if let Some(text) = self.project.sheets[self.sheet_cursor].texts.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, text)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
@@ -2577,12 +2604,25 @@ impl DocumentsEncoder {
     /// Records remain incremental, with the ordinary sheet close shared by all formats.
     fn finish_sheet_routes(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].no_connect_ends.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_texts();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"no_connect_ends\": [\n");
         self.cursor = 0;
         self.first = true;
         self.phase = 18;
+        Ok(())
+    }
+
+    /// Append free text notes last, only on sheets that have them, so a sheet without notes
+    /// keeps its exact bytes.
+    fn finish_sheet_texts(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].texts.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_TEXTS;
         Ok(())
     }
 
@@ -2676,6 +2716,7 @@ const BOARD_PAD_TEST_POINTS: u8 = 21;
 const BOARD_VIA_TEST_POINTS: u8 = 22;
 const BOARD_TRACKS: u8 = 23;
 const BOARD_VIAS: u8 = 24;
+const SHEET_TEXTS: u8 = 25;
 const BOARD_TRACKS_START: &[u8] = b"  \"tracks\": [\n";
 const BOARD_VIAS_START: &[u8] = b"  \"vias\": [\n";
 const BOARD_TEST_POINTS_START: &[u8] = b"  \"test_points\": [\n";
@@ -2936,7 +2977,13 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
 
 /// Begin a sheet in the current format, retaining any authored paper and its parameters.
 fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> Result<(), String> {
-    let format = if sheet.labels.iter().any(|label| label.parent_pin.is_some()) { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+    let format = if !sheet.texts.is_empty() {
+        TEXT_SHEET_FORMAT
+    } else if sheet.labels.iter().any(|label| label.parent_pin.is_some()) {
+        SHEET_PIN_FORMAT
+    } else {
+        CURRENT_SHEET_FORMAT
+    };
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {
         writeln!(bytes, "  \"page\": {},", json(&page.record())?).map_err(|e| e.to_string())?;

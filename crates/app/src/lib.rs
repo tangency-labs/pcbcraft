@@ -2184,6 +2184,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|wire| wire.id()).collect(),
             net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(),
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
+            texts: project.texts().iter().map(|text| text.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);

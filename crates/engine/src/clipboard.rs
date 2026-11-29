@@ -130,6 +130,7 @@ impl Fragment {
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
+        sheet.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         let symbols: BTreeSet<_> = sheet.symbols.iter().map(|s| s.ordinal).collect();
         let labels: BTreeSet<_> = sheet.net_labels.iter().map(|l| l.id).collect();
         let mut detached = BTreeMap::new();
@@ -235,6 +236,7 @@ impl Fragment {
             .or_else(|| fragment.net_labels().first().map(|l| l.at))
             .or_else(|| fragment.hierarchical_labels().first().map(|l| l.at))
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
+            .or_else(|| fragment.texts().first().map(|t| t.at))
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -396,6 +398,7 @@ impl Fragment {
         if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
             || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
             || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
+            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
         {
             return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
         }
@@ -491,6 +494,7 @@ impl Fragment {
         let mut new_junctions = BTreeMap::new();
         let mut new_labels = Vec::new();
         let mut new_wires = Vec::new();
+        let mut new_texts = Vec::new();
         for source in self.project.symbols() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -519,6 +523,15 @@ impl Fragment {
             copy.name.push_str(&options.net_name_suffix);
             selected.net_labels.insert(copy.object_id());
             new_labels.push(copy);
+        }
+        for source in self.project.texts() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            copy.at = transformed(source.at, self.anchor, at, options.quarter_turns)?;
+            copy.rotation = (copy.rotation + u16::from(options.quarter_turns % 4) * 90) % 360;
+            copy.validate().map_err(invalid)?;
+            selected.texts.insert(copy.object_id());
+            new_texts.push(copy);
         }
         for source in self.project.wires() {
             let mut copy = source.clone();
@@ -550,6 +563,7 @@ impl Fragment {
         Arc::make_mut(&mut sheet.junctions).extend(new_junctions);
         Arc::make_mut(&mut sheet.net_labels).extend(new_labels);
         Arc::make_mut(&mut sheet.wires).extend(new_wires);
+        Arc::make_mut(&mut sheet.texts).extend(new_texts);
         Arc::make_mut(&mut sheet.no_connect_ends).extend(self.project.no_connect_ends.iter().filter_map(|id| junctions.get(id).copied()));
         sheet.connectivity = Arc::default();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
@@ -618,6 +632,7 @@ impl Session {
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|w| !items.wires.contains(&w.id()));
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut next.units).retain(|_, s| !removed_symbols.contains(s));
         let removed: BTreeSet<_> = project
             .symbols()
