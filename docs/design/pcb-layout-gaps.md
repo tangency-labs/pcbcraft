@@ -219,7 +219,7 @@ ribbon's planned entries and the editor guide have a stated destination.
   inspection. Footprint lock authoring and locks for zones and board graphics
   are not available yet.
 - **Assembly outputs (rest of #59):** placement (centroid) files and a bill of materials,
-  added as more files in **Manufacture › Fabrication › Outputs** from the board's footprints and
+  added as more files in **Manufacture › Fabrication › Output Setup** from the board's footprints and
   sides.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.

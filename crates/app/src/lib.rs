@@ -61,6 +61,7 @@ mod net_class_editor;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+mod output_setup;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -285,6 +286,7 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
+    OutputSetup(Box<output_setup::Draft>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -2649,6 +2651,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
+            Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),

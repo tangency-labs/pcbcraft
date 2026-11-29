@@ -42,7 +42,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with a results card and canvas markers, board summary when nothing is selected | Analyze, Properties |
-| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Outputs |
+| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
 | View | Mirrored bottom view, layer visibility and colors | View › Navigate › Flip view, Layers |
 
 When items overlap, hover over them and press **Shift+Space** to cycle through
@@ -116,12 +116,11 @@ connection in this example.
 
 ### Export and review fabrication files
 
-After checking the board, choose **Manufacture → Outputs** to save the Gerber
-and drill ZIP. Open the **Manufacturing** workspace and choose **Open ZIP** to
-inspect the package you saved. Toggle layers separately to review copper,
+After checking the board, open **Manufacture → Fabrication → Output Setup**.
+Choose which Gerber layers and drill files to include, then select **Generate ZIP**
+and save the package. Open the **Manufacturing** workspace and choose **Open ZIP**
+to inspect the package you saved. Toggle layers separately to review copper,
 silkscreen, the board outline and drill hits.
-
-[![Manufacture ribbon in PCB Layout with the Outputs button for saving the fabrication ZIP.](book/images/manufacture-ribbon.png)](book/images/manufacture-ribbon.png)
 
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 

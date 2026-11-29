@@ -41,6 +41,9 @@ impl PcbApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
                         ui.label(format!("PCBcraft {} · SHA-256 verified", opened.package.generator_version));
+                        if opened.package.selected_outputs {
+                            ui.label("Selected outputs");
+                        }
                         ui.label("Source revision unavailable");
                         if reading {
                             ui.label("Opening fabrication ZIP…");
@@ -51,7 +54,11 @@ impl PcbApp {
                         ui.separator();
                         ui.label(RichText::new("Preflight").strong());
                         if opened.package.findings.is_empty() {
-                            ui.label("Required files present. No open outline ends detected.");
+                            ui.label(if opened.package.selected_outputs {
+                                "Included files passed preflight."
+                            } else {
+                                "Required files present. No open outline ends detected."
+                            });
                         }
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
