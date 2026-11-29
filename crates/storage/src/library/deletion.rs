@@ -183,8 +183,9 @@ const HARD_LINK_PROBE: &str = "hard-link-check.tmp";
 /// The reopened recovery folder and each record directory must still have the identity
 /// captured during staging; otherwise nothing from them is published and the folder is kept,
 /// so a replacement planted under the same name never reaches the library.
-/// A record whose bytes no longer match the reviewed revision stays in the recovery folder,
-/// and the message names it, so rollback never publishes content nobody reviewed.
+/// Each record is republished from the reviewed bytes held in memory, never from the recovery
+/// copy, so the library only ever receives the revision that was reviewed. A recovery copy
+/// that no longer matches those bytes is kept for inspection and the message names it.
 fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
     if archive.identity().ok().as_deref() != Some(archive_identity) {
         return format!(
@@ -194,21 +195,24 @@ fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery
     }
     let mut retained = false;
     let mut changed = Vec::new();
-    for moved in moved.iter().rev() {
-        let restored = archive.child(&moved.parent, false).ok().flatten().is_some_and(|target| {
-            if target.identity().ok().as_deref() != Some(moved.target.as_str()) {
-                return false;
-            }
-            if target.confirm_file(&moved.name, moved.reviewed.as_bytes()).is_err() {
-                changed.push(format!("{}/{}", moved.parent, moved.name));
-                return false;
-            }
-            target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
-                && moved.source.sync().is_ok()
-                && target.remove_file(&moved.name).is_ok()
-        });
-        if !restored {
+    for (index, moved) in moved.iter().enumerate().rev() {
+        let Some(target) =
+            archive.child(&moved.parent, false).ok().flatten().filter(|target| target.identity().ok().as_deref() == Some(moved.target.as_str()))
+        else {
             retained = true;
+            continue;
+        };
+        if !republish(&archive, index, moved) {
+            retained = true;
+            continue;
+        }
+        match target.remove_if_unchanged(&moved.name, moved.reviewed.as_bytes()) {
+            Ok(true) => {}
+            Ok(false) => {
+                changed.push(format!("{}/{}", moved.parent, moved.name));
+                retained = true;
+            }
+            Err(_) => retained = true,
         }
     }
     if !retained {
@@ -228,7 +232,7 @@ fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery
     if !changed.is_empty() {
         changed.reverse();
         format!(
-            "{error}. These records changed after the deletion was reviewed and were kept in the recovery folder {}: {}. Refresh before retrying.",
+            "{error}. The reviewed records were restored, but these copies changed after the deletion was reviewed and were kept in the recovery folder {}: {}. Refresh before retrying.",
             recovery.display(),
             changed.join(", ")
         )
@@ -237,6 +241,19 @@ fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery
     } else {
         format!("{error}. Reviewed records were restored; refresh before retrying.")
     }
+}
+/// Write the reviewed bytes from memory to an unused staging file in the recovery folder and
+/// hard-link it under the record's library name, the same way publishing stages a revision.
+/// Returns `false` without touching the library when staging fails or the name is taken.
+/// A staging file that can't be removed stays in the recovery folder, which then is retained.
+fn republish(archive: &Directory, index: usize, moved: &Moved) -> bool {
+    let staged = format!("restore-{index}.pending");
+    let Ok(mut file) = archive.create(&staged) else { return false };
+    let written = file.write_all(moved.reviewed.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let published = written.is_ok() && archive.publish_new(&staged, &moved.source, &moved.name).is_ok() && moved.source.sync().is_ok();
+    let _ = archive.remove_file(&staged);
+    published
 }
 
 #[cfg(test)]
@@ -364,9 +381,9 @@ mod tests {
             assert_eq!(std::fs::read_to_string(kept).unwrap(), plan.documents[&path]);
         }
     }
-    /// A staged record edited in place, with its record directory left intact, is not published
-    /// back into the library. It stays in the recovery folder, the message names it, and the
-    /// unchanged record is still restored.
+    /// A staged record edited in place, with its record directory left intact, never reaches
+    /// the library: rollback republishes the reviewed bytes, keeps the changed copy in the
+    /// recovery folder and names it in the message. The unchanged record is restored as usual.
     #[test]
     fn rollback_keeps_records_changed_after_review_in_recovery() {
         let (_temp, root, key) = fixture();
@@ -377,17 +394,50 @@ mod tests {
         let error = execute_with(&root, &plan, |archive| {
             recovery = archive.to_path_buf();
             let mut file = std::fs::OpenOptions::new().append(true).open(archive.join(&changed)).unwrap();
-            file.write_all(b"\n").unwrap();
+            file.write_all(
+                b"
+",
+            )
+            .unwrap();
             Err("Simulated trash failure".into())
         })
         .unwrap_err();
         assert!(error.contains("Simulated trash failure"), "{error}");
         assert!(error.contains("changed after the deletion was reviewed"), "{error}");
         assert!(error.contains(&changed), "{error}");
-        assert!(!error.contains("Reviewed records were restored"), "{error}");
-        assert!(!root.join(&changed).exists());
-        assert_eq!(std::fs::read_to_string(recovery.join(&changed)).unwrap(), format!("{}\n", plan.documents[&changed]));
+        assert_eq!(std::fs::read_to_string(root.join(&changed)).unwrap(), plan.documents[&changed]);
+        assert_eq!(
+            std::fs::read_to_string(recovery.join(&changed)).unwrap(),
+            format!(
+                "{}
+",
+                plan.documents[&changed]
+            )
+        );
         assert_eq!(std::fs::read_to_string(root.join(&unchanged)).unwrap(), plan.documents[&unchanged]);
+        assert!(!recovery.join(&unchanged).exists());
+    }
+    /// On Windows a recovery copy another process holds open for writing is never removed,
+    /// because its bytes could still change after the comparison. The library still gets the
+    /// reviewed bytes and the recovery folder is retained.
+    #[cfg(windows)]
+    #[test]
+    fn rollback_keeps_recovery_copies_open_for_writing() {
+        let (_temp, root, key) = fixture();
+        let plan = prepare(&root, &key).unwrap();
+        let held = plan.removal.files[0].clone();
+        let mut recovery = PathBuf::new();
+        let mut writer = None;
+        let error = execute_with(&root, &plan, |archive| {
+            recovery = archive.to_path_buf();
+            writer = Some(std::fs::OpenOptions::new().write(true).open(archive.join(&held)).unwrap());
+            Err("Simulated trash failure".into())
+        })
+        .unwrap_err();
+        drop(writer);
+        assert!(error.contains("Recovery folder retained"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join(&held)).unwrap(), plan.documents[&held]);
+        assert_eq!(std::fs::read_to_string(recovery.join(&held)).unwrap(), plan.documents[&held]);
     }
     /// Root replacement and record symlinks cannot redirect a reviewed operation to another folder.
     #[cfg(unix)]

@@ -150,9 +150,38 @@ impl Directory {
         file.sync_all()
     }
 
+    /// Remove a regular leaf only while it still holds exactly `expected`.
+    ///
+    /// Returns `Ok(true)` once the leaf is removed or was already absent, and `Ok(false)` with
+    /// the leaf kept when its bytes differ. On Windows the leaf is opened without write sharing
+    /// before the comparison, so no other process can change it until it is removed; a leaf
+    /// another process holds open for writing is refused with an error and kept. Unix has no
+    /// mandatory locking: a writer that already holds the file open can still change it after
+    /// the comparison, and that change is removed with the leaf.
+    pub(super) fn remove_if_unchanged(&self, name: &str, expected: &[u8]) -> io::Result<bool> {
+        let Some(file) = self.open_leaf_with(name, false, true)? else { return Ok(true) };
+        let mut bytes = Vec::new();
+        (&file).take(expected.len() as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes != expected {
+            return Ok(false);
+        }
+        // The open handle shares deletion, so Windows removes the name while it still denies writers.
+        self.remove_file(name)?;
+        drop(file);
+        Ok(true)
+    }
+
     /// Apply identical no-follow and regular-file checks to reading and durable confirmation.
     fn open_leaf(&self, name: &str, writable: bool) -> io::Result<Option<File>> {
+        self.open_leaf_with(name, writable, false)
+    }
+
+    /// `open_leaf` with an optional Windows share mode that denies other writers (read and
+    /// delete sharing only) for as long as the returned handle lives. Ignored on other hosts.
+    fn open_leaf_with(&self, name: &str, writable: bool, deny_writers: bool) -> io::Result<Option<File>> {
         component(name)?;
+        #[cfg(not(windows))]
+        let _ = deny_writers;
         #[cfg(unix)]
         let opened = rustix::fs::openat(
             self.file.as_ref(),
@@ -171,6 +200,10 @@ impl Directory {
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 options.custom_flags(0x00200000);
+                if deny_writers {
+                    // FILE_SHARE_READ | FILE_SHARE_DELETE
+                    options.share_mode(0x1 | 0x4);
+                }
             }
             options.open(self.path.join(name))
         };
