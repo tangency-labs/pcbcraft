@@ -976,13 +976,14 @@ check the design.
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
 fabrication archive and verifies each member against the sizes and SHA-256
-hashes in its manifest. On desktop, both **Outputs** and **Open ZIP** start in
-the saved project’s folder, or beside its `.pc` archive. **Last export** reopens
-the ZIP most recently saved by **Outputs** during this project opening.
-Toggle layers to compare the plotted copper, mask openings, paste, silkscreen,
-outline and drill hits. Drill layers list tool
-diameters and hit counts. The preflight checks for required copper, outline and
-plated drill files, and reports empty outlines and open ends. Select the open
+hashes in its manifest. On desktop, the **Generate ZIP** save dialog and
+**Open ZIP** start in the saved project’s folder, or beside its `.pc` archive.
+**Last export** reopens the most recently saved fabrication ZIP from this
+project opening. Toggle layers to compare the plotted copper, mask openings,
+paste, silkscreen, outline and drill hits. Drill layers list tool diameters
+and hit counts. Preflight checks the included files and reports empty outlines
+and open ends. Packages generated with the default export command are also
+checked for required copper, outline and plated drill files. Select an open
 outline finding to center on an endpoint.
 
 The review uses the exported coordinates and checks that frame identifiers agree
