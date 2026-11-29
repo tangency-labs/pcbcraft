@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod annotation_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.

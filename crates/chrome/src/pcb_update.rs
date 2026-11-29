@@ -67,8 +67,22 @@ pub struct ReportAction {
 /// Keep the header, Close and primary action fixed while the bounded body scrolls. Lifecycle-only
 /// prompts use a shorter body; normal review has room for options, messages and filter controls.
 pub fn form(ctx: &egui::Context, primary: &str, enabled: bool, report: bool, add: impl FnOnce(&mut Ui)) -> catalog::FormAction {
+    review_form(ctx, "board_update", "Update PCB from Schematic", primary, enabled, report, add)
+}
+
+/// The same fixed-frame review modal under another title, for reviews that share the report
+/// layout, such as schematic annotation. `id` keeps each review's remembered width separate.
+pub fn review_form(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    primary: &str,
+    enabled: bool,
+    report: bool,
+    add: impl FnOnce(&mut Ui),
+) -> catalog::FormAction {
     let t = Tokens::get();
-    let id = egui::Id::unique("board_update");
+    let id = egui::Id::unique(id);
     let width = 800.0_f32.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
     let changed = ctx.data_mut(|data| {
         let key = id.with("width");
@@ -79,7 +93,7 @@ pub fn form(ctx: &egui::Context, primary: &str, enabled: bool, report: bool, add
     // Modal centering uses the previous pass's measured size. Settle a changed
     // width now, so the next scroll or click cannot move its header and footer.
     if changed {
-        ctx.request_discard("Update PCB dialog width changed");
+        ctx.request_discard("review dialog width changed");
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
@@ -88,7 +102,7 @@ pub fn form(ctx: &egui::Context, primary: &str, enabled: bool, report: bool, add
         let field_style = ui.style().clone();
         kit::scope(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let (header, close) = catalog::form_header(ui, "Update PCB from Schematic");
+            let (header, close) = catalog::form_header(ui, title);
             closed = close;
             let rows = if report { 20.0 } else { 8.0 };
             let height =

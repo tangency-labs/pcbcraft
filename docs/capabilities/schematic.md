@@ -114,10 +114,12 @@
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
   sheet or project scope, lock-aware gap filling for placeholders, duplicate diagnostics, stale-token refusal and
   one-step undo.
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
+  sheet, listing proposed designators and duplicates and applying them as one undo step.
 
 ### Remaining scope
 
-- Duplicate repair, full renumbering and a graphical review control remain in
+- Duplicate repair and full renumbering remain in
   [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split
