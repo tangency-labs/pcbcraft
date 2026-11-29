@@ -34,6 +34,8 @@ mod board_workspace;
 mod board_zones;
 mod canvas_camera;
 mod clipboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod definition_graphics;
 mod editor_layout;
 mod editor_view;
@@ -153,6 +155,9 @@ const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key
 const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 /// KiCad's key for switching the display units.
 const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::U);
+/// Opens command search, the key other editors use for finding a command by name.
+#[cfg(not(target_arch = "wasm32"))]
+const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
@@ -306,6 +311,9 @@ enum Dialog {
         copied: bool,
     },
     Preferences(preferences::PreferencesWindow),
+    /// Finds a command of the live catalog by name and runs it.
+    #[cfg(not(target_arch = "wasm32"))]
+    CommandSearch(Box<command_search::Search>),
     /// Add an agent. `return_to` is the Preferences window to go back to, when it opened from there.
     #[cfg(not(target_arch = "wasm32"))]
     Agent {
@@ -581,18 +589,7 @@ impl PcbApp {
     fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
         self.file_notice = None;
         let mut params = params.clone();
-        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
-            && let Some(params) = params.as_object_mut()
-        {
-            params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
-        }
-        if pcbcraft_engine::sheets::scoped_command(id)
-            && let Some(object) = params.as_object_mut()
-            && !object.contains_key("sheet")
-            && let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target()
-        {
-            object.insert("sheet".into(), json!(sheet.id()));
-        }
+        self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
         let result = if let Some(state) = nudge {
@@ -609,6 +606,25 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+    }
+
+    /// Add the values the window's own controls give a project command in an object of
+    /// parameters, keeping any already given: the wire auto-heal preference for a command that
+    /// takes one, and the focused view's sheet for a sheet-scoped command. Other values and
+    /// non-object parameters are left as they are.
+    fn window_defaults(&self, id: &str, params: &mut Value) {
+        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
+            && let Some(params) = params.as_object_mut()
+        {
+            params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
+        }
+        if pcbcraft_engine::sheets::scoped_command(id)
+            && let Some(object) = params.as_object_mut()
+            && !object.contains_key("sheet")
+            && let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target()
+        {
+            object.insert("sheet".into(), json!(sheet.id()));
+        }
     }
 
     /// Start a symbol preview at the current project revision.
@@ -840,6 +856,13 @@ impl PcbApp {
         }
         if MenuItem::new("Keyboard Shortcuts…").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let search_shortcut = ui.ctx().format_shortcut(&COMMAND_SEARCH);
+            if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
+                self.open_command_search(ui.ctx());
+            }
         }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
@@ -2496,6 +2519,10 @@ impl PcbApp {
         if pressed(&COMMAND_COMMA) {
             self.open_preferences();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if pressed(&COMMAND_SEARCH) {
+            self.open_command_search(ctx);
+        }
         if pressed(&SWITCH_UNITS) {
             self.preferences.units = self.preferences.units.toggled();
         }
@@ -2668,6 +2695,8 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 let shortcuts = shortcut_list(ctx, self.preferences.navigation);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3089,6 +3118,8 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
         list.push(("Project", "Save project as", key(&SAVE_AS)));
     }
     list.push(("Project", "Preferences", key(&COMMAND_COMMA)));
+    #[cfg(not(target_arch = "wasm32"))]
+    list.push(("Project", "Search commands", key(&COMMAND_SEARCH)));
     if !IN_BROWSER {
         list.push(("Project", "Quit", key(&COMMAND_Q)));
     }

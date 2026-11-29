@@ -29,6 +29,9 @@ mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
+// Command search runs through the live MCP dispatcher, which the browser build has not.
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;

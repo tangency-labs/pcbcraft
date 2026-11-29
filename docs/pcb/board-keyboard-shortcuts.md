@@ -50,7 +50,7 @@ the Assistant owns input. Board-specific additions:
 
 The shared chords from the schematic inventory's
 [application table](../schematic/keyboard-shortcuts.md#application-and-edit-keys) apply to a
-focused board view: New/Open/Save/Preferences/Quit, Undo/Redo, the clipboard
+focused board view: New/Open/Save/Preferences/Quit, **Ctrl+K** command search, Undo/Redo, the clipboard
 chords, **N**/**Shift+N** grid stepping, **Ctrl+U** units and **Esc** on Home.
 Board differences:
 

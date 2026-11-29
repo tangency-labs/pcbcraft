@@ -177,6 +177,10 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+                self.open_command_search(&ctx);
+            }
             if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
                 self.open_preferences();
             } else {

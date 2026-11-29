@@ -154,6 +154,39 @@ pub fn search(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, name: &
     response
 }
 
+/// The longest text the command search field takes: a command id and its values as JSON.
+pub const COMMAND_SEARCH_LIMIT: usize = 4096;
+
+/// The shared toolkit's open command search field, outlined as an error when `invalid`.
+/// `focus` asks for keyboard focus and moves the caret to the end of the text, so typing
+/// continues text the caller put in the field; the caller sets it once per request.
+pub fn command_search_field(ui: &mut Ui, query: &mut String, invalid: bool, focus: bool) -> Response {
+    let t = solidcraft_theme::Tokens::get();
+    let geometry =
+        kit::SearchFieldGeometry { height: t.control_height + t.space_8, radius: kit::CommandSearch::field_radius(1.0, false), progress: 1.0 };
+    let response =
+        kit::CommandSearch::field(ui, query, invalid, focus, true, geometry, None, COMMAND_SEARCH_LIMIT).accessible_name("Search commands");
+    // A field that has been edited keeps its caret; one never edited starts at the end anyway.
+    if focus && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+        let end = egui::text::CCursor::new(query.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), response.id);
+    }
+    crate::automation::publish(ui, &response, "field:Search commands");
+    response
+}
+
+/// One command search result in the shared toolkit's search row: the title with the typed text
+/// in bold and the command id below it. A command that needs typed values carries a `{ }` badge.
+pub fn command_search_row(ui: &mut Ui, query: &str, title: &str, id: &str, highlighted: bool, needs_values: bool) -> Response {
+    let mut row = kit::MenuItem::new(id, title, "");
+    row.highlighted = highlighted;
+    row.shortcut = if needs_values { "{ }" } else { "" };
+    let response = row.search_row(ui, query, id, needs_values.then_some(kit::SearchBadge::Kind));
+    crate::automation::publish(ui, &response, format!("command:{id}"));
+    response
+}
+
 /// Shared quiet hit target for caller-painted command glyphs. The host owns its bounds,
 /// identity and action; toolkit hover/focus/selected chrome preserves disabled behavior.
 pub fn glyph_target(ui: &mut Ui, id: egui::Id, bounds: egui::Rect, label: &str, enabled: bool, selected: bool) -> Response {

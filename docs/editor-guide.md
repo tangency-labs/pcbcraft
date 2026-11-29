@@ -87,6 +87,18 @@ Every workspace, including Home, the Parts Library and the symbol and footprint 
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
 
+On the desktop, **File → Search Commands…** or **Ctrl+K** (also in the Parts Library and the
+definition editors) opens a box that finds any command by its name or ID. It lists exactly what
+`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
+commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+press **Enter** or click a match to run it; **Esc** closes the box without running anything. A
+command runs as it would through the live connection: it shares the window's Undo, and when it
+is refused (for example **New Project** while the open project has unsaved changes) the box
+stays open and says why. The window fills in what its own controls would: the current project
+revision, the focused view and sheet, and the wire auto-heal preference. A match marked
+**{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
+in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses

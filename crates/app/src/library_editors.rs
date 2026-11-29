@@ -839,6 +839,10 @@ impl PcbApp {
         if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
             self.open_preferences();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if enabled && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+            self.open_command_search(&ctx);
+        }
         if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
             if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_S)) {
                 intents.borrow_mut().push(if IN_BROWSER { Intent::Save(false) } else { Intent::Publish });
