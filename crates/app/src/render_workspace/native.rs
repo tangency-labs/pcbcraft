@@ -1153,7 +1153,8 @@ mod tests {
         let board = session.project().unwrap().boards().next().unwrap();
         let pad = board.footprints().next().unwrap().pads[0].center;
         let mut result = Vec::new();
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, u128::MAX, |material, _, triangle| {
+        let selection = super::super::scene::Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, artwork_only: false };
+        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selection, |material, _, triangle| {
             result.push((material, triangle));
         })
         .unwrap();
@@ -1173,6 +1174,12 @@ mod tests {
         assert!(covers(Material::Mask, 0.0, -3.0, false));
         assert!(covers(Material::Silkscreen, 0.0, 3.0, false));
         assert!(!covers(Material::Silkscreen, 0.0, 3.0, true));
+        for side in [true, false] {
+            assert!(covers(Material::MaskOverCopper, 4.22, 2.0, side), "via land shows through the mask");
+            assert!(!covers(Material::MaskOverCopper, 4.0, 2.0, side), "the via drill stays open");
+            assert!(!covers(Material::MaskOverCopper, 0.0, -2.0, side), "inner tracks cannot tint an outer face");
+        }
+        assert!(!covers(Material::MaskOverCopper, pad_x, pad_y, true), "an exposed pad has no mask tint");
         h.run();
         let before = h.state().session.inspect();
         click(&mut h, "Choose workspace");
@@ -1339,7 +1346,12 @@ mod tests {
             board,
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
-            super::super::scene::Selection { layers: 3, visibility: Visibility { substrate: false, ..Visibility::ALL }, fill: None },
+            super::super::scene::Selection {
+                layers: 3,
+                visibility: Visibility { substrate: false, ..Visibility::ALL },
+                fill: None,
+                artwork_only: false,
+            },
             |material, _, points, normals| {
                 assert!(matches!(material, super::super::scene::Material::Copper));
                 let range = if normals.iter().all(|normal| normal.z.abs() < 0.01) {

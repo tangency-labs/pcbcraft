@@ -19,6 +19,7 @@ pub(super) enum Material {
     Substrate,
     Copper,
     Mask,
+    MaskOverCopper,
     Silkscreen,
 }
 
@@ -37,12 +38,13 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 4] = [Self::Substrate, Self::Copper, Self::Mask, Self::Silkscreen];
+    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
             Self::Substrate => [152, 117, 75, 255],
             Self::Mask => pcbcraft_chrome::board::SOLDER_MASK_GREEN.to_array(),
+            Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
         }
@@ -72,14 +74,24 @@ impl Colors {
     }
 
     pub(super) fn rgba(&self, material: Material, layer: Option<Uuid>) -> [u8; 4] {
-        layer.and_then(|layer| self.0.get(&layer).copied()).unwrap_or_else(|| material.rgba())
+        layer
+            .and_then(|layer| self.0.get(&layer).copied())
+            .map_or_else(|| material.rgba(), |rgba| if material == Material::MaskOverCopper { mask_copper_tint(rgba) } else { rgba })
     }
 }
 
+/// Approximate the color shift from copper beneath a pigmented mask, retaining the chosen hue.
+pub(super) fn mask_copper_tint([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let mix = |mask, copper| ((u16::from(mask) * 84 + copper * 16 + 50) / 100) as u8;
+    [mix(r, 172_u16), mix(g, 143), mix(b, 63), a]
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Selection<'a> {
     pub(super) layers: u128,
     pub(super) visibility: Visibility,
     pub(super) fill: Option<&'a Fill>,
+    pub(super) artwork_only: bool,
 }
 
 /// Visit the full board or selected copper layers in millimeters relative to the board center.
@@ -92,7 +104,7 @@ pub(super) fn visit(
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
-    let Selection { layers: visible_layers, visibility, fill } = selection;
+    let Selection { layers: visible_layers, visibility, fill, artwork_only } = selection;
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
     let mut bounds = Bounds::EMPTY;
     for &p in &positions {
@@ -114,7 +126,7 @@ pub(super) fn visit(
     if mesh.triangles.is_empty() {
         return Err("The Board Outline produced no renderable faces.".into());
     }
-    if visibility.substrate || visibility.plating {
+    if !artwork_only && (visibility.substrate || visibility.plating) {
         let plated = visibility.plating.then(|| PlatedDrills::collect(board, visibility));
         let layers = super::copper::layers(board);
         let face_visible = |side| {
@@ -145,21 +157,19 @@ pub(super) fn visit(
             }
         }
     }
-    if visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias {
+    if !artwork_only && (visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias) {
         super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |layer, points| {
             append(Material::Copper, layer, points, None)
         })
         .map_err(|err| err.to_string())?;
     }
-    if let Some(fill) = fill {
+    if !artwork_only && let Some(fill) = fill {
         super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, points| {
             append(Material::Copper, Some(layer), points, None)
         })?;
     }
-    super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, layer, points| {
-        append(material, Some(layer), points, None)
-    })
-    .map_err(|err| err.to_string())?;
+    super::surfaces::visit(board, thickness_nm, copper_offset_mm, selection, |material, layer, points| append(material, Some(layer), points, None))
+        .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }
 

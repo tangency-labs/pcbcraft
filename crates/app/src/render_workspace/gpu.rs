@@ -41,7 +41,9 @@ fn scene(
 ) -> Result<(Bounds, GpuScene), String> {
     let mut gpu = GpuScene::default();
     let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, layer, points, normals| {
-        let color = layer.and_then(|id| slots.get(&id).copied()).unwrap_or(PaletteIndex(material as u32));
+        let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
+            PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
+        });
         for (p, normal) in points.into_iter().zip(normals) {
             gpu.tri(vector(p), vector(normal), color);
         }
@@ -58,8 +60,16 @@ pub(super) struct PreviewCache {
     pub(super) thickness: Thickness,
     stock: BoardMesh,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
-    artwork: [Option<(u128, Vec<u8>)>; 4],
+    artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArtworkKey {
+    layers: u128,
+    tracks: bool,
+    vias: bool,
+    fill_generation: Option<u64>,
 }
 
 struct PackedPours {
@@ -101,10 +111,18 @@ impl PreviewCache {
         let visibility = Visibility { pours: false, ..request.visibility };
         let mut copper = 0;
         let mut artwork = [0; 4];
+        let mut exterior = [(0, None); 2];
         for (index, layer) in super::scene::layers(board).iter().enumerate() {
             let bit = visible & super::scene::layer_bit(index);
             match (layer.purpose, layer.side) {
-                (LayerPurpose::Copper, _) => copper |= bit,
+                (LayerPurpose::Copper, side) => {
+                    copper |= bit;
+                    match side {
+                        Some(Side::Front) if bit != 0 => exterior[0] = (bit, Some(layer.id)),
+                        Some(Side::Back) if bit != 0 => exterior[1] = (bit, Some(layer.id)),
+                        _ => {}
+                    }
+                }
                 (LayerPurpose::Mask, Some(Side::Front)) => artwork[0] |= bit,
                 (LayerPurpose::Mask, Some(Side::Back)) => artwork[1] |= bit,
                 (LayerPurpose::Silkscreen, Some(Side::Front)) => artwork[2] |= bit,
@@ -115,19 +133,34 @@ impl PreviewCache {
         let slots = colors.0.keys().enumerate().map(|(index, &id)| (id, PaletteIndex((Material::ALL.len() + index) as u32))).collect();
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) = scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None }, &slots)?;
+            let (bounds, gpu) =
+                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &slots)?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
         let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
         let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
-        for (slot, bits) in self.artwork.iter_mut().zip(artwork) {
+        for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
             if bits == 0 {
                 continue;
             }
-            if slot.as_ref().is_none_or(|(layers, _)| *layers != bits) {
-                let (_, gpu) = scene(&self.stock, board, thickness, Selection { layers: bits, visibility: no_copper, fill: None }, &slots)?;
-                *slot = Some((bits, gpu.tris));
+            let (face_copper, layer) = exterior.get(index).copied().unwrap_or_default();
+            let face_fill = fill.filter(|fill| fill.zones.iter().any(|zone| Some(zone.layer) == layer));
+            let key = ArtworkKey {
+                layers: bits | face_copper,
+                tracks: face_copper != 0 && visibility.tracks,
+                vias: face_copper != 0 && visibility.vias,
+                fill_generation: face_fill.and(request.fill_generation),
+            };
+            if slot.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                let selection = Selection {
+                    layers: key.layers,
+                    visibility: Visibility { tracks: key.tracks, vias: key.vias, ..no_copper },
+                    fill: face_fill,
+                    artwork_only: true,
+                };
+                let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
+                *slot = Some((key, gpu.tris));
             }
             if let Some((_, tris)) = slot {
                 merged.tris.extend_from_slice(tris);
@@ -146,7 +179,7 @@ impl PreviewCache {
                     let tris = match cached.layers.entry(bit) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill) };
+                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), artwork_only: false };
                             let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
                             entry.insert(gpu.tris)
                         }
@@ -155,7 +188,14 @@ impl PreviewCache {
                 }
             }
         }
-        merged.palette = Arc::new(Palette::with_stable(Material::ALL.map(Material::rgba).into_iter().chain(colors.0.values().copied()).collect()));
+        merged.palette = Arc::new(Palette::with_stable(
+            Material::ALL
+                .map(Material::rgba)
+                .into_iter()
+                .chain(colors.0.values().copied())
+                .chain(colors.0.values().copied().map(scene::mask_copper_tint))
+                .collect(),
+        ));
         Ok((*bounds, merged))
     }
 }

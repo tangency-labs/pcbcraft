@@ -20,7 +20,7 @@ use solidcore_record::Vec3;
 
 use super::{
     copper::{self, CHORD_NM, MM_PER_NM},
-    scene::{self, Material},
+    scene::{self, Material, Selection},
 };
 
 /// Build the selected exterior surfaces over the same outline as the substrate. Each side
@@ -29,7 +29,7 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
-    visible_layers: u128,
+    selection: Selection<'_>,
     mut emit: impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
 ) -> Result<()> {
     let layers = scene::layers(board);
@@ -38,7 +38,7 @@ pub(super) fn visit(
         .enumerate()
         .filter_map(|(index, layer)| {
             let technical = matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Silkscreen);
-            (technical && (visible_layers & scene::layer_bit(index) != 0)).then_some(layer)
+            (technical && (selection.layers & scene::layer_bit(index) != 0)).then_some(layer)
         })
         .collect();
     if selected.is_empty() {
@@ -78,6 +78,15 @@ pub(super) fn visit(
                 openings.extend(strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))?);
             }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, &mut emit)?;
+            let visible_copper =
+                layers.iter().enumerate().any(|(index, layer)| Some(layer.id) == copper_layer && selection.layers & scene::layer_bit(index) != 0);
+            if let Some(layer) = copper_layer.filter(|_| visible_copper) {
+                // Separate the two appearances just enough for the depth buffer and primary rays.
+                let z = mask_z + sign * copper_offset_mm * 0.25;
+                visit_mask_over_copper(board, selection, layer, &stock, &openings, |material| {
+                    visit_region(material, z, side, Material::MaskOverCopper, mask.id, &mut emit)
+                })?;
+            }
         }
         if let Some(silk) = silk {
             for artwork in footprints
@@ -98,6 +107,44 @@ pub(super) fn visit(
                     visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Tint the masked parts of this face's visible copper, reusing the exact mask openings.
+fn visit_mask_over_copper(
+    board: BoardView<'_>,
+    selection: Selection<'_>,
+    layer: uuid::Uuid,
+    stock: &Regions,
+    openings: &[Regions],
+    mut emit: impl FnMut(&Regions) -> Result<()>,
+) -> Result<()> {
+    let openings: Vec<_> = openings.iter().filter_map(|opening| opening.bounds_nm().map(|bounds| (bounds, opening))).collect();
+    let mut tint = |copper: Regions| {
+        let Some(bounds) = copper.bounds_nm() else { return Ok(()) };
+        let copper = if stock.covers_box(bounds)? { copper } else { copper.boolean(stock, Operation::Intersection)? };
+        let nearby: Vec<_> = openings
+            .iter()
+            .filter(|(opening, _)| bounds[0] <= opening[2] && bounds[2] >= opening[0] && bounds[1] <= opening[3] && bounds[3] >= opening[1])
+            .map(|(_, opening)| (*opening).clone())
+            .collect();
+        emit(&cut(&copper, &nearby)?)
+    };
+    if selection.visibility.tracks {
+        for track in board.tracks().iter().filter(|track| track.layer == layer) {
+            tint(Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?)?;
+        }
+    }
+    if selection.visibility.vias {
+        for via in board.vias() {
+            tint(Regions::circle(board1_xy(via.at), via.diameter_nm)?)?;
+        }
+    }
+    if let Some(fill) = selection.fill {
+        for island in fill.zones.iter().filter(|zone| zone.layer == layer).flat_map(|zone| &zone.islands) {
+            tint(island.region.reflect_y()?)?;
         }
     }
     Ok(())

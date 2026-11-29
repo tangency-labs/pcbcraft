@@ -242,7 +242,7 @@ fn build_scene(
         board,
         thickness.nm(),
         super::copper::RAYTRACE_OFFSET_MM,
-        scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill },
+        scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill, artwork_only: false },
         |material, layer, points, normals| {
             let output = surfaces.entry((material, colors.rgba(material, layer))).or_default();
             let vertex = output.positions.len() as u32;
@@ -385,6 +385,7 @@ fn material_mesh(material: Material, rgba: [u8; 4], mesh: Mesh) -> Result<Produc
         Material::Substrate => ("Board substrate", 0.0, 0.72),
         Material::Copper => ("Copper", 1.0, 0.28),
         Material::Mask => ("Solder mask", 0.0, 0.57),
+        Material::MaskOverCopper => ("Solder mask over copper", 0.0, 0.57),
         Material::Silkscreen => ("Silkscreen", 0.0, 0.85),
     };
     let [r, g, b, _] = rgba;
@@ -493,8 +494,93 @@ mod tests {
             let mesh = traced.meshes.iter().find(|mesh| mesh.color == rgb).unwrap();
             assert!(mesh.mesh.normals.iter().all(|normal| normal.z * outward > 0.9), "wrong face for {rgb:?}");
         }
+        let tracks = Request { visibility: pcbcraft_chrome::render_workspace::Visibility { vias: false, ..request.visibility }, ..request };
+        let tracks = build_scene(&project, tracks, None, &layout, &CancelToken::default()).unwrap();
+        let tint = tracks.meshes.iter().filter(|mesh| mesh.name.starts_with("Solder mask over copper"));
+        assert!(tint.clone().any(|mesh| mesh.mesh.normals.iter().any(|normal| normal.z > 0.9)));
+        assert!(tint.clone().any(|mesh| mesh.mesh.normals.iter().any(|normal| normal.z < -0.9)));
         let default_trace = build_scene(&project, request, None, &copper, &CancelToken::default()).unwrap();
         assert_eq!(default_trace.meshes.iter().filter(|mesh| mesh.name.starts_with("Copper")).count(), 1);
+    }
+
+    /// The cached preview and ray scene take the tint from the current outer fill only.
+    #[test]
+    fn solder_mask_tint_follows_completed_pours_and_outer_layer_visibility() {
+        use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+
+        let mut harness = crate::tests::fill_harness();
+        harness.run();
+        let project = harness.state().session.snapshot().unwrap();
+        let board = project.boards().next().unwrap();
+        let (generation, fill) = board.completed_zone_fill().unwrap();
+        let mut request = Request {
+            view: ViewId(0),
+            target: board.target,
+            revision: 0,
+            fill_generation: Some(generation),
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: pcbcraft_chrome::render_workspace::Visibility {
+                tracks: false,
+                vias: false,
+                ..pcbcraft_chrome::render_workspace::Visibility::ALL
+            },
+        };
+        let outer = scene::layers(board).iter().position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap();
+        let colors = Colors::default();
+        let mut preview = super::super::gpu::PreviewCache::new(&project, board, request.revision).unwrap();
+        let tint_name = "Solder mask over copper";
+        let check = |request, fill, expected| {
+            let traced = build_scene(&project, request, fill, &colors, &CancelToken::default()).unwrap();
+            let tint = traced.meshes.iter().find(|mesh| mesh.name == tint_name);
+            assert_eq!(tint.is_some(), expected);
+            if let Some(tint) = tint {
+                assert!(tint.mesh.normals.iter().all(|normal| normal.z > 0.9));
+            }
+        };
+        check(request, Some(&fill), true);
+        let (_, with_fill) = preview.scene(board, request, Some(&fill), &colors).unwrap();
+
+        request.visible_layers &= !scene::layer_bit(outer);
+        check(request, Some(&fill), false);
+        request.visible_layers |= scene::layer_bit(outer);
+        request.fill_generation = None;
+        check(request, None, false);
+        let (_, without_fill) = preview.scene(board, request, None, &colors).unwrap();
+        assert!(with_fill.tris.len() > without_fill.tris.len());
+        request.fill_generation = Some(generation + 1);
+        let (_, repoured) = preview.scene(board, request, Some(&fill), &colors).unwrap();
+        assert_eq!(with_fill.tris, repoured.tris);
+    }
+
+    /// Measure finished-mask geometry on a real dense board when supplied by the operator.
+    #[test]
+    #[ignore = "requires PCBCRAFT_MASK_FIXTURE pointing to a dense PCBcraft board archive"]
+    fn dense_board_mask_coverage() {
+        let path = std::path::PathBuf::from(std::env::var_os("PCBCRAFT_MASK_FIXTURE").unwrap());
+        let project = pcbcraft_storage::preview(&path).unwrap();
+        let board = project.boards().next().unwrap();
+        let fill = pcbcraft_engine::board::fill::compute(board).unwrap();
+        assert!(!fill.zones.is_empty());
+        let request = Request {
+            view: ViewId(0),
+            target: board.target,
+            revision: 0,
+            fill_generation: Some(1),
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+        };
+        let start = std::time::Instant::now();
+        let colors = Colors::default();
+        let mut preview = super::super::gpu::PreviewCache::new(&project, board, request.revision).unwrap();
+        let (_, scene) = preview.scene(board, request, Some(&fill), &colors).unwrap();
+        println!(
+            "Finished raster geometry with {} zones: {:.3}s ({} vertex bytes)",
+            fill.zones.len(),
+            start.elapsed().as_secs_f64(),
+            scene.tris.len()
+        );
     }
 
     /// Exercise the real SolidCraft path tracer on a routed board, including an eight-degree view.

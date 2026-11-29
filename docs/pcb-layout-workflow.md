@@ -155,7 +155,8 @@ physical drill openings. The 3D view follows **Pour copper** and **Remove pours*
 Round plated pad and via holes show copper on their inner walls.
 Toggle the **Board substrate**, copper, solder mask and silkscreen layers independently in
 **Layers** below the compass. The front and back solder mask show pad openings and authored
-mask artwork. Silkscreen shows footprint references, footprint artwork and board drawings on
+mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
+on their side of the board. Silkscreen shows footprint references, footprint artwork and board drawings on
 their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
