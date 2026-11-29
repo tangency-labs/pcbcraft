@@ -106,8 +106,8 @@ fn text_tool_refuses_an_empty_note() {
 }
 
 /// A click on a note's lettering selects it; Properties edits its text and height in one step
-/// and keeps a refused edit beside the fields without changing the document. R, M and Delete
-/// on the hovered note rotate, pick up and remove it.
+/// and keeps a refused edit beside the fields without changing the document. R, X, M and Delete
+/// on the hovered note rotate, mirror, pick up and remove it.
 #[test]
 fn properties_edit_a_selected_note_and_hover_keys_act_on_it() {
     let mut h = editor();
@@ -133,6 +133,14 @@ fn properties_edit_a_selected_note_and_hover_keys_act_on_it() {
     h.key_press(Key::R);
     h.run();
     assert_eq!(h.state().session.project().unwrap().texts()[0].rotation, 90);
+    click(&mut h, "Undo");
+    h.hover_at(ink);
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    let mirrored = h.state().session.project().unwrap().texts()[0].clone();
+    // A lone note mirrors about its anchor: the lettering moves to the anchor's other side.
+    assert_eq!((mirrored.align, mirrored.at), (pcbcraft_engine::schematic::TextAlign::End, text.at));
     click(&mut h, "Undo");
     h.hover_at(ink);
     h.run();

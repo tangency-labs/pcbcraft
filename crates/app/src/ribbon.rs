@@ -295,7 +295,9 @@ impl Action {
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
-                    && (app.views.active.schematic.selection.single_symbol().is_some() || app.views.active.schematic.selection.len() > 1)
+                    && (app.views.active.schematic.selection.single_symbol().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.len() > 1)
             }
             Self::Delete => {
                 schematic

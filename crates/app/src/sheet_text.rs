@@ -8,7 +8,7 @@ use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
-    schematic::{GRID_NM, Point, TextAlign},
+    schematic::{GRID_NM, MirrorAxis, Point, TextAlign},
     selection::Selection,
     sheet_text::{self as engine, Text},
 };
@@ -21,6 +21,7 @@ pub(super) enum Action {
     Properties,
     Move,
     Rotate,
+    Mirror(MirrorAxis),
     Delete,
 }
 
@@ -245,6 +246,8 @@ pub(super) fn input(
                 ("Properties…", "E", Action::Properties),
                 ("Move", "M", Action::Move),
                 ("Rotate", "R", Action::Rotate),
+                ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
+                ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
                 ("Delete Text", "Del", Action::Delete),
             ] {
                 if MenuItem::new(name).shortcut(key).show(ui) {
@@ -265,6 +268,8 @@ pub(super) fn input(
         (Key::E, Action::Properties),
         (Key::M, Action::Move),
         (Key::R, Action::Rotate),
+        (Key::X, Action::Mirror(MirrorAxis::Horizontal)),
+        (Key::Y, Action::Mirror(MirrorAxis::Vertical)),
         (Key::Delete, Action::Delete),
         (Key::Backspace, Action::Delete),
     ] {
@@ -329,6 +334,10 @@ impl PcbApp {
                 text.rotation = (text.rotation + 90) % 360;
                 self.commit_text(source, text);
             }
+            Action::Mirror(axis) => self.run(
+                pcbcraft_engine::MIRROR_ITEMS,
+                &json!({"items":Selection::one_text(text.id),"axis":axis.as_str(),"expected_revision":source.revision}),
+            ),
             Action::Delete => self.run(engine::DELETE, &json!({"id":text.object_id(),"expected_revision":source.revision})),
         }
     }

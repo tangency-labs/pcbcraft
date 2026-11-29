@@ -1007,7 +1007,7 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
-        if self.views.active.schematic.selection.len() > 1 {
+        if self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_text().is_some() {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
