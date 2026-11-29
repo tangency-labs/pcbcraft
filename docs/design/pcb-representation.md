@@ -298,6 +298,37 @@ the document and resolves its layer purposes again. Neither operation reverses
 the authored physical stackup. General pad stacks and via manufacturing processes
 remain later work, but their references must use the same layer catalog.
 
+### Native padstack plan
+
+[Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
+native contract. The first new construction will be a plated through-hole pad
+with different copper lands on the mounting and opposite faces and one finished
+hole. The pad number and terminal mapping belong to the pad as a whole. Each
+resolved land carries its own contour and center. The hole and its plated span
+are resolved independently, so several lands on one pad cannot create several
+drill hits, and removing a land does not erase the barrel.
+
+A reusable definition will use relative layer selectors. It will retain a
+default land, allow explicit overrides or omissions, and resolve them to board
+layer UUIDs in physical stack order. Mounting and opposite face selectors follow
+footprint flips. Inner-layer resolution and invalid bindings need explicit
+semantics before selecting particular inner layers in an authored definition.
+Mask and paste require their own aperture rules. The existing derivation from
+the same-side copper still applies to simple pads.
+
+The existing footprint format will continue to encode simple pads with the same
+bytes. An authored override needs a versioned definition so older readers can
+reject geometry they cannot interpret. Before accepting that format through
+library or project commands, every consumer needs the resolved lands and
+physical hole it actually uses. This includes board inspection, 2D and 3D
+rendering, contact, clearance, routing, fills, and fabrication. A missing
+consumer must refuse the construction before it produces a misleading result.
+
+Manufacturing now queries the effective land by physical layer instead of
+separately testing layer membership and reading unqualified geometry. This is a
+read-path foundation using current simple pads. The versioned override, separate
+mask and paste apertures, and per-layer contacts are subsequent work.
+
 ## Shared nets and cross-probing
 
 Current connectivity consists of derived terminal groups without persistent net

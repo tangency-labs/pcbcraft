@@ -101,7 +101,40 @@ pub struct PadView {
     pub net: Option<String>,
 }
 
+/// The geometry of one copper land in board coordinates, independent of the hole and terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadLand {
+    pub center: Point,
+    pub corners: [Point; 4],
+    pub size_nm: (i64, i64),
+    pub shape: super::definition::PadShape,
+    pub corner_radius_nm: i64,
+}
+
+impl PadLand {
+    /// Resolve the effective land's physical boundary without including its drill.
+    pub fn contour(self) -> super::geometry::Contour {
+        super::geometry::Contour::pad(self.center, self.corners, self.shape, self.corner_radius_nm, self.size_nm)
+    }
+}
+
 impl PadView {
+    /// Resolve the copper geometry on one physical layer. An unconfigured board or a
+    /// center-only compatibility marker has no layer-addressed land.
+    pub fn copper_land_on(&self, layer: Uuid) -> Option<PadLand> {
+        let Some(CopperLayers::Resolved { layers, .. }) = &self.copper_layers else { return None };
+        if !layers.contains(&layer) {
+            return None;
+        }
+        Some(PadLand {
+            center: self.center,
+            corners: self.copper?,
+            size_nm: self.size_nm,
+            shape: self.shape,
+            corner_radius_nm: self.corner_radius_nm,
+        })
+    }
+
     /// Return the physical land contour used by connectivity and clearance checks.
     pub fn copper_contour(&self) -> Option<super::geometry::Contour> {
         self.copper.map(|corners| super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm))
@@ -946,9 +979,20 @@ mod tests {
                 for pad in footprint.pads {
                     if configured {
                         let expected = if binding == CopperBinding::AllCopper { all.clone() } else { vec![front.unwrap()] };
-                        assert_eq!(pad.copper_layers, Some(CopperLayers::Resolved { binding, layers: expected }));
+                        assert_eq!(pad.copper_layers, Some(CopperLayers::Resolved { binding, layers: expected.clone() }));
+                        for layer in &all {
+                            let land = pad.copper_land_on(*layer);
+                            assert_eq!(land.is_some(), expected.contains(layer));
+                            if let Some(land) = land {
+                                assert_eq!(Some(land.corners), pad.copper);
+                                assert_eq!(land.center, pad.center);
+                                assert_eq!(land.shape, pad.shape);
+                                assert_eq!(land.size_nm, pad.size_nm);
+                            }
+                        }
                     } else {
                         assert_eq!(pad.copper_layers, Some(CopperLayers::Unconfigured { binding }));
+                        assert!(pad.copper_land_on(Uuid::nil()).is_none());
                     }
                 }
             }

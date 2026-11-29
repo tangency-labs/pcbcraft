@@ -1,6 +1,7 @@
 use super::*;
 use crate::board::{
     drc::tests::outline,
+    geometry::Contour,
     track::tests::{copper_layers, route, route_with_vias, routed_fixture, view},
 };
 use std::io::Read as _;

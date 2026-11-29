@@ -32,11 +32,10 @@ use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 use super::{
     definition::{GraphicPurpose, PadShape},
-    geometry::Contour,
     origin::{Frame, Resolved},
     output_recipe::{self, Content, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
-    view::{BoardView, CopperLayers, PadView},
+    view::{BoardView, PadLand},
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -314,10 +313,10 @@ impl Gerber {
     /// A drawn copper obround is deliberately not identified as a fabrication pad (§§5.6.10, 6.4).
     /// Rounded rectangles flash their rounded land core when the macro can represent it and
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
-    fn pad(&mut self, pad: &PadView, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
-        let Some(corners) = pad.copper else { return Ok(()) };
+    fn pad(&mut self, pad: PadLand, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+        let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
-            let contour = Contour::pad(pad.center, corners, pad.shape, pad.corner_radius_nm, pad.size_nm);
+            let contour = pad.contour();
             // Snapping rotated corners can shorten a side and clamp a maximum radius. Compare
             // the emitted grid diameter, not the unrounded projection, to the authored diameter.
             let diameter = (2. * contour.radius).round() as i64;
@@ -791,8 +790,6 @@ impl BoardView<'_> {
                 })
             })
             .collect();
-        let on =
-            |pad: &PadView, layer: uuid::Uuid| matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if layers.contains(&layer));
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
@@ -802,13 +799,14 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, cardinal, reference, has_pin, net) in pads.iter().filter(|(pad, ..)| on(pad, layer.id)) {
+            for (pad, cardinal, reference, has_pin, net) in &pads {
+                let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
-                gerber.object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| gerber.pad(pad, *cardinal, function))?;
+                gerber.object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| gerber.pad(land, *cardinal, function))?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
@@ -841,8 +839,10 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| layer.is_some_and(|layer| on(pad, layer))) {
-                gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
+            for (pad, cardinal, ..) in &pads {
+                if let Some(land) = layer.and_then(|layer| pad.copper_land_on(layer)) {
+                    gerber.pad(land, *cardinal, ApertureFunction::Material)?;
+                }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
@@ -853,8 +853,10 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::new(frame);
-            for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole && layer.is_some_and(|layer| on(pad, layer))) {
-                gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
+            for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole) {
+                if let Some(land) = layer.and_then(|layer| pad.copper_land_on(layer)) {
+                    gerber.pad(land, *cardinal, ApertureFunction::Material)?;
+                }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
