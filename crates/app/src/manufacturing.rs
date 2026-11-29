@@ -161,7 +161,8 @@ impl PcbApp {
                 self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
             }
         });
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }

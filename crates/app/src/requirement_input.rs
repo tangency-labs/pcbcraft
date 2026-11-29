@@ -58,7 +58,7 @@ impl Draft {
     }
     /// Draw comparison controls when the containing form already supplies the field label.
     pub(crate) fn show_presence_controls(&mut self, ui: &mut egui::Ui, name: &str, none_label: &str) {
-        egui::ComboBox::from_id_salt("requirement_operator")
+        let response = egui::ComboBox::from_id_salt("requirement_operator")
             .selected_text(match self.operator {
                 Operator::Unspecified => none_label,
                 Operator::Exact => "Exact",
@@ -79,8 +79,9 @@ impl Draft {
                     ui.selectable_value(&mut self.operator, operator, label);
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name));
+            .response;
+        pcbcraft_chrome::shell::keep_dropdown_above(ui, &response);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name));
         let count = if self.operator == Operator::Range { 2 } else { 1 };
         while self.values.len() < count {
             self.values.push(String::new());
