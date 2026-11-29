@@ -298,7 +298,27 @@ fn family_fields_are_checked() {
     assert_eq!(calculate(&odd).unwrap_err(), "a gull-wing pin count must be even and between 2 and 1024, not 7");
 }
 
-/// The saved field names use the documented snake_case spelling.
+/// Pitch, pin count and fabrication tolerance are refused outside their ranges, each by name.
+#[test]
+fn gull_wing_counts_and_process_tolerances_are_range_checked() {
+    let no_pins = LandPatternInput { pin_count: None, ..soic8() };
+    assert_eq!(calculate(&no_pins).unwrap_err(), "a gull-wing land pattern needs a pin count");
+    for pitch_nm in [0, -1, MAX_OFFSET_NM + 1] {
+        let input = LandPatternInput { pitch_nm: Some(pitch_nm), ..soic8() };
+        assert_eq!(calculate(&input).unwrap_err(), "pitch must be between 1 and 100000000 nm", "pitch {pitch_nm}");
+    }
+    for pin_count in [0, 1026] {
+        let input = LandPatternInput { pin_count: Some(pin_count), ..soic8() };
+        assert_eq!(calculate(&input).unwrap_err(), format!("a gull-wing pin count must be even and between 2 and 1024, not {pin_count}"));
+    }
+    for fabrication_tolerance_nm in [-1, MAX_OFFSET_NM + 1] {
+        let input = LandPatternInput { fabrication_tolerance_nm, ..chip_0603() };
+        assert_eq!(calculate(&input).unwrap_err(), "fabrication tolerance must be between 0 and 100000000 nm");
+    }
+    assert!(calculate(&LandPatternInput { fabrication_tolerance_nm: 0, ..chip_0603() }).is_ok());
+}
+
+/// The input field names use the documented snake_case spelling.
 #[test]
 fn input_reads_documented_field_names() {
     let input: LandPatternInput = serde_json::from_value(serde_json::json!({

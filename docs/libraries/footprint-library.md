@@ -140,8 +140,10 @@ between grid points, both rows shift by half a nanometer toward negative Y.
 Rows with two or more lands require a land width strictly less than the pitch;
 a two-pin package has only one land per row, so this check does not apply.
 
-The calculation also refuses reversed or out-of-range limits, terminals that
-meet inside the body, opposite lands that would meet after nanometer rounding,
+The calculation also refuses reversed or out-of-range limits and tolerances, a
+missing or out-of-range gull-wing pitch, a missing pin count or one that is odd
+or outside 2 to 1024,
+chip inputs that carry gull-wing fields, terminals that meet inside the body, opposite lands that would meet after nanometer rounding,
 and lands that exceed the native footprint's size or coordinate limits. The
 actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
