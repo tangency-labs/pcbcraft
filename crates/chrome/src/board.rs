@@ -4,6 +4,9 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
 
+/// Traditional green used for both solder-mask faces unless a layer has a personal color.
+pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
+
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
 pub fn copper_emphasis(color: Color32, emphasized: Option<bool>) -> Color32 {
     match emphasized {
@@ -568,7 +571,7 @@ pub enum LayerColorAction {
     Cancel,
 }
 
-/// Use the existing modal surface and egui color picker for an opaque copper color draft.
+/// Use the shared modal surface and egui picker for an opaque PCB color draft.
 /// Hex edits stay pending until Apply; Cancel never changes any layer appearance.
 pub fn color_dialog(
     ctx: &egui::Context,

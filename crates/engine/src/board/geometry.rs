@@ -11,6 +11,11 @@ pub struct Contour {
 }
 
 impl Contour {
+    /// Return the board-space core and its expansion radius in nanometres for display geometry.
+    pub fn rounded_core(&self) -> ([Point; 4], f64) {
+        (self.core, self.radius)
+    }
+
     /// Resolve a trusted pad through the same contour used for copper connectivity.
     /// `size_nm` is the authored width and height before rotation. A circle takes its radius
     /// from that diameter, so rounding its rotated bounds cannot make it depend on the angle.

@@ -217,7 +217,7 @@ pub fn keep_dropdown_above(ui: &Ui, button: &egui::Response) {
 /// Draw a shared modal with a preferred content width bounded by the viewport. Callers retain
 /// their field focus, validation and actions; the title stays fixed while long bodies scroll.
 pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
-    modal_width(ctx, id, title, width, true, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
+    modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
 }
 
 /// Show a responsive form with a fixed action footer and a scrolling body. A backdrop click
@@ -231,23 +231,24 @@ pub fn form_dialog_width<T>(
     add: impl FnOnce(&mut Ui, &mut T),
     footer: impl FnOnce(&mut Ui, &mut T),
 ) -> bool {
-    modal_width(ctx, id, title, width, false, state, add, Some(footer))
+    modal_width(ctx, id, title, width, state, add, Some(footer))
 }
 
 /// Draw the shared header and scrolling body. When present, the footer stays outside the scroll
 /// area and its measured height accounts for wrapped action rows on narrow viewports.
+/// Only dialogs without a form footer close when the backdrop is clicked.
 fn modal_width<T>(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     width: f32,
-    backdrop_closes: bool,
     state: &mut T,
     add: impl FnOnce(&mut Ui, &mut T),
     footer: Option<impl FnOnce(&mut Ui, &mut T)>,
 ) -> bool {
     use solidcraft_ui_kit::{self as kit, Container, Surface};
     let t = Tokens::get();
+    let backdrop_closes = footer.is_none();
     let mut closed = false;
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let modal = Container::new(ctx, Surface::Window).modal(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {

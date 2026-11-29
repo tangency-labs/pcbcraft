@@ -57,6 +57,14 @@ pub(super) struct CameraState {
     /// so an arrangement with snapping on keeps its earlier bytes.
     #[serde(default = "snap_on", skip_serializing_if = "is_on")]
     snap_enabled: bool,
+    /// A PCB opened from disk can still be waiting for its first canvas.
+    #[serde(default, skip_serializing_if = "is_off")]
+    initial_fit: bool,
+}
+
+/// Whether an optional flag can be omitted from an arrangement.
+fn is_off(enabled: &bool) -> bool {
+    !enabled
 }
 
 /// Snapping is on unless a view turned it off.
@@ -84,6 +92,13 @@ impl CameraState {
     }
 }
 
+/// Initial framing survives a copy before first paint. Explicit Fit applies to the current view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FitRequest {
+    Initial,
+    Explicit,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum CenterRequest {
     NextLayout(Point),
@@ -105,7 +120,7 @@ pub(crate) struct Camera {
     #[cfg(feature = "performance-harness")]
     pub(super) performance_rect: Option<Rect>,
     offset: Vec2,
-    fit_requested: bool,
+    fit_requested: Option<FitRequest>,
     /// Deferred centering uses this canvas's own panel geometry.
     center_requested: Option<CenterRequest>,
     /// Usable canvas rectangle relative to its center, clear of floating cards.
@@ -134,7 +149,7 @@ impl Default for Camera {
             #[cfg(feature = "performance-harness")]
             performance_rect: None,
             offset: Vec2::ZERO,
-            fit_requested: false,
+            fit_requested: None,
             center_requested: None,
             uncovered: None,
             snap_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
@@ -167,10 +182,10 @@ impl Camera {
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
-        self.fit_requested || self.center_requested.is_some()
+        self.fit_requested.is_some() || self.center_requested.is_some()
     }
 
-    /// Capture world-space navigation independently of pane size and transient fit requests.
+    /// Capture world-space navigation and any first-open framing independently of pane size.
     pub(super) fn saved_state(&self) -> CameraState {
         let scale = f64::from(self.unit_step()) / GRID_NM as f64;
         // The runtime offset is f32; rounding at the navigation boundary must not invalidate
@@ -178,25 +193,38 @@ impl Camera {
         let limit = (MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f64;
         let mut center_nm = [self.offset.x, self.offset.y].map(|offset| (-f64::from(offset) / scale).clamp(-limit, limit));
         center_nm[0] *= self.sign() as f64;
-        CameraState { zoom: self.zoom, center_nm, snap_nm: self.snap_nm, snap_enabled: self.snap_enabled }
+        CameraState {
+            zoom: self.zoom,
+            center_nm,
+            snap_nm: self.snap_nm,
+            snap_enabled: self.snap_enabled,
+            initial_fit: self.fit_requested == Some(FitRequest::Initial),
+        }
     }
 
-    /// Restore validated navigation with fresh host geometry and no deferred fit.
+    /// Restore validated navigation with fresh host geometry, including any first-open framing.
     pub(super) fn from_state(state: &CameraState) -> Self {
-        let mut camera = Self { zoom: state.zoom, snap_nm: state.snap_nm, snap_enabled: state.snap_enabled, ..Self::default() };
+        let mut camera = Self {
+            zoom: state.zoom,
+            snap_nm: state.snap_nm,
+            snap_enabled: state.snap_enabled,
+            fit_requested: state.initial_fit.then_some(FitRequest::Initial),
+            ..Self::default()
+        };
         let scale = f64::from(camera.unit_step()) / GRID_NM as f64;
         camera.offset = vec2((-state.center_nm[0] * scale) as f32, (-state.center_nm[1] * scale) as f32);
         camera
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, Fit and centering requests so both
-    /// views start at the displayed zoom without inheriting pending movement.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If a board
+    /// has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
-        self.fit_requested = false;
+        self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
         self.center_requested = None;
         Self {
+            fit_requested: self.fit_requested,
             zoom: self.zoom,
             offset: self.offset,
             snap_nm: self.snap_nm,
@@ -310,7 +338,7 @@ impl Camera {
             if !uncovered.shrink(margin).contains_rect(bounds) {
                 self.cancel_zoom();
                 self.offset += uncovered.center() - bounds.center();
-                self.fit_requested = false;
+                self.fit_requested = None;
             }
         }
     }
@@ -333,14 +361,20 @@ impl Camera {
     pub(crate) fn request_fit(&mut self) {
         self.cancel_zoom();
         self.center_requested = None;
-        self.fit_requested = true;
+        self.fit_requested = Some(FitRequest::Explicit);
+    }
+
+    /// Fit a freshly opened board when its canvas is shown, even after switching or splitting.
+    pub(super) fn request_initial_fit(&mut self) {
+        self.request_fit();
+        self.fit_requested = Some(FitRequest::Initial);
     }
 
     /// Center a Browser pick once the destination workspace has supplied its panel geometry.
     /// This supersedes Fit while retaining zoom, including for a newly created document view.
     pub(crate) fn request_center(&mut self, point: Point) {
         self.cancel_zoom();
-        self.fit_requested = false;
+        self.fit_requested = None;
         self.center_requested = Some(CenterRequest::NextLayout(point));
     }
 
@@ -379,7 +413,7 @@ impl Camera {
         self.center_requested = None;
         let scale = self.unit_step() / GRID_NM as f32;
         self.offset = self.uncovered_center() - vec2(self.sign() * point.x_nm as f32, point.y_nm as f32) * scale;
-        self.fit_requested = false;
+        self.fit_requested = None;
     }
 
     /// The current zoom factor, where 1 shows one 50 mil drawing unit at its default size.
@@ -445,7 +479,7 @@ impl Camera {
     /// scrolling pans, Ctrl or ⌘ with the wheel still zooms, and a pinch always zooms.
     pub(crate) fn navigate(&mut self, response: &Response, rect: Rect, project: &Project, enabled: bool, navigation: Navigation) {
         self.schematic_rect = Some(rect);
-        if std::mem::take(&mut self.fit_requested) {
+        if self.fit_requested.take().is_some() {
             self.fit(project, rect);
         }
         // After Fit, which resets the camera.
@@ -472,7 +506,7 @@ impl Camera {
         {
             self.performance_rect = Some(rect);
         }
-        if std::mem::take(&mut self.fit_requested) {
+        if self.fit_requested.take().is_some() {
             *self = Self {
                 uncovered: self.uncovered,
                 snap_nm: self.snap_nm,
@@ -518,7 +552,7 @@ impl Camera {
         navigation: Navigation,
     ) {
         self.schematic_rect = Some(rect);
-        if std::mem::take(&mut self.fit_requested) {
+        if self.fit_requested.take().is_some() {
             *self = Self {
                 uncovered: self.uncovered,
                 snap_nm: self.snap_nm,
