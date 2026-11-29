@@ -1072,7 +1072,7 @@ fn validate_with_hierarchy(
                     Some(_) => {}
                 }
             }
-            layout.append(footprint).map_err(str::to_owned)?;
+            layout.append_saved(footprint).map_err(str::to_owned)?;
         }
     }
 

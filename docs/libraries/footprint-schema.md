@@ -28,6 +28,7 @@ original formats and addresses.
 | Historical footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
 | Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
+| Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -121,6 +122,22 @@ at least width. `rotation_mdeg` is an independent counterclockwise angle in
 0…359999, not a rotation relative to the copper land. Bottom placement mirrors
 the entire hole before applying placement rotation. Equal dimensions produce a
 round outline; the record remains a slot. Null slot records are not accepted.
+
+Format 8 requires a pad with an `opposite_copper` object. This object has
+`width_nm`, `height_nm`, `rotation`, `shape` and, for a rounded rectangle,
+`corner_radius_nm`. The land shares the pad center and must enclose the same
+`drill_nm` with a positive ring. It applies to the face opposite mounting.
+The regular land applies to the mounting face and all inner copper layers.
+Flipping swaps the override's physical face. The plated round hole still spans
+the stack and is emitted once. Layer UUIDs are resolved on the placed board,
+never stored in the footprint. Nominal mask openings derive from the copper on
+each outer face, and the pad has no paste opening.
+
+A version 8 footprint pins and reopens offline like a version 7 footprint.
+Layer-specific pads require a configured board stackup. The Footprint Editor,
+package replacement review, Unroute Connection and route replacement refuse
+these pads until they can handle both contours. Simple pads keep their existing
+formats and bytes.
 
 Parameterized artwork uses the existing shared drawing geometry, with physical
 stroke width and `fill` equal to `none`.
@@ -368,7 +385,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in `pcbcraft-footprint/7`, and its
+- An `orientation` statement appears only in `pcbcraft-footprint/7` or `pcbcraft-footprint/8`, and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
