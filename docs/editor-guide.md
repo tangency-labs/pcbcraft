@@ -397,7 +397,9 @@ filters leave out, the status bar names the filters that excluded them, such as
 "Selection filters exclude footprints", or says "Every selection filter is off",
 beside a **Reset filters** button that does what **Reset** does. A box that
 selects some objects or a click on empty canvas shows no hint; the next click or
-box and any filter change clear it. Turning a category off clears its edit selection and cancels
+box and any filter change clear it. The hint covers selection only: Pins and Pads are never
+named because a click on them inspects, a click that starts a wire from a pin
+shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's

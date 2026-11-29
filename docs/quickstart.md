@@ -470,9 +470,9 @@ selects footprints the box crosses. The selectable area of each footprint
 extends a little beyond its markers, so leave some space around them when
 dragging left to right. Hold Shift to add to the current selection,
 or Ctrl/Command to toggle footprints in or out of it. If nothing can be selected,
-the status bar says when the **Selection filters** card described below left out
-what you clicked; its **Reset filters** button, like **Reset** in the card,
-enables every object type again.
+check the **Selection filters** card described below; **Reset** enables every
+object type again. The status bar also says when the filters left out what you
+clicked, with a **Reset filters** button that does the same.
 To keep the schematic visible, click the split icon inside the PCB layout card
 (tooltip: **Open PCB layout beside current view**). On desktop, the adjacent
 window icon opens the board directly in another native window; repeat it to open
