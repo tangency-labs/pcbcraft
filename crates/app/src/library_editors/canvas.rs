@@ -1250,10 +1250,20 @@ impl Document {
         if let Some(paths) = &reference {
             let width = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32
                 * self.camera.unit_step();
-            let stroke = egui::Stroke::new(width, pcbcraft_chrome::board::graphic_color(pcbcraft_chrome::board::GraphicStyle::Silkscreen));
-            for path in paths.iter() {
-                painter.add(egui::Shape::line(path.iter().map(|point| self.camera.screen(*point, area)).collect(), stroke));
-            }
+            // The shared footprint painter gives physical strokes round ends and joins, as the
+            // round Gerber aperture prints them; clipped strokes would otherwise end squarely.
+            let graphics: Vec<_> = paths
+                .iter()
+                .map(|path| board::GraphicDrawing {
+                    color: None,
+                    points: path.iter().map(|point| self.camera.screen(*point, area)).collect(),
+                    style: board::GraphicStyle::Silkscreen,
+                    closed: false,
+                    stroke_width: Some(width),
+                    reference: true,
+                })
+                .collect();
+            board::footprint(&painter, &[], &graphics, "", origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
         }
         if let Tool::Box { start, .. } = self.tool
             && let Some(point) = pointer
