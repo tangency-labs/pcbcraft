@@ -102,7 +102,10 @@ pub(crate) fn require_unlocked_placements<'a>(
 
 /// Historical selection-only alignment and distribution envelope, using pad rectangle corners.
 fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
-    bounds_with_pad_points(footprint, footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper.into_iter().flatten())))
+    bounds_with_pad_points(
+        footprint,
+        footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper_lands().flat_map(|land| land.corners))),
+    )
 }
 
 /// The fixed-reference modes bound actual copper on both the anchor and the movers. Round
@@ -112,15 +115,17 @@ fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
     let origin = footprint.position;
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
-        let extrema = pad.copper.map(|corners| {
-            let contour = super::geometry::Contour::pad(relative(pad.center), corners.map(relative), pad.shape, pad.corner_radius_nm, pad.size_nm);
+        let extrema = pad.copper_lands().flat_map(|land| {
+            let contour =
+                super::geometry::Contour::pad(relative(land.center), land.corners.map(relative), land.shape, land.corner_radius_nm, land.size_nm);
+
             let [left, top, right, bottom] = contour.bounds();
             [
                 Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 },
                 Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 },
             ]
         });
-        std::iter::once(pad.center).chain(extrema.into_iter().flatten())
+        std::iter::once(pad.center).chain(extrema)
     });
     bounds_with_pad_points(footprint, points)
 }

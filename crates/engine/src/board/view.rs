@@ -93,6 +93,8 @@ pub struct PadView {
     pub copper_layers: Option<CopperLayers>,
     pub shape: super::definition::PadShape,
     pub corner_radius_nm: i64,
+    /// Resolved opposite land and physical layer when the pad has an override.
+    pub opposite_copper: Option<Box<(Uuid, PadLand)>>,
     pub drill_nm: Option<i64>,
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
@@ -101,15 +103,67 @@ pub struct PadView {
     pub net: Option<String>,
 }
 
+/// The geometry of one copper land in board coordinates, independent of the hole and terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PadLand {
+    pub center: Point,
+    pub corners: [Point; 4],
+    pub size_nm: (i64, i64),
+    pub shape: super::definition::PadShape,
+    pub corner_radius_nm: i64,
+}
+
+impl PadLand {
+    /// Resolve the effective land's physical boundary without including its drill.
+    pub fn contour(self) -> super::geometry::Contour {
+        super::geometry::Contour::pad(self.center, self.corners, self.shape, self.corner_radius_nm, self.size_nm)
+    }
+    /// Test whether a supported board point lies on the outer land.
+    pub fn contains_point(self, point: Point) -> bool {
+        crate::wire::valid_point(&point) && self.contour().overlaps_segment(point, point, 0.)
+    }
+}
+
 impl PadView {
+    /// Resolve the copper geometry on one physical layer. An unconfigured board or a
+    /// center-only compatibility marker has no layer-addressed land.
+    pub fn copper_land_on(&self, layer: Uuid) -> Option<PadLand> {
+        let Some(CopperLayers::Resolved { layers, .. }) = &self.copper_layers else { return None };
+        if !layers.contains(&layer) {
+            return None;
+        }
+        if let Some((_, land)) = self.opposite_copper.as_deref().filter(|(key, _)| *key == layer) {
+            return Some(*land);
+        }
+        self.default_copper_land()
+    }
+
+    /// The existing unqualified land, including on unconfigured boards.
+    pub fn default_copper_land(&self) -> Option<PadLand> {
+        Some(PadLand {
+            center: self.center,
+            corners: self.copper?,
+            size_nm: self.size_nm,
+            shape: self.shape,
+            corner_radius_nm: self.corner_radius_nm,
+        })
+    }
+
+    /// Distinct copper geometries for extent calculations spanning all layers.
+    pub fn copper_lands(&self) -> impl Iterator<Item = PadLand> + use<> {
+        self.default_copper_land().into_iter().chain(self.opposite_copper.as_deref().map(|(_, land)| *land))
+    }
+
+    /// Return the physical land contour used by connectivity and clearance checks.
+    pub fn copper_contour(&self) -> Option<super::geometry::Contour> {
+        self.copper.map(|corners| super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm))
+    }
+
     /// Test actual copper, including rotated round/oval/rounded corners. Legacy markers
     /// have no physical land and are inspected separately by their displayed center.
     /// Queries outside supported board coordinates return false.
     pub fn contains_point(&self, at: Point) -> bool {
-        crate::wire::valid_point(&at)
-            && self.copper.is_some_and(|corners| {
-                super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm).overlaps_segment(at, at, 0.)
-            })
+        crate::wire::valid_point(&at) && self.copper_contour().is_some_and(|contour| contour.overlaps_segment(at, at, 0.))
     }
 }
 
@@ -358,6 +412,8 @@ impl<'a> BoardView<'a> {
                     .projected_pads(definition)
                     .map(|(pad, center, physical)| {
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
+                        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
+                        let opposite_copper = physical.and_then(|pad| opposite_land(footprint, pad, copper_layers.as_ref()?)).map(Box::new);
                         let net = pins.get(pad.as_str()).and_then(|&pin| {
                             if let Some((baseline, index)) = &accepted {
                                 index.get(&(footprint.component, pin)).and_then(|index| baseline.net_name(*index))
@@ -370,7 +426,8 @@ impl<'a> BoardView<'a> {
                             center,
                             copper,
                             size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
-                            copper_layers: physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom)),
+                            copper_layers,
+                            opposite_copper,
                             shape: physical.map_or(super::definition::PadShape::Rectangle, |p| p.shape),
                             corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
                             drill_nm: physical.and_then(|p| p.drill_nm),
@@ -663,6 +720,14 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
         .collect()
 }
 
+/// Resolve the opposite face by physical order, using the same placement transform as the default land.
+pub(super) fn opposite_land(footprint: &super::Footprint, pad: &super::definition::RectPad, layers: &CopperLayers) -> Option<(Uuid, PadLand)> {
+    let land = pad.opposite_copper?;
+    let CopperLayers::Resolved { layers, .. } = layers else { return None };
+    let layer = if footprint.bottom { layers.first() } else { layers.last() }?;
+    Some((*layer, land.place(pad.center, &|point| footprint.point(point))))
+}
+
 /// Resolve rectangle corners from immutable local geometry, preserving exact odd dimensions
 /// before rotation. Pad and graphic orientation share the placement's transform.
 pub(super) fn rectangle_points(footprint: &super::Footprint, center: Point, width: i64, height: i64, rotation: u16) -> [Point; 4] {
@@ -944,9 +1009,20 @@ mod tests {
                 for pad in footprint.pads {
                     if configured {
                         let expected = if binding == CopperBinding::AllCopper { all.clone() } else { vec![front.unwrap()] };
-                        assert_eq!(pad.copper_layers, Some(CopperLayers::Resolved { binding, layers: expected }));
+                        assert_eq!(pad.copper_layers, Some(CopperLayers::Resolved { binding, layers: expected.clone() }));
+                        for layer in &all {
+                            let land = pad.copper_land_on(*layer);
+                            assert_eq!(land.is_some(), expected.contains(layer));
+                            if let Some(land) = land {
+                                assert_eq!(Some(land.corners), pad.copper);
+                                assert_eq!(land.center, pad.center);
+                                assert_eq!(land.shape, pad.shape);
+                                assert_eq!(land.size_nm, pad.size_nm);
+                            }
+                        }
                     } else {
                         assert_eq!(pad.copper_layers, Some(CopperLayers::Unconfigured { binding }));
+                        assert!(pad.copper_land_on(Uuid::nil()).is_none());
                     }
                 }
             }

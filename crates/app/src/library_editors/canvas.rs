@@ -80,6 +80,13 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
+/// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
+/// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
+pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
+    let t = Tokens::get();
+    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+}
+
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
 pub(super) fn browser_icon(primitive: &Primitive) -> pcbcraft_chrome::workspace::ToolIcon {
     use pcbcraft_chrome::workspace::ToolIcon;
@@ -704,7 +711,8 @@ impl Document {
 
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
-    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, active: bool) {
+    /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
+    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item);
@@ -730,7 +738,9 @@ impl Document {
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
-        grid::paint(&painter, area, origin, self.camera.snap_step(), authoring::GRID_OPACITY);
+        if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
+            grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
+        }
         let path_cancelled = matches!(self.tool, Tool::EditPath { revision, .. } if revision != self.session.revision()
             || !active || !ui.is_enabled()
             || ui.input(|input| input.key_pressed(egui::Key::Escape) || input.pointer.secondary_pressed()));
@@ -1285,6 +1295,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                opposite_copper: None,
             },
         },
         Place::Arc | Place::Polyline | Place::NonPlatedHole | Place::Courtyard => {

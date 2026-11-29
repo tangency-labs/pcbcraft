@@ -108,7 +108,8 @@ The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
 from 100% down to hidden at 0%, with **Reset** to go back; parts still snap to the
 same points. The opacity applies across views and windows and is kept with your
-preferences, not in the project. Schematic sheets sit on paper, and parts can still
+preferences, not in the project. The symbol and footprint editors always show
+their grid as dots at this opacity, independent of the PCB grid choice. Schematic sheets sit on paper, and parts can still
 be placed on the canvas around it. **Show grid
 outside paper** (on by default) continues the schematic grid there; turn it off
 for a clean surround. A new schematic starts with its whole sheet fitted into
@@ -398,12 +399,20 @@ contacts, unsupported connections and overly complex edits are rejected as a who
 local cleanup does not route around obstacles or resolve conflicting net names
 (named nets are separate work).
 
+## Text notes
+
+**Capture → Text** or **T** opens the Place text form: enter the text, choose
+**Place** and click the sheet. **R** turns the preview and **Esc** cancels it.
+A note has no electrical meaning. Click its lettering to select it and edit it
+in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
+note. See [text notes](schematic/sheet-text.md).
+
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.
 [Pins and Pads](schematic/pin-pad-selection.md) enable individual inspection selection and start off to preserve existing picking defaults.
 Its checkboxes also control symbols (including power/ground), wires, no-connect
-markers, local/global and hierarchical labels, and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
+markers, local/global and hierarchical labels, text notes and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
 change connectivity. Turning a category off clears its edit selection and cancels
@@ -422,7 +431,10 @@ survive split and detached layouts, and are kept in local project arrangements.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
-controls and panel style for Properties.
+controls and panel style for Properties. **Preferences → Appearance → Panel placement**
+chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
+in a split view. **Window edges** uses the full window, while **Focused pane** keeps
+the panels inside the focused pane.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -942,25 +954,30 @@ These rule values are fixed defaults until net classes and board rules arrive (#
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
 
-**Manufacture → Fabrication → Outputs** generates a ZIP to save or download
-(suggested name `<project>-fabrication.zip`), with Gerber X2 files for each
-copper layer, the top and bottom solder mask, paste and silkscreen,
-and the Board Outline, plus an Excellon drill file for every plated hole (vias and
-through-hole pads). Circular non-plated footprint holes, when present, go in a separate
-`-NPTH.drl` file (see [Fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files)).
+Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
+Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
+Gerber layers, whether to include Excellon drill files, the output name and
+the coordinate origin. The ZIP filename updates as you type. The same portable
+name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
+recipe** updates the project in one Undo step, and **Generate ZIP** uses the
+current choices without editing the project. The default selection includes
+copper, mask, paste, silkscreen, Board Outline and drill. Circular non-plated
+holes go in a separate `-NPTH.drl` when drill is selected. See
+[fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
-measured from the board's placement origin: board zero unless an origin has been set
+measured from the chosen origin. The default follows the board's placement origin,
+which is board zero unless an origin has been set
 with `pcb.set_placement_origin` (see [MCP](automation/board-commands.md#placement-origin)). Gerber coordinates
 are exact nanometres; Excellon coordinates are rounded to 0.001 mm with halves going up,
 so both shift exactly when the origin moves by a whole micrometre. Mask openings use
 pads on the corresponding outer copper layer; paste includes only surface-mount pads,
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
-apply to these openings. Generation needs a board setup, at least one closed
-Board Outline loop and a resolvable placement origin. Each closed path, including a
+apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
+requires at least one closed loop. Each closed path, including a
 cutout, gets its own loop in the profile file. Export omits open Board Outline paths
 and leaves them in the design. Repeated generation from the same captured inputs and
-exporter build produces the same archive. Project names affect filenames, and exporter
+exporter build produces the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
 check the design.
@@ -968,13 +985,14 @@ check the design.
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
 fabrication archive and verifies each member against the sizes and SHA-256
-hashes in its manifest. On desktop, both **Outputs** and **Open ZIP** start in
-the saved project’s folder, or beside its `.pc` archive. **Last export** reopens
-the ZIP most recently saved by **Outputs** during this project opening.
-Toggle layers to compare the plotted copper, mask openings, paste, silkscreen,
-outline and drill hits. Drill layers list tool
-diameters and hit counts. The preflight checks for required copper, outline and
-plated drill files, and reports empty outlines and open ends. Select the open
+hashes in its manifest. On desktop, the **Generate ZIP** save dialog and
+**Open ZIP** start in the saved project’s folder, or beside its `.pc` archive.
+**Last export** reopens the most recently saved fabrication ZIP from this
+project opening. Toggle layers to compare the plotted copper, mask openings,
+paste, silkscreen, outline and drill hits. Drill layers list tool diameters
+and hit counts. Preflight checks the included files and reports empty outlines
+and open ends. Packages generated with the default export command are also
+checked for required copper, outline and plated drill files. Select an open
 outline finding to center on an endpoint.
 
 The review uses the exported coordinates and checks that frame identifiers agree

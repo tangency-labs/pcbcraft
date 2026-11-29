@@ -504,6 +504,7 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            opposite_copper: None,
                         },
                     },
                 );
@@ -637,6 +638,9 @@ impl Item {
         // The editor cannot carry an orientation statement yet; refuse rather than drop it.
         if definition.orientation.is_some() {
             return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());
+        }
+        if definition.has_padstacks() {
+            return Err("This footprint has layer-specific copper. The footprint editor cannot edit it yet.".into());
         }
         let mut item = Self::new(Kind::Footprint)?;
         item.objects.clear();
@@ -801,6 +805,9 @@ impl Item {
                     Primitive::Silkscreen { path } => silkscreen.push(path.clone()),
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
+            }
+            if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
+                return Err("The footprint editor cannot author layer-specific copper yet.".into());
             }
             let definition = footprint::FootprintDefinition {
                 format: footprint::CURRENT_FORMAT.into(),
