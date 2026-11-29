@@ -196,3 +196,49 @@ fn symbol_backgrounds_match_the_surface_under_them() {
         );
     }
 }
+
+/// A KiCad schematic with one symbol 236 mm tall: a body and two pins 118 mm above and below
+/// its origin, written from the public KiCad file format description.
+const TALL_SYMBOL: &str = r#"(kicad_sch (version 20230121) (generator eeschema)
+(uuid 6f0e3c1a-0000-4000-8000-000000000001)
+(paper "A2")
+(lib_symbols
+(symbol "demo:TALL" (in_bom yes) (on_board yes)
+(property "Reference" "U" (at 0 123.19 0) (effects (font (size 1.27 1.27))))
+(property "Value" "TALL" (at 0 -123.19 0) (effects (font (size 1.27 1.27))))
+(symbol "TALL_0_1" (rectangle (start -10.16 120.65) (end 10.16 -120.65) (stroke (width 0.254) (type default)) (fill (type background))))
+(symbol "TALL_1_1"
+(pin passive line (at -12.7 118.11 0) (length 2.54) (name "TOP" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+(pin passive line (at -12.7 -118.11 0) (length 2.54) (name "BOTTOM" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+)))
+(symbol (lib_id "demo:TALL") (at 209.55 295.91 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid 6f0e3c1a-0000-4000-8000-000000000002)
+(property "Reference" "U1" (at 209.55 172.72 0) (effects (font (size 1.27 1.27))))
+(property "Value" "TALL" (at 209.55 419.1 0) (effects (font (size 1.27 1.27))))
+(pin "1" (uuid 6f0e3c1a-0000-4000-8000-000000000003))
+(pin "2" (uuid 6f0e3c1a-0000-4000-8000-000000000004))
+(instances (project "demo" (path "/6f0e3c1a-0000-4000-8000-000000000001" (reference "U1") (unit 1))))
+)
+(sheet_instances (path "/" (page "1")))
+)
+"#;
+
+/// A symbol taller than the view stays drawn while only its far end is on screen, at 60, 120
+/// and 240 percent zoom: culling follows the placement's drawn bounds, not its origin.
+#[test]
+fn tall_symbol_is_drawn_while_only_its_far_end_is_in_view() {
+    let mut session = Session::default();
+    session.execute("project.import_kicad_schematic", &json!({"text": TALL_SYMBOL})).unwrap();
+    let project = session.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    let far = symbol.pins().into_iter().max_by_key(|pin| pin.y_nm).unwrap();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.));
+    for percent in [60_u16, 120, 240] {
+        let step = theme::SCHEMATIC_GRID_SPACING * f32::from(percent) / 100.;
+        let scale = step / pcbcraft_engine::schematic::GRID_NM as f32;
+        // The view is centred on the bottom pin, so the origin lies far above the canvas.
+        let center = rect.center() + vec2((symbol.position.x_nm - far.x_nm) as f32, (symbol.position.y_nm - far.y_nm) as f32) * scale;
+        let visible = rect.expand((step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
+        assert!(!visible.contains(center), "the origin must be off screen at {percent}%");
+        assert!(visible_symbol_graphics(&project, symbol, center, visible, step).is_some(), "the tall symbol is not drawn at {percent}%");
+    }
+}

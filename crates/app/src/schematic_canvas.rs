@@ -498,7 +498,7 @@ pub(crate) fn show(
     {
         let position = moved.as_ref().filter(|(moving, _)| moving.id() == symbol.id()).map_or(symbol.position, |(_, point)| *point);
         let center = screen(position);
-        if let Some(graphics) = visible_symbol_graphics(project, symbol, center, visible) {
+        if let Some(graphics) = visible_symbol_graphics(project, symbol, center, visible, unit_step) {
             let color = if selected.symbols.contains(&symbol.id()) {
                 tokens.accent
             } else if highlighted.symbols.contains(&symbol.id()) {
@@ -1575,9 +1575,14 @@ fn paint_symbol(
     }
 }
 
-/// Project current pin labels only when this placement passes the canvas's normal culling.
-pub(super) fn visible_symbol_graphics(project: &Project, symbol: &SymbolPlacement, center: Pos2, visible: Rect) -> Option<Vec<Shape>> {
-    visible.contains(center).then(|| project.symbol_graphics(symbol))
+/// Project current pin labels only when this placement passes the canvas's normal culling:
+/// its drawn bounds (body, pins and pin labels, turned and mirrored as placed, `step` points per
+/// grid unit around the on-screen origin `center`) must reach `visible`. Testing the origin alone
+/// would hide a symbol taller than the view while only its far end is on screen.
+pub(super) fn visible_symbol_graphics(project: &Project, symbol: &SymbolPlacement, center: Pos2, visible: Rect, step: f32) -> Option<Vec<Shape>> {
+    let bounds = grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
+    let drawn = Rect::from_min_max(center + bounds.min.to_vec2() * step, center + bounds.max.to_vec2() * step);
+    visible.intersects(drawn).then(|| project.symbol_graphics(symbol))
 }
 
 /// A part's correspondence preview uses the native symbol painter and the exact selected unit.
