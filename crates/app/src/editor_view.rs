@@ -230,6 +230,7 @@ pub(super) struct BoardState {
     /// Only an idle secondary press may open a context menu on release; tool cancellation cannot.
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
+    pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,

@@ -100,11 +100,29 @@ impl ReferenceDrag {
     }
 }
 
+/// The exact board object whose contextual Properties card should open.
+#[derive(Clone, Debug)]
+pub(super) enum PropertiesTarget {
+    Footprint(String),
+    Pad(pcbcraft_engine::board::Pad),
+}
+
+impl PropertiesTarget {
+    /// Name the command for the object targeted by the context click.
+    fn menu_label(&self) -> &'static str {
+        match self {
+            Self::Footprint(_) => "Footprint Properties…",
+            Self::Pad(_) => "Pad Properties…",
+        }
+    }
+}
+
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
+    pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     /// A validated outline command from the canvas's own open context menu.
@@ -252,6 +270,23 @@ pub(super) fn show(
     let pads_at =
         |pointer| crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, (&state.hidden_layers, &colors));
     let pad_at = |pointer| pads_at(pointer).next();
+    let properties_at = |pointer| {
+        if let Some(pad) = filters.pads.then(|| pad_at(pointer)).flatten() {
+            let address = pad.inspect();
+            if address["footprint"]
+                .as_str()
+                .zip(address["pad"].as_str())
+                .is_some_and(|(footprint, number)| project.pad_properties(footprint, number).is_some())
+            {
+                return Some(PropertiesTarget::Pad(pad));
+            }
+        }
+        hit(pointer).map(|footprint| PropertiesTarget::Footprint(footprint.id.clone()))
+    };
+    let double_click = enabled && idle && !extend_selection && response.double_clicked_by(PointerButton::Primary);
+    let context_click = response.secondary_clicked() && idle && state.context_menu_allowed;
+    let properties_hit = (double_click || context_click).then(|| response.interact_pointer_pos().and_then(properties_at)).flatten();
+    let enabled = enabled && !(double_click && properties_hit.is_some());
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
     let pad_hover = over_pad.filter(|_| filters.pads);
@@ -430,9 +465,17 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    let properties = if response.secondary_clicked() {
+        state.properties_menu = source.zip(properties_hit);
+        None
+    } else {
+        properties_hit
+    };
+    let enabled = enabled && properties.is_none();
     let inspection_pick = (enabled && idle && response.clicked_by(PointerButton::Primary)).then_some(pad_hover).flatten();
     let enabled = enabled && inspection_pick.is_none();
     let mut out = Interaction {
+        properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
         error: source.zip(route.error),
@@ -872,6 +915,15 @@ pub(super) fn show(
                     out.vertex_menu_edit = true;
                     return;
                 }
+            }
+            if let Some((owner, target)) = &state.properties_menu
+                && *owner == source
+            {
+                if MenuItem::new(target.menu_label()).show(ui) {
+                    out.properties = Some(target.clone());
+                    return;
+                }
+                pcbcraft_chrome::menu::separator(ui);
             }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());

@@ -107,7 +107,9 @@ make an airwire visible. **V** inserts a through via during routing.
 
 ### Customize a placed pad
 
-Enable **Pads** in Selection Filters and click a pad in PCB Layout.
+Double-click a footprint or choose **Footprint Properties…** from its context
+menu to open Properties. Enable **Pads** in Selection Filters to target pads.
+Double-click a pad or choose **Pad Properties…** from its context menu.
 In **Pad Properties**, choose the copper layer or mask or paste opening you
 want to change. A copper layer inherits the shared land unless you give it
 custom geometry or omit the land. On a plated through-hole pad the drill

@@ -685,3 +685,61 @@ fn selected_pad_properties_can_reset_the_placed_override() {
     let board = h.state().session.project().unwrap().boards().next().unwrap();
     assert!(!board.pad_properties(footprint, number).unwrap().overridden);
 }
+
+/// Physical pads and footprints both expose Properties through a double-click and their context menu.
+#[test]
+fn board_properties_open_for_footprint_and_pad_pointer_actions() {
+    for (pads, context_menu) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = super::board_tracks::routable();
+        let view = h.state().views.active.id();
+        h.state_mut().set_selection_filters(view, &json!({"pads":pads})).unwrap();
+        h.state_mut().views.active.board.properties_collapsed = true;
+        h.run();
+        let (pad, pad_at) = first_pad(&h);
+        let at = if pads {
+            pad_at
+        } else {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            h.state().views.active.camera.screen(board.footprints().next().unwrap().position, h.get_by_label("PCB canvas").rect())
+        };
+        let Source::Pad(target) = pad else { panic!("expected physical pad") };
+        let id = target.pad.inspect()["footprint"].as_str().unwrap().to_owned();
+        let before = document(&h);
+        h.hover_at(at);
+        // Let the ribbon click from fixture setup age out of egui's click counter.
+        h.run_steps(24);
+        if context_menu {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+            h.get_by_label(if pads { "Pad Properties…" } else { "Footprint Properties…" }).click();
+        } else {
+            // The harness advances a quarter second per frame by default, too slow for two clicks.
+            let start = h.ctx.input(|input| input.time);
+            for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+                h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            h.input_mut().time = None;
+        }
+        h.run();
+        assert!(
+            !h.state().views.active.board.properties_collapsed,
+            "pads={pads}, context menu={context_menu}, point={at:?}, selection={:?}, inspection={:?}",
+            h.state().views.active.board.selection,
+            h.state().views.active.inspection,
+        );
+        if pads {
+            assert_eq!(h.state().views.active.inspection, vec![pad]);
+            assert!(h.query_by_label("Pad Properties").is_some());
+        } else {
+            assert_eq!(h.state().views.active.board.selection, [id].into_iter().collect());
+            assert!(h.query_by_label("Footprint X").is_some());
+        }
+        assert_eq!(document(&h), before);
+    }
+}
