@@ -1531,7 +1531,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::PADSTACK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1666,6 +1666,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             return Err("board.json: accepted baseline has a foreign board owner".into());
         }
         baseline.validate_assets(project_data)?;
+    }
+    if setup.is_none() && project_data.board.has_padstacks() {
+        return Err("board.json: layer-specific pads require a configured copper stackup".into());
     }
     Arc::make_mut(&mut project_data.board).setup = setup;
     Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;

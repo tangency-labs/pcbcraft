@@ -6,7 +6,9 @@
   manifest verification, Gerber layer visibility, plated and non-plated round drill tool counts, and
   basic file-presence and outline checks through shared GUI and live MCP.
 
-- **Manufacture › Fabrication › Outputs** exports Gerber X2 copper, mask, paste, silkscreen and
+- **Output Setup** in PCB Layout and Manufacturing selects the Gerber layers, Excellon drill
+  files, output name and coordinate origin before generation. Save the settings as a board
+  recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
   as conductor regions with exact arcs. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
@@ -52,5 +54,6 @@ expansion; paste excludes through-hole pads. Persistent layer/width/via controls
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,
-inspected and undone through the shared command set. This stores the requested
-configuration only; the editor and export command do not run recipes yet.
+inspected and undone through the shared command set. Output Setup can generate a metric
+Gerber and drill package from those settings. The Manufacturing reviewer recognizes
+packages with selected outputs and checks the files they include.

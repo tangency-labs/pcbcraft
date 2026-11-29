@@ -96,28 +96,40 @@ pub(super) fn visit(
 
     for footprint in footprints {
         for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
-            let Some(contour) = pad.copper_contour() else { continue };
-            let (core, radius) = contour.rounded_core();
-            let sides: Vec<_> = match pad.copper_layers {
-                Some(CopperLayers::Resolved { layers, .. }) => layers.iter().filter_map(|id| faces.get(id).copied()).collect(),
+            let Some(base) = pad.default_copper_land() else { continue };
+            let override_layer = pad.opposite_copper.as_deref().map(|(layer, _)| *layer);
+            let sides: Vec<_> = match &pad.copper_layers {
+                Some(CopperLayers::Resolved { layers, .. }) => {
+                    layers.iter().filter(|&&id| Some(id) != override_layer).filter_map(|id| faces.get(id).copied()).collect()
+                }
                 Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => match binding {
                     CopperBinding::AllCopper => vec![front, back],
                     CopperBinding::ComponentSide => vec![if footprint.bottom { back } else { front }],
                 },
                 _ => Vec::new(),
             };
-            if sides.is_empty() {
-                continue;
-            }
-            let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
-            subtract_drills(&mut copper, &drills, max_drill)?;
-            if let Some(slot) = pad.plated_slot {
-                let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
-                copper = copper.boolean(&opening, Operation::Difference)?;
-            }
-            let mesh = copper.display_mesh(CHORD_NM)?;
-            for face in sides {
-                visit_face(&mesh, face, &mut emit);
+            let mut emit_land = |land: pcbcraft_engine::board::view::PadLand, faces: &[Face]| -> Result<()> {
+                if faces.is_empty() {
+                    return Ok(());
+                }
+                let (core, radius) = land.contour().rounded_core();
+                let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
+                subtract_drills(&mut copper, &drills, max_drill)?;
+                if let Some(slot) = pad.plated_slot {
+                    let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
+                    copper = copper.boolean(&opening, Operation::Difference)?;
+                }
+                let mesh = copper.display_mesh(CHORD_NM)?;
+                for &face in faces {
+                    visit_face(&mesh, face, &mut emit);
+                }
+                Ok(())
+            };
+            emit_land(base, &sides)?;
+            if let Some((layer, land)) = pad.opposite_copper.as_deref()
+                && let Some(face) = faces.get(layer)
+            {
+                emit_land(*land, std::slice::from_ref(face))?;
             }
         }
     }

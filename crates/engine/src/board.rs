@@ -38,6 +38,7 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod padstack;
 mod pair_index;
 pub mod ratsnest;
 pub mod reference;
@@ -271,9 +272,7 @@ impl Footprint {
     /// then rotate. Quarter turns are exact; other whole-degree rotations round local offsets to
     /// the nearest nanometer without accumulation.
     pub(crate) fn point(&self, local: Point) -> Point {
-        let local_x = if self.bottom { -local.x_nm } else { local.x_nm };
-        let (x, y) = rotate(local_x, local.y_nm, self.rotation);
-        Point { x_nm: self.x_nm + x, y_nm: self.y_nm + y }
+        placed_point(Point { x_nm: self.x_nm, y_nm: self.y_nm }, self.rotation, self.bottom, local)
     }
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
@@ -315,7 +314,11 @@ impl Footprint {
                     record["unconnected"] = json!(true);
                 }
                 if let Some(physical) = physical {
-                    record["copper_layers"]=json!(view::CopperLayers::resolve(project.board.setup.as_ref(),physical.copper,self.bottom));
+                    let layers = view::CopperLayers::resolve(project.board.setup.as_ref(), physical.copper, self.bottom);
+                    if let Some((layer, land)) = view::opposite_land(self, physical, &layers) {
+                        record["opposite_copper"] = json!({"layer":layer,"land":land});
+                    }
+                    record["copper_layers"] = json!(layers);
                     if let Some(slot) = physical.plated_slot
                         && let Some(resolved) = slot.resolve(point, self.rotation, self.bottom)
                     {
@@ -377,6 +380,13 @@ pub fn rotate(x: i64, y: i64, degrees: u16) -> (i64, i64) {
     ((x as f64 * angle.cos() + y as f64 * angle.sin()).round() as i64, (y as f64 * angle.cos() - x as f64 * angle.sin()).round() as i64)
 }
 
+/// Project a local footprint point, rounding once after the rotation.
+fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Point {
+    let local_x = if bottom { -local.x_nm } else { local.x_nm };
+    let (x, y) = rotate(local_x, local.y_nm, rotation);
+    Point { x_nm: origin.x_nm + x, y_nm: origin.y_nm + y }
+}
+
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
@@ -429,6 +439,14 @@ impl Board {
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
+    }
+    /// Whether the board contains placed pads with different copper lands by layer.
+    pub(super) fn has_padstacks(&self) -> bool {
+        self.definitions.values().any(|definition| definition.format == definition::PADSTACK_FORMAT)
+            && self
+                .footprints
+                .iter()
+                .any(|footprint| self.definition_for(footprint).is_some_and(|definition| definition.format == definition::PADSTACK_FORMAT))
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
@@ -489,8 +507,16 @@ impl Board {
         self.assignments.insert(id, assignment);
         Ok(())
     }
-    /// Append a placement after identity, mapping shape and definition resolution succeed.
+    /// Append a placement after setup, identity, mapping shape and definition checks.
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
+        if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
+            return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        self.append_saved(footprint)
+    }
+
+    /// Assemble a saved placement before the decoder installs the board stackup.
+    pub(crate) fn append_saved(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.by_component.contains_key(&footprint.component) {
             return Err("component already has a footprint");
         }
