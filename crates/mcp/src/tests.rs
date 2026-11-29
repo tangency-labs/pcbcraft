@@ -377,6 +377,34 @@ fn split_sheet_applies_through_mcp_as_one_undo_step() {
     assert_eq!(session.project().unwrap().symbols().len(), 2);
 }
 
+/// Sheet text commands run through MCP like the canvas: inspection shows the note, an edit and
+/// a delete are single undo steps, and invalid text comes back as invalid_params.
+#[test]
+fn sheet_text_commands_are_shared_with_mcp() {
+    use pcbcraft_engine::sheet_text::{ADD, DELETE, SET};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let place =
+        json!({"command":ADD,"params":{"sheet":sheet,"text":"Test point","x_nm":0,"y_nm":0,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &place).unwrap();
+    let text = session.project().unwrap().inspect_schematic()["texts"][0].clone();
+    assert_eq!(text["text"], "Test point");
+    let id = text["id"].as_str().unwrap().to_owned();
+    let edit = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":"TP1","x_nm":0,"y_nm":0,"rotation":90,"expected_revision":session.revision()},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &edit).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().texts()[0].rotation, 90);
+    let empty = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":" ","x_nm":0,"y_nm":0,"expected_revision":session.revision()}});
+    assert_eq!(crate::backend::call_session(&mut session, "engine.execute", &empty).unwrap_err().code(), "invalid_params");
+    let delete = json!({"command":DELETE,"params":{"sheet":sheet,"id":id,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &delete).unwrap();
+    assert!(session.project().unwrap().texts().is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
+}
+
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
 #[test]
 fn no_connect_commands_and_focused_check_are_shared_with_mcp() {
