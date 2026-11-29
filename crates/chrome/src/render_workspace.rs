@@ -53,6 +53,7 @@ fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> 
 pub struct Visibility {
     pub substrate: bool,
     pub tracks: bool,
+    pub pours: bool,
     pub smd: bool,
     pub through_hole: bool,
     pub vias: bool,
@@ -60,7 +61,7 @@ pub struct Visibility {
 }
 
 impl Visibility {
-    pub const ALL: Self = Self { substrate: true, tracks: true, smd: true, through_hole: true, vias: true, plating: true };
+    pub const ALL: Self = Self { substrate: true, tracks: true, pours: true, smd: true, through_hole: true, vias: true, plating: true };
 }
 
 impl Default for Visibility {
@@ -75,6 +76,7 @@ pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility:
     workspace::floating_card_aligned(ui, id, "Visibility filters", area, collapsed, true, |ui| {
         for (value, label) in [
             (&mut visibility.tracks, "Tracks"),
+            (&mut visibility.pours, "Copper pours"),
             (&mut visibility.smd, "Surface-mount pads"),
             (&mut visibility.through_hole, "Through-hole pads"),
             (&mut visibility.vias, "Vias"),

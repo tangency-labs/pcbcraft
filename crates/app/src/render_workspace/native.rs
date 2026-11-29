@@ -8,7 +8,10 @@ use pcbcraft_chrome::{
     render_workspace::{self as chrome, Drag, ViewAction, Visibility},
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
-use pcbcraft_engine::{Project, board::view::BoardTarget};
+use pcbcraft_engine::{
+    Project, Session,
+    board::{fill::Fill, view::BoardTarget},
+};
 use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
 use std::{
@@ -24,8 +27,28 @@ pub(super) struct Request {
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
+    pub(super) fill_generation: Option<u64>,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
+}
+
+impl Request {
+    /// A pour can finish or be removed without changing the authored revision.
+    fn source_is_current(self, session: &Session) -> bool {
+        self.revision == session.revision()
+            && self.fill_generation
+                == (self
+                    .visibility
+                    .pours
+                    .then(|| session.project()?.board_view(self.target)?.completed_zone_fill().map(|(generation, _)| generation))
+                    .flatten())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SceneInput {
+    pub(super) project: Arc<Project>,
+    pub(super) fill: Option<Arc<Fill>>,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -132,6 +155,11 @@ impl std::fmt::Debug for State {
 }
 
 impl State {
+    /// Address the board rendered in this pane, including when no PCB Layout pane is open.
+    pub(crate) fn target(&self) -> Option<BoardTarget> {
+        self.target
+    }
+
     /// Copy the board and camera into another pane with independent input and GPU resources.
     pub(crate) fn fork(&self) -> Self {
         Self {
@@ -249,7 +277,7 @@ impl Worker {
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
-    fn start(&mut self, ctx: &Context, host: HostId, request: Request, project: Arc<Project>, needs_pipeline: bool) -> Result<bool, String> {
+    fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, needs_pipeline: bool) -> Result<bool, String> {
         if self.pending.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
             return Ok(false);
@@ -263,7 +291,7 @@ impl Worker {
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&project, request, &mut cache)?;
+                    let mesh = build(&input, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
@@ -302,13 +330,14 @@ impl Worker {
 }
 
 /// Resolve the captured board and keep SolidCore errors local to this preview.
-fn build(project: &Arc<Project>, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+    let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene) = cache.scene(board, request.visible_layers, request.visibility)?;
+    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref())?;
     Ok(Mesh { bounds, thickness: cache.thickness, scene })
 }
 
@@ -371,7 +400,7 @@ impl PcbApp {
         let Some((request, result)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
-            && request.revision == self.session.revision()
+            && request.source_is_current(&self.session)
         {
             match result {
                 Ok((mesh, pipeline)) => {
@@ -423,7 +452,7 @@ impl PcbApp {
     fn poll_board_image(&mut self, ctx: &Context) {
         let Some(request) = self.render_worker.raytrace.request() else { return };
         let state = self.views.view_mut(request.view).and_then(|view| view.render.as_mut());
-        let current = request.revision == self.session.revision()
+        let current = request.source_is_current(&self.session)
             && state.as_ref().is_some_and(|state| state.trace.enabled && state.trace.pending && state.request == Some(request));
         if !current {
             self.render_worker.raytrace.cancel(request);
@@ -607,7 +636,7 @@ impl PcbApp {
             let available_height = panel_area.height().max(0.);
             let mut layer_area = panel_area;
             // Leave room for the filter card, then let the longer layer list use the rest.
-            let filters_height = (available_height * 0.38).clamp(49., 166.);
+            let filters_height = (available_height * 0.38).clamp(49., 188.);
             layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
             let visible_layers = state.layers.get_or_insert_default();
             let (rect, toggle, choice) = chrome::layers_card(
@@ -642,9 +671,17 @@ impl PcbApp {
         let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
-        let current =
-            state.target.map(|target| Request { view: id, target, revision: self.session.revision(), visible_layers, visibility: state.visibility });
-        if let (Some(request), Some(project)) = (current, snapshot.as_ref())
+        let completed_fill = board.filter(|_| state.visibility.pours).and_then(|board| board.completed_zone_fill());
+        let current = state.target.map(|target| Request {
+            view: id,
+            target,
+            revision: self.session.revision(),
+            fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            visible_layers,
+            visibility: state.visibility,
+        });
+        let input = snapshot.as_ref().map(|project| SceneInput { project: Arc::clone(project), fill: completed_fill.map(|(_, fill)| fill) });
+        if let (Some(request), Some(input)) = (current, input.as_ref())
             && state.request != current
         {
             state.error = None;
@@ -652,7 +689,7 @@ impl PcbApp {
             if state.displayed == current {
                 state.request = current;
             } else {
-                match self.render_worker.start(ui.ctx(), host, request, Arc::clone(project), state.pipeline.is_none()) {
+                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none()) {
                     Ok(true) => state.request = current,
                     Ok(false) => {}
                     Err(error) => {
@@ -735,14 +772,14 @@ impl PcbApp {
                 && !updating
                 && !state.empty
                 && trace.error.is_none()
-                && let (Some(request), Some(project)) = (current, snapshot)
+                && let (Some(request), Some(input)) = (current, input)
             {
                 let now = Instant::now();
                 let pose = raytrace::Pose::for_viewport(state.camera, pixels);
                 if trace.observe(pose, navigating, now) && trace.pending {
                     self.render_worker.raytrace.cancel(request);
                 }
-                update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, project, now);
+                update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
             if let Some(error) = &state.error {
                 chrome::render_notice(ui, canvas, error, false);
@@ -785,7 +822,7 @@ fn update_trace(
     trace: &mut LiveTrace,
     host: HostId,
     request: Request,
-    project: Arc<Project>,
+    input: SceneInput,
     now: Instant,
 ) {
     let Some(settle) = trace.settle_remaining(now) else { return };
@@ -798,7 +835,7 @@ fn update_trace(
         return;
     }
     let Some((pose, _)) = trace.pose else { return };
-    match worker.start(ctx, host, request, project, pose) {
+    match worker.start(ctx, host, request, input, pose) {
         Ok(()) => {
             trace.submitted = Some(pose);
             trace.pending = true;
@@ -954,6 +991,56 @@ mod tests {
         assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
         h.get_by_label("Board substrate");
         assert!(h.state().views.hosts[&h.state().views.host].project_cards.is_empty());
+    }
+
+    /// A 3D-only pane follows completed and removed pours without an authored board revision.
+    #[test]
+    fn copper_pours_follow_the_fill_and_layer_visibility() {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(1280., 900.));
+        h.run();
+        let ctx = h.ctx.clone();
+        let revision = h.state().session.revision();
+        let (target, layer, name, generation) = {
+            let project = h.state().session.project().unwrap();
+            let target = project.board_target().unwrap();
+            let board = project.board_view(target).unwrap();
+            let (generation, fill) = board.completed_zone_fill().unwrap();
+            let layer = fill.zones[0].layer;
+            let name = board.layers().into_iter().find(|entry| entry.id == layer).unwrap().name;
+            (target, layer, name, generation)
+        };
+
+        let app = h.state_mut();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let state = app.views.active.render.as_mut().unwrap();
+        state.layers = Some(BTreeSet::from([layer]));
+        state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
+        wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
+        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+
+        queue_click(&mut h, "Copper pours");
+        wait_for_preview_matching(&mut h, |request| !request.visibility.pours);
+        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        queue_click(&mut h, "Copper pours");
+        wait_for_preview_matching(&mut h, |request| request.visibility.pours);
+        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+
+        let eye = format!("Show layer {name}");
+        queue_click(&mut h, &eye);
+        wait_for_preview_matching(&mut h, |request| request.visible_layers == 0);
+        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        queue_click(&mut h, &eye);
+        wait_for_preview_matching(&mut h, |request| request.visible_layers != 0);
+        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+
+        h.state_mut().queue_zone_unfill(&ctx, &json!({"board":target.board})).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_none());
+        assert!(h.state().views.active.render.as_ref().unwrap().empty);
+        h.state_mut().queue_zone_refill(&ctx, &json!({"board":target.board})).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some_and(|ready| ready != generation));
+        assert!(!h.state().views.active.render.as_ref().unwrap().empty);
+        assert_eq!(h.state().session.revision(), revision);
     }
 
     #[test]
@@ -1225,8 +1312,7 @@ mod tests {
             board,
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
-            3,
-            Visibility { substrate: false, ..Visibility::ALL },
+            super::super::scene::Selection { layers: 3, visibility: Visibility { substrate: false, ..Visibility::ALL }, fill: None },
             |material, points, normals| {
                 assert!(matches!(material, super::super::scene::Material::Copper));
                 let range = if normals.iter().all(|normal| normal.z.abs() < 0.01) {

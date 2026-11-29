@@ -1,6 +1,10 @@
 //! Bridge the disposable board mesh to SolidCraft's GPU renderer.
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::{Arc, Mutex, Weak},
+};
 
+use super::scene::Selection;
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
 use pcbcraft_board_solid::{Thickness, display_board};
@@ -28,23 +32,16 @@ pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
 }
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
-fn scene(
-    mesh: &BoardMesh,
-    board: BoardView<'_>,
-    thickness_nm: i64,
-    visible_layers: u128,
-    visibility: Visibility,
-) -> Result<(Bounds, GpuScene), String> {
+fn scene(mesh: &BoardMesh, board: BoardView<'_>, thickness_nm: i64, selection: Selection<'_>) -> Result<(Bounds, GpuScene), String> {
     use super::scene::{self, Material};
     let mut gpu = GpuScene::default();
     let colors = Material::ALL.map(|material| gpu.color(material.rgba()));
-    let bounds =
-        scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, visible_layers, visibility, |material, points, normals| {
-            let color = colors[material as usize];
-            for (p, normal) in points.into_iter().zip(normals) {
-                gpu.tri(vector(p), vector(normal), color);
-            }
-        })?;
+    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, points, normals| {
+        let color = colors[material as usize];
+        for (p, normal) in points.into_iter().zip(normals) {
+            gpu.tri(vector(p), vector(normal), color);
+        }
+    })?;
     Ok((bounds, gpu))
 }
 
@@ -58,13 +55,28 @@ pub(super) struct PreviewCache {
     stock: BoardMesh,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(u128, Vec<u8>)>; 4],
+    pours: Option<PackedPours>,
+}
+
+struct PackedPours {
+    generation: u64,
+    layers: BTreeMap<u128, Vec<u8>>,
 }
 
 impl PreviewCache {
     /// Resolve the substrate once for this snapshot, including its drill openings.
     pub(super) fn new(project: &Arc<Project>, board: BoardView<'_>, revision: u64) -> Result<Self, String> {
         let (stock, thickness) = display_board(board, super::copper::CHORD_NM).map_err(|error| error.to_string())?;
-        Ok(Self { project: Arc::downgrade(project), target: board.target, revision, thickness, stock, base: None, artwork: Default::default() })
+        Ok(Self {
+            project: Arc::downgrade(project),
+            target: board.target,
+            revision,
+            thickness,
+            stock,
+            base: None,
+            artwork: Default::default(),
+            pours: None,
+        })
     }
 
     /// Reject cache entries after edits, project replacement, or a different board target.
@@ -74,7 +86,14 @@ impl PreviewCache {
 
     /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
     /// same order, which lets the renderer upload a single scene with shared depth.
-    pub(super) fn scene(&mut self, board: BoardView<'_>, visible: u128, visibility: Visibility) -> Result<(Bounds, GpuScene), String> {
+    pub(super) fn scene(
+        &mut self,
+        board: BoardView<'_>,
+        request: super::native::Request,
+        fill: Option<&pcbcraft_engine::board::fill::Fill>,
+    ) -> Result<(Bounds, GpuScene), String> {
+        let visible = request.visible_layers;
+        let visibility = Visibility { pours: false, ..request.visibility };
         let mut copper = 0;
         let mut artwork = [0; 4];
         for (index, layer) in super::scene::layers(board).iter().enumerate() {
@@ -90,22 +109,44 @@ impl PreviewCache {
         }
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) = scene(&self.stock, board, thickness, copper, visibility)?;
+            let (bounds, gpu) = scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None })?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
         let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
-        let no_copper = Visibility { substrate: false, tracks: false, smd: false, through_hole: false, vias: false, plating: false };
+        let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
         for (slot, bits) in self.artwork.iter_mut().zip(artwork) {
             if bits == 0 {
                 continue;
             }
             if slot.as_ref().is_none_or(|(layers, _)| *layers != bits) {
-                let (_, gpu) = scene(&self.stock, board, thickness, bits, no_copper)?;
+                let (_, gpu) = scene(&self.stock, board, thickness, Selection { layers: bits, visibility: no_copper, fill: None })?;
                 *slot = Some((bits, gpu.tris));
             }
             if let Some((_, tris)) = slot {
                 merged.tris.extend_from_slice(tris);
+            }
+        }
+        if let (Some(generation), Some(fill)) = (request.fill_generation, fill) {
+            if self.pours.as_ref().is_none_or(|cached| cached.generation != generation) {
+                self.pours = Some(PackedPours { generation, layers: BTreeMap::new() });
+            }
+            if let Some(cached) = &mut self.pours {
+                for (index, layer) in super::copper::layers(board).iter().enumerate() {
+                    let bit = super::scene::layer_bit(index);
+                    if copper & bit == 0 || !fill.zones.iter().any(|zone| zone.layer == layer.id) {
+                        continue;
+                    }
+                    let tris = match cached.layers.entry(bit) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill) };
+                            let (_, gpu) = scene(&self.stock, board, thickness, selection)?;
+                            entry.insert(gpu.tris)
+                        }
+                    };
+                    merged.tris.extend_from_slice(tris);
+                }
             }
         }
         Ok((*bounds, merged))

@@ -1,7 +1,7 @@
 //! GPU path tracing for the live board camera.
 
 use super::{
-    native::{Progress, Request},
+    native::{Progress, Request, SceneInput},
     scene::{self, Material},
 };
 use crate::editor_layout::HostId;
@@ -122,7 +122,7 @@ impl Worker {
 
     /// Start a frame from an immutable board and a copied camera. Geometry and image encoding
     /// both run off the editor thread. Cancelled results stay local to their original pane.
-    pub(super) fn start(&mut self, ctx: &Context, host: HostId, request: Request, project: Arc<Project>, pose: Pose) -> Result<(), String> {
+    pub(super) fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, pose: Pose) -> Result<(), String> {
         if self.pending.is_some() {
             return Err("Another ray-traced frame is rendering.".into());
         }
@@ -144,12 +144,13 @@ impl Worker {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let host = backend.host.get_or_init(|| solidcraft_gpu::path::host_on_adapter(&backend.adapter).map_err(|e| e.to_string()));
                     let host = host.as_ref().map_err(Clone::clone)?;
+                    let project = &input.project;
                     let scene = {
                         let mut cached = backend.scene.lock().map_err(|_| "The ray-traced scene cache is unavailable.")?;
-                        if cached.as_ref().is_none_or(|entry| !entry.matches(request, &project)) {
+                        if cached.as_ref().is_none_or(|entry| !entry.matches(request, project)) {
                             background.report("Building ray-tracing geometry…");
-                            let scene = build_scene(&project, request, &background_cancel)?;
-                            *cached = Some(CachedScene { request, project: Arc::downgrade(&project), scene });
+                            let scene = build_scene(project, request, input.fill.as_deref(), &background_cancel)?;
+                            *cached = Some(CachedScene { request, project: Arc::downgrade(project), scene });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
                     };
@@ -223,7 +224,12 @@ fn fit_image(pixels: egui::Vec2, max_edge: f64, max_pixels: u32) -> [u32; 2] {
 }
 
 /// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
-fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Result<ProductScene, String> {
+fn build_scene(
+    project: &Project,
+    request: Request,
+    fill: Option<&pcbcraft_engine::board::fill::Fill>,
+    cancel: &CancelToken,
+) -> Result<ProductScene, String> {
     cancel.check().map_err(|err| err.to_string())?;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
@@ -234,8 +240,7 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
         board,
         thickness.nm(),
         super::copper::RAYTRACE_OFFSET_MM,
-        request.visible_layers,
-        request.visibility,
+        scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill },
         |material, points, normals| {
             let output = &mut surfaces[material as usize];
             let vertex = output.positions.len() as u32;
@@ -433,6 +438,7 @@ mod tests {
             view: ViewId(0),
             target: project.board_target().unwrap(),
             revision: session.revision(),
+            fill_generation: None,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
@@ -460,11 +466,12 @@ mod tests {
             view: ViewId(0),
             target: board.target,
             revision: 0,
+            fill_generation: None,
             visible_layers: copper_layers,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();
-        let scene = build_scene(&project, request, &CancelToken::default()).unwrap();
+        let scene = build_scene(&project, request, None, &CancelToken::default()).unwrap();
         println!("Board scene build: {:?}", started.elapsed());
         let mut camera = Camera::default();
         camera.fit_aspect(&solidcraft_viewport::vec::Bounds { min: scene.bounds.min, max: scene.bounds.max }, 1.5);
@@ -496,7 +503,7 @@ mod tests {
             save_capture(&format!("{view}-studio.png"), &image);
         }
 
-        let finished = build_scene(&project, Request { visible_layers: u128::MAX, ..request }, &CancelToken::default()).unwrap();
+        let finished = build_scene(&project, Request { visible_layers: u128::MAX, ..request }, None, &CancelToken::default()).unwrap();
         for name in ["Solder mask", "Silkscreen"] {
             let mesh = &finished.meshes.iter().find(|mesh| mesh.name == name).unwrap().mesh;
             assert!(mesh.normals.iter().any(|normal| normal.z > 0.9));
@@ -523,7 +530,7 @@ mod tests {
         }
         if capture {
             let visibility = pcbcraft_chrome::render_workspace::Visibility { substrate: false, ..request.visibility };
-            let scene = build_scene(&project, Request { visibility, ..request }, &CancelToken::default()).unwrap();
+            let scene = build_scene(&project, Request { visibility, ..request }, None, &CancelToken::default()).unwrap();
             let copper = &scene.meshes[0].mesh;
             let rim = copper.normals.iter().enumerate().find(|(_, normal)| normal.z.abs() < 0.01).unwrap().0;
             let target = Vec3::new(copper.positions[rim].x, copper.positions[rim].y, 0.0);

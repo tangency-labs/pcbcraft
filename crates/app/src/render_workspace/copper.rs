@@ -37,24 +37,16 @@ pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
 }
 
 #[derive(Clone, Copy)]
-struct Face {
-    side: Side,
-    z: f64,
+pub(super) struct Face {
+    pub(super) side: Side,
+    pub(super) z: f64,
 }
 
-/// Emit selected layers in physical stack order. Hiding via lands does not close drill openings.
-pub(super) fn visit(
-    board: BoardView<'_>,
-    thickness_nm: i64,
-    offset_mm: f64,
-    visible_layers: u128,
-    visibility: Visibility,
-    mut emit: impl FnMut([Vec3; 3]),
-) -> Result<()> {
+/// Resolve selected copper faces through the same physical order for every copper primitive.
+pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64, visible_layers: u128) -> BTreeMap<uuid::Uuid, Face> {
     let front = Face { side: Side::Front, z: offset_mm };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
-    let stack = layers(board);
-    let faces: BTreeMap<_, _> = stack
+    stack
         .iter()
         .enumerate()
         .filter_map(|(index, layer)| {
@@ -71,7 +63,22 @@ pub(super) fn visit(
             };
             Some((layer.id, face))
         })
-        .collect();
+        .collect()
+}
+
+/// Emit selected layers in physical stack order. Hiding via lands does not close drill openings.
+pub(super) fn visit(
+    board: BoardView<'_>,
+    thickness_nm: i64,
+    offset_mm: f64,
+    visible_layers: u128,
+    visibility: Visibility,
+    mut emit: impl FnMut([Vec3; 3]),
+) -> Result<()> {
+    let front = Face { side: Side::Front, z: offset_mm };
+    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
+    let stack = layers(board);
+    let faces = visible_faces(&stack, thickness_nm, offset_mm, visible_layers);
     if !stack.is_empty() && faces.is_empty() {
         return Ok(());
     }

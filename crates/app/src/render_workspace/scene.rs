@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{
+    fill::Fill,
     setup::{Layer, LayerPurpose, Side},
     view::BoardView,
 };
@@ -47,6 +48,12 @@ impl Material {
     }
 }
 
+pub(super) struct Selection<'a> {
+    pub(super) layers: u128,
+    pub(super) visibility: Visibility,
+    pub(super) fill: Option<&'a Fill>,
+}
+
 /// Visit the full board or selected copper layers in millimeters relative to the board center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
 pub(super) fn visit(
@@ -54,10 +61,10 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
-    visible_layers: u128,
-    visibility: Visibility,
+    selection: Selection<'_>,
     mut emit: impl FnMut(Material, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
+    let Selection { layers: visible_layers, visibility, fill } = selection;
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
     let mut bounds = Bounds::EMPTY;
     for &p in &positions {
@@ -113,6 +120,9 @@ pub(super) fn visit(
     if visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias {
         super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
             .map_err(|err| err.to_string())?;
+    }
+    if let Some(fill) = fill {
+        super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |points| append(Material::Copper, points, None))?;
     }
     super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, points| append(material, points, None))
         .map_err(|err| err.to_string())?;

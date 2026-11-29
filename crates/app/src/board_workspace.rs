@@ -315,8 +315,8 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Board", &tools) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
-            Some(2) => self.refill_zones(),
-            Some(3) => self.unfill_zones(),
+            Some(2) => self.refill_zones(ui.ctx()),
+            Some(3) => self.unfill_zones(ui.ctx()),
             _ => {}
         }
     }
