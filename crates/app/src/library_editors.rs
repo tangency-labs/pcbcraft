@@ -1,5 +1,6 @@
 //! Library definitions are document workspaces, separate from project instances and history.
 mod canvas;
+pub(crate) use canvas::grid_ink;
 pub(super) mod courtyard;
 pub(super) mod editing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -643,7 +644,15 @@ impl Document {
         }
     }
     /// Compose cards and canvas from shared chrome while retaining a document-local camera.
-    fn show(&mut self, ui: &mut Ui, navigation: Navigation, active: bool, panel: &mut pcbcraft_chrome::workspace::panels::Panel) -> bool {
+    /// `grid` is the opacity and style the canvas paints its grid with.
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        navigation: Navigation,
+        grid: (u8, pcbcraft_chrome::grid::Style),
+        active: bool,
+        panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+    ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
             authoring::Region::Browser => self.browser(ui),
@@ -651,7 +660,7 @@ impl Document {
                 self.properties(ui, false);
                 expanded = pcbcraft_chrome::controls::button(ui, "More properties…").clicked();
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, active),
+            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
         });
         expanded || std::mem::take(&mut self.details_requested)
     }

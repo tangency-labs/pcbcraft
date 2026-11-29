@@ -224,6 +224,14 @@ impl Preferences {
         if visible { self.grid_opacity_percent } else { 0 }
     }
 
+    /// Grid opacity and style for the symbol and footprint editors: dots at the shared Grid
+    /// opacity, so 0% hides them as it hides the other grids. The schematic and PCB grid
+    /// switches stay with their workspaces; the PCB grid starts hidden, which would otherwise
+    /// leave the footprint editor without a visible grid. Painting only; snapping is unaffected.
+    pub(crate) fn definition_grid(self) -> (u8, grid::Style) {
+        (self.grid_opacity_percent, grid::Style::Dots)
+    }
+
     /// Resolve paper/canvas colours and effective grid visibility for a schematic view.
     /// These inputs affect painting only, never snapping or project geometry.
     pub(crate) fn schematic_display(self) -> crate::schematic_canvas::Display {
@@ -901,6 +909,18 @@ mod tests {
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").schematic_paper_background, PaperBackground::Uniform);
         let hidden = Preferences { grid_opacity_percent: 0, ..Preferences::default() };
         assert_eq!(Preferences::parse(&hidden.to_text()), hidden);
+    }
+
+    /// The symbol and footprint editors show their grid by default even though the PCB grid
+    /// starts hidden, follow the shared Grid opacity, and are hidden by 0% like the others (#616).
+    #[test]
+    fn definition_editor_grid_follows_the_shared_opacity() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.board_grid_style, grid::Style::Off);
+        assert_eq!(defaults.definition_grid(), (grid::OPACITY_DEFAULT, grid::Style::Dots));
+        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults };
+        assert_eq!(faded.definition_grid(), (35, grid::Style::Dots));
+        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults }.definition_grid().0, 0);
     }
 
     /// Theme defaults stay dynamic until explicitly overridden, and custom values remain

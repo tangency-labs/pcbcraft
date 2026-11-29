@@ -94,7 +94,8 @@ The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
 from 100% down to hidden at 0%, with **Reset** to go back; parts still snap to the
 same points. The opacity applies across views and windows and is kept with your
-preferences, not in the project. Schematic sheets sit on paper, and parts can still
+preferences, not in the project. The symbol and footprint editors always show
+their grid as dots at this opacity, independent of the PCB grid choice. Schematic sheets sit on paper, and parts can still
 be placed on the canvas around it. **Show grid
 outside paper** (on by default) continues the schematic grid there; turn it off
 for a clean surround. A new schematic starts with its whole sheet fitted into
