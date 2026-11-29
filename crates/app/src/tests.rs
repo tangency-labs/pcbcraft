@@ -32,6 +32,7 @@ mod cli_open;
 // Command search runs through the live MCP dispatcher, which the browser build has not.
 #[cfg(not(target_arch = "wasm32"))]
 mod command_search;
+mod component_table;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
@@ -138,6 +139,16 @@ pub(super) fn dual_led_copy() -> (tempfile::TempDir, std::path::PathBuf) {
 /// clicked at once, so no extra frame can change the UI.
 pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     queue_click(harness, label);
+    harness.run();
+}
+
+/// Hover a point, then press and release the primary button there in one frame, as a native
+/// click arrives; the harness queue would otherwise split the two over separate frames.
+pub(super) fn same_frame_click(harness: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    harness.input_mut().events.extend([button(true), button(false)]);
     harness.run();
 }
 
