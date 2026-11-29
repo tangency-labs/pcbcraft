@@ -46,6 +46,7 @@ selected. Turning it off clears a note selection; the notes stay visible.
 
 Copy, Cut, Duplicate and Paste carry notes with the rest of the selection, onto
 the same sheet or another one, and paste rotation turns them with the fragment.
+The paste preview shows each note where the click places it, turned the same way.
 Each pasted note gets a new identity. The schematic PDF export draws each note
 on its own sheet's page at its height and rotation.
 

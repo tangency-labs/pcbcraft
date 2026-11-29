@@ -164,6 +164,28 @@ fn copy_cut_and_paste_carry_text_across_sheets() {
     assert!(texts(&s, main).is_empty());
 }
 
+/// The paste preview places a note by the committed paste's rule: at a point and quarter turn
+/// it shows the note where clicking there commits it, and it refuses what the paste refuses.
+#[test]
+fn paste_preview_shows_notes_where_the_paste_commits_them() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let id = place(&mut s, sheet, "Preview me", 4 * G, 0);
+    let items = json!({"symbols":[],"wires":[],"texts":[id]});
+    let copied = s.execute("schematic.copy", &json!({"sheet":sheet.id(),"items":items,"expected_revision":s.revision()})).unwrap();
+    let clipboard = copied["clipboard"].as_str().unwrap().to_owned();
+    let at = crate::schematic::Point { x_nm: 10 * G, y_nm: 10 * G };
+    let fragment = crate::clipboard::Fragment::from_text(&clipboard).unwrap();
+    let preview = fragment.preview(s.project().unwrap(), s.next_object_id().unwrap(), &crate::clipboard::PasteOptions::default()).unwrap();
+    let shown = preview.at(at, 1).unwrap().texts().last().unwrap().clone();
+    apply(&mut s, "schematic.paste", json!({"sheet":sheet.id(),"text":clipboard,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":90}));
+    let committed = s.project().unwrap().texts().last().unwrap().clone();
+    assert_eq!((committed.at, committed.rotation), (at, 90));
+    assert_eq!((shown.at, shown.rotation), (committed.at, committed.rotation), "the preview matches the commit");
+    let outside = crate::schematic::Point { x_nm: crate::schematic::MAX_CENTER_NM + G, y_nm: 0 };
+    assert!(preview.at(outside, 0).is_err(), "a note outside the schematic area is refused, as the paste refuses it");
+}
+
 /// Notes are an optional `texts` record in the current sheet format: a sheet with notes reopens
 /// to the same bytes, sheets without notes keep their exact bytes, and deleting the last note
 /// keeps the format and restores the sheet's earlier bytes.

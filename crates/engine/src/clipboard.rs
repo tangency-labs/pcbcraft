@@ -109,6 +109,14 @@ pub(crate) fn transformed(point: Point, anchor: Point, at: Point, turns: u8) -> 
     Ok(point)
 }
 
+/// Move and turn one pasted note with the whole-group transform and check it again. The
+/// committed paste and its preview both use this, so they place notes by the same rule.
+pub(crate) fn transform_text(text: &mut crate::sheet_text::Text, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    text.at = transformed(text.at, anchor, at, turns)?;
+    text.rotation = (text.rotation + u16::from(turns % 4) * 90) % 360;
+    text.validate().map_err(invalid)
+}
+
 impl Fragment {
     /// Capture exactly the selected objects. Unselected endpoints become independent free endpoints;
     /// selected wire routes retain their full geometry and shared endpoint identities.
@@ -527,9 +535,7 @@ impl Fragment {
         for source in self.project.texts() {
             let mut copy = source.clone();
             copy.id = allocate(&mut cursor)?;
-            copy.at = transformed(source.at, self.anchor, at, options.quarter_turns)?;
-            copy.rotation = (copy.rotation + u16::from(options.quarter_turns % 4) * 90) % 360;
-            copy.validate().map_err(invalid)?;
+            transform_text(&mut copy, self.anchor, at, options.quarter_turns)?;
             selected.texts.insert(copy.object_id());
             new_texts.push(copy);
         }
