@@ -151,6 +151,28 @@ fn the_handoff_claims_only_what_it_asked_and_keeps_the_full_report() {
     }
 }
 
+/// On a short viewport the action row stays inside the dialog even while the fields scroll.
+#[test]
+fn issue_report_actions_stay_visible_on_a_short_viewport() {
+    let mut h = harness();
+    h.set_size(egui::vec2(360.0, 460.0));
+    h.state_mut().open_report();
+    h.run();
+    let save_before = h.get_by_label("Save report").rect();
+    let viewport = h.ctx.content_rect();
+    for label in ["Copy report", "Save report", "Continue on GitHub", "Close"] {
+        assert!(viewport.contains_rect(h.get_by_label(label).rect()), "{label} escaped the viewport");
+    }
+
+    h.get_by_role_and_label(Role::MultilineTextInput, "Technical details").scroll_to_me();
+    h.run();
+    assert_eq!(h.get_by_label("Save report").rect(), save_before);
+    h.get_by_label("Copy report").click();
+    h.run();
+    assert!(viewport.contains_rect(h.get_by_label(COPIED).rect()));
+    assert!(viewport.contains_rect(h.get_by_label("Save report").rect()));
+}
+
 /// Saving preserves the complete formatted draft without opening GitHub or copying to the clipboard.
 #[test]
 fn the_issue_report_can_be_saved_without_clipboard_or_github() {

@@ -216,37 +216,49 @@ pub(crate) const TOO_LONG: &str = "The report is too long for a link. Asked your
 pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
     draft.poll_save();
     let mut close = false;
-    let closing = shell::form_dialog_width(ctx, "issue_report", "Report an Issue", 520.0, |ui| {
-        form(ui, draft);
-        ui.horizontal_wrapped(|ui| {
-            if controls::button(ui, "Copy report").clicked() {
-                ui.ctx().copy_text(draft.text());
-                draft.notice = Some(COPIED.into());
+    let closing = shell::form_dialog_width(
+        ctx,
+        "issue_report",
+        "Report an Issue",
+        520.0,
+        draft,
+        |ui, draft| {
+            form(ui, draft);
+            if draft.notice.is_some() {
+                // Read-only: the copy is rebuilt from the answers every frame, so edits here are dropped.
+                let mut report = draft.text();
+                let label = "Full report";
+                ui.label(label);
+                controls::text_area(ui, label, egui::Id::unique("issue_report_full"), &mut report, 6, usize::MAX);
             }
-            if controls::enabled_button(ui, draft.saving.is_none(), "Save report").clicked() {
-                draft.save(ui.ctx());
-            }
-            if controls::enabled_button(ui, draft.can_continue(), "Continue on GitHub").clicked() {
-                let (url, complete) = issue_url(&draft.title(), &draft.body());
-                if !complete {
+        },
+        |ui, draft| {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if controls::button(ui, "Copy report").clicked() {
                     ui.ctx().copy_text(draft.text());
+                    draft.notice = Some(COPIED.into());
                 }
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                draft.notice = Some(if complete { OPENED } else { TOO_LONG }.into());
+                if controls::enabled_button(ui, draft.saving.is_none(), "Save report").clicked() {
+                    draft.save(ui.ctx());
+                }
+                if controls::enabled_button(ui, draft.can_continue(), "Continue on GitHub").clicked() {
+                    let (url, complete) = issue_url(&draft.title(), &draft.body());
+                    if !complete {
+                        ui.ctx().copy_text(draft.text());
+                    }
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    draft.notice = Some(if complete { OPENED } else { TOO_LONG }.into());
+                }
+                close = controls::button(ui, "Close").clicked();
+            });
+            if let Some(notice) = &draft.notice {
+                ui.label(shell::dim(notice.as_str()));
+            } else if !draft.can_continue() {
+                ui.label(shell::dim("Describe what happened to continue on GitHub."));
             }
-            close = controls::button(ui, "Close").clicked();
-        });
-        if let Some(notice) = &draft.notice {
-            ui.label(shell::dim(notice.as_str()));
-            // Read-only: the copy is rebuilt from the answers every frame, so edits here are dropped.
-            let mut report = draft.text();
-            let label = "Full report";
-            ui.label(label);
-            controls::text_area(ui, label, egui::Id::unique("issue_report_full"), &mut report, 6, usize::MAX);
-        } else if !draft.can_continue() {
-            ui.label(shell::dim("Describe what happened to continue on GitHub."));
-        }
-    });
+        },
+    );
     if closing || close { Outcome::Closed } else { Outcome::Open }
 }
 
@@ -258,7 +270,7 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
         draft.summary = limited(&draft.summary, MAX_SUMMARY);
     }
     for (label, id, value, rows) in [
-        ("What happened", "issue_report_description", &mut draft.description, 4),
+        ("What happened", "issue_report_description", &mut draft.description, 3),
         ("Steps to reproduce (optional)", "issue_report_steps", &mut draft.steps, 3),
         ("Expected result (optional)", "issue_report_expected", &mut draft.expected, 2),
     ] {
