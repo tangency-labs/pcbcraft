@@ -939,6 +939,8 @@ fn refused_manufacturer_part_names_unmet_requirements_in_words() {
     h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
     h.run();
     click(&mut h, "Illustrative Manufacturer · TEST-R100M-0603");
+    h.set_size(egui::vec2(1400.0, 440.0));
+    h.run();
     click(&mut h, "Apply");
     assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
     if let Some(raw) = h.query_by_label_contains("does_not_meet") {
@@ -946,6 +948,8 @@ fn refused_manufacturer_part_names_unmet_requirements_in_words() {
     }
     let refusal = h.query_by_label_contains("Resistance 100 mΩ does not meet 4.7 kΩ to 5.1 kΩ.").expect("unmet resistance in words");
     assert!(refusal.rect().max.y <= h.get_by_label("Apply").rect().min.y, "refusal hidden at {:?}", refusal.rect());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").scroll_to_me();
+    h.run();
     h.get_by_role_and_label(egui::Role::ComboBox, "Package").click();
     h.run();
     click(&mut h, "Unassigned");

@@ -18,6 +18,7 @@ pub(super) struct Edit {
     original_manufacturer: Option<pcbcraft_engine::library::parts::Reference>,
     drafts: BTreeMap<String, Draft>,
     error: Option<String>,
+    reveal_error: bool,
 }
 impl Edit {
     /// Parse a full candidate before sending any field to the shared engine.
@@ -66,6 +67,7 @@ impl PcbApp {
             original_manufacturer,
             drafts,
             error: None,
+            reveal_error: false,
         }));
     }
     /// Package, MPN and all typed requirement edits commit once; cancellation and errors preserve the snapshot.
@@ -169,7 +171,10 @@ impl PcbApp {
                 }
             }
             if let Some(error) = &edit.error {
-                ui.label(shell::error(error));
+                let refusal = ui.label(shell::error(error));
+                if std::mem::take(&mut edit.reveal_error) {
+                    refusal.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
         if action.primary {
@@ -210,6 +215,7 @@ impl PcbApp {
                 }
                 Err(error) => {
                     edit.error = Some(error);
+                    edit.reveal_error = true;
                     self.dialog = Dialog::NativePart(Box::new(edit));
                 }
             }
