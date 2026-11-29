@@ -146,6 +146,7 @@ impl PartsBrowser {
                         }
                     }
                 });
+            pcbcraft_chrome::shell::keep_dropdown_above(ui, &response.response);
             response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
         });
         match self.capture_part() {
@@ -189,6 +190,7 @@ impl PartsBrowser {
                         ui.selectable_value(&mut part.package, Some(id.clone()), &package.name);
                     }
                 });
+            pcbcraft_chrome::shell::keep_dropdown_above(ui, &response.response);
             response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
         });
     }

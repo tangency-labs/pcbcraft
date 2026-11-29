@@ -500,7 +500,7 @@ impl Document {
             let mut action = None;
             ui.horizontal(|ui| {
                 let label = ui.label("Unit");
-                egui::ComboBox::from_id_salt("symbol_unit")
+                let unit = egui::ComboBox::from_id_salt("symbol_unit")
                     .selected_text(&item.unit)
                     .show_ui(ui, |ui| {
                         for unit in std::iter::once(&item.unit).chain(item.other_units.keys()) {
@@ -509,8 +509,9 @@ impl Document {
                             }
                         }
                     })
-                    .response
-                    .labelled_by(label.id);
+                    .response;
+                pcbcraft_chrome::shell::keep_dropdown_above(ui, &unit);
+                unit.labelled_by(label.id);
                 if pcbcraft_chrome::controls::enabled_button(ui, item.other_units.len() < 31, "Add unit")
                     .on_hover_text("Add schematic unit")
                     .clicked()
