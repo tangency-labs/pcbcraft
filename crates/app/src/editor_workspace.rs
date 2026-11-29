@@ -1231,8 +1231,12 @@ impl PcbApp {
         }
         let (camera, fill, ink, opacity, style) = if let Some(definition) = view.definition {
             let Some(camera) = self.library_editors.view_camera(definition, id) else { return plain() };
-            let fill = if self.library_kind(definition) == Some(pcbcraft_engine::authoring::Kind::Footprint) { t.board_canvas } else { t.canvas };
-            (camera, fill, t.canvas_grid, pcbcraft_chrome::authoring::GRID_OPACITY, grid::Style::Dots)
+            // The margin continues the editor's own grid: same colour, opacity and style.
+            let kind = self.library_kind(definition).unwrap_or(pcbcraft_engine::authoring::Kind::Symbol);
+            let footprint = kind == pcbcraft_engine::authoring::Kind::Footprint;
+            let fill = if footprint { t.board_canvas } else { t.canvas };
+            let (opacity, style) = self.preferences.definition_grid();
+            (camera, fill, crate::library_editors::grid_ink(kind), opacity, style)
         } else if view.workspace == Workspace::Board {
             (&view.camera, t.board_canvas, t.board_grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
         } else if let Some(canvas) = view.camera.schematic_rect()
