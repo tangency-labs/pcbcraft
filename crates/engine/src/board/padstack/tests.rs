@@ -63,7 +63,7 @@ fn rejects_invalid_opposite_geometry_and_unsafe_placement() {
     assert_eq!(resolved.copper_land_on(*front), resolved.copper_land_on(*back));
 }
 
-fn placed_padstack() -> crate::Session {
+fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Session {
     use crate::board::definition::{PADSTACK_FORMAT, basic_components, read_saved, write_saved};
     use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session};
     use serde_json::json;
@@ -74,12 +74,13 @@ fn placed_padstack() -> crate::Session {
     definition.revision = 1;
     definition.format = PADSTACK_FORMAT.into();
     let pad = &mut definition.pads[0];
-    pad.shape = PadShape::Circle;
-    pad.width_nm = FRONT_LAND.width_nm;
-    pad.height_nm = FRONT_LAND.height_nm;
-    pad.corner_radius_nm = 0;
+    pad.shape = default.shape;
+    pad.width_nm = default.width_nm;
+    pad.height_nm = default.height_nm;
+    pad.rotation = default.rotation;
+    pad.corner_radius_nm = default.corner_radius_nm;
     pad.drill_nm = Some(DRILL_NM);
-    pad.opposite_copper = Some(LandGeometry { rotation: 0, ..OPPOSITE_LAND });
+    pad.opposite_copper = Some(opposite);
     definition.validate().unwrap();
     let file = write_saved(&definition).unwrap();
     assert_eq!(read_saved(&file).unwrap().as_ref(), &definition);
@@ -118,7 +119,7 @@ fn a_flip_that_would_detach_an_off_center_track_leaves_the_board_unchanged() {
     use crate::persistence::encode_packed;
     use serde_json::json;
 
-    let mut session = placed_padstack();
+    let mut session = placed_padstack(FRONT_LAND, LandGeometry { rotation: 0, ..OPPOSITE_LAND });
     let footprint = view(&session).footprints().next().unwrap();
     let pad = &footprint.pads[0];
     let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { panic!("expected physical layers") };
@@ -153,7 +154,7 @@ fn native_opposite_land_survives_offline_reopen_and_drills_once() {
     };
     use crate::persistence::{decode_packed, encode_packed};
 
-    let mut session = placed_padstack();
+    let mut session = placed_padstack(FRONT_LAND, LandGeometry { rotation: 0, ..OPPOSITE_LAND });
     outline(&mut session);
     let packed = encode_packed(session.snapshot().unwrap()).unwrap();
     let mut offline = Session::default();
@@ -195,6 +196,42 @@ fn native_opposite_land_survives_offline_reopen_and_drills_once() {
     let drill = output.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
     assert_eq!(drill.contents.lines().filter(|line| line.starts_with('X')).count(), 2);
     assert_eq!(encode_packed(offline.snapshot().unwrap()).unwrap(), packed);
+}
+
+#[test]
+fn opposite_obround_flash_and_mask_use_their_own_rotation() {
+    use crate::board::{drc::tests::outline, track::tests::view};
+    use serde_json::json;
+
+    let opposite = LandGeometry { shape: PadShape::Oval, height_nm: 1_500_000, rotation: 0, ..OPPOSITE_LAND };
+    for bottom in [false, true] {
+        let export = |rotation| {
+            let mut session = placed_padstack(LandGeometry { rotation, ..FRONT_LAND }, opposite);
+            outline(&mut session);
+            if bottom {
+                let footprint = view(&session).footprints().next().unwrap();
+                session
+                    .apply(
+                        crate::SET_FOOTPRINT_TRANSFORM,
+                        &json!({"footprint":footprint.id,"x_nm":footprint.position.x_nm,"y_nm":footprint.position.y_nm,
+                        "rotation":0,"side":"back","expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            let output = view(&session).fabrication_outputs().unwrap();
+            let (copper, mask) = if bottom { ("-Top.gbr", "-Mask_Top.gbr") } else { ("-Bottom.gbr", "-Mask_Bottom.gbr") };
+            [copper, mask].map(|suffix| output.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents.clone())
+        };
+
+        let baseline = export(0);
+        let rotated = export(25);
+        for ((file, baseline), function) in rotated.iter().zip(baseline).zip(["ComponentPad", "Material"]) {
+            let function = format!("%TA.AperFunction,{function}*%");
+            let lines: Vec<_> = file.lines().collect();
+            assert!(lines.windows(2).any(|pair| pair[0] == function && pair[1].contains("O,2.500000X1.500000*%")), "{file}");
+            assert_eq!(*file, baseline);
+        }
+    }
 }
 
 /// Optional overrides must be explicit and confined to a newer format and circular plated holes.

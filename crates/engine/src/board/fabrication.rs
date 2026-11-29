@@ -774,16 +774,15 @@ impl BoardView<'_> {
                 let definition = placement.and_then(|placed| self.project().board.definition_for(placed));
                 let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                 let reference = footprint.reference;
-                let cardinal_pads: BTreeSet<_> = definition
-                    .into_iter()
-                    .flat_map(|d| &d.pads)
-                    .filter(|pad| pad.rotation.is_multiple_of(90))
-                    .map(|pad| pad.number.as_str())
-                    .collect();
+                let pad_definitions: BTreeMap<_, _> = definition.into_iter().flat_map(|d| &d.pads).map(|pad| (pad.number.as_str(), pad)).collect();
                 let placed_cardinal = footprint.rotation.is_multiple_of(90);
                 footprint.pads.into_iter().filter_map(move |pad| {
                     pad.copper?;
-                    let cardinal = placed_cardinal && cardinal_pads.contains(pad.number.as_str());
+                    let definition = pad_definitions.get(pad.number.as_str());
+                    let default_cardinal = definition.is_some_and(|pad| pad.rotation.is_multiple_of(90));
+                    let opposite_cardinal = definition.and_then(|pad| pad.opposite_copper).is_some_and(|land| land.rotation.is_multiple_of(90));
+                    let opposite_layer = pad.opposite_copper.as_deref().map(|(layer, _)| *layer);
+                    let cardinal = move |layer| placed_cardinal && if opposite_layer == Some(layer) { opposite_cardinal } else { default_cardinal };
                     let has_pin = !unconnected.contains(pad.number.as_str());
                     let net = nets.pad_name(&footprint.id, &pad.number);
                     Some((pad, cardinal, reference.clone(), has_pin, net))
@@ -806,7 +805,8 @@ impl BoardView<'_> {
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
-                gerber.object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| gerber.pad(land, *cardinal, function))?;
+                gerber
+                    .object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| gerber.pad(land, cardinal(layer.id), function))?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
@@ -840,8 +840,10 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in &pads {
-                if let Some(land) = layer.and_then(|layer| pad.copper_land_on(layer)) {
-                    gerber.pad(land, *cardinal, ApertureFunction::Material)?;
+                if let Some(layer) = layer
+                    && let Some(land) = pad.copper_land_on(layer)
+                {
+                    gerber.pad(land, cardinal(layer), ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
@@ -854,8 +856,10 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole) {
-                if let Some(land) = layer.and_then(|layer| pad.copper_land_on(layer)) {
-                    gerber.pad(land, *cardinal, ApertureFunction::Material)?;
+                if let Some(layer) = layer
+                    && let Some(land) = pad.copper_land_on(layer)
+                {
+                    gerber.pad(land, cardinal(layer), ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
