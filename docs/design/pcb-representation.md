@@ -301,10 +301,12 @@ remain later work, but their references must use the same layer catalog.
 ### Native padstack plan
 
 [Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
-native contract. The first new construction will be a plated through-hole pad
-with different copper lands on the mounting and opposite faces and one finished
-hole. The pad number and terminal mapping belong to the pad as a whole. Each
-resolved land carries its own contour and center. The hole and its plated span
+native contract. The engine now models and resolves a circular plated
+through-hole pad with distinct concentric copper lands on its mounting and
+opposite faces. This core model is available to engine callers before the
+versioned footprint format accepts per-layer land overrides. The pad number and
+terminal mapping belong to the pad as a whole. Each resolved land carries its
+own contour and center. The hole and its plated span
 are resolved independently, so several lands on one pad cannot create several
 drill hits, and removing a land does not erase the barrel.
 
@@ -325,8 +327,8 @@ rendering, contact, clearance, routing, fills, and fabrication. A missing
 consumer must refuse the construction before it produces a misleading result.
 
 Manufacturing now queries the effective land by physical layer instead of
-separately testing layer membership and reading unqualified geometry. This is a
-read-path foundation using current simple pads. The versioned override, separate
+separately testing layer membership and reading unqualified geometry. The current
+fabrication path uses existing simple pads. The versioned override, separate
 mask and paste apertures, and per-layer contacts are subsequent work.
 
 ## Shared nets and cross-probing

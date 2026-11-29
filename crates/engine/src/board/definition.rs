@@ -275,7 +275,7 @@ fn text(value: &str, max: usize) -> bool {
 }
 
 /// Bound local rectangle geometry so rotation and translation cannot overflow board coordinates.
-fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
+pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
     (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&center.x_nm)
         && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&center.y_nm)
         && (1..=MAX_OFFSET_NM).contains(&width)
@@ -284,21 +284,26 @@ fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
 }
 
 impl RectPad {
+    /// Get the reusable shape shared by simple pads and individual padstack lands.
+    fn land(&self) -> super::padstack::LandGeometry {
+        super::padstack::LandGeometry {
+            width_nm: self.width_nm,
+            height_nm: self.height_nm,
+            rotation: self.rotation,
+            shape: self.shape,
+            corner_radius_nm: self.corner_radius_nm,
+        }
+    }
+
     /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
     fn valid(&self) -> bool {
-        rectangle(self.center, self.width_nm, self.height_nm, self.rotation)
-            && match self.shape {
-                PadShape::Rectangle => self.corner_radius_nm == 0,
-                PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
-                PadShape::Oval => self.corner_radius_nm == 0,
-                PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
-            }
-            && match (self.copper, self.drill_nm, self.plated_slot) {
-                (CopperBinding::ComponentSide, None, None) => true,
-                (CopperBinding::AllCopper, Some(diameter), None) => diameter > 0 && diameter < self.width_nm.min(self.height_nm),
-                (CopperBinding::AllCopper, None, Some(slot)) => self.encloses_slot(slot),
-                _ => false,
-            }
+        let land = self.land();
+        match (self.copper, self.drill_nm, self.plated_slot) {
+            (CopperBinding::ComponentSide, None, None) => land.valid(self.center),
+            (CopperBinding::AllCopper, Some(diameter), None) => super::padstack::PlatedPadStack::new(self.center, land, None, diameter).is_ok(),
+            (CopperBinding::AllCopper, None, Some(slot)) => land.valid(self.center) && self.encloses_slot(slot),
+            _ => false,
+        }
     }
 
     /// Copper must enclose the complete opening, not only its width. Positive but small
@@ -311,12 +316,7 @@ impl RectPad {
 
     /// Resolve the land's bounding corners in footprint coordinates. Use on validated pads.
     pub fn local_corners(&self) -> [Point; 4] {
-        let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
-        let (right, bottom) = (left + self.width_nm, top + self.height_nm);
-        [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
-            let (x_nm, y_nm) = super::rotate(x, y, self.rotation);
-            Point { x_nm: x_nm + self.center.x_nm, y_nm: y_nm + self.center.y_nm }
-        })
+        self.land().local_corners(self.center)
     }
 }
 

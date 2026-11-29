@@ -38,6 +38,7 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod padstack;
 mod pair_index;
 pub mod ratsnest;
 pub mod reference;
@@ -271,9 +272,7 @@ impl Footprint {
     /// then rotate. Quarter turns are exact; other whole-degree rotations round local offsets to
     /// the nearest nanometer without accumulation.
     pub(crate) fn point(&self, local: Point) -> Point {
-        let local_x = if self.bottom { -local.x_nm } else { local.x_nm };
-        let (x, y) = rotate(local_x, local.y_nm, self.rotation);
-        Point { x_nm: self.x_nm + x, y_nm: self.y_nm + y }
+        placed_point(Point { x_nm: self.x_nm, y_nm: self.y_nm }, self.rotation, self.bottom, local)
     }
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
@@ -375,6 +374,13 @@ pub fn rotate(x: i64, y: i64, degrees: u16) -> (i64, i64) {
     }
     let angle = f64::from(degrees).to_radians();
     ((x as f64 * angle.cos() + y as f64 * angle.sin()).round() as i64, (y as f64 * angle.cos() - x as f64 * angle.sin()).round() as i64)
+}
+
+/// Project a local footprint point, rounding once after the rotation.
+fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Point {
+    let local_x = if bottom { -local.x_nm } else { local.x_nm };
+    let (x, y) = rotate(local_x, local.y_nm, rotation);
+    Point { x_nm: origin.x_nm + x, y_nm: origin.y_nm + y }
 }
 
 /// Board-local placements and immutable definitions, indexed independently from view state.
