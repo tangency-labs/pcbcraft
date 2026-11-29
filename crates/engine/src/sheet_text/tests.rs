@@ -124,6 +124,20 @@ fn group_move_mirror_and_delete_include_selected_text() {
     assert!(s.apply("schematic.move_items", &stale).is_err());
 }
 
+/// A lone note mirrors about its exact anchor on either axis, also off the grid, so the
+/// lettering flips sides without the anchor moving to a grid-snapped pivot.
+#[test]
+fn mirroring_one_off_grid_note_keeps_its_exact_anchor() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let at = json!({"x_nm":300_000,"y_nm":-700_000});
+    let id = place(&mut s, sheet, "Off grid", 300_000, -700_000);
+    for axis in ["horizontal", "vertical"] {
+        apply(&mut s, "schematic.mirror_items", json!({"items":{"symbols":[],"wires":[],"texts":[id]},"axis":axis}));
+        assert_eq!(texts(&s, sheet)[0]["at"], at, "{axis}");
+    }
+}
+
 /// Copy and paste carry notes to another sheet with new IDs, the paste rotation turning them,
 /// and cut removes them from the source. Each paste is one undo step.
 #[test]

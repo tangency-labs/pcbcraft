@@ -310,12 +310,20 @@ impl Selection {
     /// vertices, so one symbol keeps its origin as Mirror Symbol does. Doubling keeps an odd span
     /// exact. A reflected group's doubled center lies as far past the pivot as the original lay
     /// before it, so a tie on one side is a tie on the other and both round to the same even
-    /// step: a repeated mirror reuses the pivot even for half-grid positions.
+    /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
+    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
             MirrorAxis::Vertical => point.y_nm,
         };
+        if let Some(id) = self.single_text() {
+            let text =
+                project.texts().iter().find(|text| text.id == id).ok_or_else(|| CommandError::InvalidParams("missing selected text".to_owned()))?;
+            return coordinate(text.at)
+                .checked_mul(2)
+                .ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()));
+        }
         let symbols = project.symbols().iter().filter(|symbol| self.symbols.contains(&symbol.id())).map(|symbol| symbol.position);
         let labels = project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())).map(|label| label.at);
         let routes = project.wires().iter().filter(|wire| self.wires.contains(&wire.id())).flat_map(|wire| project.wire_path(wire));
