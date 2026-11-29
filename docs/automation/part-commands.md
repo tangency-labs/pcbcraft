@@ -50,7 +50,8 @@ step, for a component table or an agent. `edits` holds one row per
 result. Each row takes optional `reference`, `value`, `fields` and `footprint`;
 what a row omits is kept. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
-`null` to remove that field; fields a row does not name keep their content.
+`null` to remove that field and its saved appearance on every placed unit.
+Fields a row does not name keep their content.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,
@@ -67,3 +68,11 @@ applying any edits. Use fewer rows or a headless session for a large report.
 A request that changes nothing adds no undo step. A read-only session refuses
 both modes. Rows address the project's single circuit use;
 references per repeated sheet occurrence are not part of this command.
+
+`part.inspect_fields` reads the same rows without changing anything, also in a
+read-only session. The reply is `{revision, components}` in project order, one entry
+per physical component: `component`, `reference`, `value` (as the symbol inspector
+shows it), `units` (placed schematic units), `fields` (field ID to `{name, value}`)
+and `footprint` (`library`, `definition`, `definition_revision` and the definition's
+`name`, or null when no package is assigned). The editor's component table shows these
+rows.
