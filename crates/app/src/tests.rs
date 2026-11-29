@@ -139,6 +139,16 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.run();
 }
 
+/// Hover a point, then press and release the primary button there in one frame, as a native
+/// click arrives; the harness queue would otherwise split the two over separate frames.
+pub(super) fn same_frame_click(harness: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    harness.input_mut().events.extend([button(true), button(false)]);
+    harness.run();
+}
+
 /// Bring the named control into view and queue its click so the caller can wait for the result.
 pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     let layout = label.strip_prefix("Arrangement ").filter(|name| *name != "name");
