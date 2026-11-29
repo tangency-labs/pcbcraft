@@ -168,6 +168,16 @@ impl Worker {
         Ok(())
     }
 
+    /// Reserve the real worker slot with a test-controlled completion channel and no GPU dependency.
+    #[cfg(test)]
+    pub(super) fn test_pending_frame(&mut self, ctx: &Context, host: HostId, request: Request) -> mpsc::Sender<Outcome> {
+        assert!(self.pending.is_none());
+        let (sender, receiver) = mpsc::channel();
+        let progress = Progress::new(ctx, host, "Building test frame…");
+        self.pending = Some(Pending { request, cancel: CancelToken::default(), receiver, progress });
+        sender
+    }
+
     /// Return completed work and release the slot. Explicitly cancelled images are discarded
     /// even when cancellation races with the worker's final publication.
     pub(super) fn poll(&mut self) -> Option<(Request, Option<Outcome>)> {

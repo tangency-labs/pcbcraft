@@ -459,21 +459,24 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Only the active board revision may publish. Turning tracing off invalidates even a
-    /// completion already sent by the worker.
+    /// Release the matching pane's pending frame when the worker exits. Publish images and
+    /// errors only while tracing is enabled and the board and fill still match.
     fn poll_board_image(&mut self, ctx: &Context) {
         let Some(request) = self.render_worker.raytrace.request() else { return };
-        let state = self.views.view_mut(request.view).and_then(|view| view.render.as_mut());
-        let current = request.source_is_current(&self.session)
-            && state.as_ref().is_some_and(|state| state.trace.enabled && state.trace.pending && state.request == Some(request));
+        let state = self
+            .views
+            .view_mut(request.view)
+            .and_then(|view| view.render.as_mut())
+            .filter(|state| state.trace.pending && state.request == Some(request));
+        let current = state.as_ref().is_some_and(|state| state.trace.enabled) && request.source_is_current(&self.session);
         if !current {
             self.render_worker.raytrace.cancel(request);
         }
         let Some((_, result)) = self.render_worker.raytrace.poll() else { return };
-        if current && let Some(state) = state {
+        if let Some(state) = state {
             let trace = &mut state.trace;
             trace.pending = false;
-            match result {
+            match result.filter(|_| current) {
                 Some(Ok(image)) if trace.submitted.is_some() => {
                     trace.texture = Some(ctx.load_texture("Ray-traced board", image, egui::TextureOptions::LINEAR));
                 }
@@ -1169,6 +1172,39 @@ mod tests {
         wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some_and(|ready| ready != generation));
         assert_preview_empty(&h, false);
         assert_eq!(h.state().session.revision(), revision);
+    }
+
+    /// A discarded frame releases the pane and its submitted pose even if the fill changes back before a redraw.
+    #[test]
+    fn stale_trace_completion_allows_retry_at_the_same_pose() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let request = Request { fill_generation: None, ..state.request.unwrap() };
+        let pose = raytrace::Pose::for_viewport(state.camera, egui::vec2(900., 600.));
+        let started = Instant::now();
+        state.request = Some(request);
+        state.trace = LiveTrace { enabled: true, pose: Some((pose, started)), submitted: Some(pose), pending: true, ..LiveTrace::default() };
+
+        let sender = app.render_worker.raytrace.test_pending_frame(&ctx, app.views.host, request);
+        assert!(!request.source_is_current(&app.session));
+        app.poll_board_image(&ctx);
+        assert!(app.views.active.render.as_ref().unwrap().trace.pending, "cancellation still holds the slot until completion");
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::BLACK);
+        sender.send(Ok(image)).unwrap();
+        app.poll_board_image(&ctx);
+        app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
+
+        assert!(request.source_is_current(&app.session));
+        assert!(app.render_worker.raytrace.request().is_none());
+        let trace = &app.views.active.render.as_ref().unwrap().trace;
+        assert!(!trace.pending);
+        assert!(trace.texture.is_none());
+        assert!(trace.error.is_none());
+        assert_eq!(trace.settle_remaining(started + LiveTrace::SETTLE), Some(Duration::ZERO));
     }
 
     #[test]
