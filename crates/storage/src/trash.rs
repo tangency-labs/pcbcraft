@@ -54,7 +54,7 @@ pub(crate) fn wait_for_trash(command: &mut std::process::Command, timeout: std::
 /// Wait up to `timeout` for a started trash subprocess. On timeout or a failed status check the
 /// process is killed and reaped, and the error says the folder must be inspected, because the
 /// platform may have moved it before the process ended.
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "windows"))]
+#[cfg(any(unix, windows))]
 fn wait_for_child(child: &mut std::process::Child, timeout: std::time::Duration) -> Result<std::process::ExitStatus, String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
