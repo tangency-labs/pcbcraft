@@ -16,6 +16,7 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 }
 
 mod paths;
+mod shape_handles;
 use paths::DefinitionPath;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +73,13 @@ pub(super) enum Tool {
     EditPath {
         object: u64,
         drag: PathDrag,
+        revision: u64,
+    },
+    /// Dragging one handle of a selected rectangle or circle; release commits one edit.
+    ResizeShape {
+        object: u64,
+        handle: shape_handles::Handle,
+        original: Primitive,
         revision: u64,
     },
     VertexMenu {
@@ -753,7 +761,8 @@ impl Document {
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
             grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
         }
-        let path_cancelled = matches!(self.tool, Tool::EditPath { revision, .. } if revision != self.session.revision()
+        // Vertex and resize drags end on a newer revision, focus loss, Escape or a right click.
+        let path_cancelled = matches!(self.tool, Tool::EditPath { revision, .. } | Tool::ResizeShape { revision, .. } if revision != self.session.revision()
             || !active || !ui.is_enabled()
             || ui.input(|input| input.key_pressed(egui::Key::Escape) || input.pointer.secondary_pressed()));
         let cancelled_path = path_cancelled.then(|| std::mem::take(&mut self.tool));
@@ -786,7 +795,24 @@ impl Document {
                     let handle = canvas.handle(start, path);
                     (handle.is_some() || canvas.hit_body(start, path)).then(|| (id, PathDrag::new(canvas, path, start, handle)))
                 });
-            if show_courtyard
+            // A handle of the single selected rectangle or circle wins over moving the object.
+            let resize = self
+                .selected
+                .filter(|_| self.selection.len() == 1)
+                .filter(|_| response.drag_started_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift || i.modifiers.command))
+                .and_then(|id| {
+                    let original = item.objects.get(&id)?;
+                    let handle = shape_handles::handles(original)
+                        .into_iter()
+                        .map(|(handle, at)| (handle, start.distance(self.camera.screen(at, area))))
+                        .filter(|(_, distance)| *distance <= courtyard::VERTEX_PICK_RADIUS)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))?
+                        .0;
+                    Some((id, handle, original.clone()))
+                });
+            if let Some((object, handle, original)) = resize {
+                self.tool = Tool::ResizeShape { object, handle, original, revision: self.session.revision() };
+            } else if show_courtyard
                 && let Some((object, pts, _)) = self.selected_courtyard(&item)
                 && let Some(vertex) = courtyard::pick_vertex(pts, &self.camera, area, start)
                 && let Some(original) = item.objects.get(&object).cloned()
@@ -866,6 +892,13 @@ impl Document {
                         }
                     }
                 }
+                Tool::ResizeShape { handle, original, .. } => match shape_handles::resized(original, *handle, at) {
+                    Ok(primitive) => vec![primitive],
+                    Err(_) => {
+                        drag_invalid = Some(at);
+                        Vec::new()
+                    }
+                },
                 Tool::Draw { kind: Place::Courtyard, .. } => Vec::new(),
                 Tool::Draw { kind, start, .. } => self.placement_primitive(&item, *kind, start.unwrap_or(at), at).into_iter().collect(),
                 Tool::Polyline { points, .. } => {
@@ -961,6 +994,13 @@ impl Document {
                             .first()
                             .cloned()
                             .ok_or("No outline preview.".into())
+                            .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive }));
+                        self.tool = Tool::Select;
+                        result
+                    }
+                    Tool::ResizeShape { object, handle, original, revision } => {
+                        // An invalid size keeps the original; the error says why.
+                        let result = shape_handles::resized(&original, handle, at)
                             .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive }));
                         self.tool = Tool::Select;
                         result
@@ -1066,7 +1106,9 @@ impl Document {
                     self.tool = Tool::Select;
                 }
             }
-        } else if response.drag_stopped() || matches!(self.tool, Tool::EditPath { .. }) && !ui.input(|i| i.pointer.primary_down()) {
+        } else if response.drag_stopped()
+            || matches!(self.tool, Tool::EditPath { .. } | Tool::ResizeShape { .. }) && !ui.input(|i| i.pointer.primary_down())
+        {
             self.tool = Tool::Select;
         }
         if keyboard_active && over {
@@ -1186,7 +1228,7 @@ impl Document {
             .filter(|(_, p)| !is_courtyard(p) && filled(p))
             .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
         let is_moving = |id: &u64| {
-            matches!(&self.tool, Tool::Move { object, .. } | Tool::DragCourtyardVertex { object, .. } if object == id)
+            matches!(&self.tool, Tool::Move { object, .. } | Tool::DragCourtyardVertex { object, .. } | Tool::ResizeShape { object, .. } if object == id)
                 || matches!(&self.tool, Tool::MoveGroup { objects, .. } if objects.contains(id))
         };
         for (id, p) in objects {
@@ -1196,6 +1238,9 @@ impl Document {
                     && let Some(path) = DefinitionPath::of(p)
                 {
                     board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+                }
+                if self.selected == Some(*id) && self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
+                    board::drawing_vertices(&painter, shape_handles::handles(p).into_iter().map(|(_, at)| self.camera.screen(at, area)));
                 }
             }
         }
@@ -1208,6 +1253,9 @@ impl Document {
         }
         for p in &preview {
             paint(&painter, p, &self.camera, area, true);
+            if matches!(self.tool, Tool::ResizeShape { .. }) {
+                board::drawing_vertices(&painter, shape_handles::handles(p).into_iter().map(|(_, at)| self.camera.screen(at, area)));
+            }
             if path_preview.is_some()
                 && let Some(path) = DefinitionPath::of(p)
             {
@@ -1578,6 +1626,72 @@ mod tests {
         for offset in [-200_000, 200_000] {
             assert!(samples.contains(&Point { x_nm: center.x_nm + offset, y_nm: center.y_nm + offset }));
         }
+    }
+
+    /// Press at `from`, move to `to` and, unless `cancel`, release there; with `cancel`, press
+    /// Escape before the release, as a user abandoning the drag would.
+    fn drag(h: &mut egui_kittest::Harness<'_, crate::PcbApp>, from: egui::Pos2, to: egui::Pos2, cancel: bool) {
+        h.hover_at(from);
+        h.run();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run();
+        h.hover_at(to);
+        h.run();
+        if cancel {
+            h.key_press(egui::Key::Escape);
+            h.run();
+        }
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run();
+    }
+
+    /// Dragging a corner handle of the selected symbol body resizes it to the grid in one
+    /// undoable edit; Escape during a drag leaves the rectangle and its history unchanged (#617).
+    #[test]
+    fn rectangle_handle_drag_snaps_commits_once_and_escape_cancels() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let body = {
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let item = doc.session.snapshot();
+            let body = *item.objects.iter().find(|(_, p)| shape_handles::handles(p).len() == 8).expect("a new symbol has a rectangular body").0;
+            doc.select(Some(body)).unwrap();
+            body
+        };
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let area = h.get_by_label("Library canvas").rect();
+        let corner = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+            let item = h.state().library_editors.documents[&id].session.snapshot();
+            // Handles 0 and 2 are the minimum and maximum corners.
+            let handles = shape_handles::handles(&item.objects[&body]);
+            (handles[0].1, handles[2].1)
+        };
+        let (min, max) = corner(&h);
+        let revision = h.state().library_editors.documents[&id].session.revision();
+        let (from, to, step) = {
+            let doc = &h.state().library_editors.documents[&id];
+            let step = doc.camera.snap_nm();
+            // Aim a little off the grid; the release must land on it.
+            let target = Point { x_nm: max.x_nm + 2 * step + step / 3, y_nm: max.y_nm + step + step / 3 };
+            (doc.camera.screen(max, area), doc.camera.screen(target, area), step)
+        };
+
+        drag(&mut h, from, to, true);
+        assert_eq!(corner(&h), (min, max));
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+        assert!(matches!(h.state().library_editors.documents[&id].tool, Tool::Select));
+
+        drag(&mut h, from, to, false);
+        let (resized_min, resized_max) = corner(&h);
+        assert_eq!(resized_min, min);
+        assert_eq!(resized_max, Point { x_nm: max.x_nm + 2 * step, y_nm: max.y_nm + step });
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
+        crate::tests::click(&mut h, "Undo Library Edit");
+        assert_eq!(corner(&h), (min, max));
     }
 
     /// Rotating an uncommitted pin preview must not consume or skip an electrical number.
