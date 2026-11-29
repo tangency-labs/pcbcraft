@@ -164,6 +164,10 @@ camera in place. Mask and silkscreen use their PCB Layout layer colors.
 Copper uses a metallic finish by default. Turn on **Use layout colors for copper**
 to distinguish tracks, pours and lands by layer.
 
+The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
+the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and
+[outer copper and a bottom pour with the layer controls visible](book/images/board-3d-bga-layer-inspection.png).
+
 The preview and the [STEP assembly builder](design/geometry-kernel.md#board-assembly)
 use the same board/1 frame, with Z = 0 at the finished top surface. The builder
 accepts component models and footprint bindings from its caller. The
