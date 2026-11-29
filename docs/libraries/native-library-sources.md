@@ -70,8 +70,12 @@ folder, counts native item revisions and explains that projects keep their
 pinned copies. Pending editor changes from that library block deletion. The
 host rechecks the source and folder before moving it to system trash; failure
 retains the registration and reports an error. Linux/FreeBSD use the desktop
-`gio trash` service, macOS uses Finder, and Windows uses the recycle-bin API
-through PowerShell. An unavailable service has no permanent-delete fallback.
+`gio trash` service, macOS uses Finder, and Windows uses the Shell file operation
+API through Windows PowerShell. An unavailable service has no permanent-delete fallback.
+On Windows, PCBcraft counts the move as done only when the Shell confirms a new
+Recycle Bin entry. Where Windows would delete permanently instead (network drives,
+UNC paths, folders over the Recycle Bin size limit), the folder is kept and the
+error says so (#630).
 Built-in libraries cannot be refreshed, relocated, removed or deleted.
 
 For an individual generic or orderable part, return to **Browse**, select its row

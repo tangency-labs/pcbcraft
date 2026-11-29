@@ -86,7 +86,7 @@ impl PcbApp {
                     .as_ref()
                     .and_then(|id| edit.selection.resolved.definition.packages.get(id))
                     .map_or("Unassigned", |package| package.name.as_str());
-                egui::ComboBox::from_id_salt("native_package")
+                let response = egui::ComboBox::from_id_salt("native_package")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(label)
@@ -96,8 +96,9 @@ impl PcbApp {
                             ui.selectable_value(&mut edit.selection.package, Some(id.clone()), &package.name);
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
+                    .response;
+                shell::keep_dropdown_above(ui, &response);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
             });
             properties::field(ui, "Manufacturer part", |ui| {
                 let label = edit
@@ -111,7 +112,7 @@ impl PcbApp {
                     records.retain(|record| record.reference() != current.reference());
                     records.push(current.clone());
                 }
-                egui::ComboBox::from_id_salt("native_manufacturer")
+                let response = egui::ComboBox::from_id_salt("native_manufacturer")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(label)
@@ -127,8 +128,9 @@ impl PcbApp {
                             }
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
+                    .response;
+                shell::keep_dropdown_above(ui, &response);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
             });
             if let Some(category) = &edit.selection.resolved.category {
                 properties::section(ui, "Design requirements");

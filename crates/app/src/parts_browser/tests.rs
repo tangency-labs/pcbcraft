@@ -1,5 +1,8 @@
 use super::*;
-use crate::{PcbApp, tests::click};
+use crate::{
+    PcbApp,
+    tests::{click, same_frame_click},
+};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -760,6 +763,37 @@ fn native_part_catalog_and_requirements_use_shared_transactions() {
 }
 
 /// Original part fixtures are shared across catalog identity and native-selection workflows.
+/// A dropdown reopened in the part dialog after a click in the dialog opens above it and takes
+/// the pick: the Tolerance operator moves from At most to Range.
+#[test]
+fn a_reopened_tolerance_dropdown_takes_the_new_pick() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    let documents = native_documents();
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    h.state_mut().begin_footprint_assignment(None);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    let tolerance = h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").rect().center();
+    same_frame_click(&mut h, tolerance);
+    let at_most = h.get_by_label("At most").rect().center();
+    same_frame_click(&mut h, at_most);
+    let value = h.get_by_role_and_label(egui::Role::TextInput, "Tolerance value").rect().center();
+    same_frame_click(&mut h, value);
+    let tolerance = h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").rect().center();
+    same_frame_click(&mut h, tolerance);
+    let range = h.get_all_by_label("Range").last().unwrap().rect().center();
+    same_frame_click(&mut h, range);
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)), "the pick closed the dialog: {:?}", h.state().dialog);
+    assert_eq!(h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").value().as_deref(), Some("Range"), "the pick was missed");
+}
+
 fn native_documents() -> library::sources::Documents {
     [
         ("library.json", include_str!("../../../../examples/native-parts/library.json")),
