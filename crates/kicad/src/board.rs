@@ -21,7 +21,8 @@ pub struct BoardFootprints {
 /// One placed footprint, including its optional link back to the schematic.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Footprint {
-    pub library_id: String,
+    /// Absent for an unlinked footprint.
+    pub library_id: Option<String>,
     pub reference: String,
     pub layer: String,
     pub at: Pose,
@@ -149,7 +150,10 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     };
     let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
     let bad = |field: &str| Error::InvalidRecord(format!("footprint {reference} has an invalid or missing {field}"));
-    let library_id = node.text(0).filter(|name| !name.is_empty()).ok_or_else(|| bad("library identifier"))?.to_owned();
+    let library_id = match node.args().first() {
+        Some(Node::Atom(name)) if matches!(name.as_ref(), "locked" | "placed") => None,
+        _ => node.text(0).filter(|name| !name.is_empty()).map(str::to_owned),
+    };
     let layer = required_word(node, "layer").map_err(bad)?.to_owned();
     let at = unique(node, "at").map_err(bad)?.and_then(pose).ok_or_else(|| bad("position"))?;
     let uuid = source_id(node).map_err(bad)?;
@@ -168,34 +172,45 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         {
             notes.add("custom or altered pad shape geometry left out");
         }
-        if pad.args().iter().any(|item| {
-            matches!(
-                item.head(),
-                Some(
-                    "solder_mask_margin"
-                        | "solder_paste_margin"
-                        | "solder_paste_margin_ratio"
-                        | "remove_unused_layers"
-                        | "remove_unused_layer"
-                        | "keep_end_layers"
-                        | "zone_connect"
-                        | "thermal_bridge_angle"
-                        | "thermal_gap"
-                        | "thermal_width"
-                        | "clearance"
-                )
-            )
-        }) {
+        if has_manufacturing_settings(pad) {
             notes.add("additional pad manufacturing settings left out");
         }
         pads.push(parsed);
     }
+    if has_manufacturing_settings(node) {
+        notes.add("footprint manufacturing settings left out");
+    }
     for item in node.args() {
-        if item.head().is_some_and(|name| name.starts_with("fp_")) {
+        let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
+        if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
             notes.add("footprint artwork left out");
         }
     }
     Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, pads })
+}
+
+/// Identify settings that require separate conversion at the footprint or pad level.
+fn has_manufacturing_settings(node: &Node<'_>) -> bool {
+    node.args().iter().any(|item| {
+        matches!(
+            item.head(),
+            Some(
+                "solder_mask_margin"
+                    | "solder_paste_margin"
+                    | "solder_paste_margin_ratio"
+                    | "solder_paste_ratio"
+                    | "remove_unused_layers"
+                    | "remove_unused_layer"
+                    | "keep_end_layers"
+                    | "zone_connect"
+                    | "zone_connection"
+                    | "thermal_bridge_angle"
+                    | "thermal_gap"
+                    | "thermal_width"
+                    | "clearance"
+            )
+        )
+    })
 }
 
 /// Read physical pad geometry, retaining source numbering and attachment as separate data.

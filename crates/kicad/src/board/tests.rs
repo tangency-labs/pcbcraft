@@ -63,3 +63,35 @@ fn refuses_missing_malformed_or_repeated_geometry_with_source_address() {
     }
     assert_eq!(read_board_footprints("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
 }
+
+#[test]
+fn retains_unlinked_footprints_even_with_placement_flags() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint (layer "F.Cu") (at 1 2) (property "Reference" "H1"))
+        (footprint locked (layer "F.Cu") (at 3 4) (property "Reference" "H2"))
+        (footprint "" (layer "B.Cu") (at 5 6) (property "Reference" "H3"))
+        (footprint "locked" (layer "B.Cu") (at 7 8) (property "Reference" "H4")))"#;
+    let board = read_board_footprints(source).unwrap();
+    assert_eq!(board.footprints.iter().map(|fp| fp.library_id.as_deref()).collect::<Vec<_>>(), [None, None, None, Some("locked")]);
+    assert_eq!(board.footprints[0].reference, "H1");
+    assert_eq!(board.footprints[0].at.position, Point { x_nm: 1_000_000, y_nm: 2_000_000 });
+}
+
+#[test]
+fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Marker" (layer "F.Cu") (at 1 2)
+          (solder_mask_margin 0.2)
+          (property "Reference" "TP1" (at 0 1 0) (layer "F.SilkS") (effects (font (size 1 1))))
+          (property "Value" "marker")
+          (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
+        (footprint "Own:Marker" (layer "F.Cu") (at 3 4)
+          (property "Reference" "TP2")
+          (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.1))))"#;
+    let board = read_board_footprints(source).unwrap();
+    assert_eq!(board.footprints[0].reference, "TP1");
+    assert_eq!(
+        board.notes.iter().collect::<Vec<_>>(),
+        [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1), ("footprint manufacturing settings left out", 1),]
+    );
+}
