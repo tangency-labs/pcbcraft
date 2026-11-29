@@ -139,6 +139,26 @@ fn command_search_box_does_not_move_when_a_hint_or_reason_appears() {
     assert_eq!(places(&h), plain, "the reason does not move the box");
 }
 
+/// Typing after the list was scrolled down brings the new first match, which Enter would run,
+/// back into view instead of leaving it above the visible part of the list.
+#[test]
+fn typing_after_scrolling_shows_the_match_enter_runs() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    search(&mut h, "");
+    for _ in 0..40 {
+        h.key_press(Key::ArrowDown);
+    }
+    h.run();
+    h.input_mut().events.push(egui::Event::Text("e".into()));
+    h.run();
+    let Dialog::CommandSearch(search) = &h.state().dialog else { panic!("the box stays open") };
+    let title = search.highlighted().expect("a command matches").to_owned();
+    let field = h.get_by_label("Search commands").rect();
+    let row = h.get_by_label(&title).rect();
+    assert!(row.min.y >= field.max.y, "the highlighted {title} at {row:?} is above the list under the field at {field:?}");
+}
+
 /// Commands run with the live connection's refusals: New Project is refused while the open
 /// project has unsaved changes, the box says why, and the project is kept.
 #[test]

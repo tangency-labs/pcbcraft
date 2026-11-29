@@ -110,6 +110,12 @@ impl Search {
     pub(super) fn ids(&self) -> Vec<&str> {
         self.entries.iter().map(|entry| entry.id.as_str()).collect()
     }
+
+    /// The title of the highlighted match, the one Enter acts on.
+    #[cfg(test)]
+    pub(super) fn highlighted(&self) -> Option<&str> {
+        self.entry(self.index).map(|entry| entry.title.as_str())
+    }
 }
 
 /// Show the values hint or the reason a command did not run in a slot two text lines high that
@@ -151,7 +157,8 @@ impl PcbApp {
             let before = search.query.clone();
             let focus = std::mem::take(&mut search.focus);
             controls::command_search_field(ui, &mut search.query, search.error.is_some(), focus);
-            if search.query != before {
+            let query_changed = search.query != before;
+            if query_changed {
                 search.index = 0;
                 search.error = None;
             }
@@ -170,7 +177,8 @@ impl PcbApp {
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.5).auto_shrink([false, false]).show(ui, |ui| {
                 for (row, entry) in matches.iter().filter_map(|&position| search.entries.get(position)).enumerate() {
                     let response = controls::command_search_row(ui, highlight, &entry.title, &entry.id, row == search.index, !entry.needs.is_empty());
-                    if row == search.index && (up || down) {
+                    // A new query moves the highlight to the first match, which may sit above a scrolled list.
+                    if row == search.index && (up || down || query_changed) {
                         response.scroll_to_me(None);
                     }
                     if response.clicked() {
