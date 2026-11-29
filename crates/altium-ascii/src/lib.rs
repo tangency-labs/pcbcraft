@@ -1,4 +1,4 @@
-//! A bounded, read-only reader for Altium's plain-text (ASCII) board and schematic saves.
+//! A bounded, read-only reader for Altium's plain-text (ASCII) schematic saves.
 //!
 //! The reader never writes its input and never panics on damaged data: every limit is checked
 //! before the memory it bounds is allocated, and a truncated or malformed record is reported

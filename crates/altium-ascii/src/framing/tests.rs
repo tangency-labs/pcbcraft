@@ -60,6 +60,36 @@ fn three_records_split_into_three_records_with_their_properties() {
     assert_eq!(records[1].properties()[2].offset(), 48);
 }
 
+/// The layout of the schematic saves we inspected: a header line without a record kind, then
+/// one record per line, each starting with `|`.
+#[test]
+fn a_header_line_then_one_record_per_line_frames_line_by_line() {
+    let text = b"|HEADER=Synthetic sheet|COUNT=3\r\n\
+|KIND=Part|NAME=R1\r\n\
+|KIND=Pin|OWNER=0|NAME=1\r\n\
+|KIND=Note|LABEL=three words here\r\n";
+    let (records, error) = frame(text);
+    assert!(error.is_none(), "{error:?}");
+    let kinds: Vec<_> = records.iter().map(Record::kind).collect();
+    assert_eq!(kinds, vec![None, Some(&b"Part"[..]), Some(&b"Pin"[..]), Some(&b"Note"[..])]);
+    assert_eq!(pairs(&records[0]), owned(&[("HEADER", "Synthetic sheet"), ("COUNT", "3")]));
+    let starts: Vec<_> = records.iter().map(|record| (record.offset(), record.line())).collect();
+    assert_eq!(starts, vec![(0, 1), (33, 2), (53, 3), (79, 4)]);
+    assert_eq!(records[3].value("LABEL"), Some(&b"three words here"[..]));
+}
+
+/// A record continued on a line that holds `|` but no `NAME=VALUE` property is not framed yet:
+/// framing stops with an error at that line, after the complete records before it.
+#[test]
+fn a_continuation_line_without_a_property_stops_framing_at_that_line() {
+    let (records, error) = frame(b"|KIND=Part|NAME=R1\r\n|KIND=Data|SIZE=4|DATA=ab\r\ncdef|g\r\n");
+    assert_eq!(records.len(), 2);
+    match error {
+        Some(FrameError::PropertyWithoutValue { offset, line }) => assert_eq!((offset, line), (47, 3)),
+        other => panic!("expected a property without value, got {other:?}"),
+    }
+}
+
 /// A truncated record is reported with its offset and line.
 #[test]
 fn a_truncated_record_is_reported_with_its_offset_and_line() {

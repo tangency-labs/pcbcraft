@@ -41,9 +41,9 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// Limits far above any record a board or schematic save is expected to hold, yet small
-    /// enough that the reader's memory stays bounded: 16 MiB per record, 65,536 properties per
-    /// record and 256-byte property names.
+    /// Limits far above any record a schematic save is expected to hold, yet small enough that
+    /// the reader's memory stays bounded: 16 MiB per record, 65,536 properties per record and
+    /// 256-byte property names.
     fn default() -> Self {
         Self { max_record_bytes: 16 * 1024 * 1024, max_properties: 65_536, max_name_bytes: 256 }
     }
