@@ -50,6 +50,8 @@ pub struct SchematicSheet {
     pub(crate) page: Option<page::Page>,
     /// The sheet's own parameter values, `@sheet.Name`; stored with its paper.
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
+    /// Free text notes in ascending identity order; they carry no electrical meaning.
+    pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
 }
 
 impl SchematicSheet {
@@ -72,6 +74,7 @@ impl SchematicSheet {
             no_connect_ends: Arc::default(),
             page: None,
             parameters: Arc::default(),
+            texts: Arc::default(),
         }
     }
 
@@ -193,6 +196,7 @@ impl Project {
                     .map(|l| l.id)
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
+                    .chain(sheet.texts.last().map(|t| t.id))
                     .max()
                     .unwrap_or(0)
                     .max(

@@ -17,6 +17,15 @@ use pcbcraft_engine::{
 };
 use std::collections::BTreeSet;
 
+/// PCB and 3D panes share the board's existing fill owner and worker.
+fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(render) = &view.render {
+        return render.target();
+    }
+    view.board.target
+}
+
 /// A modal belongs to the exact manual request and the view that submitted it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PourDialog {
@@ -79,7 +88,7 @@ impl State {
 
     /// Revoke obsolete work immediately and expose only a complete result with current source
     /// authority. Capacity failures may retry; geometry failures wait for an edit or explicit refill.
-    fn poll(&mut self, session: &Session, target: Option<BoardTarget>, zones: bool, schedule: bool, ctx: &egui::Context) -> bool {
+    fn poll(&mut self, session: &Session, target: Option<BoardTarget>, zones: bool, schedule: bool) -> (bool, bool) {
         let obsolete = self.requested.as_ref().is_some_and(|source| Some(source.target()) != target || !source.is_current(session));
         if (!zones || target.is_none() || obsolete) && self.requested.take().is_some() {
             self.queue.cancel();
@@ -93,8 +102,9 @@ impl State {
         }
         #[cfg(test)]
         if self.pause_queue {
-            return self.queue.busy();
+            return (self.queue.busy(), false);
         }
+        let mut completed = false;
         if let Some(completion) = self.queue.poll()
             && completion.id == self.generation
             && Some(completion.source.target()) == target
@@ -102,7 +112,7 @@ impl State {
         {
             // Canvas painting precedes this poll. Completion needs one more frame even when
             // the queue becomes idle and authored revision did not change.
-            ctx.request_repaint();
+            completed = true;
             let retryable = completion.retryable();
             self.notice = completion.report.err();
             if !retryable && let Some(error) = &self.notice {
@@ -112,29 +122,30 @@ impl State {
                 self.requested = None;
             }
         }
-        self.queue.busy() || (schedule && zones && target.is_some() && self.requested.is_none())
+        (self.queue.busy() || (schedule && zones && target.is_some() && self.requested.is_none()), completed)
     }
 }
 impl crate::PcbApp {
     /// Remove pours through the shared engine command and immediately retire every view's
     /// in-flight work for that board. Other layers, zone outlines and authored history stay intact.
-    pub(crate) fn queue_zone_unfill(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
+    pub(crate) fn queue_zone_unfill(&mut self, ctx: &egui::Context, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
         let result = self.session.execute(pcbcraft_engine::UNFILL_ZONES, params)?;
         let target = self
             .session
             .project()
             .ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?
             .resolve_board(params.get("board").and_then(serde_json::Value::as_str))?;
-        for view in self.views.all_mut().filter(|view| view.board.target == Some(target)) {
+        for view in self.views.all_mut().filter(|view| fill_target(view) == Some(target)) {
             view.board.fills.cancel();
         }
+        self.repaint_editors(ctx);
         Ok(result)
     }
 
     /// Remove all derived pours on the focused board, retaining selectable authored outlines.
-    pub(super) fn unfill_zones(&mut self) {
+    pub(super) fn unfill_zones(&mut self, ctx: &egui::Context) {
         if let Some(target) = self.views.active.board.target {
-            self.message = self.queue_zone_unfill(&serde_json::json!({"board":target.board})).err().map(|error| error.to_string());
+            self.message = self.queue_zone_unfill(ctx, &serde_json::json!({"board":target.board})).err().map(|error| error.to_string());
         }
     }
 
@@ -148,7 +159,7 @@ impl crate::PcbApp {
         let view = self
             .views
             .all_mut()
-            .find(|v| v.board.target == Some(target))
+            .find(|v| fill_target(v) == Some(target))
             .ok_or_else(|| CommandError::Unavailable("Open the addressed board before refilling its zones.".into()))?;
         let job = self.session.prepare_zone_refill(params)?;
         let total = job.progress().total;
@@ -157,16 +168,18 @@ impl crate::PcbApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn queue_zone_refill(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
+    pub(crate) fn queue_zone_refill(&mut self, ctx: &egui::Context, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
         let pour = self.submit_zone_refill(params)?;
+        self.repaint_editors(ctx);
         self.session.zone_fill_status(pour.target)
     }
     /// Replace only derived fill; native files, undo and project dirty state remain unchanged.
-    pub(super) fn refill_zones(&mut self) {
+    pub(super) fn refill_zones(&mut self, ctx: &egui::Context) {
         if let Some(target) = self.views.active.board.target {
             self.message = match self.submit_zone_refill(&serde_json::json!({"board":target.board})) {
                 Ok(pour) => {
                     self.dialog = Dialog::CopperPour(pour);
+                    self.repaint_editors(ctx);
                     None
                 }
                 Err(error) => Some(error.to_string()),
@@ -200,8 +213,7 @@ impl crate::PcbApp {
             cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
         });
         if cancel || dismissed {
-            self.cancel_copper_pour(pour.target);
-            self.repaint_editors(ctx);
+            self.cancel_copper_pour(ctx, pour.target);
         } else {
             self.dialog = Dialog::CopperPour(pour);
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -210,8 +222,8 @@ impl crate::PcbApp {
 
     /// Revoke the current fill slot as well as the queued job. Otherwise a late worker
     /// or the automatic scheduler could publish a pour after the dialog has dismissed.
-    pub(super) fn cancel_copper_pour(&mut self, target: BoardTarget) {
-        match self.queue_zone_unfill(&serde_json::json!({"board":target.board})) {
+    pub(super) fn cancel_copper_pour(&mut self, ctx: &egui::Context, target: BoardTarget) {
+        match self.queue_zone_unfill(ctx, &serde_json::json!({"board":target.board})) {
             Ok(_) => self.file_notice = Some("Copper pour canceled".into()),
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -220,7 +232,7 @@ impl crate::PcbApp {
     /// Automatic repours leave the canvas usable. Offer the same cancellation from
     /// the status bar even when a peer pane owns the work.
     pub(super) fn cancelable_pour(&mut self) -> Option<BoardTarget> {
-        let target = self.views.active.board.target?;
+        let target = fill_target(&self.views.active)?;
         self.views
             .all_mut()
             .any(|view| {
@@ -235,19 +247,25 @@ impl crate::PcbApp {
     pub(super) fn poll_zone_fills(&mut self, ctx: &egui::Context) {
         let mut owners = std::collections::BTreeMap::new();
         for view in self.views.all_mut() {
-            if let Some(target) = view.board.target
+            if let Some(target) = fill_target(view)
                 && view.board.fills.requested.as_ref().is_some_and(|source| source.target() == target && source.is_current(&self.session))
             {
                 owners.entry(target).or_insert(view.id());
             }
         }
+        let mut completed = false;
         for view in self.views.all_mut() {
-            let target = view.board.target;
+            let target = fill_target(view);
             let schedule = target.is_some_and(|t| *owners.entry(t).or_insert(view.id()) == view.id());
             let zones = target.and_then(|t| self.session.project()?.board_view(t)).is_some_and(|v| !v.zones().is_empty() && v.zone_fill_enabled());
-            if view.board.fills.poll(&self.session, target, zones, schedule, ctx) {
+            let (busy, published) = view.board.fills.poll(&self.session, target, zones, schedule);
+            completed |= published;
+            if busy {
                 ctx.request_repaint_after(std::time::Duration::from_millis(if view.board.fills.queue.busy() { 8 } else { 250 }));
             }
+        }
+        if completed {
+            self.repaint_editors(ctx);
         }
     }
 }
@@ -329,7 +347,7 @@ mod tests {
             assert_eq!(old.notice.is_some(), failure);
             let peer_fills = &mut app.views.view_mut(peer).unwrap().board.fills;
             assert_eq!(peer_fills.queue.completed, 0, "focus changes must not duplicate current-source work");
-            assert!(!peer_fills.poll(&app.session, Some(target), true, false, &ctx), "an idle peer must not request another frame");
+            assert!(!peer_fills.poll(&app.session, Some(target), true, false).0, "an idle peer must not request another frame");
         }
     }
 }
