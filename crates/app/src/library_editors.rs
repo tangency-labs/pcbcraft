@@ -41,6 +41,8 @@ pub(super) struct Editors {
     next_remap: u64,
     pending_document: Option<u64>,
     open_target: Option<crate::ViewId>,
+    /// Error of a picker open that failed, for the shell to show in whichever workspace is active.
+    failed_open: Option<String>,
 }
 #[derive(Debug)]
 struct Document {
@@ -148,6 +150,10 @@ impl Editors {
     /// Shared service notices remain visible when creation finishes in the Parts Library workspace.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+    /// Hand over, once, the error of the last picker open that failed.
+    pub(crate) fn take_failed_open(&mut self) -> Option<String> {
+        self.failed_open.take()
     }
     /// An uncertain publication needs a close decision even when its separate draft file was saved.
     fn document_unsaved(&self, id: u64) -> bool {
@@ -352,8 +358,15 @@ impl Editors {
         Ok(())
     }
     /// File completion affects its captured document and snapshot only. Newer edits remain dirty.
+    /// A failed picker open is also kept for [`Self::take_failed_open`], because the notice is
+    /// shown only by library workspaces and the open may have started elsewhere.
     pub(super) fn poll(&mut self) {
         let Some(result) = self.files.poll() else { return };
+        if let Err(error) = &result
+            && self.open_target.is_some()
+        {
+            self.failed_open = Some(error.clone());
+        }
         if !matches!(&result, Ok(io::Outcome::Opened(_))) {
             self.open_target = None;
         }

@@ -762,6 +762,7 @@ impl PcbApp {
     fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
         data.and_then(|s| s["name"].as_str())
             .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| self.library_sources.failed_names.get(id).map(String::as_str))
             .unwrap_or(id)
     }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.

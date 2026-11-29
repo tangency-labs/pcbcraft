@@ -2098,3 +2098,29 @@ fn definition_menus_separate_file_operations_from_library_actions() {
         }
     }
 }
+
+/// A picker open that fails while another workspace is active reports its error in that
+/// workspace's status, not only as a library notice nobody sees there (#615). A failed
+/// save or export, which has no open target, stays a library notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_open_is_shown_in_the_active_workspace() {
+    let error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &serde_json::json!({})).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "schematic"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    h.state_mut().message = None;
+    let send = h.state_mut().library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
+}

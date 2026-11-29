@@ -56,8 +56,14 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, receive, generation: session.libraries().generation() });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
     manager.remove("loading", &mut session);
     assert!(manager.job.is_some());
     send.send(Ok(Some((source.clone(), None, false)))).unwrap();
@@ -68,8 +74,14 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     let (send, receive) = mpsc::channel();
     drop(send);
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, receive, generation: session.libraries().generation() });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
     manager.poll(&mut session, &egui::Context::default());
     assert!(session.libraries().search("Workshop", None).is_empty());
     assert!(manager.statuses["loading"].contains("disconnected"));
@@ -83,8 +95,14 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, generation: session.libraries().generation(), receive });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        generation: session.libraries().generation(),
+        receive,
+    });
     session.execute(sources::LOAD, &json!({"source":"mcp","documents":documents()})).unwrap();
     send.send(Ok(Some((Arc::new(NativeSource::load(&documents()).unwrap()), None, false)))).unwrap();
     manager.poll(&mut session, &egui::Context::default());
@@ -116,7 +134,7 @@ fn cancelled_picker_restores_the_previous_source_status() {
         let registrations = manager.storage_text();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, source: "folder".into(), previous_status, receive, generation });
+        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, receive, generation });
         send.send(Ok(None)).unwrap();
         manager.poll(&mut session, &egui::Context::default());
         assert!(manager.job.is_none());
@@ -334,4 +352,30 @@ fn restored_sources_capture_applied_builtin_preferences() {
     assert_eq!(app.library_sources.statuses["restored"], "Available");
     assert!(Arc::ptr_eq(&project, &app.session.snapshot().unwrap()));
     assert_eq!(app.session.revision(), revision);
+}
+
+/// A folder picked for Add library that fails to load keeps the folder's name in the source
+/// list instead of the internal `native-<n>` ID; removing the entry forgets the name (#615).
+#[test]
+fn failed_pick_keeps_the_folder_name_until_removed() {
+    let mut session = Session::default();
+    let mut manager = Sources::default();
+    let (send, receive) = mpsc::channel();
+    let picked = Arc::new(std::sync::OnceLock::new());
+    picked.set("my-parts".to_owned()).unwrap();
+    manager.statuses.insert("native-1".into(), "Loading…".into());
+    manager.job = Some(Job {
+        installing: false,
+        picked: Some(picked),
+        source: "native-1".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
+    send.send(Err(pcbcraft_storage::library::NOT_A_LIBRARY.into())).unwrap();
+    manager.poll(&mut session, &egui::Context::default());
+    assert_eq!(manager.statuses["native-1"], pcbcraft_storage::library::NOT_A_LIBRARY);
+    assert_eq!(manager.failed_names["native-1"], "my-parts");
+    manager.remove("native-1", &mut session);
+    assert!(manager.failed_names.is_empty());
 }

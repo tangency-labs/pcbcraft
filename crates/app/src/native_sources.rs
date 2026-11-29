@@ -32,6 +32,8 @@ struct Job {
     /// Restore this diagnostic if the picker is cancelled while this request is still current.
     previous_status: Option<String>,
     receive: Receiver<LoadResult>,
+    /// Folder name chosen in a desktop picker, so a failed read can still be listed by that name.
+    picked: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// None is a cancelled picker; a successful load carries parsed content and an optional personal locator.
@@ -45,6 +47,8 @@ pub(super) struct Sources {
     pending: Vec<Registration>,
     job: Option<Job>,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
+    /// Display names for sources whose first read failed before they were registered.
+    pub(super) failed_names: std::collections::BTreeMap<String, String>,
     next: u64,
     #[cfg(target_arch = "wasm32")]
     last_browser_text: Option<String>,
@@ -141,7 +145,7 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         Ok(())
     }
 
@@ -153,6 +157,8 @@ impl Sources {
         }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
+        let picked = Arc::new(std::sync::OnceLock::new());
+        let picked_name = picked.clone();
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
@@ -160,6 +166,9 @@ impl Sources {
                     .set_title("Native PCBcraft library folder")
                     .pick_folder()
                     .map(|path| {
+                        if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
+                            let _ = picked_name.set(name);
+                        }
                         let locator = path.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
                         let writable = pcbcraft_storage::library::writable(&path);
                         pcbcraft_storage::library::load(&path).map(|source| (Arc::new(source), Some(locator), writable))
@@ -170,7 +179,7 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked) });
         Ok(())
     }
 
@@ -228,7 +237,7 @@ impl Sources {
             });
         }
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")) });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")), picked: None });
         Ok(())
     }
 
@@ -246,7 +255,7 @@ impl Sources {
             context.request_repaint();
         });
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         Ok(())
     }
 
@@ -282,7 +291,7 @@ impl Sources {
         let (send, receive) = mpsc::channel();
         let source = source.to_owned();
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         move || send.send(Ok(None)).unwrap()
     }
 
@@ -297,6 +306,7 @@ impl Sources {
         self.registered.retain(|r| r.source != source);
         self.pending.retain(|r| r.source != source);
         self.statuses.remove(source);
+        self.failed_names.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
@@ -316,9 +326,11 @@ impl Sources {
                             ctx.request_repaint();
                             return;
                         }
+                        let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         match result {
                             Ok(Some((source, path, writable))) => match session.install_library_source(&job.source, source) {
                                 Ok(()) => {
+                                    self.failed_names.remove(&job.source);
                                     self.statuses.insert(job.source.clone(), "Available".into());
                                     let data = session.libraries().inspect();
                                     let name = data
@@ -341,6 +353,9 @@ impl Sources {
                                 }
                                 Err(error) => {
                                     session.mark_library_unavailable(&job.source);
+                                    if let Some(name) = picked {
+                                        self.failed_names.insert(job.source.clone(), name);
+                                    }
                                     self.statuses.insert(job.source, error.to_string());
                                 }
                             },
@@ -353,6 +368,9 @@ impl Sources {
                             }
                             Err(error) => {
                                 session.mark_library_unavailable(&job.source);
+                                if let Some(name) = picked {
+                                    self.failed_names.insert(job.source.clone(), name);
+                                }
                                 self.statuses.insert(job.source, error);
                             }
                         }
