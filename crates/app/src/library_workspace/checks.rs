@@ -300,11 +300,11 @@ mod tests {
         };
         fs::write(root.path().join("library.json"), publishing::new_library("acme", "Acme", "MIT OR Apache-2.0").unwrap()).unwrap();
         let terminals: Vec<Value> = (1..=16).map(|n| json!({"id": n.to_string(), "electrical_type": "passive"})).collect();
-        let pins: Vec<Value> = (1..=16).map(|n: i64| json!({"terminal": n.to_string(), "at_nm": [0, n * 2_540_000]})).collect();
+        let pins: Vec<Value> = (1..=16).map(|n: i64| json!({"terminal": n.to_string(), "at_nm": [0, (n - 8) * 1_270_000]})).collect();
         let symbol = json!({
             "format": "pcbcraft-symbol/4", "id": "tps62130", "revision": 1, "name": "TPS62130", "reference_prefix": "U",
             "default_value": "TPS62130", "terminals": terminals,
-            "units": [{"id": "u1", "drawing": [{"type": "rect", "min_nm": [-2_540_000, 0], "max_nm": [2_540_000, 43_180_000]}], "pins": pins}]
+            "units": [{"id": "u1", "drawing": [{"type": "rect", "min_nm": [-2_540_000, -10_160_000], "max_nm": [2_540_000, 11_430_000]}], "pins": pins}]
         });
         fs::write(dir("symbols").join("tps62130.json"), symbol.to_string()).unwrap();
         let pads: Vec<Value> = (1..=17i64)
