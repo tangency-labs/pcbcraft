@@ -67,6 +67,6 @@ the selection's `texts` list. A sheet holds at most 256 notes.
 
 ## Storage
 
-A sheet with at least one note is saved as `pcbcraft-sheet/12` with a `texts`
-array; every other sheet keeps its earlier format and bytes. See
+Notes are saved as an optional `texts` array in the sheet's current format. A
+sheet without notes has no such array and keeps its exact bytes. See
 [native project storage](../formats/native-project-storage.md#sheet-text-records).

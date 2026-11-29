@@ -15,7 +15,7 @@ fn projects_saved_before_text_open_and_save_unchanged() {
     let docs = encode_documents(project.clone()).unwrap();
     for (path, bytes) in docs.iter().filter(|(path, _)| path.starts_with("sheets/")) {
         let text = String::from_utf8_lossy(bytes);
-        assert!(!text.contains("pcbcraft-sheet/12") && !text.contains("\"texts\""), "{path}");
+        assert!(!text.contains("\"texts\""), "{path}");
     }
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     let mut s = Session::default();
@@ -27,7 +27,7 @@ fn projects_saved_before_text_open_and_save_unchanged() {
     assert_eq!(changed.iter().filter(|path| path.starts_with("sheets/")).count(), 1, "{changed:?}");
 }
 
-/// The real folder writer saves a note's sheet as format 12. Reopening the folder or an archive
+/// The real folder writer saves a note's sheet in the current format with a `texts` record. Reopening the folder or an archive
 /// gives the same documents, saving them again stages no write, and an interrupted save
 /// recovers to either the old or the new documents.
 #[test]
@@ -38,7 +38,8 @@ fn sheet_text_folder_and_archive_round_trip_without_rewrites() {
     s.apply(sheet_text::ADD, &json!({"text":"Fit before power-up","x_nm":0,"y_nm":0,"rotation":90,"expected_revision":s.revision()})).unwrap();
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     let (_, sheet) = after.iter().find(|(path, _)| path.starts_with("sheets/")).unwrap();
-    assert!(String::from_utf8_lossy(sheet).contains("pcbcraft-sheet/12"));
+    let sheet = String::from_utf8_lossy(sheet);
+    assert!(sheet.contains("pcbcraft-sheet/10") && sheet.contains("\"texts\""), "{sheet}");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     crate::save(&root, None, &before, &mut |_| Ok(())).unwrap();

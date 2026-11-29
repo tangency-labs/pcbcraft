@@ -488,7 +488,7 @@ fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
         .unwrap();
     let docs = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let saved = String::from_utf8(docs[&path].clone()).unwrap();
-    assert!(saved.contains("pcbcraft-sheet/12") && saved.contains("parent_pin") && saved.contains("\"Interface\""), "{saved}");
+    assert!(saved.contains("pcbcraft-sheet/11") && saved.contains("parent_pin") && saved.contains("\"Interface\""), "{saved}");
     assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
     session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);

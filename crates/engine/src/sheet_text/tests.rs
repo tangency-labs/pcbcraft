@@ -150,9 +150,9 @@ fn copy_cut_and_paste_carry_text_across_sheets() {
     assert!(texts(&s, main).is_empty());
 }
 
-/// A sheet with notes is saved in sheet format 12 with a `texts` array and reopens to the same
-/// bytes; sheets without notes keep format 10 and their exact bytes, also after the last note
-/// is deleted again.
+/// Notes are an optional `texts` record in the current sheet format: a sheet with notes reopens
+/// to the same bytes, sheets without notes keep their exact bytes, and deleting the last note
+/// keeps the format and restores the sheet's earlier bytes.
 #[test]
 fn storage_round_trip_keeps_sheets_without_text_unchanged() {
     let mut s = session();
@@ -169,7 +169,7 @@ fn storage_round_trip_keeps_sheets_without_text_unchanged() {
         vec!["project.json", &main_path]
     );
     let saved = String::from_utf8(docs[&main_path].clone()).unwrap();
-    assert!(saved.contains("\"format\": \"pcbcraft-sheet/12\""), "{saved}");
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/10\""), "{saved}");
     assert!(saved.contains("\"texts\": [\n"), "{saved}");
     assert!(String::from_utf8(docs[&second_path].clone()).unwrap().contains(crate::persistence::CURRENT_SHEET_FORMAT));
     let reopened = persistence::decode_documents(&docs).unwrap();
@@ -179,11 +179,11 @@ fn storage_round_trip_keeps_sheets_without_text_unchanged() {
     assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), docs);
     apply(&mut s, "schematic.delete_text", json!({"sheet":main.id(),"id":id}));
     let cleared = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(cleared[&main_path], before[&main_path], "removing the last note restores the format 10 bytes");
+    assert_eq!(cleared[&main_path], before[&main_path], "removing the last note keeps format 10 and its bytes");
 }
 
-/// The reader accepts notes only in sheet format 12, requires them there, and checks every
-/// record with the same rules as the commands before adopting anything.
+/// The reader accepts notes only in the current sheet formats, as a non-empty optional record,
+/// and checks every record with the same rules as the commands before adopting anything.
 #[test]
 fn reader_refuses_misplaced_or_invalid_text_records() {
     let mut s = session();
@@ -198,21 +198,15 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         bad.insert(path.clone(), serde_json::to_vec(&value).unwrap());
         persistence::decode_documents(&bad)
     };
-    assert!(edit(&|v| v["format"] = json!(crate::persistence::CURRENT_SHEET_FORMAT)).is_err(), "format 10 cannot carry notes");
-    assert!(edit(&|v| v["texts"] = json!([])).is_err(), "format 12 requires a note");
-    assert!(
-        edit(&|v| {
-            v["format"] = json!(crate::persistence::CURRENT_SHEET_FORMAT);
-            v["texts"] = json!([]);
-        })
-        .is_err(),
-        "only format 12 has a texts array"
-    );
+    assert!(edit(&|_| {}).is_ok());
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("text notes"), "older formats cannot carry notes");
+    assert!(edit(&|v| v["texts"] = json!([])).unwrap_err().contains("text notes"), "an empty record is never written");
     assert!(
         edit(&|v| {
             v.as_object_mut().unwrap().remove("texts");
         })
-        .is_err()
+        .is_ok(),
+        "a sheet without notes has no texts record"
     );
     for (key, value) in [
         ("text", json!("")),
@@ -233,7 +227,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         .is_err(),
         "duplicate IDs are refused"
     );
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/13")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/12")).unwrap_err().contains("saved by a newer PCBCraft"));
 }
 
 /// A sheet holds at most 256 notes; the next placement is refused without changing anything.
