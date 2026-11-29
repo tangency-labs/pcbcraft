@@ -219,9 +219,13 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         inside.insert(WireEndpoint::NetLabel(label.id));
     }
     moved.texts = project.texts().iter().filter(|text| items.texts.contains(&text.object_id())).map(|text| text.id).collect();
-    // Wires and markers follow what they attach to, so they cannot be split off on their own.
+    // Wires, markers and notes follow the circuitry, so they cannot be split off on their own.
     if moved.symbols.is_empty() && moved.net_labels.is_empty() {
-        return Err(CommandError::InvalidParams("Select at least one symbol or net label to move.".into()));
+        return Err(CommandError::InvalidParams(if moved.texts.is_empty() {
+            "Select at least one symbol or net label to move.".into()
+        } else {
+            "Text notes move to a new sheet only with a symbol or net label; select one too.".into()
+        }));
     }
 
     let mut units_of: BTreeMap<u64, Vec<_>> = BTreeMap::new();

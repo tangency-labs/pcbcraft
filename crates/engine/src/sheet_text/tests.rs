@@ -264,4 +264,16 @@ fn move_to_new_sheet_carries_selected_text() {
     let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
     assert_eq!(texts(&s, child).iter().map(|t| t["id"].clone()).collect::<Vec<_>>(), vec![json!(moved)]);
     assert_eq!(texts(&s, main).iter().map(|t| t["text"].clone()).collect::<Vec<_>>(), vec![json!("Stays")]);
+    // The command moves circuitry; notes alone are refused with a reason that names them.
+    let stays = texts(&s, main)[0]["id"].clone();
+    let revision = s.revision();
+    let refused = s
+        .apply(
+            "schematic.split_sheet",
+            &json!({"items":{"symbols":[],"wires":[],"texts":[stays]},"name":"Notes","sheet":main.id(),"expected_revision":revision}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Text notes move to a new sheet only with a symbol or net label"), "{refused}");
+    assert_eq!(s.revision(), revision);
 }
