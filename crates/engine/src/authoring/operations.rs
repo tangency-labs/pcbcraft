@@ -230,7 +230,8 @@ pub(super) fn legacy_pin(
     let [(index, orientation, length_nm, end)] = candidates.as_slice() else { return None };
     let mut appearance =
         PinAppearance { orientation: *orientation, length_nm: *length_nm, show_name: false, show_number: false, ..Default::default() };
-    if appearance.validate(pin.offset).is_err() {
+    // Only legacy drawings carry leads as plain strokes, so the legacy reach applies.
+    if appearance.validate(pin.offset, crate::library::MAX_DRAWING_NM).is_err() {
         return None;
     }
     consumed.insert(*index);

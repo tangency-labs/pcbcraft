@@ -131,6 +131,14 @@ one chosen is kept with your preferences, not in the project. Schematic and PCB 
 remember their spacing separately, so changing the board grid does not replace the
 schematic's startup choice (and the reverse). Schematic panes start at 50 mil and PCB panes
 at 10 mil until changed; a saved choice, including an explicit 50 mil board grid, is kept.
+**Snap to grid**, the first row of the Grid menu, turns snapping off and on for the focused
+pane. With it off, the button reads *Grid 50 mil · snap off*, and placing, moving and pasting
+parts, drawing wires, net labels, tracks, vias and board outlines land at the pointer's exact
+position; pins, pads, track ends and vias still attract as they do with the grid. Held **Ctrl**
+then changes nothing, since there is no grid to bypass. Hiding the grid only changes the
+drawing; snapping stays on until this row turns it off. Like the spacing, the setting belongs to
+each pane through focus changes, splits, detaching and docking, schematic and PCB panes remember
+it separately, and changing it never edits the project, its revision or Undo and Redo.
 Search finds any setting; changes show at once, and **Cancel** puts them back. The house button beside the brand opens
 **Home**, with New Project, Open, Save, Preferences and About in its rail. Press
 **Esc** or choose **Back to** the project to return to the schematic, which stays
@@ -307,6 +315,23 @@ and **Delete Wire** the whole route. Hovering a row previews what it changes. An
 point where three or more wires meet shows a dot, and two wires meeting end to end read as one
 line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
+
+To connect two wires where they cross, select both (click one, Shift-click the other),
+right-click their crossing and choose **Join at Crossing**. The row's tooltip names the nets
+that would join and counts their pins on every sheet, including pins reached through global
+labels and sheet ports; hovering it highlights both wires and shows the junction dot. Clicking joins
+them there as one undo step: both routes keep their shape, the crossing gets a junction dot,
+and other wires at nearby crossings stay separate. Pressing **Esc** closes the menu without a
+change. The row is disabled, with the reason in its tooltip, when the right-click is not on
+exactly one crossing (zoom in where two crossings sit close together), when the wires do not
+cross at an
+ordinary point (each passes straight through the inside of one of its legs), when another wire
+or pin also touches that point, or when both wires are on nets with different authored names.
+An edit made after the menu opened makes the join fail with a message instead of changing the
+project. Agents use `schematic.join_wires` with `wire`, `other`, `expected_revision` and, when
+the wires cross more than once, the crossing point `at`. `dry_run` returns the same report
+without editing: the point, both wires, whether they are already connected, and each wire's
+net with its authored names and terminal count. Applying also returns the new junction.
 `schematic.move_wire_segment` takes `wire`, `at`, `to` and `expected_revision`;
 `to` moves the point at `at` in both axes for a detached straight wire, or perpendicular
 to the segment when its ends are anchored. It uses the same
@@ -820,7 +845,8 @@ To route copper, select a copper layer such as **Top** and press **X** or use
 (0.25 mm by default). The crosshair follows the pointer, while a dot marks where a
 click will land in free space or a ring marks a nearby copper connection. Free
 points snap when the grid point is close to the cursor. Hold **Ctrl** to bypass
-the grid while pads, track ends and vias still snap to their exact positions.
+the grid while pads, track ends and vias still snap to their exact positions; with
+**Snap to grid** off in the Grid menu, free points are exact without Ctrl.
 Click to start a route or fix the current target. The preview uses clearance-aware
 45° walkaround around fixed copper, with a wider release radius for magnetic contacts.
 Clicked targets wait for full-path validation; blocked or incomplete searches fix no
