@@ -478,7 +478,10 @@ pub fn hint(ui: &mut Ui, text: &str) {
 /// The label supplies a stable accessible name; returns whether the value changed.
 pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) -> bool {
     choose_option(value, options, |selected, labels| {
-        solidcraft_ui_kit::named_control(ui, label, |ui| solidcraft_ui_kit::dropdown(ui, label, selected, labels));
+        kit::named_control(ui, label, |ui| {
+            let response = kit::dropdown(ui, label, selected, labels);
+            crate::shell::keep_dropdown_above(ui, &response);
+        });
     })
 }
 
