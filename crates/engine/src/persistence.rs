@@ -355,6 +355,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 reference_offset: None,
                 reference_text: None,
                 test_points: BTreeMap::new(),
+                pad_overrides: BTreeMap::new(),
             })
             .collect(),
     });

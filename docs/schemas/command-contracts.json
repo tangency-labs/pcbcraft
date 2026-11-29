@@ -9942,6 +9942,42 @@
         "type": "object"
       }
     },
+    "pcb.set_pad_properties": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "pad": {
+            "pattern": "^[A-Za-z0-9_+\\-]{1,8}$",
+            "type": "string"
+          },
+          "properties": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "footprint",
+          "pad",
+          "properties",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_placement_origin": {
       "params": {
         "additionalProperties": false,

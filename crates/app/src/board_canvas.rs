@@ -993,9 +993,8 @@ fn place_group(
             for pad in &mut footprint.pads {
                 pad.center = transform(pad.center);
                 pad.copper = pad.copper.map(|p| p.map(transform));
-                if let Some((_, land)) = pad.opposite_copper.as_deref_mut() {
-                    land.center = transform(land.center);
-                    land.corners = land.corners.map(transform);
+                if let Some(stack) = &mut pad.stack {
+                    stack.transform(transform, |layer| layer, false);
                 }
                 pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
             }
@@ -1281,15 +1280,18 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft) {
     for pad in &mut footprint.pads {
         pad.center = transform(pad.center);
         pad.copper = pad.copper.map(|points| points.map(transform));
-        if let Some((id, land)) = pad.opposite_copper.as_deref_mut() {
-            land.center = transform(land.center);
-            land.corners = land.corners.map(transform);
-            if draft.bottom != footprint.bottom
-                && let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers
-                && let Some(layer) = if draft.bottom { layers.first() } else { layers.last() }
-            {
-                *id = *layer;
-            }
+        if let Some(stack) = &mut pad.stack {
+            let flip = draft.bottom != footprint.bottom;
+            let remap = |layer| {
+                if flip
+                    && let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers
+                    && let Some(index) = layers.iter().position(|&candidate| candidate == layer)
+                {
+                    return layers[layers.len() - 1 - index];
+                }
+                layer
+            };
+            stack.transform(transform, remap, flip);
         }
         pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
     }

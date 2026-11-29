@@ -70,7 +70,7 @@ impl Draft {
             }
         }
         if pad {
-            hidden.push("copper");
+            hidden.extend(["copper", "pad_stack", "opposite_copper"]);
             if self.value["pad"]["shape"] != "rounded_rectangle" {
                 hidden.push("corner_radius_nm");
             }
@@ -118,6 +118,13 @@ impl Draft {
                 0
             });
             self.numbers.remove(".pad.corner_radius_nm");
+        }
+        if pad && let Ok(mut authored) = serde_json::from_value::<pcbcraft_engine::board::definition::RectPad>(self.value["pad"].clone()) {
+            let before = authored.clone();
+            crate::pad_properties::stack_fields(ui, ui.make_persistent_id(("pad-stack", self.object)), &mut authored, Unit::Mm, None);
+            if before != authored {
+                self.value["pad"] = json!(authored);
+            }
         }
     }
     /// Parse all typed lengths once at Apply; native schema validation then checks the transaction.

@@ -62,6 +62,7 @@ mod net_inspector;
 mod net_labels;
 mod no_connect;
 mod output_setup;
+mod pad_properties;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -607,6 +608,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+            && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
+        {
+            let address = pad.pad.inspect();
+            (address["footprint"] == params["footprint"]
+                && address["pad"] == params["pad"]
+                && (params["board"].is_null() || address["board"] == params["board"]))
+                .then_some((self.views.active.id(), *source))
+        } else {
+            None
+        };
         let result = if let Some(state) = nudge {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
         } else {
@@ -621,6 +633,11 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+        if self.message.is_none()
+            && let Some((view, pad)) = selected_pad
+        {
+            let _ = self.select_inspection(view, vec![pad], "replace");
+        }
     }
 
     /// Start a symbol preview at the current project revision.

@@ -277,9 +277,9 @@ pub(super) struct Land {
     pub(super) layers: Vec<Uuid>,
     pub(super) net: Option<String>,
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
-    /// Identifies the second land of an asymmetric plated pad. The electrical key is shared.
-    opposite: bool,
-    pub(super) asymmetric_drill_nm: Option<i64>,
+    /// Physical layer group within one electrical pad.
+    group: usize,
+    pub(super) asymmetric_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
     corner_radius_nm: i64,
@@ -289,7 +289,7 @@ pub(super) struct Land {
 impl Land {
     /// Minimum ring at a centered round drill on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
-        self.asymmetric_drill_nm.map(|drill| self.contour().boundary_margin_nm(self.center) - drill as f64 / 2.)
+        self.asymmetric_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
     }
 
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
@@ -437,39 +437,77 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
     footprints
         .flat_map(|footprint| {
             let id = footprint.id.clone();
-            footprint.pads.into_iter().flat_map(move |pad| {
-                let (base, opposite) = split_land(&id, pad);
-                base.into_iter().chain(opposite)
-            })
+            footprint.pads.into_iter().flat_map(move |pad| split_lands(&id, pad))
         })
         .collect()
 }
 
-/// Preserve physical layer groups without expanding uniform pads into one node per layer.
-fn split_land(id: &str, pad: super::view::PadView) -> (Option<Land>, Option<Land>) {
-    let Some(base) = pad.default_copper_land() else { return (None, None) };
-    let Some(CopperLayers::Resolved { mut layers, .. }) = pad.copper_layers else { return (None, None) };
+/// Keep one node for ordinary pads and one for each changed layer group. The physical
+/// barrel remains a member of the island on layers where the copper land is omitted.
+fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
+    let base = pad.default_copper_land();
+    let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
+    let drill = if entries.is_empty() { None } else { pad.drill_nm.map(|diameter| (pad.center, diameter)) };
+    let mut layers = match pad.copper_layers {
+        Some(CopperLayers::Resolved { layers, .. }) => layers,
+        _ => Vec::new(),
+    };
+    if !entries.is_empty() {
+        layers.retain(|id| entries.iter().all(|(layer, _)| layer != id));
+    }
     let key = (id.to_owned(), pad.number);
-    let asymmetric_drill_nm = pad.opposite_copper.as_ref().and(pad.drill_nm);
-    let make = |key, net, land: super::view::PadLand, layers, opposite| Land {
+    let net = pad.net;
+    let center = pad.center;
+    let plated_slot = pad.plated_slot;
+    let make = move |key, net, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
         key,
         corners: land.corners,
         layers,
         net,
-        plated_slot: pad.plated_slot,
-        opposite,
-        asymmetric_drill_nm,
+        plated_slot,
+        group,
+        asymmetric_drill,
         center: land.center,
         shape: land.shape,
         corner_radius_nm: land.corner_radius_nm,
         size_nm: land.size_nm,
     };
-    let opposite = pad.opposite_copper.map(|override_land| {
-        let (layer, geometry) = *override_land;
-        layers.retain(|&candidate| candidate != layer);
-        make(key.clone(), pad.net.clone(), geometry, vec![layer], true)
-    });
-    (Some(make(key, pad.net, base, layers, false)), opposite)
+    let secondary_key = (!entries.is_empty()).then(|| key.clone());
+    let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
+    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, 0, land, layers, drill));
+    primary.into_iter().chain(entries.into_iter().enumerate().filter_map(move |(index, (layer, land))| {
+        let key = secondary_key.as_ref()?.clone();
+        if let Some(land) = land {
+            return Some(make(key, secondary_net.clone(), index + 1, land, vec![layer], drill));
+        }
+        let (_, diameter) = drill?;
+        let barrel =
+            super::padstack::LandGeometry { width_nm: diameter, height_nm: diameter, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 }
+                .place(center, &|point| point);
+        Some(make(key, secondary_net.clone(), index + 1, barrel, vec![layer], None))
+    }))
+}
+
+/// Compare direct contacts against one edited pad while keeping the rest of the copper
+/// fixed. A pad may gain or lose geometry groups without changing its electrical identity.
+pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>, id: &str, number: &str) -> bool {
+    let groups = |view: BoardView<'_>| {
+        view.footprint(id)
+            .into_iter()
+            .flat_map(|footprint| footprint.pads)
+            .filter(|pad| pad.number == number)
+            .flat_map(|pad| split_lands(id, pad))
+            .collect::<Vec<_>>()
+    };
+    let old = groups(before);
+    let new = groups(after);
+    let builder =
+        |lands: &[Land]| IslandBuilder::try_with_arcs(CopperItems { lands, tracks: before.tracks(), vias: before.vias(), arcs: before.arc_tracks() });
+    let (Ok(old_index), Ok(new_index)) = (builder(&old), builder(&new)) else { return true };
+    (0..old_index.shapes.len() - old.len()).any(|other| {
+        (0..old.len()).any(|pad| old_index.routed_contact(other + old.len(), pad))
+            && !(0..new.len()).any(|pad| new_index.routed_contact(other + new.len(), pad))
+    })
 }
 
 /// Detect a lost direct contact, even if another route still connects the two objects.
@@ -492,14 +530,10 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
         .chain(before.vias().iter().map(|via| copper.contains(&via.id)))
         .collect();
     let siblings = |index: usize| {
-        let sibling = new_lands.get(index).and_then(|land| {
-            if land.opposite {
-                Some(index - 1)
-            } else {
-                new_lands.get(index + 1).filter(|next| next.opposite && next.key == land.key).map(|_| index + 1)
-            }
-        });
-        std::iter::once(index).chain(sibling)
+        let Some(land) = new_lands.get(index) else { return index..index + 1 };
+        let start = new_lands[..index].iter().rev().take_while(|peer| peer.key == land.key).count();
+        let end = new_lands[index + 1..].iter().take_while(|peer| peer.key == land.key).count();
+        index - start..index + end + 1
     };
     let lost = |i: usize, j: usize| {
         (moved[i] || moved[j]) && old.routed_contact(i, j) && !siblings(i).any(|a| siblings(j).any(|b| new.routed_contact(a, b)))
@@ -691,7 +725,6 @@ impl IslandBuilder {
 
     /// Capture bounded pad, track, via and circular-arc primitives once, failing closed on any
     /// invalid arc geometry.
-    #[cfg(test)]
     pub(super) fn try_with_arcs(items: CopperItems<'_>) -> Result<Self, String> {
         let pad_contours: Vec<_> = items.lands.iter().map(Land::contour).collect();
         let arc_geoms = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
@@ -725,7 +758,7 @@ impl IslandBuilder {
     /// common before testing geometric contact against other copper.
     fn join_plated_lands(mut self, lands: &[Land]) -> Self {
         for (index, pair) in lands.windows(2).enumerate() {
-            if pair[1].opposite && pair[0].key == pair[1].key {
+            if pair[0].key == pair[1].key {
                 join(&mut self.parent, index, index + 1);
             }
         }
@@ -1027,16 +1060,13 @@ struct CarryIndex {
 
 impl CarryIndex {
     /// Group moved pad contours by copper layer and sort by `min_x` for fast overlap pruning.
-    fn new(old: Vec<(Land, PadContour)>, new: &BTreeMap<((String, String), bool), Land>) -> Self {
+    fn new(old: Vec<(Land, PadContour)>, new: &BTreeMap<((String, String), usize), Land>) -> Self {
         let mut grouped: BTreeMap<Uuid, Vec<CarryPad>> = BTreeMap::new();
         for (order, (land, contour)) in old.into_iter().enumerate() {
             let [min_x, min_y, max_x, max_y] = contour.bounds();
-            let mut key = (land.key.clone(), false);
-            let normal = new.get(&key);
-            key.1 = true;
-            let opposite = land.asymmetric_drill_nm.and_then(|_| new.get(&key));
+            let peers = new.range((land.key.clone(), 0)..=(land.key.clone(), usize::MAX));
             for layer in &land.layers {
-                let destination = normal.into_iter().chain(opposite).find(|moved| moved.layers.contains(layer));
+                let destination = peers.clone().map(|(_, moved)| moved).find(|moved| moved.layers.contains(layer));
                 grouped.entry(*layer).or_default().push(CarryPad {
                     order,
                     min_x,
@@ -1045,7 +1075,7 @@ impl CarryIndex {
                     max_y,
                     from: land.corners,
                     to: destination.map(|moved| moved.corners),
-                    changed_contour: destination.filter(|moved| moved.opposite != land.opposite).map(Land::contour),
+                    changed_contour: destination.filter(|moved| moved.group != land.group).map(Land::contour),
                     contour: contour.clone(),
                 });
             }
@@ -1110,7 +1140,7 @@ pub(super) struct CarryPass {
     target: super::view::BoardTarget,
     footprint_next: usize,
     old_lands: Vec<(Land, PadContour)>,
-    new_lands: BTreeMap<((String, String), bool), Land>,
+    new_lands: BTreeMap<((String, String), usize), Land>,
     index: Option<CarryIndex>,
     track_next: usize,
     carried: Vec<Track>,
@@ -1163,7 +1193,7 @@ impl CarryPass {
             for land in
                 lands_from_footprints(new_view.footprints_range(self.footprint_next, count)).into_iter().filter(|land| moved.contains(&land.key.0))
             {
-                self.new_lands.insert((land.key.clone(), land.opposite), land);
+                self.new_lands.insert((land.key.clone(), land.group), land);
             }
             self.footprint_next = self.footprint_next.saturating_add(count).min(total_footprints);
             if self.footprint_next < total_footprints {
@@ -1221,7 +1251,7 @@ fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) 
         return Ok(Vec::new());
     }
     let new: BTreeMap<_, _> =
-        lands(after).into_iter().filter(|land| moved.contains(&land.key.0)).map(|land| ((land.key.clone(), land.opposite), land)).collect();
+        lands(after).into_iter().filter(|land| moved.contains(&land.key.0)).map(|land| ((land.key.clone(), land.group), land)).collect();
     let index = CarryIndex::new(old, &new);
     let mut carried = Vec::new();
     for track in before.tracks() {

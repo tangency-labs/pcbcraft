@@ -790,7 +790,11 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
     footprint
         .pads
         .into_iter()
-        .flat_map(|pad| std::iter::once(pad.center).chain(pad.copper_lands().flat_map(|land| land.corners)))
+        .flat_map(|pad| {
+            let default = pad.default_copper_land();
+            let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.corners))
+        })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))

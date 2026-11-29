@@ -105,6 +105,17 @@ make an airwire visible. **V** inserts a through via during routing.
 
 [![Route preview on the LED flasher highlights the top-layer net and shows the repair from R1's pad toward the existing track.](book/images/route-preview.png)](book/images/route-preview.png)
 
+### Customize a placed pad
+
+Enable **Pads** in Selection Filters and click a pad in PCB Layout.
+In **Pad Properties**, choose the copper layer or mask or paste opening you
+want to change. A copper layer inherits the shared land unless you give it
+custom geometry or omit the land. On a plated through-hole pad the drill
+remains the same across the stack. Choose **Apply** to change this placement's
+pad or **Reset to footprint** to return to its pinned footprint defaults.
+Use Pad Properties in the Footprint Editor to change defaults for reusable
+footprints.
+
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where

@@ -85,6 +85,7 @@ impl Assignment {
             reference_offset: None,
             reference_text: None,
             test_points: Default::default(),
+            pad_overrides: Default::default(),
         }
     }
 

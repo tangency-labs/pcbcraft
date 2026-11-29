@@ -19,6 +19,8 @@ pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
 /// Format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
+/// General per-layer copper lands and independent process apertures.
+pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -85,6 +87,9 @@ pub struct RectPad {
     /// Concentric land on the side opposite mounting, for a circular plated hole.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
     pub opposite_copper: Option<super::padstack::LandGeometry>,
+    /// Optional per-layer copper and process aperture overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub pad_stack: Option<Box<super::padstack::PadStack>>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -290,7 +295,7 @@ pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -
 
 impl RectPad {
     /// Get the reusable shape shared by simple pads and individual padstack lands.
-    pub(super) fn land(&self) -> super::padstack::LandGeometry {
+    pub fn land(&self) -> super::padstack::LandGeometry {
         super::padstack::LandGeometry {
             width_nm: self.width_nm,
             height_nm: self.height_nm,
@@ -300,9 +305,28 @@ impl RectPad {
         }
     }
 
+    /// Carry a saved opposite-face land into the general per-layer editor model.
+    pub fn adopt_legacy_stack(&mut self) {
+        use super::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        if let Some(geometry) = self.opposite_copper.take() {
+            self.pad_stack = Some(Box::new(PadStack {
+                copper: vec![CopperOverride {
+                    layer: CopperSelector::Opposite,
+                    feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+                }],
+                ..PadStack::default()
+            }));
+        }
+    }
+
     /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let land = self.land();
+        if let Some(stack) = &self.pad_stack
+            && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
+        {
+            return false;
+        }
         match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper) {
             (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
             // Keep the authored-dimension check for uniform pads saved by older versions.
@@ -392,18 +416,20 @@ impl FootprintDefinition {
 
     /// Whether any physical pad has a distinct opposite-face land.
     pub fn has_padstacks(&self) -> bool {
-        self.pads.iter().any(|pad| pad.opposite_copper.is_some())
+        self.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.is_some())
     }
 
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
     /// and later. Versions 7 and 8 allow orientation. Version 8 is used only when a pad
     /// has distinct opposite copper. Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
-        if (self.format == PADSTACK_FORMAT) != self.has_padstacks() {
-            return Err(format!("footprint format {PADSTACK_FORMAT} requires an opposite copper land and is required to store one"));
+        let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
+        let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
+        if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
+            return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }

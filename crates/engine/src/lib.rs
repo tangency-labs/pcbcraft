@@ -225,6 +225,8 @@ enum ParamKind {
     BoardRules,
     PlacementOrigin,
     TestPointTarget,
+    PlacedPadProperties,
+    PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
     /// An assembly profile UUID from inspection.
@@ -394,6 +396,10 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
+            Self::PlacedPadProperties => {
+                json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
+            }
+            Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
@@ -801,6 +807,10 @@ impl ParamKind {
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
+            Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
+            Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
+            Self::PhysicalPadId if value.as_str().and_then(schematic::PinNumber::new).is_some() => Ok(()),
+            Self::PhysicalPadId => Err("must identify a physical pad"),
             Self::TestPointTarget if board::test_points::valid_target(value) => Ok(()),
             Self::TestPointTarget => Err("must identify one placed pad or via"),
             Self::TestPointPurpose if serde_json::from_value::<board::test_points::Purpose>(value.clone()).is_ok() => Ok(()),
@@ -2091,6 +2101,23 @@ const CATALOG: &[Command] = &[
         title: "Cancel Board Update Preview",
         summary: "Revoke the named runtime preview without changing design state or history.",
         params: &[UPDATE_PLAN_TOKEN],
+    },
+    Command {
+        id: board::padstack::SET_PAD_PROPERTIES,
+        title: "Set Pad Properties",
+        summary: "Set or reset one board-local pad's properties in one undoable edit.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprint", summary: "Placed footprint ID", kind: ParamKind::FootprintId },
+            Param { required: true, name: "pad", summary: "Physical pad number", kind: ParamKind::PhysicalPadId },
+            Param {
+                required: true,
+                name: "properties",
+                summary: "Replacement pad geometry or null to inherit the pinned definition",
+                kind: ParamKind::PlacedPadProperties,
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
@@ -4002,6 +4029,7 @@ impl Session {
             | CANCEL_UPDATE
             | PLACE_ASSIGNED_FOOTPRINT
             | PLACE_ASSIGNED_FOOTPRINTS
+            | board::padstack::SET_PAD_PROPERTIES
             | SET_FOOTPRINT_TRANSFORM
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
@@ -4494,6 +4522,7 @@ impl Session {
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | PLACE_FOOTPRINT
+                | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
@@ -4618,6 +4647,7 @@ impl Session {
                 | CANCEL_UPDATE
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
+                | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
@@ -4857,6 +4887,7 @@ impl Session {
                 self.change((*candidate).clone())?;
             }
             PLACE_FOOTPRINT => self.place_footprint(params)?,
+            board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => self.set_footprint_transform(params)?,
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,

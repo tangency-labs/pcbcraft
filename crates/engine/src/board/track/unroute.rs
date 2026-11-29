@@ -186,6 +186,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
     let board = Board {
         zones: copy_items(&source.zones).await,
         ownership: source.ownership.clone(),
+        pad_override_format: source.pad_override_format,
         baseline: source.baseline.clone(),
         assignments: copy_map(&source.assignments).await,
         outline: source.outline,
@@ -270,7 +271,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             continue;
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };
-        if definition.has_padstacks() {
+        if definition.has_padstacks() || !footprint.pad_overrides.is_empty() {
             return Err(CommandError::Unavailable("Unroute connection does not yet support layer-specific plated pads.".into()));
         }
         let id = format!("footprint-{}", footprint.id);
@@ -290,8 +291,8 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 corners: rectangle_points(footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation),
                 layers,
                 net: None,
-                opposite: false,
-                asymmetric_drill_nm: None,
+                group: 0,
+                asymmetric_drill: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                 center,
                 shape: pad.shape,

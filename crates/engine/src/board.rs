@@ -129,6 +129,9 @@ pub(crate) struct Footprint {
     /// Authored marks keyed by physical pad number, persisted only by the board document.
     #[serde(skip)]
     pub(crate) test_points: BTreeMap<String, test_points::Flags>,
+    /// Board-local pad properties keyed by stable physical pad number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pad_overrides: BTreeMap<String, definition::RectPad>,
 }
 
 /// Maximum displacement of a footprint reference along either local axis, in nanometers.
@@ -170,6 +173,7 @@ impl Footprint {
             reference_offset: None,
             reference_text: None,
             test_points: BTreeMap::new(),
+            pad_overrides: BTreeMap::new(),
         }
     }
     /// Validate placement vocabulary, bounded origin and whole-degree orientation; the board
@@ -257,10 +261,10 @@ impl Footprint {
         &'a self,
         definition: Option<&'a definition::FootprintDefinition>,
     ) -> impl Iterator<Item = (PinNumber, Point, Option<&'a definition::RectPad>)> + 'a {
-        let physical = definition
-            .into_iter()
-            .flat_map(|definition| &definition.pads)
-            .filter_map(|pad| Some((PinNumber::new(&pad.number)?, self.point(pad.center), Some(pad))));
+        let physical = definition.into_iter().flat_map(|definition| &definition.pads).filter_map(|pad| {
+            let effective = self.pad_overrides.get(&pad.number).unwrap_or(pad);
+            Some((PinNumber::new(&pad.number)?, self.point(pad.center), Some(effective)))
+        });
         let legacy = [("1", -HALF_PAD_PITCH_NM), ("2", HALF_PAD_PITCH_NM)]
             .into_iter()
             .filter(move |_| self.library.is_none())
@@ -317,6 +321,15 @@ impl Footprint {
                     let layers = view::CopperLayers::resolve(project.board.setup.as_ref(), physical.copper, self.bottom);
                     if let Some((layer, land)) = view::opposite_land(self, physical, &layers) {
                         record["opposite_copper"] = json!({"layer":layer,"land":land});
+                    }
+                    if physical.pad_stack.is_some()
+                        && let Some(stack) = view::resolve_pad_stack(self, physical, &layers)
+                    {
+                        record["copper_overrides"] = json!(stack.copper);
+                    }
+                    if physical.pad_stack.is_some() || self.pad_overrides.contains_key(pad.as_str()) {
+                        record["properties"] = json!(physical);
+                        record["board_override"] = json!(self.pad_overrides.contains_key(pad.as_str()));
                     }
                     record["copper_layers"] = json!(layers);
                     if let Some(slot) = physical.plated_slot
@@ -392,6 +405,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 pub(crate) struct Board {
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) ownership: identity::Ownership,
+    pub(crate) pad_override_format: bool,
     pub(crate) baseline: Option<Arc<update::Baseline>>,
     pub(crate) assignments: BTreeMap<u64, assignment::Assignment>,
     pub(crate) outline: Option<outline::Outline>,
@@ -442,11 +456,11 @@ impl Board {
     }
     /// Whether the board contains placed pads with different copper lands by layer.
     pub(super) fn has_padstacks(&self) -> bool {
-        self.definitions.values().any(|definition| definition.format == definition::PADSTACK_FORMAT)
-            && self
-                .footprints
-                .iter()
-                .any(|footprint| self.definition_for(footprint).is_some_and(|definition| definition.format == definition::PADSTACK_FORMAT))
+        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
+            || self.definitions.values().any(|definition| definition.has_padstacks()))
+            && self.footprints.iter().any(|footprint| {
+                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
+            })
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
@@ -483,6 +497,9 @@ impl Board {
         // A pad number is not proof of equivalent probe access in a different package.
         if !old.test_points.is_empty() && old.key() != Some(definition.key()) {
             return Err("Clear this footprint's pad test-point marks before applying a different revision.".into());
+        }
+        if !old.pad_overrides.is_empty() && old.key() != Some(definition.key()) {
+            return Err("Reset this footprint's board-local pad overrides before applying a different package revision.".into());
         }
         if self.definitions.get(&definition.key()).is_some_and(|pinned| pinned != &definition) {
             return Err("Footprint content conflicts with the project's pinned revision.".into());

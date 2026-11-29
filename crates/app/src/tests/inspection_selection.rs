@@ -651,3 +651,37 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
     h.run();
     assert_eq!(fills(&h, base), 1);
 }
+
+/// An inspected pad exposes its own edit scope and can restore its footprint default.
+#[test]
+fn selected_pad_properties_can_reset_the_placed_override() {
+    let mut h = super::board_tracks::routable();
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let (source, at) = first_pad(&h);
+    let Source::Pad(pad) = source else { panic!("expected pad source") };
+    let address = pad.pad.inspect();
+    let footprint = address["footprint"].as_str().unwrap();
+    let number = address["pad"].as_str().unwrap();
+    click_at(&mut h, at, Modifiers::NONE);
+    assert!(h.query_by_label("Pad Properties").is_some());
+    assert!(h.query_by_label("Footprint default").is_some());
+    let mut custom = h.state().session.project().unwrap().boards().next().unwrap().pad_properties(footprint, number).unwrap().effective.clone();
+    custom.width_nm += 10_000;
+    if custom.shape == pcbcraft_engine::board::definition::PadShape::Circle {
+        custom.height_nm = custom.width_nm;
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint,"pad":number,"properties":custom,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Board override").is_some());
+    h.get_by_label("Reset to footprint").click();
+    h.run();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert!(!board.pad_properties(footprint, number).unwrap().overridden);
+}

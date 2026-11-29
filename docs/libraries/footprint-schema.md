@@ -29,6 +29,7 @@ original formats and addresses.
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
 | Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
+| Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -371,6 +372,21 @@ common way to break the symmetry.
 that shows no mark and states no `zero`; see
 [assembly orientation check](../automation/board-commands.md#assembly-orientation-check).
 
+## Per-layer pad stacks
+
+Format 9 accepts a `pad_stack` record on a pad. Copper entries select mounting,
+opposite, or an inner layer numbered from 1 starting at the mounting face.
+An unlisted layer inherits the shared land. Each entry either supplies a shape
+and an offset in footprint-local nanometers or explicitly omits the land.
+The round plated drill and its span are independent of the copper entries.
+A saved format 8 opposite-face land resolves through the same layer model.
+
+Mask and paste each accept independent mounting-face and opposite-face
+openings. An omitted opening closes the derived aperture, and an unspecified
+opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
+Properties overrides keyed by the placed footprint and pad number. Footprint
+Editor changes define reusable defaults.
+
 ## Semantic validation
 
 JSON Schema checks object shapes, required fields, enumerations and numeric
@@ -385,7 +401,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in `pcbcraft-footprint/7` or `pcbcraft-footprint/8`, and its
+- An `orientation` statement appears only in footprint formats 7 through 9, and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -399,6 +415,7 @@ other fields or project state.
 Editable authoring documents retain `pcbcraft-library-item/1` when there are no
 non-plated holes or plated slots. A draft with only round holes uses
 `pcbcraft-library-item/3`; any slot moves it to `pcbcraft-library-item/4`.
+A draft with a per-layer pad stack uses `pcbcraft-library-item/9`.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.

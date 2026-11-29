@@ -35,6 +35,7 @@ const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
 const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
+const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const HISTORY: usize = 64;
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
@@ -505,6 +506,7 @@ impl Item {
                             drill_nm: None,
                             plated_slot: None,
                             opposite_copper: None,
+                            pad_stack: None,
                         },
                     },
                 );
@@ -639,9 +641,6 @@ impl Item {
         if definition.orientation.is_some() {
             return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());
         }
-        if definition.has_padstacks() {
-            return Err("This footprint has layer-specific copper. The footprint editor cannot edit it yet.".into());
-        }
         let mut item = Self::new(Kind::Footprint)?;
         item.objects.clear();
         item.license = definition.license.clone();
@@ -673,8 +672,11 @@ impl Item {
         }
     }
 
-    /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
+    /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
+            return PADSTACK_ITEM_FORMAT;
+        }
         let mut format = FORMAT;
         for object in self.objects.values() {
             match object {
@@ -806,11 +808,18 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
-                return Err("The footprint editor cannot author layer-specific copper yet.".into());
-            }
+            let format = if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+                for pad in &mut pads {
+                    pad.adopt_legacy_stack();
+                }
+                footprint::LAYER_PADSTACK_FORMAT
+            } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
+                footprint::PADSTACK_FORMAT
+            } else {
+                footprint::CURRENT_FORMAT
+            };
             let definition = footprint::FootprintDefinition {
-                format: footprint::CURRENT_FORMAT.into(),
+                format: format.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -860,8 +869,9 @@ impl Item {
                 | EXACT_SYMBOL_FORMAT
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
+                | PADSTACK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT))
+            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))

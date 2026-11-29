@@ -1273,6 +1273,7 @@ mod tests {
                             drill_nm: None,
                             plated_slot: None,
                             opposite_copper: None,
+                            pad_stack: None,
                         },
                     },
                 },
@@ -2470,6 +2471,7 @@ mod tests {
                         drill_nm: None,
                         plated_slot: None,
                         opposite_copper: None,
+                        pad_stack: None,
                     },
                 });
             }
