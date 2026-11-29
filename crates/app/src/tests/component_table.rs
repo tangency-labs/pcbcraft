@@ -450,3 +450,53 @@ fn an_empty_reference_or_value_is_refused_unchanged() {
     assert!(h.query_by_label("Apply").is_none());
     assert_eq!(bytes(&h), before);
 }
+
+#[test]
+fn component_table_field_dropdown_reopens_on_current_main() {
+    let mut h = editor();
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    let trigger = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Field").rect().center();
+    let at = trigger(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("Manufacturer").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Field").value().as_deref(), Some("Manufacturer"));
+    let edit = h.get_by_label("New value").rect().center();
+    same_frame_click(&mut h, edit);
+    let at = trigger(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("Datasheet").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(h.state().dialog, Dialog::ComponentTable(_)));
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Field").value().as_deref(), Some("Datasheet"));
+}
+
+#[test]
+fn component_table_can_clear_a_field_with_saved_appearance() {
+    use pcbcraft_engine::{SET_SYMBOL_FIELDS, schematic::fields::Layout};
+    const FIELD: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    let mut h = editor();
+    let project = h.state().session.project().unwrap();
+    let symbol = project.symbols().iter().find(|symbol| project.reference(symbol) == "R1").unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            SET_SYMBOL_FIELDS,
+            &json!({
+                "symbol": symbol, "reference": "R1", "value": "1k",
+                "field_layout": {FIELD: Layout { visible: true, ..Layout::default() }},
+                "expected_revision": revision,
+            }),
+        )
+        .unwrap();
+    h.run();
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    field(&mut h, "Tolerance");
+    click(&mut h, "Preview change to 1 selected");
+    assert!(h.query_by_label("Apply").is_some(), "clearing the optional field should produce an applicable preview");
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R1", FIELD), None);
+}

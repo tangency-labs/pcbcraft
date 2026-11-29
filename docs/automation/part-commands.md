@@ -50,7 +50,8 @@ step, for a component table or an agent. `edits` holds one row per
 result. Each row takes optional `reference`, `value`, `fields` and `footprint`;
 what a row omits is kept. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
-`null` to remove that field; fields a row does not name keep their content.
+`null` to remove that field and its saved appearance on every placed unit.
+Fields a row does not name keep their content.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,
