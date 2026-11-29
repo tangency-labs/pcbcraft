@@ -50,7 +50,7 @@ impl Material {
 /// Visit the full board or selected copper layers in millimeters relative to the board center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
 pub(super) fn visit(
-    mesh: BoardMesh,
+    mesh: &BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
@@ -87,7 +87,7 @@ pub(super) fn visit(
         };
         let front = face_visible(Side::Front);
         let back = face_visible(Side::Back);
-        for triangle in mesh.triangles {
+        for &triangle in &mesh.triangles {
             let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize])));
             if drill.is_some() || visibility.substrate {
                 let mut points = triangle.map(|i| positions[i as usize]);
@@ -110,8 +110,10 @@ pub(super) fn visit(
             }
         }
     }
-    super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
-        .map_err(|err| err.to_string())?;
+    if visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias {
+        super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
+            .map_err(|err| err.to_string())?;
+    }
     super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, points| append(material, points, None))
         .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })

@@ -1,8 +1,8 @@
-use super::{copper, gpu, raytrace};
+use super::{gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
-use pcbcraft_board_solid::{Thickness, display_board};
+use pcbcraft_board_solid::Thickness;
 use pcbcraft_chrome::{
     Tokens,
     render_workspace::{self as chrome, Drag, ViewAction, Visibility},
@@ -74,6 +74,7 @@ pub(crate) struct State {
     layers_collapsed: bool,
     browser_collapsed: bool,
     request: Option<Request>,
+    displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
     empty: bool,
     error: Option<String>,
@@ -155,6 +156,7 @@ impl State {
             self.surface_layers.clear();
             self.visibility = Visibility::default();
             self.request = None;
+            self.displayed = None;
             self.mesh = None;
             self.error = None;
             self.trace.clear_frames();
@@ -178,10 +180,9 @@ impl State {
         self.invalidate_scene();
     }
 
-    /// Drop geometry and in-flight frame authority after a presentation change.
+    /// Invalidate pending work while keeping the last frame visible on this board.
     fn invalidate_scene(&mut self) {
         self.request = None;
-        self.mesh = None;
         self.error = None;
         self.trace.clear_frames();
     }
@@ -199,7 +200,7 @@ impl State {
             "visible_copper_layers": self.layers.as_ref().map(|layers| layers.difference(&self.surface_layers).collect::<Vec<_>>()),
             "visible_surface_layers": self.layers.as_ref().map(|layers| layers.intersection(&self.surface_layers).collect::<Vec<_>>()),
             "visibility": self.visibility,
-            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() {"ready"} else if self.target.is_some() {"building"} else {"empty"},
+            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
@@ -220,7 +221,7 @@ type Built = Result<(Mesh, Option<gpu::Pipeline>), String>;
 
 struct PreviewJob {
     request: Request,
-    receiver: mpsc::Receiver<Built>,
+    receiver: mpsc::Receiver<(Built, Option<gpu::PreviewCache>)>,
     progress: Progress,
 }
 
@@ -230,6 +231,7 @@ struct PreviewJob {
 pub(crate) struct Worker {
     render: Option<RenderState>,
     pending: Option<PreviewJob>,
+    cache: Option<gpu::PreviewCache>,
     raytrace: raytrace::Worker,
 }
 
@@ -256,11 +258,12 @@ impl Worker {
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
+        let mut cache = self.cache.take();
         std::thread::Builder::new()
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&project, request)?;
+                    let mesh = build(&project, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
@@ -268,7 +271,7 @@ impl Worker {
                     Ok((mesh, pipeline))
                 }))
                 .unwrap_or_else(|_| Err("The board render stopped before it completed.".into()));
-                let _ = tx.send(result);
+                let _ = tx.send((result, cache));
                 background.repaint();
             })
             .map_err(|error| format!("Could not start 3D rendering. {error}"))?;
@@ -285,7 +288,10 @@ impl Worker {
     fn poll(&mut self) -> Option<(Request, Built)> {
         let pending = self.pending.as_ref()?;
         let result = match pending.receiver.try_recv() {
-            Ok(result) => result,
+            Ok((result, cache)) => {
+                self.cache = cache;
+                result
+            }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Err("The board render stopped before it completed.".into()),
         };
@@ -296,11 +302,14 @@ impl Worker {
 }
 
 /// Resolve the captured board and keep SolidCore errors local to this preview.
-fn build(project: &Project, request: Request) -> Result<Mesh, String> {
+fn build(project: &Arc<Project>, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
-    let (board_mesh, thickness) = display_board(board, copper::CHORD_NM).map_err(|err| err.to_string())?;
-    let (bounds, scene) = gpu::scene(board_mesh, board, thickness.nm(), request.visible_layers, request.visibility)?;
-    Ok(Mesh { bounds, thickness, scene })
+    if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
+        *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
+    }
+    let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
+    let (bounds, scene) = cache.scene(board, request.visible_layers, request.visibility)?;
+    Ok(Mesh { bounds, thickness: cache.thickness, scene })
 }
 
 impl PcbApp {
@@ -367,6 +376,7 @@ impl PcbApp {
             match result {
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
+                    state.displayed = Some(request);
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
@@ -375,6 +385,7 @@ impl PcbApp {
                     }
                 }
                 Err(error) => {
+                    state.displayed = None;
                     state.mesh = None;
                     state.error = Some(error);
                 }
@@ -593,9 +604,16 @@ impl PcbApp {
             // Leave room for the filter card, then let the longer layer list use the rest.
             let filters_height = (available_height * 0.38).clamp(49., 166.);
             layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
-            let selected = state.layers.get_or_insert_default();
-            let (rect, toggle, choice) =
-                chrome::layers_card(ui, panel_id.with("layers"), layer_area, state.layers_collapsed, selected, &layers, state.visibility.substrate);
+            let visible_layers = state.layers.get_or_insert_default();
+            let (rect, toggle, choice) = chrome::layers_card(
+                ui,
+                panel_id.with("layers"),
+                layer_area,
+                state.layers_collapsed,
+                visible_layers,
+                &layers,
+                state.visibility.substrate,
+            );
             layers_panel = rect;
             state.layers_collapsed ^= toggle;
             if let Some(layer) = choice {
@@ -624,18 +642,22 @@ impl PcbApp {
         if let (Some(request), Some(project)) = (current, snapshot.as_ref())
             && state.request != current
         {
-            state.mesh = None;
             state.error = None;
             state.trace.clear_frames();
-            match self.render_worker.start(ui.ctx(), host, request, Arc::clone(project), state.pipeline.is_none()) {
-                Ok(true) => state.request = current,
-                Ok(false) => {}
-                Err(error) => {
-                    state.request = current;
-                    state.error = Some(error);
+            if state.displayed == current {
+                state.request = current;
+            } else {
+                match self.render_worker.start(ui.ctx(), host, request, Arc::clone(project), state.pipeline.is_none()) {
+                    Ok(true) => state.request = current,
+                    Ok(false) => {}
+                    Err(error) => {
+                        state.request = current;
+                        state.error = Some(error);
+                    }
                 }
             }
         }
+        let updating = current.is_some() && current != state.displayed;
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
@@ -705,6 +727,7 @@ impl PcbApp {
             }
             let trace = &mut state.trace;
             if trace.enabled
+                && !updating
                 && !state.empty
                 && trace.error.is_none()
                 && let (Some(request), Some(project)) = (current, snapshot)
@@ -716,7 +739,12 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, project, now);
             }
-            if state.empty {
+            if let Some(error) = &state.error {
+                chrome::render_notice(ui, canvas, error, false);
+            } else if updating {
+                let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
+                chrome::render_notice(ui, canvas, progress, true);
+            } else if state.empty {
                 chrome::render_notice(ui, canvas, "No visible board geometry.", false);
             } else if let Some(error) = &trace.error {
                 chrome::render_notice(ui, canvas, error, false);
@@ -841,7 +869,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
         let app = h.state();
         if let Some(state) = &app.views.active.render
             && state.request.is_some_and(|request| request.revision == app.session.revision() && matches(request))
-            && (state.error.is_some() || state.mesh.is_some())
+            && (state.error.is_some() || state.mesh.is_some() && state.displayed == state.request)
         {
             break;
         }
@@ -856,9 +884,11 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 
 #[cfg(test)]
 mod tests {
+    use super::super::copper;
     use super::*;
     use crate::tests::{click, harness, queue_click, resistor_with_board_at_origin};
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use pcbcraft_board_solid::display_board;
     use pcbcraft_engine::{
         Session,
         board::{
@@ -995,18 +1025,32 @@ mod tests {
             .skip(4)
             .map(|(index, layer)| (super::super::scene::layer_bit(index), layer.name))
             .collect();
+        assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Board").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True),);
+        for name in ["Board substrate", front.1.as_str()] {
+            assert_eq!(h.get_by_label(name).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+            assert_eq!(h.get_by_label(&format!("Show layer {name}")).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        }
         assert_eq!(artwork.len(), 4);
         let mut mask = artwork.iter().fold(9, |mask, (bit, _)| mask | bit);
         assert_eq!(h.state().views.active.render.as_ref().unwrap().request.unwrap().visible_layers, mask);
         for (bit, name) in artwork {
+            let (_, _, previous_scene) = h.state().views.active.render.as_ref().unwrap().mesh.as_ref().unwrap();
+            let previous_scene = Arc::clone(previous_scene);
             queue_click(&mut h, &name);
             mask ^= bit;
+            h.step();
+            let state = h.state().views.active.render.as_ref().unwrap();
+            assert_eq!(state.request.unwrap().visible_layers, mask);
+            let (_, _, visible_scene) = state.mesh.as_ref().expect("keep the board on screen during a visibility update");
+            assert!(Arc::ptr_eq(&previous_scene, visible_scene));
             wait_for_preview_matching(&mut h, |request| request.visible_layers == mask);
+            assert_eq!(h.get_by_label(&name).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+            assert_eq!(h.get_by_label(&format!("Show layer {name}")).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
         }
 
         let browser = h.get_by_label("Collapse Browser").rect();
         assert!(browser.center().x < h.ctx.content_rect().center().x);
-        queue_click(&mut h, "Board substrate");
+        queue_click(&mut h, "Show layer Board substrate");
         wait_for_preview_matching(&mut h, |request| !request.visibility.substrate);
         assert_eq!(h.state().views.active.render.as_ref().unwrap().request.unwrap().visible_layers, 9);
         queue_click(&mut h, "Vias");
@@ -1131,7 +1175,7 @@ mod tests {
         let mut rim = (f64::INFINITY, f64::NEG_INFINITY);
         let mut lands = rim;
         super::super::scene::visit(
-            mesh,
+            &mesh,
             board,
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
@@ -1173,6 +1217,7 @@ mod tests {
         // The engine supports one physical board per project. A recoverable error on that
         // board makes confirmation observable even when the selected target stays the same.
         let failed = h.state_mut().views.active.render.as_mut().unwrap();
+        failed.displayed = None;
         failed.mesh = None;
         failed.error = Some("Preview worker unavailable".into());
         click(&mut h, "Choose a board in this project");

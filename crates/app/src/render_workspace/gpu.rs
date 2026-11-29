@@ -1,10 +1,17 @@
 //! Bridge the disposable board mesh to SolidCraft's GPU renderer.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
+use pcbcraft_board_solid::{Thickness, display_board};
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::view::BoardView;
+use pcbcraft_engine::{
+    Project,
+    board::{
+        setup::{LayerPurpose, Side},
+        view::{BoardTarget, BoardView},
+    },
+};
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::{Camera, vec::Bounds};
@@ -21,8 +28,8 @@ pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
 }
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
-pub(super) fn scene(
-    mesh: BoardMesh,
+fn scene(
+    mesh: &BoardMesh,
     board: BoardView<'_>,
     thickness_nm: i64,
     visible_layers: u128,
@@ -39,6 +46,70 @@ pub(super) fn scene(
             }
         })?;
     Ok((bounds, gpu))
+}
+
+/// Retain one immutable board snapshot. Copper and substrate share a pass, and each exterior
+/// face and artwork purpose has its own slot so toggling it can reuse the other surfaces.
+pub(super) struct PreviewCache {
+    project: Weak<Project>,
+    target: BoardTarget,
+    revision: u64,
+    pub(super) thickness: Thickness,
+    stock: BoardMesh,
+    base: Option<(u128, Visibility, Bounds, GpuScene)>,
+    artwork: [Option<(u128, Vec<u8>)>; 4],
+}
+
+impl PreviewCache {
+    /// Resolve the substrate once for this snapshot, including its drill openings.
+    pub(super) fn new(project: &Arc<Project>, board: BoardView<'_>, revision: u64) -> Result<Self, String> {
+        let (stock, thickness) = display_board(board, super::copper::CHORD_NM).map_err(|error| error.to_string())?;
+        Ok(Self { project: Arc::downgrade(project), target: board.target, revision, thickness, stock, base: None, artwork: Default::default() })
+    }
+
+    /// Reject cache entries after edits, project replacement, or a different board target.
+    pub(super) fn matches(&self, project: &Arc<Project>, request: super::native::Request) -> bool {
+        self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
+    }
+
+    /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
+    /// same order, which lets the renderer upload a single scene with shared depth.
+    pub(super) fn scene(&mut self, board: BoardView<'_>, visible: u128, visibility: Visibility) -> Result<(Bounds, GpuScene), String> {
+        let mut copper = 0;
+        let mut artwork = [0; 4];
+        for (index, layer) in super::scene::layers(board).iter().enumerate() {
+            let bit = visible & super::scene::layer_bit(index);
+            match (layer.purpose, layer.side) {
+                (LayerPurpose::Copper, _) => copper |= bit,
+                (LayerPurpose::Mask, Some(Side::Front)) => artwork[0] |= bit,
+                (LayerPurpose::Mask, Some(Side::Back)) => artwork[1] |= bit,
+                (LayerPurpose::Silkscreen, Some(Side::Front)) => artwork[2] |= bit,
+                (LayerPurpose::Silkscreen, Some(Side::Back)) => artwork[3] |= bit,
+                _ => {}
+            }
+        }
+        let thickness = self.thickness.nm();
+        if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
+            let (bounds, gpu) = scene(&self.stock, board, thickness, copper, visibility)?;
+            self.base = Some((copper, visibility, bounds, gpu));
+        }
+        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let mut merged = base.clone();
+        let no_copper = Visibility { substrate: false, tracks: false, smd: false, through_hole: false, vias: false, plating: false };
+        for (slot, bits) in self.artwork.iter_mut().zip(artwork) {
+            if bits == 0 {
+                continue;
+            }
+            if slot.as_ref().is_none_or(|(layers, _)| *layers != bits) {
+                let (_, gpu) = scene(&self.stock, board, thickness, bits, no_copper)?;
+                *slot = Some((bits, gpu.tris));
+            }
+            if let Some((_, tris)) = slot {
+                merged.tris.extend_from_slice(tris);
+            }
+        }
+        Ok((*bounds, merged))
+    }
 }
 
 /// Convert the shared camera/geometry vector to the GPU's vertex layout.

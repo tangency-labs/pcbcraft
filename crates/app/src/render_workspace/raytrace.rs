@@ -230,7 +230,7 @@ fn build_scene(project: &Project, request: Request, cancel: &CancelToken) -> Res
     let mut surfaces = Material::ALL.map(|_| Mesh::default());
     let mut bounds = Aabb3::EMPTY;
     scene::visit(
-        mesh,
+        &mesh,
         board,
         thickness.nm(),
         super::copper::RAYTRACE_OFFSET_MM,

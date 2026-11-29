@@ -72,6 +72,9 @@ pub(super) fn visit(
             Some((layer.id, face))
         })
         .collect();
+    if !stack.is_empty() && faces.is_empty() {
+        return Ok(());
+    }
     let footprints: Vec<_> = board.footprints().collect();
     let drills = round_drills(board, &footprints);
     let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();

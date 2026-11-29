@@ -14,7 +14,7 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     id: Id,
     area: Rect,
     collapsed: bool,
-    selected: &BTreeSet<K>,
+    visible_layers: &BTreeSet<K>,
     layers: &[(K, &str, Color32)],
     substrate_visible: bool,
 ) -> (Rect, bool, Option<Option<K>>) {
@@ -24,8 +24,8 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
             choice = Some(None);
         }
         for &(key, name, color) in layers {
-            let visible = selected.contains(&key);
-            if layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: visible, editable: false }, visible) {
+            let visible = visible_layers.contains(&key);
+            if layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: false, editable: false }, visible) {
                 choice = Some(Some(key));
             }
         }
@@ -33,13 +33,13 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     (rect, toggle, choice)
 }
 
-/// Use the same visibility eye and row interaction for the substrate and each layer.
+/// Toggle from the eye or row body. The eye alone shows visibility.
 fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> bool {
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let eye = crate::board::layer_visibility(ui, name, visible).clicked();
-                view_row(ui, id, name, icon, visible) || eye
+                view_row(ui, id, name, icon, false) || eye
             })
             .inner
         })
