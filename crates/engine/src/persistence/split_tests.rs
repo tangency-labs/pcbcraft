@@ -327,6 +327,34 @@ fn container_three_inventory_and_breaking_layout_boundary() {
     }
 }
 
+/// A ZIP that holds no PCBCraft project, such as a fabrication output, is refused with a sentence
+/// that says so and names what is missing, not with the internal container format tag.
+#[test]
+fn zips_that_hold_no_project_say_so() {
+    let gerber = b"%FSLAX46Y46*%\nM02*\n".to_vec();
+    let fabrication = json!({"generator_version": "0.1.0", "files": [{"name": "board-F_Cu.gbr", "size_bytes": gerber.len(), "sha256": "0"}]});
+    let foreign = json!({"format": "other-archive/1"});
+    let cases = [
+        (vec![("manifest.json", serde_json::to_vec(&fabrication).unwrap()), ("board-F_Cu.gbr", gerber)], "manifest.json"),
+        (vec![("manifest.json", serde_json::to_vec(&foreign).unwrap())], "other-archive/1"),
+        (vec![("notes.txt", b"hello".to_vec()), ("photos/readme.txt", b"hello".to_vec())], "project.json"),
+    ];
+    for (files, detail) in cases {
+        let files: Documents = files.into_iter().map(|(path, bytes)| (path.to_owned(), bytes)).collect();
+        let error = decode_packed(&zip_files(&files, "", false)).err().unwrap();
+        assert!(error.starts_with("This ZIP is not a PCBCraft project") && error.contains(detail), "{error}");
+        assert!(!error.contains("pcbcraft-container"), "{error}");
+    }
+    let broken: Documents = [("manifest.json".to_owned(), b"not json".to_vec())].into();
+    let error = decode_packed(&zip_files(&broken, "", false)).err().unwrap();
+    assert!(error.starts_with("This ZIP is not a readable PCBCraft project") && error.contains("manifest.json is not valid JSON"), "{error}");
+    // A newer PCBCraft container keeps its own wording.
+    let mut newer = documents(&session());
+    newer.insert("manifest.json".to_owned(), serde_json::to_vec(&json!({"format": "pcbcraft-container/9", "parts": [], "assets": []})).unwrap());
+    let error = decode_packed(&zip_files(&newer, "", false)).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft"), "{error}");
+}
+
 /// Every `.pc` entry records Unix as its creator with a regular 0644 mode, whichever platform
 /// built PCBCraft, so archives match byte for byte across desktops and the browser and readers
 /// apply the stored mode instead of deriving one from MS-DOS attributes.
