@@ -1,0 +1,65 @@
+use super::*;
+
+#[test]
+fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
+    let text = r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Right-angle"
+          (layer "B.Cu") (at 12.5 30 -50)
+          (property "Reference" "J1") (path "/a/b") (uuid "board-instance")
+          (pad "S1" thru_hole oval (at -1 2 50) (size 1 2.4)
+            (drill oval 0.6 1.7 (offset 0.05 0)) (layers "*.Cu" "*.Mask")
+            (uuid "first") (net "GND"))
+          (pad "S1" thru_hole oval (at 1 2 50) (size 1 1.9)
+            (drill oval 0.6 1.4) (layers "*.Cu" "*.Mask") (uuid "second") (net "GND"))
+          (pad "" smd roundrect (at 0 2) (size 0.5 0.4) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25))
+          (pad "" np_thru_hole circle (at 0 3) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))
+        (segment (start 0 0) (end 1 1)))"#;
+    let parsed = read_board_footprints(text).unwrap();
+    assert_eq!(parsed.version, 20260206);
+    let [footprint] = parsed.footprints.as_slice() else { panic!("expected one footprint") };
+    assert_eq!(footprint.reference, "J1");
+    assert_eq!(footprint.layer, "B.Cu");
+    assert_eq!(footprint.at, Pose { position: Point { x_nm: 12_500_000, y_nm: 30_000_000 }, angle_mdeg: 310_000 });
+    assert_eq!(footprint.schematic_path.as_deref(), Some("/a/b"));
+    let [first, second, land, hole] = footprint.pads.as_slice() else { panic!("expected four pad records") };
+    assert_eq!(first.number, second.number);
+    assert_ne!(first.uuid, second.uuid);
+    assert_eq!(first.net, Some(PadNet::Single("GND".into())));
+    assert_eq!(first.drill, Some(Drill { oval: true, size_nm: [600_000, 1_700_000], offset: Point { x_nm: 50_000, y_nm: 0 } }));
+    assert_eq!(second.drill.unwrap().size_nm, [600_000, 1_400_000]);
+    assert_eq!(land.number, "");
+    assert_eq!(land.roundrect_ratio, Some(0.25));
+    assert!(land.drill.is_none());
+    assert_eq!(hole.kind, PadKind::NonPlated);
+    assert_eq!(hole.drill.unwrap().size_nm, [1_000_000; 2]);
+}
+
+#[test]
+fn reads_legacy_reference_and_code_with_name() {
+    let text = r#"(kicad_pcb (version 20221018)
+      (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (tstamp "old-id")
+        (fp_text reference "TP1")
+        (pad "01" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 7 "7"))))"#;
+    let board = read_board_footprints(text).unwrap();
+    let footprint = &board.footprints[0];
+    assert_eq!(footprint.reference, "TP1");
+    assert_eq!(footprint.uuid.as_deref(), Some("old-id"));
+    assert!(footprint.schematic_path.is_none());
+    assert_eq!(footprint.pads[0].net, Some(PadNet::CodeAndName { code: 7, name: "7".into() }));
+}
+
+#[test]
+fn refuses_missing_malformed_or_repeated_geometry_with_source_address() {
+    for (pad, expected) in [
+        ("(pad \"1\" thru_hole circle (at 0 0) (size 1 1) (layers \"*.Cu\"))", "drill"),
+        ("(pad \"1\" thru_hole oval (at 0 0) (size 1 1) (layers \"*.Cu\") (drill oval 0.6))", "drill"),
+        ("(pad \"1\" smd circle (at 0 0 NaN) (size 1 1) (layers \"F.Cu\"))", "position"),
+        ("(pad \"1\" smd circle (at 0 0) (size 1 1) (size 2 2) (layers \"F.Cu\"))", "size"),
+        ("(pad \"1\" smd circle (at 0 0) (size 1 1) (layers (unknown)))", "layers"),
+    ] {
+        let text = format!(r#"(kicad_pcb (version 1) (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) {pad}))"#);
+        let error = read_board_footprints(&text).unwrap_err().to_string();
+        assert!(error.contains("footprint J1, pad \"1\"") && error.contains(expected), "{error}");
+    }
+    assert_eq!(read_board_footprints("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
+}

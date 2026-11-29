@@ -1,0 +1,307 @@
+//! Read the placement and pad records embedded in a KiCad board.
+
+use crate::{
+    Error, Notes, Point, millidegrees, nm,
+    sexp::{Node, Reader},
+};
+
+const MAX_BYTES: usize = 32 << 20;
+const MAX_FOOTPRINTS: usize = 4096;
+const MAX_PADS_PER_FOOTPRINT: usize = 4096;
+const MAX_PADS: usize = 65_536;
+
+/// Source format version and the footprint instances in file order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardFootprints {
+    pub version: u32,
+    pub footprints: Vec<Footprint>,
+    pub notes: Notes,
+}
+
+/// One placed footprint, including its optional link back to the schematic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Footprint {
+    pub library_id: String,
+    pub reference: String,
+    pub layer: String,
+    pub at: Pose,
+    pub uuid: Option<String>,
+    pub schematic_path: Option<String>,
+    pub pads: Vec<Pad>,
+}
+
+/// Coordinates as written in the file. Footprint positions are board-relative and pad positions
+/// are footprint-relative. Pad angles are retained as written, for the converter to interpret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pose {
+    pub position: Point,
+    pub angle_mdeg: i32,
+}
+
+/// KiCad’s pad construction, independently of its land shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadKind {
+    Surface,
+    Connector,
+    Plated,
+    NonPlated,
+}
+
+/// One source land or mechanical hole, with source geometry and optional net attachment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pad {
+    /// Source numbering retains empty and repeated numbers. UUID or source order identifies lands.
+    pub number: String,
+    pub uuid: Option<String>,
+    pub kind: PadKind,
+    /// KiCad's source shape token. Custom primitives and chamfering need separate decoding.
+    pub shape: String,
+    pub at: Pose,
+    pub size_nm: [i64; 2],
+    pub layers: Vec<String>,
+    pub roundrect_ratio: Option<f64>,
+    pub drill: Option<Drill>,
+    pub net: Option<PadNet>,
+}
+
+/// A hole in the pad’s local frame. The offset is independent of the land center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drill {
+    /// X and Y dimensions, in source order. For a round drill both dimensions are equal.
+    pub size_nm: [i64; 2],
+    pub oval: bool,
+    pub offset: Point,
+}
+
+/// Source net attachment before the board’s net table or schematic is reconciled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PadNet {
+    /// Older files use a net code and newer files use a name. The source token is carried
+    /// without guessing from whether it contains only digits.
+    Single(String),
+    CodeAndName {
+        code: u32,
+        name: String,
+    },
+}
+
+/// Read embedded footprint placement and pad geometry. Board routing, setup and drawings are
+/// outside this reader. A malformed footprint or pad stops the read with its source address.
+pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
+    if text.len() > MAX_BYTES {
+        return Err(Error::TooLarge(format!("the board is larger than {} MiB", MAX_BYTES >> 20)));
+    }
+    let (mut reader, head) = Reader::open(text)?;
+    if head != "kicad_pcb" {
+        return Err(Error::WrongFormat("a KiCad board"));
+    }
+    let mut version = None;
+    let mut footprints = Vec::new();
+    let mut notes = Notes::default();
+    let mut pad_count = 0;
+    while let Some(item) = reader.next_item()? {
+        match item.head() {
+            Some("version") => {
+                if version.is_some() {
+                    return Err(Error::InvalidRecord("board has repeated versions".into()));
+                }
+                version = Some(
+                    single_word(&item)
+                        .and_then(|version| version.parse::<u32>().ok())
+                        .filter(|version| *version > 0)
+                        .ok_or_else(|| Error::InvalidRecord("board version is invalid".into()))?,
+                );
+            }
+            Some("footprint") => {
+                if footprints.len() == MAX_FOOTPRINTS {
+                    return Err(Error::TooLarge(format!("the board has more than {MAX_FOOTPRINTS} footprints")));
+                }
+                let footprint = read_footprint(&item, footprints.len() + 1, &mut notes)?;
+                pad_count += footprint.pads.len();
+                if pad_count > MAX_PADS {
+                    return Err(Error::TooLarge(format!("the board has more than {MAX_PADS} pads")));
+                }
+                footprints.push(footprint);
+            }
+            _ => {}
+        }
+    }
+    let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
+    Ok(BoardFootprints { version, footprints, notes })
+}
+
+/// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
+fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Footprint, Error> {
+    let reference_properties = node.all("property").filter(|p| p.text(0) == Some("Reference"));
+    let mut references = reference_properties.peekable();
+    let reference = if references.peek().is_some() {
+        let mut values = references.map(|p| p.text(1));
+        match (values.next(), values.next()) {
+            (Some(Some(reference)), None) if !reference.is_empty() => Some(reference),
+            _ => None,
+        }
+    } else {
+        let mut legacy = node.all("fp_text").filter(|text| text.text(0) == Some("reference"));
+        match (legacy.next().and_then(|text| text.text(1)), legacy.next()) {
+            (Some(reference), None) if !reference.is_empty() => Some(reference),
+            _ => None,
+        }
+    };
+    let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
+    let bad = |field: &str| Error::InvalidRecord(format!("footprint {reference} has an invalid or missing {field}"));
+    let library_id = node.text(0).filter(|name| !name.is_empty()).ok_or_else(|| bad("library identifier"))?.to_owned();
+    let layer = required_word(node, "layer").map_err(bad)?.to_owned();
+    let at = unique(node, "at").map_err(bad)?.and_then(pose).ok_or_else(|| bad("position"))?;
+    let uuid = source_id(node).map_err(bad)?;
+    let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
+    let mut pads = Vec::new();
+    for pad in node.all("pad") {
+        if pads.len() == MAX_PADS_PER_FOOTPRINT {
+            return Err(Error::TooLarge(format!("footprint {reference} has more than {MAX_PADS_PER_FOOTPRINT} pads")));
+        }
+        let parsed = read_pad(pad).map_err(|field| {
+            let label =
+                pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
+            Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
+        })?;
+        if pad.child("options").is_some() || pad.child("primitives").is_some() || pad.child("chamfer").is_some() || pad.child("rect_delta").is_some()
+        {
+            notes.add("custom or altered pad shape geometry left out");
+        }
+        if pad.args().iter().any(|item| {
+            matches!(
+                item.head(),
+                Some(
+                    "solder_mask_margin"
+                        | "solder_paste_margin"
+                        | "solder_paste_margin_ratio"
+                        | "remove_unused_layers"
+                        | "remove_unused_layer"
+                        | "keep_end_layers"
+                        | "zone_connect"
+                        | "thermal_bridge_angle"
+                        | "thermal_gap"
+                        | "thermal_width"
+                        | "clearance"
+                )
+            )
+        }) {
+            notes.add("additional pad manufacturing settings left out");
+        }
+        pads.push(parsed);
+    }
+    for item in node.args() {
+        if item.head().is_some_and(|name| name.starts_with("fp_")) {
+            notes.add("footprint artwork left out");
+        }
+    }
+    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, pads })
+}
+
+/// Read physical pad geometry, retaining source numbering and attachment as separate data.
+fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
+    let number = node.text(0).ok_or("number")?.to_owned();
+    let kind = match node.text(1) {
+        Some("smd") => PadKind::Surface,
+        Some("connect") => PadKind::Connector,
+        Some("thru_hole") => PadKind::Plated,
+        Some("np_thru_hole") => PadKind::NonPlated,
+        _ => return Err("kind"),
+    };
+    let shape = node.text(2).filter(|shape| !shape.is_empty()).ok_or("shape")?.to_owned();
+    let at = unique(node, "at")?.and_then(pose).ok_or("position")?;
+    let size_nm = unique(node, "size")?.filter(|size| size.args().len() == 2).and_then(|size| dimensions(size, 0)).ok_or("size")?;
+    let layers = unique(node, "layers")?
+        .and_then(|layers| {
+            layers.args().iter().map(|name| name.word().filter(|name| !name.is_empty()).map(str::to_owned)).collect::<Option<Vec<_>>>()
+        })
+        .filter(|layers| !layers.is_empty())
+        .ok_or("layers")?;
+    let roundrect_ratio = unique(node, "roundrect_rratio")?
+        .map(|ratio| (ratio.args().len() == 1).then(|| ratio.number(0)).flatten().filter(|r| (0.0..=1.0).contains(r)).ok_or("roundrect ratio"))
+        .transpose()?;
+    let drill = unique(node, "drill")?.map(read_drill).transpose()?;
+    if drill.is_some() != matches!(kind, PadKind::Plated | PadKind::NonPlated) {
+        return Err("drill for its pad kind");
+    }
+    let net = unique(node, "net")?
+        .map(|net| match net.args().len() {
+            1 => single_word(net).map(|word| PadNet::Single(word.to_owned())).ok_or("net"),
+            2 => Ok(PadNet::CodeAndName {
+                code: net.text(0).and_then(|code| code.parse().ok()).ok_or("net code")?,
+                name: net.text(1).ok_or("net name")?.to_owned(),
+            }),
+            _ => Err("net"),
+        })
+        .transpose()?;
+    let uuid = source_id(node)?;
+    Ok(Pad { number, uuid, kind, shape, at, size_nm, layers, roundrect_ratio, drill, net })
+}
+
+/// An oval has two dimensions. An optional offset is decoded independently of the opening.
+fn read_drill(node: &Node<'_>) -> Result<Drill, &'static str> {
+    let oval = node.text(0) == Some("oval");
+    let first_extra = if oval { 3 } else { 1 };
+    if node.args().get(first_extra..).is_none_or(|tail| tail.len() > 1 || tail.first().is_some_and(|node| node.head() != Some("offset"))) {
+        return Err("drill");
+    }
+    let size_nm = if oval { dimensions(node, 1).ok_or("oval drill size")? } else { [positive(node, 0).ok_or("drill diameter")?; 2] };
+    let offset = match unique(node, "offset")? {
+        Some(offset) => point(offset).filter(|_| offset.args().len() == 2).ok_or("drill offset")?,
+        None => Point { x_nm: 0, y_nm: 0 },
+    };
+    Ok(Drill { size_nm, oval, offset })
+}
+
+/// Read an optional unique field without silently selecting between duplicate geometry.
+fn unique<'a, 'text>(node: &'a Node<'text>, name: &'static str) -> Result<Option<&'a Node<'text>>, &'static str> {
+    let mut values = node.all(name);
+    let first = values.next();
+    if values.next().is_some() { Err(name) } else { Ok(first) }
+}
+
+fn single_word<'a>(node: &'a Node<'_>) -> Option<&'a str> {
+    if node.args().len() == 1 { node.text(0) } else { None }
+}
+
+/// Return a unique word, distinguishing a missing field from a malformed one.
+fn optional_word<'a>(node: &'a Node<'_>, name: &'static str) -> Result<Option<&'a str>, &'static str> {
+    unique(node, name)?.map(|item| single_word(item).filter(|word| !word.is_empty()).ok_or(name)).transpose()
+}
+
+fn required_word<'a>(node: &'a Node<'_>, name: &'static str) -> Result<&'a str, &'static str> {
+    optional_word(node, name)?.ok_or(name)
+}
+
+/// New files use UUID and older files may use tstamp. Preserve the written identifier.
+fn source_id(node: &Node<'_>) -> Result<Option<String>, &'static str> {
+    match (optional_word(node, "uuid")?, optional_word(node, "tstamp")?) {
+        (Some(_), Some(_)) => Err("source identifier"),
+        (uuid, stamp) => Ok(uuid.or(stamp).map(str::to_owned)),
+    }
+}
+
+fn point(node: &Node<'_>) -> Option<Point> {
+    Some(Point { x_nm: nm(node.number(0)?)?, y_nm: nm(node.number(1)?)? })
+}
+
+/// Accept a position with no angle, or with one finite angle and no other elements.
+fn pose(node: &Node<'_>) -> Option<Pose> {
+    let angle_mdeg = match node.args().len() {
+        2 => 0,
+        3 => millidegrees(node.number(2)?),
+        _ => return None,
+    };
+    Some(Pose { position: point(node)?, angle_mdeg })
+}
+
+fn positive(node: &Node<'_>, index: usize) -> Option<i64> {
+    nm(node.number(index)?).filter(|n| *n > 0)
+}
+
+fn dimensions(node: &Node<'_>, index: usize) -> Option<[i64; 2]> {
+    Some([positive(node, index)?, positive(node, index + 1)?])
+}
+
+#[cfg(test)]
+mod tests;
