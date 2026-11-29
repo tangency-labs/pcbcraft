@@ -164,16 +164,13 @@ camera in place. Mask and silkscreen use their PCB Layout layer colors.
 Copper uses a metallic finish by default. Turn on **Use layout colors for copper**
 to distinguish tracks, pours and lands by layer.
 
-Component models and STEP export are tracked in
-[#86](https://github.com/tangency-labs/pcbcraft/issues/86).
-Blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
-
-The preview and STEP substrate use the same board/1 frame, with Z = 0 at
-the finished top surface. The [3D model record and frame contract](design/3d-model-records.md)
-from [PR #504](https://github.com/tangency-labs/pcbcraft/pull/504) defines how future
-STEP model bindings attach to this frame. Package models seat on the board
-surface on their placement side, with a half-turn about Y on the bottom.
-The model record and package-binding codecs are still pending.
+The preview and the [STEP assembly builder](design/geometry-kernel.md#board-assembly)
+use the same board/1 frame, with Z = 0 at the finished top surface. The builder
+accepts component models and footprint bindings from its caller. The
+[3D model record and frame contract](design/3d-model-records.md) describes
+model transforms and persistent bindings. The remaining desktop model
+workflow is tracked in [#86](https://github.com/tangency-labs/pcbcraft/issues/86),
+and blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
 
 To refresh a linked SolidCraft assembly after
 saving an outline edit, see the [parametric outline exchange prototype](RFC/parametric-outline-prototype.md)
