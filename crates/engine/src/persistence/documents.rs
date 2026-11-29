@@ -866,7 +866,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 reference.file
             ));
         }
-        if text_sheet != sheet.texts.as_ref().is_some_and(|texts| !texts.is_empty()) {
+        if text_sheet != sheet.texts.is_some() || sheet.texts.as_ref().is_some_and(Vec::is_empty) {
             return Err(format!("{}: text notes require sheet format 12, and format 12 requires a text note", reference.file));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {

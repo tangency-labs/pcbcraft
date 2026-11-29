@@ -202,6 +202,14 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
     assert!(edit(&|v| v["texts"] = json!([])).is_err(), "format 12 requires a note");
     assert!(
         edit(&|v| {
+            v["format"] = json!(crate::persistence::CURRENT_SHEET_FORMAT);
+            v["texts"] = json!([]);
+        })
+        .is_err(),
+        "only format 12 has a texts array"
+    );
+    assert!(
+        edit(&|v| {
             v.as_object_mut().unwrap().remove("texts");
         })
         .is_err()
