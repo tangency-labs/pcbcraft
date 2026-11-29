@@ -165,6 +165,11 @@ impl State {
         self.target
     }
 
+    /// Show the copper color applied through this pane's layer picker.
+    pub(crate) fn show_layout_copper_colors(&mut self) {
+        self.use_layout_copper = true;
+    }
+
     /// Copy the board and camera into another pane with independent input and GPU resources.
     pub(crate) fn fork(&self) -> Self {
         Self {
@@ -637,6 +642,7 @@ impl PcbApp {
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
         let mut filters_panel = Rect::NOTHING;
+        let mut color_layer = None;
         if focused && board.is_some() {
             let mut panel_area = card_area;
             panel_area.min.y = (card_area.top() + navigator.bottom() - canvas.top()).min(card_area.bottom());
@@ -657,9 +663,13 @@ impl PcbApp {
             );
             layers_panel = rect;
             state.layers_collapsed ^= toggle;
-            if let Some(layer) = choice {
-                state.toggle_layer(layer);
-                ui.ctx().request_repaint();
+            match choice {
+                Some(chrome::LayerAction::Toggle(layer)) => {
+                    state.toggle_layer(layer);
+                    ui.ctx().request_repaint();
+                }
+                Some(chrome::LayerAction::EditColor(layer)) => color_layer = Some(layer),
+                None => {}
             }
 
             if layers_panel.is_positive() {
@@ -827,6 +837,9 @@ impl PcbApp {
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
             host.workspace_cards.extend([browser, layers_panel, filters_panel].into_iter().filter(Rect::is_positive));
+        }
+        if let Some(layer) = color_layer {
+            self.begin_layer_color(id, layer.to_string());
         }
     }
 }
@@ -1018,6 +1031,47 @@ mod tests {
             let expand = h.get_by_label("Expand Visibility filters").rect().center();
             click_canvas_at(&mut h, expand);
         }
+    }
+
+    /// A 3D swatch edits the shared palette while its row and eye retain their visibility.
+    #[test]
+    fn layer_swatches_open_the_shared_picker_and_recolor_the_preview() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 850.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        app.place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let initial_layers = h.state().views.active.render.as_ref().unwrap().layers.clone();
+        let authored = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+        let hex = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hex").click();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run();
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hex").type_text("#4C287E");
+            h.run();
+        };
+        for (purpose, name, copper_mode) in [(LayerPurpose::Mask, "Front mask", false), (LayerPurpose::Copper, "Top", true)] {
+            let before = h.state().views.active.render.as_ref().unwrap().color_generation;
+            click(&mut h, &format!("Change color for layer {name}"));
+            hex(&mut h);
+            click(&mut h, "Apply color");
+            wait_for_preview_matching(&mut h, |request| request.color_generation != before);
+            let app = h.state();
+            let state = app.views.active.render.as_ref().unwrap();
+            assert_eq!(state.layers, initial_layers);
+            assert_eq!(state.use_layout_copper, copper_mode);
+            let board = app.session.project().unwrap().board_view(state.target().unwrap()).unwrap();
+            let layer = board.layers().into_iter().find(|l| l.purpose == purpose && l.side == Some(Side::Front)).unwrap();
+            assert_eq!(app.board_appearance.color(board, &layer).to_array(), [0x4C, 0x28, 0x7E, 255]);
+            assert_eq!(state.colors.0.get(&layer.id), Some(&[0x4C, 0x28, 0x7E, 255]));
+        }
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), authored);
     }
 
     /// A 3D-only pane follows completed and removed pours without an authored board revision.

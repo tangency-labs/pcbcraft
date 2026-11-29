@@ -780,6 +780,25 @@ impl EditorView {
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })
     }
 
+    /// Capture a board appearance target and revision, including a read-only 3D view.
+    pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(render) = &self.render {
+            let target = render.target()?;
+            session.project()?.board_view(target)?;
+            let source = ViewInput {
+                view: self.id,
+                target: Some(DocumentTarget::Board(target)),
+                definition: None,
+                input_epoch: self.input_epoch,
+                revision: session.revision(),
+            };
+            return Some((source, target));
+        }
+        let DocumentTarget::Board(target) = self.target()? else { return None };
+        Some((self.input(session)?, target))
+    }
+
     /// Permit layout controls for definition and unavailable views without granting project edit
     /// authority. Definition tokens include runtime document identity and the view's input epoch.
     pub(super) fn control_input(&self, session: &Session) -> Option<ViewInput> {

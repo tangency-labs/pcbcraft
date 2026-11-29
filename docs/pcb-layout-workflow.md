@@ -161,8 +161,10 @@ their assigned face. Hide the substrate and exterior layers to inspect inner cop
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
 camera in place. Mask and silkscreen use their PCB Layout layer colors.
-Copper uses a metallic finish by default. Turn on **Use layout colors for copper**
-to distinguish tracks, pours and lands by layer.
+Click a swatch in **Layers** to edit that layer's color. The picker shares the
+palette with PCB Layout. Copper starts with a metallic finish, and applying a
+copper color from the 3D viewer turns on **Use layout colors for copper** in
+that pane.
 
 The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
 the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and

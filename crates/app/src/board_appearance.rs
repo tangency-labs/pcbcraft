@@ -496,6 +496,7 @@ impl PcbApp {
 
     /// Validate the addressed layer before changing any local settings. All editor views
     /// share this board/layer palette; unknown and foreign layers are refused atomically.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn set_layer_color(&mut self, view: ViewId, layer: &str, rgb: Option<[u8; 3]>) -> Result<(), String> {
         let target = self
             .views
@@ -503,11 +504,15 @@ impl PcbApp {
             .filter(|view| view.workspace == Workspace::Board)
             .and_then(|view| view.board.target)
             .ok_or("The addressed view must show a board")?;
+        self.set_board_layer_color(target, layer, rgb).map(|_| ())
+    }
+
+    /// Validate the layer against the exact captured board before writing its local color.
+    fn set_board_layer_color(&mut self, target: BoardTarget, layer: &str, rgb: Option<[u8; 3]>) -> Result<LayerPurpose, String> {
         let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The view's board is unavailable")?;
-        if !board.layers().iter().any(|item| item.id.to_string() == layer) {
-            return Err("Unknown layer on this view's board".into());
-        }
-        self.edit_color(ColorAddress { board: target, target: ColorTarget::Layer(layer.to_owned()) }, rgb)
+        let purpose = board.layers().into_iter().find(|item| item.id.to_string() == layer).ok_or("Unknown layer on this view's board")?.purpose;
+        self.edit_color(ColorAddress { board: target, target: ColorTarget::Layer(layer.to_owned()) }, rgb)?;
+        Ok(purpose)
     }
     /// Set a personal color for an active persistent net, enabling net colors in the initiating view.
     #[cfg(not(target_arch = "wasm32"))]
@@ -535,11 +540,11 @@ impl PcbApp {
 
     /// Open the same themed picker from the ribbon or a swatch without changing the active layer.
     pub(super) fn begin_layer_color(&mut self, view: ViewId, layer: String) {
-        let Some(editor) = self.views.view(view) else { return };
-        let Some(source) = editor.input(&self.session) else { return };
-        let Some(board) = self.session.project().and_then(|project| editor.board.target.and_then(|target| project.board_view(target))) else {
+        if !matches!(self.dialog, crate::Dialog::None) || self.files.busy() || self.project_action_pending() {
             return;
-        };
+        }
+        let Some((source, target)) = self.views.view(view).and_then(|editor| editor.layer_color_input(&self.session)) else { return };
+        let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
         let Some(record) = board.layers().into_iter().find(|item| item.id.to_string() == layer) else {
             return;
         };
@@ -630,7 +635,11 @@ impl PcbApp {
 
     /// Reject a stale draft before applying local sRGB settings or a reset.
     pub(super) fn board_color_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
-        if !self.views.view(edit.source.view()).is_some_and(|view| view.accepts(edit.source, &self.session)) {
+        let current = self.views.view(edit.source.view()).is_some_and(|view| match edit.address.target {
+            ColorTarget::Layer(_) => view.layer_color_input(&self.session) == Some((edit.source, edit.address.board)),
+            ColorTarget::Net(_) => view.accepts(edit.source, &self.session),
+        });
+        if !current {
             if let Some(rules) = edit.return_rules {
                 self.dialog = crate::Dialog::Rules(rules);
             }
@@ -662,7 +671,19 @@ impl PcbApp {
             board::LayerColorAction::Reset => Ok(None),
         };
         let result = value.and_then(|rgb| match &edit.address.target {
-            ColorTarget::Layer(layer) => self.set_layer_color(edit.source.view(), layer, rgb),
+            ColorTarget::Layer(layer) => {
+                let purpose = self.set_board_layer_color(edit.address.board, layer, rgb)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if purpose == LayerPurpose::Copper
+                    && rgb.is_some()
+                    && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
+                {
+                    render.show_layout_copper_colors();
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = purpose;
+                Ok(())
+            }
             ColorTarget::Net(net) => self.set_board_net_color(edit.source.view(), edit.address.board, *net, rgb),
         });
         match result {

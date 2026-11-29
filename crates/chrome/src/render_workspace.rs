@@ -7,8 +7,15 @@ use crate::workspace::{self, TreeIcon, TreeRow, tree_row};
 
 pub use view_compass::{Drag, ViewAction};
 
+/// The independent controls on a render-layer row.
+pub enum LayerAction<K> {
+    /// The substrate has no layer key.
+    Toggle(Option<K>),
+    EditColor(K),
+}
+
 /// Show independent substrate and layer visibility in a right-anchored workspace card.
-/// Returns its bounds, a collapse toggle and the row to toggle. An empty row key refers to the substrate.
+/// Returns the bounds, collapse toggle, and action selected on a row.
 pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     ui: &Ui,
     id: Id,
@@ -17,29 +24,37 @@ pub fn layers_card<K: Copy + Ord + Hash + Debug>(
     visible_layers: &BTreeSet<K>,
     layers: &[(K, &str, Color32)],
     substrate_visible: bool,
-) -> (Rect, bool, Option<Option<K>>) {
+) -> (Rect, bool, Option<LayerAction<K>>) {
     let mut choice = None;
     let (rect, toggle) = workspace::floating_card_aligned(ui, id, "Layers", area, collapsed, true, |ui| {
-        if layer_row(ui, id.with("substrate"), "Board substrate", TreeIcon::Board, substrate_visible) {
-            choice = Some(None);
+        if layer_row(ui, id.with("substrate"), "Board substrate", TreeIcon::Board, substrate_visible).0 {
+            choice = Some(LayerAction::Toggle(None));
         }
         for &(key, name, color) in layers {
             let visible = visible_layers.contains(&key);
-            if layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: false, editable: false }, visible) {
-                choice = Some(Some(key));
+            let (toggle_layer, edit_color) = layer_row(ui, id.with(key), name, TreeIcon::Layer { color, active: false, editable: true }, visible);
+            if edit_color {
+                choice = Some(LayerAction::EditColor(key));
+            } else if toggle_layer {
+                choice = Some(LayerAction::Toggle(Some(key)));
             }
         }
     });
     (rect, toggle, choice)
 }
 
-/// Toggle from the eye or row body. The eye alone shows visibility.
-fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> bool {
+/// Toggle from the eye or row body. The swatch opens the color picker independently.
+fn layer_row(ui: &mut Ui, id: Id, name: &str, icon: TreeIcon, visible: bool) -> (bool, bool) {
     ui.push_id(id, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let eye = crate::board::layer_visibility(ui, name, visible).clicked();
-                view_row(ui, id, name, icon, false) || eye
+                let row = tree_row(
+                    ui,
+                    id,
+                    &TreeRow { depth: 0, fold: None, icon: Some(icon), label: name, accessibility_label: Some(name), tip: name, selected: false },
+                );
+                (row.clicked || eye, row.icon_clicked)
             })
             .inner
         })
