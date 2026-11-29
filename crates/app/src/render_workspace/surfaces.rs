@@ -30,7 +30,7 @@ pub(super) fn visit(
     thickness_nm: i64,
     copper_offset_mm: f64,
     visible_layers: u128,
-    mut emit: impl FnMut(Material, [Vec3; 3]),
+    mut emit: impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
 ) -> Result<()> {
     let layers = scene::layers(board);
     let selected: Vec<_> = layers
@@ -55,13 +55,13 @@ pub(super) fn visit(
         Vec::new()
     };
     for side in [Side::Front, Side::Back] {
-        let mask = selected.iter().any(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(side));
-        let silk = selected.iter().any(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side));
+        let mask = selected.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(side));
+        let silk = selected.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side));
         let sign = if side == Side::Front { 1.0 } else { -1.0 };
         let face = if side == Side::Front { 0.0 } else { -(thickness_nm as f64) * MM_PER_NM };
         let mask_z = face + sign * copper_offset_mm * 2.0;
         let silk_z = face + sign * copper_offset_mm * 3.0;
-        if mask {
+        if let Some(mask) = mask {
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
             let mut openings = drill_openings.clone();
             for footprint in &footprints {
@@ -77,9 +77,9 @@ pub(super) fn visit(
             }) {
                 openings.extend(strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))?);
             }
-            visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, &mut emit)?;
+            visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, &mut emit)?;
         }
-        if silk {
+        if let Some(silk) = silk {
             for artwork in footprints
                 .iter()
                 .flat_map(|footprint| footprint.graphics.iter())
@@ -87,7 +87,7 @@ pub(super) fn visit(
             {
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, &mut emit)?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, &mut emit)?;
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
@@ -95,7 +95,7 @@ pub(super) fn visit(
             }) {
                 for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, &mut emit)?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;
                 }
             }
         }
@@ -154,7 +154,14 @@ fn clip_ink(stroke: Regions, stock: &Regions, drills: &BTreeSet<([i64; 2], i64)>
 }
 
 /// Emit a planar layer in millimetres, reversing the bottom face's winding.
-fn visit_region(regions: &Regions, z: f64, side: Side, material: Material, emit: &mut impl FnMut(Material, [Vec3; 3])) -> Result<()> {
+fn visit_region(
+    regions: &Regions,
+    z: f64,
+    side: Side,
+    material: Material,
+    layer: uuid::Uuid,
+    emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
+) -> Result<()> {
     if regions.is_empty() {
         return Ok(());
     }
@@ -165,6 +172,7 @@ fn visit_region(regions: &Regions, z: f64, side: Side, material: Material, emit:
         }
         emit(
             material,
+            layer,
             face.map(|index| {
                 let [x, y] = mesh.vertices_nm[index as usize];
                 Vec3::new(x * MM_PER_NM, y * MM_PER_NM, z)

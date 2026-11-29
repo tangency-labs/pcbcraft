@@ -21,7 +21,7 @@ pub(super) fn visit(
     thickness_nm: i64,
     offset_mm: f64,
     visible_layers: u128,
-    mut emit: impl FnMut([Vec3; 3]),
+    mut emit: impl FnMut(uuid::Uuid, [Vec3; 3]),
 ) -> Result<(), String> {
     let faces = copper::visible_faces(&copper::layers(board), thickness_nm, offset_mm, visible_layers);
     let mut zones = fill.zones.iter().filter_map(|zone| faces.get(&zone.layer).map(|face| (zone, *face))).peekable();
@@ -44,10 +44,13 @@ pub(super) fn visit(
             let mesh = mesh.as_ref().unwrap_or(&island.mesh);
             for &[a, b, c] in &mesh.triangles {
                 let indices = if face.side == Side::Back { [a, b, c] } else { [a, c, b] };
-                emit(indices.map(|i| {
-                    let [x, y] = mesh.vertices_nm[i as usize];
-                    Vec3::new(x * MM_PER_NM, -y * MM_PER_NM, face.z)
-                }));
+                emit(
+                    zone.layer,
+                    indices.map(|i| {
+                        let [x, y] = mesh.vertices_nm[i as usize];
+                        Vec3::new(x * MM_PER_NM, -y * MM_PER_NM, face.z)
+                    }),
+                );
             }
         }
     }

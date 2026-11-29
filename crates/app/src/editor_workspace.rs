@@ -167,7 +167,7 @@ impl EditorViews {
                         None => None,
                     },
                     rects: Vec::new(),
-                    project_cards: Vec::new(),
+                    workspace_cards: Vec::new(),
                 },
             );
         }
@@ -1386,8 +1386,8 @@ impl PcbApp {
             && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
         {
             let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let project_card = foreground && !self.views.active.auxiliary() && host.project_cards.iter().any(|rect| rect.contains(pointer));
-            if project_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
+            let workspace_card = foreground && host.workspace_cards.iter().any(|rect| rect.contains(pointer));
+            if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
                 return;
             }
             self.activate_editor(ctx, *id);
@@ -1397,8 +1397,7 @@ impl PcbApp {
     /// Render split and detached panes with one document header each. A single main canvas
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
     /// that owns its context and scroll area. Shared project panels address the focused view.
-    /// In a mixed host they stay inside the focused project pane. Each definition pane owns
-    /// its Browser and Properties.
+    /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
@@ -1421,8 +1420,9 @@ impl PcbApp {
         };
         let headers = panes.len() > 1 || (!crate::IN_BROWSER && self.views.host != self.views.main);
         self.editor_drag_targets(ui, &panes);
-        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !has_auxiliary || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
-        let panel_bounds = if has_auxiliary && project_focus { panel_rects.first().copied().unwrap_or(area) } else { area };
+        let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
+        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
+        let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
         let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
@@ -1498,9 +1498,9 @@ impl PcbApp {
             covered.push(self.views.active.board.drc.rect);
         }
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
-            host.project_cards.clear();
+            host.workspace_cards.clear();
             if project_focus {
-                host.project_cards.extend(covered.iter().copied().filter(Rect::is_positive));
+                host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
         }
         for (id, rect) in panes {
@@ -1546,7 +1546,7 @@ impl PcbApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
-                    self.render_pane(ui, id);
+                    self.render_pane(ui, id, (!focused_pane).then_some(area));
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.manufacturing.is_some()) {

@@ -437,6 +437,7 @@ fn compact_short_column_does_not_overlay_filters_and_drc() {
 #[test]
 fn board_cards_receive_pointer_input_beside_3d_render() {
     let mut h = fixture(true);
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
     let board = h.state().views.active.id();
     let ctx = h.ctx.clone();
     h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();

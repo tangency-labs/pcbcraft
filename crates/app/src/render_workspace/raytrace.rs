@@ -2,7 +2,7 @@
 
 use super::{
     native::{Progress, Request, SceneInput},
-    scene::{self, Material},
+    scene::{self, Colors, Material},
 };
 use crate::editor_layout::HostId;
 use eframe::egui_wgpu::{RenderState, wgpu};
@@ -23,6 +23,7 @@ use solidcraft_viewport::{
     surface::{OpaqueSurface, srgb8_to_linear},
 };
 use std::{
+    collections::BTreeMap,
     f64::consts::{FRAC_PI_2, PI, TAU},
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::Duration,
@@ -149,7 +150,7 @@ impl Worker {
                         let mut cached = backend.scene.lock().map_err(|_| "The ray-traced scene cache is unavailable.")?;
                         if cached.as_ref().is_none_or(|entry| !entry.matches(request, project)) {
                             background.report("Building ray-tracing geometry…");
-                            let scene = build_scene(project, request, input.fill.as_deref(), &background_cancel)?;
+                            let scene = build_scene(project, request, input.fill.as_deref(), &input.colors, &background_cancel)?;
                             *cached = Some(CachedScene { request, project: Arc::downgrade(project), scene });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
@@ -228,12 +229,13 @@ fn build_scene(
     project: &Project,
     request: Request,
     fill: Option<&pcbcraft_engine::board::fill::Fill>,
+    colors: &Colors,
     cancel: &CancelToken,
 ) -> Result<ProductScene, String> {
     cancel.check().map_err(|err| err.to_string())?;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
-    let mut surfaces = Material::ALL.map(|_| Mesh::default());
+    let mut surfaces = BTreeMap::<_, Mesh>::new();
     let mut bounds = Aabb3::EMPTY;
     scene::visit(
         &mesh,
@@ -241,8 +243,8 @@ fn build_scene(
         thickness.nm(),
         super::copper::RAYTRACE_OFFSET_MM,
         scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill },
-        |material, points, normals| {
-            let output = &mut surfaces[material as usize];
+        |material, layer, points, normals| {
+            let output = surfaces.entry((material, colors.rgba(material, layer))).or_default();
             let vertex = output.positions.len() as u32;
             output.positions.extend(points);
             output.normals.extend(normals);
@@ -254,12 +256,7 @@ fn build_scene(
         },
     )?;
     cancel.check().map_err(|err| err.to_string())?;
-    let meshes = Material::ALL
-        .into_iter()
-        .zip(surfaces)
-        .filter(|(_, mesh)| !mesh.triangles.is_empty())
-        .map(|(material, mesh)| material_mesh(material, mesh))
-        .collect::<Result<_, _>>()?;
+    let meshes = surfaces.into_iter().map(|((material, color), mesh)| material_mesh(material, color, mesh)).collect::<Result<_, _>>()?;
     Ok(ProductScene { bounds, meshes })
 }
 
@@ -383,18 +380,18 @@ fn render(host: &ImageHost, serial: u64, revision: u64, frame: Frame, cancel: Ca
 }
 
 /// Keep laminate, exposed copper, solder mask and legend distinct in the material model.
-fn material_mesh(material: Material, mesh: Mesh) -> Result<ProductMesh, String> {
+fn material_mesh(material: Material, rgba: [u8; 4], mesh: Mesh) -> Result<ProductMesh, String> {
     let (name, metallic, roughness) = match material {
         Material::Substrate => ("Board substrate", 0.0, 0.72),
         Material::Copper => ("Copper", 1.0, 0.28),
         Material::Mask => ("Solder mask", 0.0, 0.57),
         Material::Silkscreen => ("Silkscreen", 0.0, 0.85),
     };
-    let [r, g, b, _] = material.rgba();
+    let [r, g, b, _] = rgba;
     let [x, y, z] = [r, g, b].map(srgb8_to_linear);
     let surface = OpaqueSurface::new(Vec3::new(x, y, z), metallic, roughness, 1.48).map_err(|e| e.to_string())?;
     Ok(ProductMesh {
-        name: name.into(),
+        name: if rgba == material.rgba() { name.into() } else { format!("{name} #{r:02X}{g:02X}{b:02X}") },
         mesh: Arc::new(mesh),
         color: [r, g, b],
         opacity: 1.0,
@@ -439,6 +436,7 @@ mod tests {
             target: project.board_target().unwrap(),
             revision: session.revision(),
             fill_generation: None,
+            color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
@@ -446,6 +444,57 @@ mod tests {
         assert!(entry.matches(request, &Arc::clone(&project)));
         assert!(!entry.matches(request, &copy));
         assert!(!entry.matches(Request { revision: request.revision + 1, ..request }, &project));
+    }
+
+    #[test]
+    fn preview_and_trace_use_independent_layout_colors_on_both_faces() {
+        use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+        use solidcraft_viewport_gpu::view::PaletteIndex;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+        let project = Arc::new(pcbcraft_storage::preview(&path).unwrap());
+        let board = project.boards().next().unwrap();
+        let catalog = scene::layers(board);
+        let swatches: Vec<_> = catalog
+            .iter()
+            .map(|layer| {
+                let rgb = match (layer.purpose, layer.side) {
+                    (LayerPurpose::Mask, Some(Side::Front)) => [0, 0, 0],
+                    (LayerPurpose::Mask, Some(Side::Back)) => [40, 70, 90],
+                    (LayerPurpose::Copper, Some(Side::Front)) => [255, 40, 50],
+                    (LayerPurpose::Copper, Some(Side::Back)) => [45, 50, 255],
+                    _ => [210, 210, 200],
+                };
+                (layer.id, layer.name.as_str(), egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+            })
+            .collect();
+        let request = Request {
+            view: ViewId(0),
+            target: board.target,
+            revision: 0,
+            fill_generation: None,
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+        };
+        let copper = Colors::from_layout(&catalog, &swatches, false);
+        let layout = Colors::from_layout(&catalog, &swatches, true);
+        let mut preview = super::super::gpu::PreviewCache::new(&project, board, 0).unwrap();
+        let (_, metallic) = preview.scene(board, request, None, &copper).unwrap();
+        let (_, by_layer) = preview.scene(board, request, None, &layout).unwrap();
+        assert_eq!(metallic.tris, by_layer.tris);
+        for (index, (&id, &rgba)) in layout.0.iter().enumerate() {
+            let slot = PaletteIndex((Material::ALL.len() + index) as u32);
+            assert_eq!(by_layer.palette.get(slot), Some(rgba));
+            assert_eq!(metallic.palette.get(slot), copper.0.get(&id).copied());
+        }
+        let traced = build_scene(&project, request, None, &layout, &CancelToken::default()).unwrap();
+        for (rgb, outward) in [([0, 0, 0], 1.), ([40, 70, 90], -1.), ([255, 40, 50], 1.), ([45, 50, 255], -1.)] {
+            let mesh = traced.meshes.iter().find(|mesh| mesh.color == rgb).unwrap();
+            assert!(mesh.mesh.normals.iter().all(|normal| normal.z * outward > 0.9), "wrong face for {rgb:?}");
+        }
+        let default_trace = build_scene(&project, request, None, &copper, &CancelToken::default()).unwrap();
+        assert_eq!(default_trace.meshes.iter().filter(|mesh| mesh.name.starts_with("Copper")).count(), 1);
     }
 
     /// Exercise the real SolidCraft path tracer on a routed board, including an eight-degree view.
@@ -467,11 +516,12 @@ mod tests {
             target: board.target,
             revision: 0,
             fill_generation: None,
+            color_generation: 0,
             visible_layers: copper_layers,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();
-        let scene = build_scene(&project, request, None, &CancelToken::default()).unwrap();
+        let scene = build_scene(&project, request, None, &Colors::default(), &CancelToken::default()).unwrap();
         println!("Board scene build: {:?}", started.elapsed());
         let mut camera = Camera::default();
         camera.fit_aspect(&solidcraft_viewport::vec::Bounds { min: scene.bounds.min, max: scene.bounds.max }, 1.5);
@@ -503,7 +553,8 @@ mod tests {
             save_capture(&format!("{view}-studio.png"), &image);
         }
 
-        let finished = build_scene(&project, Request { visible_layers: u128::MAX, ..request }, None, &CancelToken::default()).unwrap();
+        let finished =
+            build_scene(&project, Request { visible_layers: u128::MAX, ..request }, None, &Colors::default(), &CancelToken::default()).unwrap();
         for name in ["Solder mask", "Silkscreen"] {
             let mesh = &finished.meshes.iter().find(|mesh| mesh.name == name).unwrap().mesh;
             assert!(mesh.normals.iter().any(|normal| normal.z > 0.9));
@@ -530,7 +581,7 @@ mod tests {
         }
         if capture {
             let visibility = pcbcraft_chrome::render_workspace::Visibility { substrate: false, ..request.visibility };
-            let scene = build_scene(&project, Request { visibility, ..request }, None, &CancelToken::default()).unwrap();
+            let scene = build_scene(&project, Request { visibility, ..request }, None, &Colors::default(), &CancelToken::default()).unwrap();
             let copper = &scene.meshes[0].mesh;
             let rim = copper.normals.iter().enumerate().find(|(_, normal)| normal.z.abs() < 0.01).unwrap().0;
             let target = Vec3::new(copper.positions[rim].x, copper.positions[rim].y, 0.0);

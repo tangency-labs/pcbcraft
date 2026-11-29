@@ -72,7 +72,7 @@ impl Default for Visibility {
 }
 
 /// Render the view's category toggles in the same collapsible card as the workspace layers.
-pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility: &mut Visibility) -> (Rect, bool) {
+pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility: &mut Visibility, use_layout_copper: &mut bool) -> (Rect, bool) {
     workspace::floating_card_aligned(ui, id, "Visibility filters", area, collapsed, true, |ui| {
         for (value, label) in [
             (&mut visibility.tracks, "Tracks"),
@@ -84,6 +84,8 @@ pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility:
         ] {
             crate::controls::checkbox(ui, value, label);
         }
+        ui.separator();
+        crate::controls::checkbox(ui, use_layout_copper, "Use layout colors for copper");
     })
 }
 

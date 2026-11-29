@@ -154,7 +154,9 @@ mask artwork. Silkscreen shows footprint references, footprint artwork and board
 their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
-camera in place.
+camera in place. Mask and silkscreen use their PCB Layout layer colors.
+Copper uses a metallic finish by default. Turn on **Use layout colors for copper**
+to distinguish tracks, pours and lands by layer.
 
 Component models and STEP export are tracked in
 [#86](https://github.com/tangency-labs/pcbcraft/issues/86).

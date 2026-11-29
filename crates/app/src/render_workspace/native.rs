@@ -28,6 +28,7 @@ pub(super) struct Request {
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
     pub(super) fill_generation: Option<u64>,
+    pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
 }
@@ -49,6 +50,7 @@ impl Request {
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
     pub(super) fill: Option<Arc<Fill>>,
+    pub(super) colors: Arc<super::scene::Colors>,
 }
 
 /// Report background work to its pane, including when the host is a detached window.
@@ -93,6 +95,9 @@ pub(crate) struct State {
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
     visibility: Visibility,
+    use_layout_copper: bool,
+    colors: Arc<super::scene::Colors>,
+    color_generation: u64,
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
@@ -167,6 +172,7 @@ impl State {
             layers: self.layers.clone(),
             surface_layers: self.surface_layers.clone(),
             visibility: self.visibility,
+            use_layout_copper: self.use_layout_copper,
             filters_collapsed: self.filters_collapsed,
             layers_collapsed: self.layers_collapsed,
             browser_collapsed: self.browser_collapsed,
@@ -337,7 +343,7 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref())?;
+    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
     Ok(Mesh { bounds, thickness: cache.thickness, scene })
 }
 
@@ -582,7 +588,7 @@ impl PcbApp {
     }
 
     /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
-    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId) {
+    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
@@ -597,12 +603,13 @@ impl PcbApp {
         if !canvas.is_positive() {
             return;
         }
+        let card_area = window_area.unwrap_or(canvas);
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
         let mut browser = Rect::NOTHING;
         if focused {
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), canvas, state.browser_collapsed, &boards, state.target);
+                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target);
             browser = rect;
             state.browser_collapsed ^= toggle;
             if let Some(target) = board_choice {
@@ -624,19 +631,19 @@ impl PcbApp {
                 .retain(|id| catalog.iter().any(|layer| layer.id == *id));
         }
         let mut navigation_area = canvas;
-        if browser.is_positive() {
-            navigation_area.min.x = browser.right();
+        if browser.intersects(canvas) {
+            navigation_area.min.x = browser.right().max(canvas.left());
         }
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
         let mut filters_panel = Rect::NOTHING;
         if focused && board.is_some() {
-            let mut panel_area = canvas;
-            panel_area.min.y = navigator.bottom();
+            let mut panel_area = card_area;
+            panel_area.min.y = (card_area.top() + navigator.bottom() - canvas.top()).min(card_area.bottom());
             let available_height = panel_area.height().max(0.);
             let mut layer_area = panel_area;
             // Leave room for the filter card, then let the longer layer list use the rest.
-            let filters_height = (available_height * 0.38).clamp(49., 188.);
+            let filters_height = (available_height * 0.38).clamp(49., 214.);
             layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
             let visible_layers = state.layers.get_or_insert_default();
             let (rect, toggle, choice) = chrome::layers_card(
@@ -660,7 +667,8 @@ impl PcbApp {
             }
             let filters = &mut state.visibility;
             let previous = *filters;
-            let (rect, toggle) = chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters);
+            let (rect, toggle) =
+                chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters, &mut state.use_layout_copper);
             filters_panel = rect;
             state.filters_collapsed ^= toggle;
             if previous != *filters {
@@ -672,15 +680,25 @@ impl PcbApp {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
         let completed_fill = board.filter(|_| state.visibility.pours).and_then(|board| board.completed_zone_fill());
+        let colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
+        if *state.colors != colors {
+            state.colors = Arc::new(colors);
+            state.color_generation = state.color_generation.wrapping_add(1);
+        }
         let current = state.target.map(|target| Request {
             view: id,
             target,
             revision: self.session.revision(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
-        let input = snapshot.as_ref().map(|project| SceneInput { project: Arc::clone(project), fill: completed_fill.map(|(_, fill)| fill) });
+        let input = snapshot.as_ref().map(|project| SceneInput {
+            project: Arc::clone(project),
+            fill: completed_fill.map(|(_, fill)| fill),
+            colors: Arc::clone(&state.colors),
+        });
         if let (Some(request), Some(input)) = (current, input.as_ref())
             && state.request != current
         {
@@ -807,6 +825,9 @@ impl PcbApp {
                 }
             }
         }
+        if focused && let Some(host) = self.views.hosts.get_mut(&host) {
+            host.workspace_cards.extend([browser, layers_panel, filters_panel].into_iter().filter(Rect::is_positive));
+        }
     }
 }
 
@@ -928,7 +949,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 mod tests {
     use super::super::copper;
     use super::*;
-    use crate::tests::{click, harness, queue_click, resistor_with_board_at_origin};
+    use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_with_board_at_origin};
     use egui_kittest::kittest::{NodeT, Queryable};
     use pcbcraft_board_solid::display_board;
     use pcbcraft_engine::{
@@ -952,11 +973,13 @@ mod tests {
             .unwrap();
     }
 
-    /// PCB and 3D cards take turns with focus and stay within their own split pane.
+    /// Only the focused workspace publishes cards, and they keep pointer input across the split.
     #[test]
     fn split_board_and_render_panels_follow_focus() {
+        use crate::preferences::PanelPlacement;
+
         let mut h = harness();
-        h.set_size(egui::vec2(1600., 900.));
+        h.set_size(egui::vec2(1280., 850.));
         resistor_with_board_at_origin(&mut h);
         let ctx = h.ctx.clone();
         let app = h.state_mut();
@@ -968,29 +991,33 @@ mod tests {
         app.activate_editor(&ctx, render);
         app.place_render(&ctx, Placement::Here).unwrap();
         wait_for_preview(&mut h);
-        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
-        h.get_by_label("Board substrate");
-        h.get_by_label("Collapse Visibility filters");
-        assert!(h.query_by_label("Board setup…").is_none());
 
-        h.state_mut().activate_editor(&ctx, pcb);
-        h.run();
-        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
-        assert!(h.query_by_label("Board substrate").is_none());
-        assert!(h.query_by_label("Collapse Visibility filters").is_none());
-        let host = &h.state().views.hosts[&h.state().views.host];
-        let pane = host.rects.iter().find(|(id, _)| *id == pcb).unwrap().1;
-        assert!(!host.project_cards.is_empty());
-        for card in &host.project_cards {
-            assert!(pane.expand(1.0).contains_rect(*card), "card {card:?} escaped PCB pane {pane:?}");
+        for placement in [PanelPlacement::WindowEdges, PanelPlacement::FocusedPane] {
+            h.state_mut().preferences.panel_placement = placement;
+            h.state_mut().activate_editor(&ctx, pcb);
+            h.run();
+            assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
+            assert!(h.query_by_label("Board substrate").is_none());
+            assert!(h.query_by_label("Collapse Visibility filters").is_none());
+            let host = &h.state().views.hosts[&h.state().views.host];
+            let pcb_pane = host.rects.iter().find(|(id, _)| *id == pcb).unwrap().1;
+            let render_pane = host.rects.iter().find(|(id, _)| *id == render).unwrap().1;
+            let browser = h.get_by_label("Collapse Browser").rect();
+            assert_eq!(pcb_pane.contains_rect(browser), placement == PanelPlacement::FocusedPane);
+            assert!(h.state().views.view(render).unwrap().render.as_ref().unwrap().mesh.is_some());
+
+            h.state_mut().activate_editor(&ctx, render);
+            h.run();
+            assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
+            h.get_by_label("Board substrate");
+            assert!(h.query_by_label("Board setup…").is_none());
+            let filters = h.get_by_label("Collapse Visibility filters").rect();
+            assert_eq!(render_pane.contains_rect(filters), placement == PanelPlacement::FocusedPane);
+            click_canvas_at(&mut h, filters.center());
+            assert_eq!(h.state().views.active.id(), render);
+            let expand = h.get_by_label("Expand Visibility filters").rect().center();
+            click_canvas_at(&mut h, expand);
         }
-        assert!(h.state().views.view(render).unwrap().render.as_ref().unwrap().mesh.is_some());
-
-        h.state_mut().activate_editor(&ctx, render);
-        h.run();
-        assert_eq!(h.get_all_by_label("Collapse Browser").count(), 1);
-        h.get_by_label("Board substrate");
-        assert!(h.state().views.hosts[&h.state().views.host].project_cards.is_empty());
     }
 
     /// A 3D-only pane follows completed and removed pours without an authored board revision.
@@ -1126,7 +1153,7 @@ mod tests {
         let board = session.project().unwrap().boards().next().unwrap();
         let pad = board.footprints().next().unwrap().pads[0].center;
         let mut result = Vec::new();
-        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, u128::MAX, |material, triangle| {
+        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, u128::MAX, |material, _, triangle| {
             result.push((material, triangle));
         })
         .unwrap();
@@ -1227,7 +1254,7 @@ mod tests {
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility { vias: false, ..Visibility::ALL }, |points| {
+        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
             depths.push(points[0].z)
         })
         .unwrap();
@@ -1313,7 +1340,7 @@ mod tests {
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
             super::super::scene::Selection { layers: 3, visibility: Visibility { substrate: false, ..Visibility::ALL }, fill: None },
-            |material, points, normals| {
+            |material, _, points, normals| {
                 assert!(matches!(material, super::super::scene::Material::Copper));
                 let range = if normals.iter().all(|normal| normal.z.abs() < 0.01) {
                     assert!(normals[0] != normals[1] || normals[0] != normals[2]);

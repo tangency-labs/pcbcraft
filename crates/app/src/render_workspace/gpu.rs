@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use super::scene::Selection;
+use super::scene::{self, Colors, Material, Selection};
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
 use pcbcraft_board_solid::{Thickness, display_board};
@@ -19,7 +19,7 @@ use pcbcraft_engine::{
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::{Camera, vec::Bounds};
-use solidcraft_viewport_gpu::view::{Frame, GpuScene, GpuTarget, Renderer, SceneSlot};
+use solidcraft_viewport_gpu::view::{Frame, GpuScene, GpuTarget, Palette, PaletteIndex, Renderer, SceneSlot};
 
 pub(super) type Pipeline = Arc<Mutex<Renderer>>;
 
@@ -32,12 +32,16 @@ pub(super) fn pipeline(rs: &RenderState) -> Pipeline {
 }
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
-fn scene(mesh: &BoardMesh, board: BoardView<'_>, thickness_nm: i64, selection: Selection<'_>) -> Result<(Bounds, GpuScene), String> {
-    use super::scene::{self, Material};
+fn scene(
+    mesh: &BoardMesh,
+    board: BoardView<'_>,
+    thickness_nm: i64,
+    selection: Selection<'_>,
+    slots: &BTreeMap<uuid::Uuid, PaletteIndex>,
+) -> Result<(Bounds, GpuScene), String> {
     let mut gpu = GpuScene::default();
-    let colors = Material::ALL.map(|material| gpu.color(material.rgba()));
-    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, points, normals| {
-        let color = colors[material as usize];
+    let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, layer, points, normals| {
+        let color = layer.and_then(|id| slots.get(&id).copied()).unwrap_or(PaletteIndex(material as u32));
         for (p, normal) in points.into_iter().zip(normals) {
             gpu.tri(vector(p), vector(normal), color);
         }
@@ -91,6 +95,7 @@ impl PreviewCache {
         board: BoardView<'_>,
         request: super::native::Request,
         fill: Option<&pcbcraft_engine::board::fill::Fill>,
+        colors: &Colors,
     ) -> Result<(Bounds, GpuScene), String> {
         let visible = request.visible_layers;
         let visibility = Visibility { pours: false, ..request.visibility };
@@ -107,9 +112,10 @@ impl PreviewCache {
                 _ => {}
             }
         }
+        let slots = colors.0.keys().enumerate().map(|(index, &id)| (id, PaletteIndex((Material::ALL.len() + index) as u32))).collect();
         let thickness = self.thickness.nm();
         if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) = scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None })?;
+            let (bounds, gpu) = scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None }, &slots)?;
             self.base = Some((copper, visibility, bounds, gpu));
         }
         let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
@@ -120,7 +126,7 @@ impl PreviewCache {
                 continue;
             }
             if slot.as_ref().is_none_or(|(layers, _)| *layers != bits) {
-                let (_, gpu) = scene(&self.stock, board, thickness, Selection { layers: bits, visibility: no_copper, fill: None })?;
+                let (_, gpu) = scene(&self.stock, board, thickness, Selection { layers: bits, visibility: no_copper, fill: None }, &slots)?;
                 *slot = Some((bits, gpu.tris));
             }
             if let Some((_, tris)) = slot {
@@ -141,7 +147,7 @@ impl PreviewCache {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill) };
-                            let (_, gpu) = scene(&self.stock, board, thickness, selection)?;
+                            let (_, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
                             entry.insert(gpu.tris)
                         }
                     };
@@ -149,6 +155,7 @@ impl PreviewCache {
                 }
             }
         }
+        merged.palette = Arc::new(Palette::with_stable(Material::ALL.map(Material::rgba).into_iter().chain(colors.0.values().copied()).collect()));
         Ok((*bounds, merged))
     }
 }

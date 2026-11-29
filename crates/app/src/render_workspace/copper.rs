@@ -40,12 +40,13 @@ pub(super) fn layers(board: BoardView<'_>) -> Vec<&Layer> {
 pub(super) struct Face {
     pub(super) side: Side,
     pub(super) z: f64,
+    layer: Option<uuid::Uuid>,
 }
 
 /// Resolve selected copper faces through the same physical order for every copper primitive.
 pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64, visible_layers: u128) -> BTreeMap<uuid::Uuid, Face> {
-    let front = Face { side: Side::Front, z: offset_mm };
-    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
+    let front = Face { side: Side::Front, z: offset_mm, layer: None };
+    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     stack
         .iter()
         .enumerate()
@@ -58,10 +59,10 @@ pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64,
                 Some(Side::Back) => back,
                 None => {
                     let fraction = index as f64 / (stack.len() - 1) as f64;
-                    Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction }
+                    Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction, layer: None }
                 }
             };
-            Some((layer.id, face))
+            Some((layer.id, Face { layer: Some(layer.id), ..face }))
         })
         .collect()
 }
@@ -73,10 +74,10 @@ pub(super) fn visit(
     offset_mm: f64,
     visible_layers: u128,
     visibility: Visibility,
-    mut emit: impl FnMut([Vec3; 3]),
+    mut emit: impl FnMut(Option<uuid::Uuid>, [Vec3; 3]),
 ) -> Result<()> {
-    let front = Face { side: Side::Front, z: offset_mm };
-    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm };
+    let front = Face { side: Side::Front, z: offset_mm, layer: None };
+    let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     let stack = layers(board);
     let faces = visible_faces(&stack, thickness_nm, offset_mm, visible_layers);
     if !stack.is_empty() && faces.is_empty() {
@@ -199,13 +200,16 @@ pub(super) fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2],
 }
 
 /// Place a copper face at its display depth with consistent outer-face winding.
-fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut([Vec3; 3])) {
+fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut(Option<uuid::Uuid>, [Vec3; 3])) {
     for &[a, b, c] in &mesh.triangles {
         let indices = if face.side == Side::Front { [a, b, c] } else { [a, c, b] };
-        emit(indices.map(|i| {
-            let [x, y] = mesh.vertices_nm[i as usize];
-            Vec3::new(x * MM_PER_NM, y * MM_PER_NM, face.z)
-        }));
+        emit(
+            face.layer,
+            indices.map(|i| {
+                let [x, y] = mesh.vertices_nm[i as usize];
+                Vec3::new(x * MM_PER_NM, y * MM_PER_NM, face.z)
+            }),
+        );
     }
 }
 

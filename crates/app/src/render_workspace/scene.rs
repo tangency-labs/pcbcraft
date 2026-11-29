@@ -1,6 +1,7 @@
 //! The board surfaces shared by raster and ray-traced rendering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
@@ -13,7 +14,7 @@ use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Material {
     Substrate,
     Copper,
@@ -48,6 +49,33 @@ impl Material {
     }
 }
 
+/// Every renderable layer retains a palette slot across changes to swatches or visibility.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Colors(pub(super) BTreeMap<Uuid, [u8; 4]>);
+
+impl Colors {
+    pub(super) fn from_layout(layers: &[Layer], swatches: &[(Uuid, &str, egui::Color32)], use_layout_copper: bool) -> Self {
+        Self(
+            layers
+                .iter()
+                .zip(swatches)
+                .map(|(layer, &(id, _, color))| {
+                    let rgba = if layer.purpose == LayerPurpose::Copper && !use_layout_copper {
+                        Material::Copper.rgba()
+                    } else {
+                        [color.r(), color.g(), color.b(), 255]
+                    };
+                    (id, rgba)
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn rgba(&self, material: Material, layer: Option<Uuid>) -> [u8; 4] {
+        layer.and_then(|layer| self.0.get(&layer).copied()).unwrap_or_else(|| material.rgba())
+    }
+}
+
 pub(super) struct Selection<'a> {
     pub(super) layers: u128,
     pub(super) visibility: Visibility,
@@ -62,7 +90,7 @@ pub(super) fn visit(
     thickness_nm: i64,
     copper_offset_mm: f64,
     selection: Selection<'_>,
-    mut emit: impl FnMut(Material, [Vec3; 3], [Vec3; 3]),
+    mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
     let Selection { layers: visible_layers, visibility, fill } = selection;
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
@@ -71,7 +99,7 @@ pub(super) fn visit(
         bounds.add(p);
     }
     let center = bounds.center();
-    let mut append = |material, points: [Vec3; 3], drill: Option<[i64; 2]>| {
+    let mut append = |material, layer, points: [Vec3; 3], drill: Option<[i64; 2]>| {
         let [a, b, c] = points.map(|p| p - center);
         if let Some(normal) = (b - a).cross(c - a).normalized() {
             let normals = if let Some([x, y]) = drill {
@@ -80,7 +108,7 @@ pub(super) fn visit(
             } else {
                 [normal; 3]
             };
-            emit(material, [a, b, c], normals);
+            emit(material, layer, [a, b, c], normals);
         }
     };
     if mesh.triangles.is_empty() {
@@ -113,19 +141,25 @@ pub(super) fn visit(
                 } else {
                     Material::Substrate
                 };
-                append(material, points, drill);
+                append(material, None, points, drill);
             }
         }
     }
     if visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias {
-        super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |points| append(Material::Copper, points, None))
-            .map_err(|err| err.to_string())?;
+        super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |layer, points| {
+            append(Material::Copper, layer, points, None)
+        })
+        .map_err(|err| err.to_string())?;
     }
     if let Some(fill) = fill {
-        super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |points| append(Material::Copper, points, None))?;
+        super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, points| {
+            append(Material::Copper, Some(layer), points, None)
+        })?;
     }
-    super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, points| append(material, points, None))
-        .map_err(|err| err.to_string())?;
+    super::surfaces::visit(board, thickness_nm, copper_offset_mm, visible_layers, |material, layer, points| {
+        append(material, Some(layer), points, None)
+    })
+    .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }
 

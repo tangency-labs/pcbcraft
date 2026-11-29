@@ -15101,6 +15101,13 @@
           "middle_drag_zoom": {
             "type": "boolean"
           },
+          "panel_placement": {
+            "enum": [
+              "window_edges",
+              "focused_pane"
+            ],
+            "type": "string"
+          },
           "panel_style": {
             "enum": [
               "floating",
