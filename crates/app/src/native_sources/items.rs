@@ -7,7 +7,6 @@ use crate::Dialog;
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::sources::ItemRemoval;
 use pcbcraft_engine::library::sources::Key;
-#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::part_authoring::Record;
 
 /// The confirmed path and snapshot remain host-owned; live inspection exposes only a token
