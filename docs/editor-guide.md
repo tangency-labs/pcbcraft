@@ -96,7 +96,9 @@ your browser to open a new-issue form with the report filled in; no issue is cre
 link asks for the form with the title only and asks to copy the full report for you to paste. The app cannot
 see whether the browser or clipboard did what it asked, so after either action the form shows the **Full
 report** text to select and copy by hand, and the draft stays open for another try. A click outside the form
-keeps it; **Close** or Escape discards it. Neither action changes the open project.
+keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
+draft and updates the generated details, and a held project action such as a delayed close waits until the
+form is closed. Neither action changes the open project.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
