@@ -931,3 +931,51 @@ fn a_click_on_a_filtered_out_symbol_field_says_so() {
     assert!(h.state().views.active.schematic.selection.is_empty());
     assert!(shows_hint(&h, "Selection filters exclude symbols"));
 }
+
+/// A schematic tool started after an excluded click owns the status bar: the hint goes away so
+/// the tool's instructions show, for the wire and net label entry points alike.
+#[test]
+fn a_schematic_tool_started_after_an_excluded_click_replaces_the_hint() {
+    let mut h = fixture();
+    click(&mut h, "Select symbols");
+    let origin = at(&h, 0, 0);
+    let empty = at(&h, 25, -15);
+    for (modifiers, key) in [(Modifiers::NONE, Key::W), (Modifiers::NONE, Key::L)] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude symbols"));
+        h.hover_at(empty);
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        h.run();
+        assert!(!shows_any_hint(&h), "{key:?} starts a tool, so the hint goes away");
+        if key == Key::W {
+            assert!(h.query_by_label("Wire · Click a start point").is_some());
+        }
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// A PCB tool started after an excluded click clears the hint, for routing and the ruler.
+#[test]
+fn a_board_tool_started_after_an_excluded_click_replaces_the_hint() {
+    let mut h = board_fixture();
+    click(&mut h, "Select footprints");
+    let origin = at(&h, 0, 0);
+    let empty = at(&h, -6, -4);
+    for (modifiers, key) in [(Modifiers::NONE, Key::X), (Modifiers::COMMAND | Modifiers::SHIFT, Key::M)] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude footprints"));
+        h.hover_at(empty);
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        h.run();
+        assert!(!shows_any_hint(&h), "{key:?} starts a tool, so the hint goes away");
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}

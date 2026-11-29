@@ -1574,6 +1574,15 @@ impl PcbApp {
                 if ratsnest.lines.len() == 1 { "" } else { "s" }
             ));
         }
+        // One shared place for every tool and paste entry point: once a tool, a paste preview or a
+        // pending board gesture owns the canvas, an earlier excluded-click hint no longer applies.
+        let view = &mut self.views.active;
+        if view.schematic.tool.is_some() || view.schematic.clipboard.active() {
+            view.schematic.filter_hint = None;
+        }
+        if board_clipboard::busy(&view.board) {
+            view.board.filter_hint = None;
+        }
         shell::status_bar(
             ui,
             |ui| {
