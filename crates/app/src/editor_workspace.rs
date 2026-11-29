@@ -259,7 +259,7 @@ impl EditorViews {
 
     /// Allocate a distinct input identity and copy only the source's target and navigation.
     /// `replacement` retains the source's pending navigation while seeding a host left behind;
-    /// ordinary copies supersede pending navigation so split views start at the displayed zoom.
+    /// ordinary copies supersede explicit navigation requests but retain first-open PCB framing.
     fn duplicate(&mut self, source: ViewId, replacement: bool) -> Option<ViewId> {
         let id = ViewId(self.next_view);
         let next = self.next_view.checked_add(1)?;

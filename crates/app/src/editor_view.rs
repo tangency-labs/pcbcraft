@@ -469,6 +469,19 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
+    /// Frame a file open in the current workspace and defer the PCB fit if it is still parked.
+    pub(super) fn fit_opened_project(&mut self) {
+        match self.workspace {
+            Workspace::Schematic => {
+                self.camera.request_fit();
+                if self.board.target.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
+            Workspace::Board => self.camera.request_initial_fit(),
+        }
+    }
+
     /// Explicitly retarget a view after the host validates the document's existence.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {

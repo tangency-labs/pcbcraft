@@ -2895,7 +2895,7 @@ impl PcbApp {
                 project_files::Update::Opened => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
-                        view.camera.request_fit();
+                        view.fit_opened_project();
                     }
                     self.home = false;
                     // A report draft is discarded only by its own Close or Escape; its generated
