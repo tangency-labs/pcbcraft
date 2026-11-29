@@ -406,7 +406,7 @@ units left for the catalog definitions it references (roughly 900 distinct
 1,024-pad footprints). In release builds, full 32 MiB libraries used at most
 18.71 work units per byte (packages mapping each of 1,024 terminals to its own
 pad) and 6.61 with the longest IDs and file names the formats allow. Checks took
-at most 2.6 seconds and added at most 1.2 GB of resident memory beyond what the
+at most 3.1 seconds and added at most 1.2 GB of resident memory beyond what the
 process already held when the check started (the library text and the process
 baseline). Exceeding the work budget, for example with a request that pulls
 thousands of large footprints from the loaded catalog or thousands of packages
@@ -424,7 +424,9 @@ documents were read in. Findings after them are counted but not listed:
 `blocks_publish` still cover every finding. A registered folder of 5,000 parts
 that each leave one exposed pad unaccounted lists the first findings and counts
 all 5,000; desktop **Check library** shows those rows and how many more there
-are. Fix the listed findings and check again to see the next ones. The limit
+are. In a release build that folder lists 4,039 findings and counts 961 more;
+the report is 1.9 MB, because the estimate is conservative, and the check takes
+about 0.13 seconds. Fix the listed findings and check again to see the next ones. The limit
 applies before `stage` and `severity` settings, which do not change which
 findings are listed.
 

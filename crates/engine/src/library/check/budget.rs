@@ -27,8 +27,8 @@ use std::sync::{
 /// as unconnected, 6.61 for parts with the longest identities the formats allow (64-character
 /// IDs, 128-byte file names, 64 packages per part and a symbol from another library), 4.54 for
 /// symbol-less packages, 2.34 for compact 1,024-pad footprints and 1.46 for pretty-printed 32×32
-/// BGAs; the slowest check took 2.6 s and the check itself raised resident memory by at most
-/// 1,172 MiB (the 1:1 maps, measured as the peak minus the resident size at a peak reset just
+/// BGAs; the slowest check took 3.1 s and the check itself raised resident memory by at most
+/// 1,165 MiB (the 1:1 maps, measured as the peak minus the resident size at a peak reset just
 /// before the check, so the process baseline and the 32 MiB source text the caller already holds
 /// are excluded). Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
 /// every full 32 MiB native source, including desktop folder checks that cannot split a folder,
@@ -42,7 +42,9 @@ pub(super) const MAX_WORK: usize = 32 * super::super::sources::MAX_SOURCE_BYTES;
 /// ordinary finding (a 1,002-byte unaccounted pad of `acme/tps62130-rgt` in
 /// `parts/tps62130-rgt.json`), 4 MiB lists about 4,000 findings: more than one review pass
 /// fixes, while keeping a headless response and the retained rows to a few megabytes however
-/// many findings a library has (a library with symbol fan-out can have millions).
+/// many findings a library has (a library with symbol fan-out can have millions). Measured in
+/// release (`many_defective_parts_get_a_truncated_report_not_a_size_error`): 5,000 such parts
+/// list 4,039 findings and count 961 more in a 1,918,890-byte report, checked in 129 ms.
 pub(super) const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct Budget {
