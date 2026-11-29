@@ -188,6 +188,8 @@ pub fn command_search_row(ui: &mut Ui, query: &str, title: &str, id: &str, highl
     row.highlighted = highlighted;
     row.shortcut = if needs_values { "{ }" } else { "" };
     let response = row.search_row(ui, query, id, needs_values.then_some(kit::SearchBadge::Kind));
+    // The kit only paints the highlight; selection tells assistive technology which row Enter runs.
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(highlighted));
     crate::automation::publish(ui, &response, format!("command:{id}"));
     response
 }

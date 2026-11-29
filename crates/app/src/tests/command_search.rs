@@ -139,6 +139,22 @@ fn command_search_box_does_not_move_when_a_hint_or_reason_appears() {
     assert_eq!(places(&h), plain, "the reason does not move the box");
 }
 
+/// The accessibility tree says which match Enter runs: the highlighted row is selected, the
+/// others are not, and moving the highlight keeps keyboard focus in the field.
+#[test]
+fn the_highlighted_match_is_selected_for_assistive_technology() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    search(&mut h, "edit.");
+    // The app bar has its own Undo and Redo buttons; the match row is the node with a selection state.
+    let selected = |h: &Harness<'_, PcbApp>, title: &str| h.query_all_by_label(title).find_map(|node| node.accesskit_node().is_selected());
+    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(true), Some(false)));
+    h.key_press(Key::ArrowDown);
+    h.run();
+    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(true)));
+    assert!(h.get_by_label("Search commands").accesskit_node().is_focused(), "the field keeps keyboard focus");
+}
+
 /// Typing after the list was scrolled down brings the new first match, which Enter would run,
 /// back into view instead of leaving it above the visible part of the list.
 #[test]
