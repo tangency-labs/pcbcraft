@@ -594,7 +594,7 @@ impl PcbApp {
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden
-    /// layers stay choosable and say so; choosing one changes only this view's active layer.
+    /// layers stay choosable and say so. The adjacent color action edits the active layer's shared appearance.
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
@@ -621,11 +621,22 @@ impl PcbApp {
             .collect();
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| workspace::layer_choice(ui, "Active layer", &mut selected, &options));
-        if changed.changed()
-            && let Some(layer) = layers.get(selected)
-        {
-            self.views.active.board.set_layer(&layer.id.to_string(), true, None);
+        let mut edit_color = false;
+        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                edit_color =
+                    pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
+                workspace::layer_choice(ui, "Active layer", &mut selected, &options)
+            })
+            .inner
+        });
+        if let Some(layer) = layers.get(selected) {
+            if changed.changed() {
+                self.views.active.board.set_layer(&layer.id.to_string(), true, None);
+            }
+            if edit_color {
+                self.begin_layer_color(self.views.active.id(), layer.id.to_string());
+            }
         }
     }
 

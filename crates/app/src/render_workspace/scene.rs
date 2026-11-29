@@ -42,7 +42,7 @@ impl Material {
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
             Self::Substrate => [152, 117, 75, 255],
-            Self::Mask => [20, 103, 55, 255],
+            Self::Mask => pcbcraft_chrome::board::SOLDER_MASK_GREEN.to_array(),
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
         }

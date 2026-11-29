@@ -29,6 +29,11 @@ Planned tools remain disabled in their task's menu. Every edit below uses a
 revision-checked engine command that the GUI, live MCP and headless MCP share.
 Each edit is one undo step.
 
+Select a layer and use **Color…** beside **Active layer** to open its color
+picker. The swatches in **Layers** open the same picker for individual layers.
+Front and back solder mask default to green, and a color override applies to
+both PCB Layout and the 3D viewer for that layer.
+
 | Step | What works | Where |
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |

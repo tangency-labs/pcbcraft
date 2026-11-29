@@ -399,6 +399,7 @@ pub(super) fn default_color(view: BoardView<'_>, layer: &Layer) -> egui::Color32
     if layer.purpose != LayerPurpose::Copper {
         return match layer.purpose {
             LayerPurpose::Silkscreen => board::graphic_color(board::GraphicStyle::Silkscreen),
+            LayerPurpose::Mask => board::SOLDER_MASK_GREEN,
             LayerPurpose::Fabrication => board::graphic_color(board::GraphicStyle::Fabrication),
             LayerPurpose::Courtyard => board::graphic_color(board::GraphicStyle::Courtyard),
             LayerPurpose::Outline | LayerPurpose::Mechanical | LayerPurpose::User => pcbcraft_chrome::Tokens::get().board_ink,
@@ -532,7 +533,7 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Open the same themed color dialog from a layer swatch without activating that layer.
+    /// Open the same themed picker from the ribbon or a swatch without changing the active layer.
     pub(super) fn begin_layer_color(&mut self, view: ViewId, layer: String) {
         let Some(editor) = self.views.view(view) else { return };
         let Some(source) = editor.input(&self.session) else { return };
