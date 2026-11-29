@@ -232,6 +232,7 @@ fn tall_symbol_is_drawn_while_only_its_far_end_is_in_view() {
     let symbol = &project.symbols()[0];
     let far = symbol.pins().into_iter().max_by_key(|pin| pin.y_nm).unwrap();
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.));
+    let ctx = egui::Context::default();
     for percent in [60_u16, 120, 240] {
         let step = theme::SCHEMATIC_GRID_SPACING * f32::from(percent) / 100.;
         let scale = step / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -239,6 +240,89 @@ fn tall_symbol_is_drawn_while_only_its_far_end_is_in_view() {
         let center = rect.center() + vec2((symbol.position.x_nm - far.x_nm) as f32, (symbol.position.y_nm - far.y_nm) as f32) * scale;
         let visible = rect.expand((step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
         assert!(!visible.contains(center), "the origin must be off screen at {percent}%");
-        assert!(visible_symbol_graphics(&project, symbol, center, visible, step).is_some(), "the tall symbol is not drawn at {percent}%");
+        assert!(visible_symbol_graphics(&ctx, &project, symbol, center, visible, step).is_some(), "the tall symbol is not drawn at {percent}%");
     }
+}
+
+/// A turned or mirrored symbol longer than the view stays drawn while only its far end is on
+/// screen: the cached bounds turn and mirror with the placement.
+#[test]
+fn turned_and_mirrored_tall_symbols_are_drawn_while_only_their_far_end_is_in_view() {
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(700., 700.));
+    for placement in [
+        "(at 209.55 295.91 90)",
+        "(at 209.55 295.91 180)",
+        "(at 209.55 295.91 270)",
+        "(at 209.55 295.91 0) (mirror x)",
+        "(at 209.55 295.91 90) (mirror y)",
+    ] {
+        let mut session = Session::default();
+        let text = TALL_SYMBOL.replace("(at 209.55 295.91 0)", placement);
+        session.execute("project.import_kicad_schematic", &json!({"text": text})).unwrap();
+        let project = session.snapshot().unwrap();
+        let symbol = &project.symbols()[0];
+        assert!(symbol.turns() != 0 || symbol.is_mirrored(), "{placement} must import turned or mirrored");
+        let reach = |pin: &&Point| (pin.x_nm - symbol.position.x_nm).abs().max((pin.y_nm - symbol.position.y_nm).abs());
+        let pins = symbol.pins();
+        let far = pins.iter().max_by_key(reach).unwrap();
+        for percent in [120_u16, 240] {
+            let step = theme::SCHEMATIC_GRID_SPACING * f32::from(percent) / 100.;
+            let scale = step / pcbcraft_engine::schematic::GRID_NM as f32;
+            let center = rect.center() + vec2((symbol.position.x_nm - far.x_nm) as f32, (symbol.position.y_nm - far.y_nm) as f32) * scale;
+            let visible = rect.expand((step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
+            assert!(!visible.contains(center), "the origin must be off screen for {placement} at {percent}%");
+            assert!(
+                visible_symbol_graphics(&ctx, &project, symbol, center, visible, step).is_some(),
+                "the symbol placed {placement} is not drawn at {percent}%"
+            );
+        }
+    }
+}
+
+/// Rejecting placements outside the view measures each symbol unit once, not once per
+/// placement: 120 off-screen copies of a 201-pin symbol build its pin graphics once.
+#[test]
+fn off_screen_placements_reuse_their_units_bounds() {
+    let mut session = Session::default();
+    session.execute("project.import_kicad_schematic", &json!({"text": wide_pin_sheet(120)})).unwrap();
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.symbols().len(), 120);
+    let step = theme::SCHEMATIC_GRID_SPACING;
+    let visible = Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.)).expand((step * 5.0).max(theme::SCHEMATIC_FIT_MARGIN));
+    let ctx = egui::Context::default();
+    UNTURNED_BOUNDS.set(0);
+    for symbol in project.symbols() {
+        assert!(visible_symbol_graphics(&ctx, &project, symbol, pos2(-1.0e6, -1.0e6), visible, step).is_none(), "an off-screen placement is drawn");
+    }
+    assert_eq!(UNTURNED_BOUNDS.get(), 1, "the unit's bounds must be measured once for all 120 placements");
+}
+
+/// A KiCad schematic with `placements` copies of one 201-pin symbol (101 pins on the left, 100 on
+/// the right, 2.54 mm apart), on an A0 sheet in columns 24.13 mm apart, written from the public
+/// KiCad file format description. Every copy shares one definition.
+fn wide_pin_sheet(placements: usize) -> String {
+    let font = "(effects (font (size 1.27 1.27)))";
+    let mut pins = String::new();
+    for n in 1..=201_u32 {
+        let (x, angle, row) = if n <= 101 { (-12.7, 0, n - 1) } else { (12.7, 180, n - 102) };
+        let y = 127.0 - 2.54 * f64::from(row);
+        pins += &format!("(pin passive line (at {x} {y:.2} {angle}) (length 2.54) (name \"P{n}\" {font}) (number \"{n}\" {font}))\n");
+    }
+    let mut symbols = String::new();
+    for i in 0..placements {
+        let (x, y) = (24.13 * (i % 40) as f64 + 24.13, 279.4 * (i / 40) as f64 + 139.7);
+        symbols += &format!(
+            "(symbol (lib_id \"demo:WIDE\") (at {x:.2} {y:.2} 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid 7a000000-0000-4000-8000-{i:012})\n\
+             (property \"Reference\" \"U{r}\" (at {x:.2} {y:.2} 0) {font})\n(property \"Value\" \"WIDE\" (at {x:.2} {y:.2} 0) {font})\n\
+             (instances (project \"demo\" (path \"/7a000000-0000-4000-8000-ffffffffffff\" (reference \"U{r}\") (unit 1)))))\n",
+            r = i + 1
+        );
+    }
+    format!(
+        "(kicad_sch (version 20230121) (generator eeschema)\n(uuid 7a000000-0000-4000-8000-ffffffffffff)\n(paper \"A0\")\n(lib_symbols\n\
+         (symbol \"demo:WIDE\" (in_bom yes) (on_board yes)\n(property \"Reference\" \"U\" (at 0 130 0) {font})\n(property \"Value\" \"WIDE\" (at 0 -130 0) {font})\n\
+         (symbol \"WIDE_0_1\" (rectangle (start -10.16 128.27) (end 10.16 -128.27) (stroke (width 0.254) (type default)) (fill (type background))))\n\
+         (symbol \"WIDE_1_1\"\n{pins})))\n{symbols}(sheet_instances (path \"/\" (page \"1\")))\n)\n"
+    )
 }

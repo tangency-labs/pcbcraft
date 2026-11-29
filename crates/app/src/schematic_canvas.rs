@@ -498,7 +498,7 @@ pub(crate) fn show(
     {
         let position = moved.as_ref().filter(|(moving, _)| moving.id() == symbol.id()).map_or(symbol.position, |(_, point)| *point);
         let center = screen(position);
-        if let Some(graphics) = visible_symbol_graphics(project, symbol, center, visible, unit_step) {
+        if let Some(graphics) = visible_symbol_graphics(ui.ctx(), project, symbol, center, visible, unit_step) {
             let color = if selected.symbols.contains(&symbol.id()) {
                 tokens.accent
             } else if highlighted.symbols.contains(&symbol.id()) {
@@ -1454,8 +1454,16 @@ pub(super) fn grid_bounds(definition: &pcbcraft_engine::schematic::SymbolUnit, t
 
 /// [`grid_bounds`] before rotation.
 fn unturned_bounds(definition: &pcbcraft_engine::schematic::SymbolUnit) -> Rect {
+    #[cfg(test)]
+    UNTURNED_BOUNDS.set(UNTURNED_BOUNDS.get() + 1);
     let pins = definition.pins().iter().map(|pin| Rect::from_pos(grid_pos(pin.offset)));
     pins.fold(shape_bounds(definition.graphics().iter()), Rect::union)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Count bounds measurements, each of which builds the unit's pin graphics.
+    pub(super) static UNTURNED_BOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bounds of a symbol's strokes alone, in grid steps before rotation, or nothing when it
@@ -1578,11 +1586,45 @@ fn paint_symbol(
 /// Project current pin labels only when this placement passes the canvas's normal culling:
 /// its drawn bounds (body, pins and pin labels, turned and mirrored as placed, `step` points per
 /// grid unit around the on-screen origin `center`) must reach `visible`. Testing the origin alone
-/// would hide a symbol taller than the view while only its far end is on screen.
-pub(super) fn visible_symbol_graphics(project: &Project, symbol: &SymbolPlacement, center: Pos2, visible: Rect, step: f32) -> Option<Vec<Shape>> {
-    let bounds = grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
+/// would hide a symbol taller than the view while only its far end is on screen. Each unit's
+/// bounds are measured once and kept in `ctx` while a frame uses them, so rejecting an off-screen
+/// placement builds no graphics.
+pub(super) fn visible_symbol_graphics(
+    ctx: &egui::Context,
+    project: &Project,
+    symbol: &SymbolPlacement,
+    center: Pos2,
+    visible: Rect,
+    step: f32,
+) -> Option<Vec<Shape>> {
+    let key = UnitKey(&symbol.definition, symbol.unit_definition());
+    let unturned = ctx.memory_mut(|memory| memory.caches.cache::<egui::cache::FrameCache<UnitBounds, UnitBoundsComputer>>().get(key).0);
+    let bounds = turn_rect(unturned, symbol.turns(), symbol.is_mirrored());
     let drawn = Rect::from_min_max(center + bounds.min.to_vec2() * step, center + bounds.max.to_vec2() * step);
     visible.intersects(drawn).then(|| project.symbol_graphics(symbol))
+}
+
+/// A symbol unit, identified by its address. [`UnitBounds`] holds its definition, so the address
+/// cannot pass to another definition while the cache keeps the entry.
+#[derive(Clone, Copy)]
+struct UnitKey<'a>(&'a Arc<SymbolDefinition>, &'a pcbcraft_engine::schematic::SymbolUnit);
+
+impl std::hash::Hash for UnitKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.1, state);
+    }
+}
+
+/// A unit's [`unturned_bounds`] and the definition that owns the unit.
+type UnitBounds = (Rect, Arc<SymbolDefinition>);
+
+#[derive(Default)]
+struct UnitBoundsComputer;
+
+impl egui::cache::ComputerMut<UnitKey<'_>, UnitBounds> for UnitBoundsComputer {
+    fn compute(&mut self, UnitKey(definition, unit): UnitKey<'_>) -> UnitBounds {
+        (unturned_bounds(unit), Arc::clone(definition))
+    }
 }
 
 /// A part's correspondence preview uses the native symbol painter and the exact selected unit.

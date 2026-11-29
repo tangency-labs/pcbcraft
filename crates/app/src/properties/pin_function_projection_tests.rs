@@ -113,7 +113,7 @@ fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
                 (symbol.position.x_nm - target.x_nm) as f32 / GRID_NM as f32,
                 (symbol.position.y_nm - target.y_nm) as f32 / GRID_NM as f32,
             );
-            crate::schematic_canvas::visible_symbol_graphics(project, symbol, center, visible, 1.)
+            crate::schematic_canvas::visible_symbol_graphics(&h.ctx, project, symbol, center, visible, 1.)
         })
         .collect();
     assert_eq!(projected.len(), 1);
