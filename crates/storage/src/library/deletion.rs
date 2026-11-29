@@ -97,9 +97,8 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
     let archive = Directory::open(&recovery).map_err(|e| e.to_string())?;
     let recovery_name = recovery.file_name().and_then(|name| name.to_str()).ok_or("Invalid recovery directory name.")?;
     let captured_archive = plan.directory.child(recovery_name, false).map_err(|e| e.to_string())?.ok_or("Recovery directory moved.")?;
-    if !plan.directory.matches_path(root).map_err(|e| e.to_string())?
-        || archive.identity().map_err(|e| e.to_string())? != captured_archive.identity().map_err(|e| e.to_string())?
-    {
+    let archive_identity = archive.identity().map_err(|e| e.to_string())?;
+    if !plan.directory.matches_path(root).map_err(|e| e.to_string())? || archive_identity != captured_archive.identity().map_err(|e| e.to_string())? {
         return Err("Library changed while preparing recovery; no records were moved.".into());
     }
     // Windows refuses to move or remove a directory while any handle to it is open.
@@ -107,6 +106,20 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
     let mut manifest = archive.create("library.json").map_err(|e| e.to_string())?;
     manifest.write_all(plan.documents["library.json"].as_bytes()).and_then(|_| manifest.sync_all()).map_err(|e| e.to_string())?;
     drop(manifest);
+    // Rollback restores records with hard links, which FAT32 and exFAT drives don't support.
+    // Refuse before any record moves rather than strand records in the recovery folder.
+    if let Err(error) = archive.publish_new("library.json", &archive, HARD_LINK_PROBE).and_then(|_| archive.remove_file(HARD_LINK_PROBE)) {
+        let cleanup = archive.remove_file(HARD_LINK_PROBE).and_then(|_| archive.remove_file("library.json"));
+        drop(archive);
+        return Err(if cleanup.and_then(|_| std::fs::remove_dir(&recovery)).is_ok() {
+            format!("This library's drive can't restore records if the move to trash fails ({error}); no records were moved.")
+        } else {
+            format!(
+                "This library's drive can't restore records if the move to trash fails ({error}); no records were moved. Remove the empty recovery folder {}.",
+                recovery.display()
+            )
+        });
+    }
     // Persist the native recovery marker and its root entry before moving any record, so a
     // later loader can diagnose interrupted staging without relying on the in-memory list.
     archive.sync().and_then(|_| plan.directory.sync()).map_err(|e| e.to_string())?;
@@ -116,8 +129,9 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
             let (parent, name) = path.split_once('/').ok_or("Invalid native record path.")?;
             let source = plan.directory.child(parent, false).map_err(|e| e.to_string())?.ok_or("Native item directory disappeared.")?;
             let target = archive.child(parent, true).map_err(|e| e.to_string())?.ok_or("Could not create the recovery record directory.")?;
+            let target_identity = target.identity().map_err(|e| e.to_string())?;
             source.rename(name, &target, name).map_err(|e| e.to_string())?;
-            moved.push(Moved { source, parent: parent.into(), name: name.into() });
+            moved.push(Moved { source, parent: parent.into(), name: name.into(), target: target_identity });
             let expected = plan.documents.get(path).ok_or("Missing reviewed native bytes.")?;
             target.confirm_file(name, expected.as_bytes()).map_err(|e| e.to_string())?;
         }
@@ -132,19 +146,19 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
         Ok::<_, String>(())
     })();
     if let Err(error) = staged {
-        return Err(restore(archive, &moved, &recovery, error));
+        return Err(restore(archive, &archive_identity, &moved, &recovery, error));
     }
     // No handle inside the recovery folder may stay open, or Windows refuses to move it.
     drop(archive);
     if let Err(error) = trash(&recovery) {
         return match Directory::open(&recovery) {
-            Ok(archive) => Err(restore(archive, &moved, &recovery, error)),
+            Ok(archive) => Err(restore(archive, &archive_identity, &moved, &recovery, error)),
             Err(_) => Err(format!("Trash completion is uncertain: {error}. Refresh the library before retrying.")),
         };
     }
     if recovery.exists() {
         let archive = Directory::open(&recovery).map_err(|e| e.to_string())?;
-        return Err(restore(archive, &moved, &recovery, "System trash did not remove the recovery folder".into()));
+        return Err(restore(archive, &archive_identity, &moved, &recovery, "System trash did not remove the recovery folder".into()));
     }
     super::load(root).map_err(|e| format!("Part records were moved to trash, but refreshing the library failed: {e}"))
 }
@@ -152,19 +166,33 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
 /// recovery directory for inspection instead of allowing a TempDir destructor to remove data.
 /// Only the source parent stays open; the recovery side is reopened by name so that no handle
 /// inside the recovery folder outlives staging (Windows can't move a folder with open handles).
+/// `target` is the identity of the recovery record directory captured during staging.
 struct Moved {
     source: Directory,
     parent: String,
     name: String,
+    target: String,
 }
+/// Temporary name inside the recovery folder used to check hard-link support before staging.
+const HARD_LINK_PROBE: &str = "hard-link-check.tmp";
 /// Restore only unused source names, keeping raced-in replacements and durable recovery copies.
 /// Cleanup failures name the retained folder even after all reviewed records were restored.
 /// Takes the recovery handle by value and closes it before removing the emptied folder.
-fn restore(archive: Directory, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
+/// The reopened recovery folder and each record directory must still have the identity
+/// captured during staging; otherwise nothing from them is published and the folder is kept,
+/// so a replacement planted under the same name never reaches the library.
+fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
+    if archive.identity().ok().as_deref() != Some(archive_identity) {
+        return format!(
+            "{error}. The recovery folder {} was moved or replaced, so no records were restored. Find the moved folder and refresh before retrying.",
+            recovery.display()
+        );
+    }
     let mut retained = false;
     for moved in moved.iter().rev() {
         let restored = archive.child(&moved.parent, false).ok().flatten().is_some_and(|target| {
-            target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
+            target.identity().ok().as_deref() == Some(moved.target.as_str())
+                && target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
                 && moved.source.sync().is_ok()
                 && target.remove_file(&moved.name).is_ok()
         });
@@ -290,6 +318,33 @@ mod tests {
             .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with("pcbcraft-deleted-part-"))
             .unwrap();
         assert_eq!(super::super::load(&recovery).unwrap().items().len(), 1);
+    }
+    /// Rollback publishes only from the recovery folders staging created. A same-named
+    /// replacement of the whole recovery folder, or of one record directory inside it, is
+    /// never published into the library, and the reviewed bytes stay where they were moved.
+    #[test]
+    fn rollback_ignores_replaced_recovery_folders() {
+        for whole_folder in [true, false] {
+            let (temp, root, key) = fixture();
+            let plan = prepare(&root, &key).unwrap();
+            let path = plan.removal.files[0].clone();
+            let (parent, _) = path.split_once('/').unwrap();
+            let moved_away = temp.path().join("moved-away");
+            let error = execute_with(&root, &plan, |archive| {
+                let replaced = if whole_folder { archive.to_path_buf() } else { archive.join(parent) };
+                std::fs::rename(&replaced, &moved_away).unwrap();
+                let planted = archive.join(&path);
+                std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+                std::fs::write(&planted, "planted replacement").unwrap();
+                Err("Simulated trash failure".into())
+            })
+            .unwrap_err();
+            assert!(!root.join(&path).exists(), "{error}");
+            assert!(error.contains("Simulated trash failure"));
+            assert!(error.contains(if whole_folder { "moved or replaced" } else { "Recovery folder retained" }));
+            let kept = if whole_folder { moved_away.join(&path) } else { moved_away.join(path.split_once('/').unwrap().1) };
+            assert_eq!(std::fs::read_to_string(kept).unwrap(), plan.documents[&path]);
+        }
     }
     /// Root replacement and record symlinks cannot redirect a reviewed operation to another folder.
     #[cfg(unix)]

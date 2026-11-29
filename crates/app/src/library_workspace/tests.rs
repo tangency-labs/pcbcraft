@@ -1066,6 +1066,11 @@ fn delete_part_tooltip_names_the_refusal() {
     assert!(app.delete_part_refusal(true, true).unwrap().contains("authoring tab"));
     app.library_editors.close_part(id, false).unwrap();
     assert_eq!(app.delete_part_refusal(true, true), None);
+    // Browse keeps its selection while an unrelated draft is shown in the pane.
+    app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("in Browse"));
+    app.views.active.library.as_mut().unwrap().part_document = None;
+    assert_eq!(app.delete_part_refusal(true, true), None);
     app.views.active.library.as_mut().unwrap().selected = None;
     assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
 }

@@ -486,9 +486,11 @@ impl PcbApp {
     }
     /// Execute a source action after the presentation pass, with availability checked again.
     /// Why **Item › Delete part** is unavailable for the active Library pane, shown as the
-    /// tool's tooltip; `None` enables it. `editable` already requires an idle, writable folder
-    /// library and a non-conflicting selection; an open authoring tab for the part, or an
-    /// orderable draft using it, also disables the tool. The command path repeats these checks.
+    /// tool's tooltip; `None` enables it. The pane must show Browse, not a project pin or an
+    /// open authoring document, because Browse keeps its selection while a draft is shown.
+    /// `editable` already requires an idle, writable folder library and a non-conflicting
+    /// selection; an open authoring tab for the part, or an orderable draft using it, also
+    /// disables the tool. The command path repeats these checks.
     fn delete_part_refusal(&self, idle: bool, editable: bool) -> Option<&'static str> {
         let state = self.views.active.library.as_ref();
         let part = state.and_then(|state| state.selected.as_ref()).filter(|key| matches!(key.kind, Kind::Part | Kind::ManufacturerPart));
@@ -496,7 +498,7 @@ impl PcbApp {
             Some("Delete part needs the desktop app")
         } else if !cfg!(any(unix, windows)) {
             Some("Delete part is not available on this platform")
-        } else if state.is_none_or(|state| state.project.is_some()) || part.is_none() {
+        } else if state.is_none_or(|state| state.project.is_some() || state.part_document.is_some()) || part.is_none() {
             Some("Select a generic or orderable part in Browse to delete it; symbols and footprints are kept")
         } else if !idle {
             Some("Wait for the current library operation to finish")
@@ -511,6 +513,7 @@ impl PcbApp {
         }
     }
 
+    /// Execute a source action after the presentation pass, with availability checked again.
     fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
         if matches!(action, Action::Add | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {

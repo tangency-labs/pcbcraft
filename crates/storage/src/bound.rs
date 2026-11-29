@@ -330,10 +330,16 @@ fn windows_directory(path: &Path) -> io::Result<File> {
 
 /// The volume serial number and file index that identify an open file or directory on
 /// Windows, read from the handle itself so a later rename or replacement of the path is seen.
+/// Fails when the file system reports the all-ones index (ReFS uses it for identifiers that
+/// do not fit in 64 bits), because every such file would then share one identity.
 #[cfg(windows)]
 fn windows_identity(file: &File) -> io::Result<(u64, u64)> {
     let information = winapi_util::file::information(file)?;
-    Ok((information.volume_serial_number(), information.file_index()))
+    let index = information.file_index();
+    if index == u64::MAX {
+        return Err(io::Error::other("This drive does not report a stable file identifier"));
+    }
+    Ok((information.volume_serial_number(), index))
 }
 
 #[cfg(test)]
