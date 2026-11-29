@@ -21,12 +21,15 @@ follow-up in #567 and are not claimed here.
 ## Records and properties
 
 A save is a sequence of records, each a list of `NAME=VALUE` properties separated
-by `|`. One property, chosen by the dialect, names the record's kind. In the
-schematic saves we inspected, the file is text with CR LF line breaks, the first
-line is a header, and every later line is one record that starts with `|`.
+by `|`. One property, chosen by the dialect, names the record's kind. We ran the
+reader on 57 schematic saves made with the version and save type above. In all
+57, the file is text with CR LF line breaks and the first line is a header. In
+43 of them, every later line is one record that starts with `|`. The other 14
+also hold the records that continue over several lines, described under "Not
+supported yet" below, and the reader stops at the first of those.
 
-The framer also accepts three layouts that no schematic save we inspected
-contains. They are covered by synthetic tests only:
+The framer also accepts three layouts that none of the 43 cleanly framed
+schematic saves contains. They are covered by synthetic tests only:
 
 - a record that starts a line without a leading `|`;
 - several records on one line, where a second record-kind property starts the

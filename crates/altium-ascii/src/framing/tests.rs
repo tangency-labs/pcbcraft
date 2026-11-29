@@ -60,8 +60,8 @@ fn three_records_split_into_three_records_with_their_properties() {
     assert_eq!(records[1].properties()[2].offset(), 48);
 }
 
-/// The layout of the schematic saves we inspected: a header line without a record kind, then
-/// one record per line, each starting with `|`.
+/// The layout of 43 of the 57 schematic saves we inspected: a header line without a record kind,
+/// then one record per line, each starting with `|`. The other 14 also hold continued records.
 #[test]
 fn a_header_line_then_one_record_per_line_frames_line_by_line() {
     let text = b"|HEADER=Synthetic sheet|COUNT=3\r\n\
