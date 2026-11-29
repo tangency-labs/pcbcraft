@@ -3,6 +3,7 @@
 use super::*;
 use crate::issue_report::{COPIED, OPENED, TOO_LONG};
 use egui::accesskit::Role;
+use pcbcraft_chrome::workspace::Placement;
 
 /// Browser tabs the last frame asked to open.
 fn opened(h: &Harness<'_, PcbApp>) -> Vec<String> {
@@ -211,4 +212,29 @@ fn a_held_project_action_waits_for_the_report_draft() {
     click(&mut h, "Close");
     h.run();
     assert!(matches!(h.state().dialog, Dialog::OpenLocation), "the held Open runs once the form is closed");
+}
+
+/// The Screen line names the workspace on screen, not the schematic or board behind it.
+#[test]
+fn the_screen_line_names_the_displayed_workspace() {
+    let mut h = harness();
+    new_project(&mut h);
+    #[allow(unused_mut)]
+    let mut screens = vec![
+        ("library", "Parts Library"),
+        ("symbol_editor", "Symbol Editor"),
+        ("footprint_editor", "Footprint Editor"),
+        ("manufacturing", "Manufacturing"),
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    screens.push(("render", "3D render"));
+    for (key, title) in screens {
+        let ctx = h.ctx.clone();
+        h.state_mut().enter_workspace(&ctx, key, Placement::Here).unwrap();
+        h.run();
+        h.state_mut().open_report();
+        h.run();
+        assert!(details(&h).contains(&format!("Screen: {title}\n")), "{key}: {}", details(&h));
+        click(&mut h, "Close");
+    }
 }

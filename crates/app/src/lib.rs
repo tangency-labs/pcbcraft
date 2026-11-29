@@ -1056,10 +1056,13 @@ impl PcbApp {
     }
 
     /// Technical details for a new report: version, host, screen and whether a project is open.
+    /// The screen is Home or the title of the workspace drawn in the bound host, including the
+    /// library, manufacturing, render and definition editors that cover the schematic or board.
     /// Status messages are left out: they can name files, projects, nets or parts.
     fn report_details(&self) -> String {
         let host = if IN_BROWSER { "browser".to_owned() } else { format!("desktop ({}, {})", std::env::consts::OS, std::env::consts::ARCH) };
-        let screen = if self.home { "Home" } else { self.views.active.workspace.title() };
+        let key = self.workspace_key();
+        let screen = if self.home { "Home" } else { WORKSPACES.entries.iter().find(|entry| entry.id == key).map_or(key, |entry| entry.title) };
         let project = if self.session.project().is_some() { "open" } else { "none" };
         format!("PCBCraft {}\nHost: {host}\nScreen: {screen}\nProject: {project}", display_version())
     }

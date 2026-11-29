@@ -90,7 +90,7 @@ bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**)
 **Report a bug**, **Help → Report an Issue…** and the report button in **About PCBCraft** open the same
 report form inside the app. Describe what happened, and optionally a summary, the steps to reproduce and the
 expected result. **Technical details** is filled in for you with the version, the desktop or browser host, the
-current screen and whether a project is open; review and edit it before sharing.
+screen you are on (Home, or the workspace shown, such as Parts Library or 3D render) and whether a project is open; review and edit it before sharing.
 **Copy report** asks to copy the whole draft at any time. **Continue on GitHub** needs a description and asks
 your browser to open a new-issue form with the report filled in; no issue is created until you submit it there. A report too long for a
 link asks for the form with the title only and asks to copy the full report for you to paste. The app cannot
