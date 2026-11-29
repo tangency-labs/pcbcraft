@@ -32,6 +32,8 @@ struct Review {
     renames: usize,
     errors: usize,
     report: Vec<form::Message>,
+    /// The engine refused this token; only a new preview can authorize Apply again.
+    refused: bool,
 }
 
 impl PcbApp {
@@ -87,15 +89,19 @@ impl PcbApp {
         };
     }
 
-    /// Apply the reviewed token once. A refusal changes nothing and is explained in words.
+    /// Apply the reviewed token once. A refusal changes nothing, is explained in words and
+    /// retires the token, keeping the report readable until a new preview.
     fn apply_annotation(&mut self, edit: &mut Edit) {
-        let Some(review) = &edit.review else { return };
+        let Some(review) = edit.review.as_mut() else { return };
         match self.session.apply(annotation::APPLY, &json!({"token": review.token})) {
             Ok(_) => {
                 edit.applied = Some(review.renames);
                 edit.error = None;
             }
-            Err(error) => edit.error = Some(refusal(&error)),
+            Err(error) => {
+                review.refused = true;
+                edit.error = Some(refusal(&error));
+            }
         }
     }
 
@@ -105,8 +111,9 @@ impl PcbApp {
         let context = self.annotation_context(&edit);
         let read_only = self.session.scope() == SessionScope::ReadOnly;
         let revision = self.session.revision();
-        let current = edit.review.as_ref().is_some_and(|review| context && edit.applied.is_none() && review.revision == revision);
-        let stale = context && edit.applied.is_none() && edit.review.is_some() && !current;
+        let reviewed = edit.review.as_ref().is_some_and(|review| context && edit.applied.is_none() && review.revision == revision);
+        let stale = context && edit.applied.is_none() && edit.review.is_some() && !reviewed;
+        let current = reviewed && edit.review.as_ref().is_some_and(|review| !review.refused);
         let can_apply = current && !read_only && edit.review.as_ref().is_some_and(|review| review.renames > 0 && review.errors == 0);
         if stale != edit.stale {
             edit.stale = stale;
@@ -236,20 +243,23 @@ fn review(project: &Project, reply: &Value) -> Option<Review> {
             },
         ));
     }
-    let mut renames = 0;
+    let (mut renames, mut held) = (0, 0);
     for row in rows {
         let (current, proposed) = (text(row, "current"), text(row, "proposed"));
         if current != proposed {
             renames += 1;
             report.push(message(form::Kind::Action, format!("{current} → {proposed}{}", sheet(row))));
         } else if row["locked"] == true && current.ends_with('?') {
+            held += 1;
             report.push(message(form::Kind::Info, format!("{current}{} is locked and stays unnumbered.", sheet(row))));
         }
     }
     if renames == 0 && errors.is_empty() {
-        report.push(message(form::Kind::Info, "Every part in this scope already has a designator.".into()));
+        // A locked placeholder still lacks a number, so the design is not complete.
+        let text = if held > 0 { "No unlocked placeholder can be annotated." } else { "Every part in this scope already has a designator." };
+        report.push(message(form::Kind::Info, text.into()));
     }
-    Some(Review { token, revision, renames, errors: errors.len(), report })
+    Some(Review { token, revision, renames, errors: errors.len(), report, refused: false })
 }
 
 #[cfg(test)]

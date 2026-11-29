@@ -5,6 +5,11 @@ use pcbcraft_engine::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, SessionScope, sheets::CRE
 
 /// Place a symbol on `sheet` through the shared command, then set its displayed reference.
 fn part(h: &mut Harness<'_, PcbApp>, sheet: uuid::Uuid, definition: &str, x_mm: i64, reference: &str) {
+    lockable_part(h, sheet, definition, x_mm, reference, false);
+}
+
+/// Place a symbol like [`part`] and set whether its designator is locked.
+fn lockable_part(h: &mut Harness<'_, PcbApp>, sheet: uuid::Uuid, definition: &str, x_mm: i64, reference: &str, locked: bool) {
     let before: Vec<_> = h.state().session.project().unwrap().all_symbols().map(|unit| unit.id()).collect();
     let revision = h.state().session.revision();
     h.state_mut()
@@ -17,7 +22,7 @@ fn part(h: &mut Harness<'_, PcbApp>, sheet: uuid::Uuid, definition: &str, x_mm: 
         .session
         .apply(
             SET_SYMBOL_FIELDS,
-            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"designator_locked":false,"value":"fixture","expected_revision":revision}),
+            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"designator_locked":locked,"value":"fixture","expected_revision":revision}),
         )
         .unwrap();
     h.run();
@@ -174,4 +179,38 @@ fn annotate_says_when_nothing_needs_numbers_and_close_changes_nothing() {
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     click(&mut h, "Annotate");
     assert!(Arc::ptr_eq(&annotated, &h.state().session.snapshot().unwrap()));
+}
+
+/// After the engine refuses a replaced token, Annotate stays unavailable with the report kept,
+/// so repeated clicks cannot repeat the refusal; only a successful new preview enables it.
+#[test]
+fn annotate_stays_unavailable_after_a_refused_token_until_a_new_preview() {
+    let (mut h, sheets) = fixture();
+    open(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().session.execute(pcbcraft_engine::annotation::PREVIEW, &json!({})).unwrap();
+    click(&mut h, "Annotate");
+    h.get_by_label("Another preview replaced this one. Preview again before annotating.");
+    h.get_by_label(&format!("R? → R2 · {}", sheets.shown));
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Preview again");
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+}
+
+/// A scope whose only placeholder is locked says no unlocked placeholder can be annotated,
+/// never that every part already has a designator.
+#[test]
+fn annotate_with_only_a_locked_placeholder_does_not_claim_completion() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    new_project(&mut h);
+    let Some(crate::editor_view::DocumentTarget::Sheet(shown)) = h.state().views.active.target() else { panic!("the view shows no sheet") };
+    lockable_part(&mut h, shown.id(), "resistor", 0, "R?", true);
+    open(&mut h);
+    let name = h.state().session.project().unwrap().sheets().next().unwrap().name.to_owned();
+    h.get_by_label(&format!("R? · {name} is locked and stays unnumbered."));
+    h.get_by_label("No unlocked placeholder can be annotated.");
+    assert!(h.query_by_label("Every part in this scope already has a designator.").is_none());
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 }

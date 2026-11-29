@@ -86,4 +86,6 @@ reports how many parts it annotated.
 annotate, when the preview has errors, in a read-only session, and when the
 design changed after the preview. **Preview again** makes a new preview; the
 review also asks for one when the engine refuses a token that a later preview
-replaced. **Close**, the title bar's close button and Escape change nothing.
+replaced, and **Annotate** stays unavailable until that new preview. A scope
+whose only placeholders are locked reports that no unlocked placeholder can be
+annotated. **Close**, the title bar's close button and Escape change nothing.
