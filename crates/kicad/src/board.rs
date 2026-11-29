@@ -63,6 +63,24 @@ pub struct Pad {
     pub roundrect_ratio: Option<f64>,
     pub drill: Option<Drill>,
     pub net: Option<PadNet>,
+    /// Additional per-layer geometry, distinct from the authored default land and drill.
+    pub padstack: Option<PadStack>,
+}
+
+/// Source-relative layer overrides on a KiCad pad. Layer names are retained as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadStack {
+    pub mode: String,
+    pub layers: Vec<PadStackLand>,
+}
+
+/// One explicit copper layer land with its source shape and dimensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadStackLand {
+    pub layer: String,
+    pub shape: String,
+    pub size_nm: [i64; 2],
+    pub roundrect_ratio: Option<f64>,
 }
 
 /// A hole in the pad’s local frame. The offset is independent of the land center.
@@ -232,9 +250,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         })
         .filter(|layers| !layers.is_empty())
         .ok_or("layers")?;
-    let roundrect_ratio = unique(node, "roundrect_rratio")?
-        .map(|ratio| (ratio.args().len() == 1).then(|| ratio.number(0)).flatten().filter(|r| (0.0..=1.0).contains(r)).ok_or("roundrect ratio"))
-        .transpose()?;
+    let roundrect_ratio = read_roundrect_ratio(node)?;
     let drill = unique(node, "drill")?.map(read_drill).transpose()?;
     if drill.is_some() != matches!(kind, PadKind::Plated | PadKind::NonPlated) {
         return Err("drill for its pad kind");
@@ -250,7 +266,43 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         })
         .transpose()?;
     let uuid = source_id(node)?;
-    Ok(Pad { number, uuid, kind, shape, at, size_nm, layers, roundrect_ratio, drill, net })
+    let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
+    Ok(Pad { number, uuid, kind, shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+}
+
+/// Accept a per-layer override only when its complete geometry can be retained.
+fn read_padstack(node: &Node<'_>) -> Result<PadStack, &'static str> {
+    use std::collections::BTreeSet;
+    let mode = required_word(node, "mode")?.to_owned();
+    if node.args().iter().any(|item| !matches!(item.head(), Some("mode" | "layer"))) {
+        return Err("padstack settings");
+    }
+    let mut seen = BTreeSet::new();
+    let mut layers = Vec::new();
+    for item in node.all("layer") {
+        let layer = item.text(0).filter(|layer| !layer.is_empty()).ok_or("padstack layer")?;
+        if !seen.insert(layer) || layers.len() == 64 {
+            return Err("padstack layer count or identity");
+        }
+        if item.args()[1..].iter().any(|child| !matches!(child.head(), Some("shape" | "size" | "roundrect_rratio"))) {
+            return Err("padstack layer geometry");
+        }
+        let shape = required_word(item, "shape")?.to_owned();
+        let size_nm = unique(item, "size")?.filter(|size| size.args().len() == 2).and_then(|size| dimensions(size, 0)).ok_or("padstack land size")?;
+        let roundrect_ratio = read_roundrect_ratio(item)?;
+        layers.push(PadStackLand { layer: layer.to_owned(), shape, size_nm, roundrect_ratio });
+    }
+    if layers.is_empty() {
+        return Err("padstack layers");
+    }
+    Ok(PadStack { mode, layers })
+}
+
+/// Decode the same source rounding ratio for a default land and an override.
+fn read_roundrect_ratio(node: &Node<'_>) -> Result<Option<f64>, &'static str> {
+    unique(node, "roundrect_rratio")?
+        .map(|ratio| (ratio.args().len() == 1).then(|| ratio.number(0)).flatten().filter(|r| (0.0..=1.0).contains(r)).ok_or("roundrect ratio"))
+        .transpose()
 }
 
 /// An oval has two dimensions. An optional offset is decoded independently of the opening.

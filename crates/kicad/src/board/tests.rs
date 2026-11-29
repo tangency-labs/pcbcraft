@@ -95,3 +95,26 @@ fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() 
         [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1), ("footprint manufacturing settings left out", 1),]
     );
 }
+
+/// Original two-layer example with a distinct back land, checked under KiCad's board upgrade.
+#[test]
+fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Original:Pad" (layer "F.Cu") (at 10 10) (property "Reference" "J1")
+          (pad "1" thru_hole circle (at 0 0) (size 1.5 1.5) (drill 0.85) (layers "*.Cu" "*.Mask")
+            (padstack (mode custom) (layer "B.Cu" (shape rect) (size 2.5 2.5))))))"#;
+    let board = read_board_footprints(source).unwrap();
+    let pad = &board.footprints[0].pads[0];
+    assert_eq!(pad.shape, "circle");
+    assert_eq!(pad.size_nm, [1_500_000; 2]);
+    assert_eq!(pad.drill.unwrap().size_nm, [850_000; 2]);
+    assert_eq!(
+        pad.padstack,
+        Some(PadStack {
+            mode: "custom".into(),
+            layers: vec![PadStackLand { layer: "B.Cu".into(), shape: "rect".into(), size_nm: [2_500_000; 2], roundrect_ratio: None }],
+        })
+    );
+    let unknown = source.replace("(shape rect)", "(shape rect) (offset 0.1 0)");
+    assert!(read_board_footprints(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
+}

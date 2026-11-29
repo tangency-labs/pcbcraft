@@ -1980,3 +1980,7 @@ mapping and hand-written tests were developed from the published
 and [common footprint and pad syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/),
 and checked against the project owner’s saved KiCad 10 board. The board is kept
 private. No KiCad implementation or implementation-derived fixtures were used.
+
+The per-layer pad example in the board reader tests was independently authored.
+Its opposite-side copper fields were checked by resaving an original specimen
+with the KiCad 10.0.8 CLI and inspecting the resulting board file.
