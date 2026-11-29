@@ -947,8 +947,9 @@ not a manufacturing sign-off.
 
 Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
 Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
-Gerber layers, whether to include Excellon drill files, the filename stem and
-the coordinate origin. Select a saved recipe to reuse its settings. **Save
+Gerber layers, whether to include Excellon drill files, the output name and
+the coordinate origin. The ZIP filename updates as you type. The same portable
+name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
 copper, mask, paste, silkscreen, Board Outline and drill. Circular non-plated

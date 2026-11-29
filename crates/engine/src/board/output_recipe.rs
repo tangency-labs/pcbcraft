@@ -21,11 +21,23 @@ pub fn new_id() -> Result<Uuid, CommandError> {
     crate::fresh_id()
 }
 
-/// Suggest a portable output stem from the project title, using the native path vocabulary.
-pub fn default_file_stem(title: &str) -> String {
-    let stem = crate::persistence::layout::slug(title);
-    if portable_segment(&stem) { stem } else { "board".into() }
+/// Convert a human-facing output name to the portable stem used by saved recipes and files.
+pub fn file_stem_from_name(name: &str) -> Result<String, String> {
+    if !name.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return Err("Enter an output name containing a letter A–Z or a digit.".into());
+    }
+    let stem = crate::persistence::layout::slug(name);
+    if !portable_segment(&stem) {
+        return Err("Choose another output name. This one is reserved by Windows.".into());
+    }
+    Ok(stem)
 }
+
+/// Suggest a portable output stem from the project title.
+pub fn default_file_stem(title: &str) -> String {
+    file_stem_from_name(title).unwrap_or_else(|_| "board".into())
+}
+
 const MAX_RECIPES: usize = 32;
 const MAX_RECIPE_LAYERS: usize = 128;
 const MAX_RECIPE_NAME: usize = 80;

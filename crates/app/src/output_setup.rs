@@ -13,7 +13,7 @@ use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
     origin::Anchor,
     output_recipe::{self, Content, Recipe, Units},
-    setup::Layer,
+    setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
 use serde_json::json;
@@ -40,6 +40,7 @@ pub(super) struct Draft {
     recipes: Vec<Recipe>,
     recipe: Option<Uuid>,
     content: Content,
+    output_name: String,
     origin: Origin,
     x: String,
     y: String,
@@ -53,6 +54,7 @@ impl Draft {
         self.content = recipe
             .and_then(|id| self.recipes.iter().find(|entry| entry.id == id))
             .map_or_else(|| self.defaults.clone(), |entry| entry.content.clone());
+        self.output_name.clone_from(&self.content.file_stem);
         let (origin, x, y) = match self.content.origin {
             None => (Origin::Board, 0, 0),
             Some(Anchor::BoardZero) => (Origin::Zero, 0, 0),
@@ -71,6 +73,7 @@ impl Draft {
             return Err("Initialize this board in PCB Layout → Setup before configuring outputs.".into());
         }
         let mut content = self.content.clone();
+        content.file_stem = output_stem(&self.output_name)?;
         content.origin = match self.origin {
             Origin::Board => None,
             Origin::Zero => Some(Anchor::BoardZero),
@@ -86,13 +89,20 @@ impl Draft {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum Action {
-    #[default]
-    None,
-    Cancel,
-    Save,
-    Generate,
+/// Accept a short name or a pasted ZIP filename; the rendered preview shows the portable result.
+fn output_stem(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let mut name_without_extension = name;
+    if let Some((base, extension)) = name.rsplit_once('.')
+        && extension.eq_ignore_ascii_case("zip")
+    {
+        name_without_extension = base;
+        let suffix_start = base.len().saturating_sub("-fabrication".len());
+        if base.get(suffix_start..).is_some_and(|suffix| suffix.eq_ignore_ascii_case("-fabrication")) {
+            name_without_extension = &base[..suffix_start];
+        }
+    }
+    output_recipe::file_stem_from_name(name_without_extension)
 }
 
 /// Draw the fields using the existing Craft form and selection controls.
@@ -104,7 +114,12 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
         draft.load(picked);
     }
     let mut changed = properties::text(ui, "Recipe name", &mut draft.content.name).changed();
-    changed |= properties::text(ui, "File stem", &mut draft.content.file_stem).changed();
+    ui.separator();
+    ui.label(egui::RichText::new("Package").strong());
+    changed |= properties::text(ui, "Output name", &mut draft.output_name).changed();
+    if let Ok(stem) = output_stem(&draft.output_name) {
+        properties::field(ui, "ZIP filename", |ui| ui.add(egui::Label::new(shell::dim(archive_name(&stem))).wrap()));
+    }
     changed |= settings::choice(
         ui,
         "Origin",
@@ -140,19 +155,7 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
     }
 
     ui.separator();
-    ui.label(egui::RichText::new("Gerber layers").strong());
-    for layer in &draft.layers {
-        let mut selected = draft.content.gerber_layers.contains(&layer.id);
-        let label = crate::board_panels::layer_name(layer, &draft.layers);
-        if ui.push_id(layer.id, |ui| controls::checkbox(ui, &mut selected, label)).inner.changed() {
-            if selected {
-                draft.content.gerber_layers.push(layer.id);
-            } else {
-                draft.content.gerber_layers.retain(|id| *id != layer.id);
-            }
-            changed = true;
-        }
-    }
+    changed |= layer_choices(ui, &draft.layers, &mut draft.content.gerber_layers);
     draft.content.gerber_layers.retain(|id| {
         if draft.layers.iter().any(|layer| layer.id == *id) {
             return true;
@@ -162,10 +165,55 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
         selected
     });
     ui.separator();
-    changed |= controls::checkbox(ui, &mut draft.content.drill, "Excellon drill files").changed();
+    ui.horizontal_wrapped(|ui| {
+        changed |= controls::checkbox(ui, &mut draft.content.drill, "Excellon drill files").changed();
+        ui.label(shell::dim("Plated and any non-plated holes"));
+    });
+    ui.label(shell::dim("Gerber X2 and Excellon · millimeters"));
     if changed {
         draft.feedback = None;
     }
+}
+
+/// Group the physical board and surface films, keeping both groups reachable in narrow windows.
+fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Gerber layers").strong());
+        if controls::small_button(ui, "Select all").clicked() {
+            *selected = layers.iter().map(|layer| layer.id).collect();
+            changed = true;
+        }
+        if controls::small_button(ui, "Clear layers").clicked() {
+            selected.clear();
+            changed = true;
+        }
+    });
+    let mut group = |ui: &mut Ui, title: &str, board: bool| {
+        ui.label(shell::dim(title));
+        for layer in layers.iter().filter(|layer| matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Outline) == board) {
+            let mut enabled = selected.contains(&layer.id);
+            let label = crate::board_panels::layer_name(layer, layers);
+            if ui.push_id(layer.id, |ui| controls::checkbox(ui, &mut enabled, label)).inner.changed() {
+                if enabled {
+                    selected.push(layer.id);
+                } else {
+                    selected.retain(|id| *id != layer.id);
+                }
+                changed = true;
+            }
+        }
+    };
+    if ui.available_width() >= 400.0 {
+        ui.columns(2, |columns| {
+            group(&mut columns[0], "Copper and outline", true);
+            group(&mut columns[1], "Surface layers", false);
+        });
+    } else {
+        group(ui, "Copper and outline", true);
+        group(ui, "Surface layers", false);
+    }
+    changed
 }
 
 impl PcbApp {
@@ -210,12 +258,24 @@ impl PcbApp {
         let Some(target) = self.output_board() else { return };
         let Some(project) = self.session.project() else { return };
         let Some(board) = project.board_view(target) else { return };
-        let layers: Vec<_> = crate::board_panels::ordered_layers(board).into_iter().filter(supports_gerber_layer).collect();
+        let mut layers: Vec<_> = crate::board_panels::ordered_layers(board).into_iter().filter(supports_gerber_layer).collect();
+        // Keep copper in stack order and pair front/back for each surface process.
+        layers.sort_by_key(|layer| {
+            let purpose = match layer.purpose {
+                LayerPurpose::Copper => 0,
+                LayerPurpose::Outline => 1,
+                LayerPurpose::Mask => 2,
+                LayerPurpose::Paste => 3,
+                LayerPurpose::Silkscreen => 4,
+                _ => 5,
+            };
+            (purpose, purpose >= 2 && layer.side == Some(Side::Back))
+        });
         let defaults = Content {
             name: "Fabrication".into(),
             board: target.board,
             units: Units::Mm,
-            file_stem: output_recipe::default_file_stem(&project.name),
+            file_stem: output_recipe::default_file_stem(self.files.project_file_name(&self.session).unwrap_or(&project.name)),
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             origin: None,
@@ -228,6 +288,7 @@ impl PcbApp {
             revision: self.session.revision(),
             initialized: board.setup().is_some(),
             layers,
+            output_name: defaults.file_stem.clone(),
             content: defaults.clone(),
             defaults,
             recipes: project.output_recipes().iter().filter(|recipe| recipe.content.board == target.board).cloned().collect(),
@@ -246,12 +307,12 @@ impl PcbApp {
             return;
         }
         let stale = self.session.revision() != draft.revision;
-        let mut action = Action::None;
+        let mut action = shell::FormAction::None;
         let closing = shell::form_dialog_width(
             ctx,
             "output_setup",
             "Output Setup",
-            440.0,
+            540.0,
             &mut draft,
             |ui, draft| form(ui, draft),
             |ui, draft| {
@@ -272,27 +333,23 @@ impl PcbApp {
                         }
                     }
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if controls::button(ui, "Cancel").clicked() {
-                        action = Action::Cancel;
-                    }
-                    if controls::enabled_button(ui, valid && self.session.scope() == pcbcraft_engine::SessionScope::Edit, "Save recipe").clicked() {
-                        action = Action::Save;
-                    }
-                    if ui.add_enabled(valid && supported && !self.fabrication_exports.busy(), controls::action("Generate ZIP", true)).clicked() {
-                        action = Action::Generate;
-                    }
-                });
+                action = shell::form_actions(
+                    ui,
+                    "Generate ZIP",
+                    valid && supported && !self.fabrication_exports.busy(),
+                    "Save recipe",
+                    valid && self.session.scope() == pcbcraft_engine::SessionScope::Edit,
+                );
             },
         );
-        if closing || action == Action::Cancel {
+        if closing || action == shell::FormAction::Cancel {
             return;
         }
         match action {
-            Action::Save => {
+            shell::FormAction::Save => {
                 draft.feedback = Some(self.save_output_recipe(&mut draft));
             }
-            Action::Generate => match draft.validated_content().and_then(|content| self.generate_output_zip(ctx, &draft, &content)) {
+            shell::FormAction::Primary => match draft.validated_content().and_then(|content| self.generate_output_zip(ctx, &draft, &content)) {
                 Ok(()) => return,
                 Err(error) => draft.feedback = Some(Err(error)),
             },

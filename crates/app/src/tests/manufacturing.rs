@@ -147,12 +147,24 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "Open Manufacturing beside current view");
     click(&mut h, "Configure fabrication outputs");
     // Skip the only output requiring a closed board outline on this fixture.
+    click(&mut h, "Clear layers");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
+    click(&mut h, "Select all");
     click(&mut h, "Board Outline");
     click(&mut h, "Excellon drill files");
+    let output_name = h.get_by_role_and_label(egui::Role::TextInput, "Output name");
+    output_name.click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Output name").type_text("Proto Rev 2-fabrication.ZIP");
+    h.run();
+    assert!(h.query_by_label("proto-rev-2-fabrication.zip").is_some());
     click(&mut h, "Save recipe");
     let saved = h.state().session.project().unwrap().output_recipes();
     assert_eq!(saved.len(), 1);
     assert!(!saved[0].content.drill);
+    assert_eq!(saved[0].content.file_stem, "proto-rev-2");
     assert!(h.state().fabrication_exports.captured.is_none());
     let saved_revision = h.state().session.revision();
     click(&mut h, "Cancel");
@@ -162,7 +174,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "Fabrication");
     click(&mut h, "Generate ZIP");
     let (name, archive) = h.state().fabrication_exports.captured.as_ref().unwrap();
-    assert!(name.ends_with("-fabrication.zip"));
+    assert_eq!(name, "proto-rev-2-fabrication.zip");
     let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
     assert!(package.selected_outputs);
     assert_eq!(package.layers.len(), 8);

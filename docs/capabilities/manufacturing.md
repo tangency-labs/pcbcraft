@@ -7,7 +7,7 @@
   basic file-presence and outline checks through shared GUI and live MCP.
 
 - **Output Setup** in PCB Layout and Manufacturing selects the Gerber layers, Excellon drill
-  files, filename stem and coordinate origin before generation. Save the settings as a board
+  files, output name and coordinate origin before generation. Save the settings as a board
   recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
   as conductor regions with exact arcs. The deterministic archive contains plated and, when
