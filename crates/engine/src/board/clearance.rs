@@ -89,6 +89,52 @@ impl Authority {
     }
 }
 
+/// Identity of one prepared query without retaining its snapshot: the same snapshot, session,
+/// opening, revision, prepared objects and rule capture. Snapshot-local object indices taken
+/// from that query are meaningful only for another query that matches this binding.
+#[derive(Clone, Debug)]
+pub(crate) struct QueryBinding {
+    snapshot: Weak<Project>,
+    fill_authority: Weak<()>,
+    session: Weak<()>,
+    geometry: Weak<BoardGeometry>,
+    target: BoardTarget,
+    opening: u64,
+    revision: u64,
+    clearance_nm: i64,
+    rules: super::rules::Effective,
+}
+
+/// Why a query does not match a [`QueryBinding`], checked in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingMismatch {
+    Target,
+    Revision,
+    Rules,
+    Snapshot,
+}
+
+impl QueryBinding {
+    /// Compare by pointer identity; a held weak reference keeps each address from being reused.
+    pub(crate) fn check(&self, query: &ClearanceQuery) -> Result<(), BindingMismatch> {
+        let authority = &query.authority;
+        if self.target != authority.target {
+            return Err(BindingMismatch::Target);
+        }
+        if self.revision != authority.revision || self.opening != authority.opening {
+            return Err(BindingMismatch::Revision);
+        }
+        if self.clearance_nm != authority.clearance_nm || self.rules != authority.rules {
+            return Err(BindingMismatch::Rules);
+        }
+        let same = Weak::ptr_eq(&self.snapshot, &Arc::downgrade(&authority.snapshot))
+            && Weak::ptr_eq(&self.fill_authority, &Arc::downgrade(&authority.fill_authority))
+            && Weak::ptr_eq(&self.session, &Arc::downgrade(&authority.session))
+            && Weak::ptr_eq(&self.geometry, &Arc::downgrade(&query.geometry));
+        if same { Ok(()) } else { Err(BindingMismatch::Snapshot) }
+    }
+}
+
 /// Source feature type survives projection even when different features have identical contours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectKind {
@@ -267,6 +313,21 @@ impl ClearanceQuery {
     /// Captured source, opening, board, revision and effective rule.
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+    /// Identity of this prepared query, for results that carry its snapshot-local indices.
+    pub(crate) fn binding(&self) -> QueryBinding {
+        let authority = &self.authority;
+        QueryBinding {
+            snapshot: Arc::downgrade(&authority.snapshot),
+            fill_authority: Arc::downgrade(&authority.fill_authority),
+            session: Arc::downgrade(&authority.session),
+            geometry: Arc::downgrade(&self.geometry),
+            target: authority.target,
+            opening: authority.opening,
+            revision: authority.revision,
+            clearance_nm: authority.clearance_nm,
+            rules: authority.rules.clone(),
+        }
     }
     /// Stable pad/track/via order within this snapshot. Indices expire with this authority.
     pub fn objects(&self) -> &[Object] {

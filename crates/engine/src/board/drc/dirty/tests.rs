@@ -319,6 +319,63 @@ fn refuses_mismatched_board_target_and_stale_revision() {
     assert!(matches!(DirtyRegion::from_delta(&first_later, &delta), Err(CommandError::InvalidParams(_))));
 }
 
+/// Two sessions of the same board reach the same revision through different edits. A delta from
+/// one session is refused against the other's query instead of naming the wrong objects.
+#[test]
+fn refuses_delta_from_another_session_at_the_same_revision() {
+    let project = routed_fixture().snapshot().unwrap();
+    let open = || {
+        let mut session = Session::default();
+        session.open_snapshot(project.clone());
+        session
+    };
+    let (mut first, mut second) = (open(), open());
+    let first_before = query(&first);
+    add_via(&mut first, Point { x_nm: 100_000_000, y_nm: 100_000_000 });
+    add_via(&mut second, Point { x_nm: 120_000_000, y_nm: 100_000_000 });
+    let (first_after, second_after) = (query(&first), query(&second));
+    assert_eq!(first_after.authority().target(), second_after.authority().target());
+    assert_eq!(first_after.authority().revision(), second_after.authority().revision());
+    assert_eq!(first_after.authority().rules(), second_after.authority().rules());
+    assert_eq!(first_after.authority().clearance_nm(), second_after.authority().clearance_nm());
+    assert_eq!(first_after.objects().len(), second_after.objects().len());
+
+    let delta = EditDelta::between_geometry_edits(&first_before, &first_after).unwrap();
+    assert!(DirtyRegion::from_delta(&first_after, &delta).is_ok());
+    let refused = DirtyRegion::from_delta(&second_after, &delta);
+    assert!(matches!(refused, Err(CommandError::InvalidParams(message)) if message.contains("another snapshot or session")));
+}
+
+/// A query of the same snapshot and revision with a smaller clearance capture is refused, since
+/// expanding by it would drop neighbors inside the delta's own clearance without notice.
+#[test]
+fn refuses_expansion_with_a_smaller_clearance_capture() {
+    let mut s = routed_fixture();
+    let target = view(&s).target;
+    let default_clearance = query(&s).authority().clearance_nm();
+    let wide = default_clearance + 400_000;
+    let r = DEFAULT_VIA_DIAMETER_NM / 2;
+    let at = Point { x_nm: 100_000_000, y_nm: 100_000_000 };
+    // Beyond the default clearance of the new via, inside the wide capture.
+    let wide_neighbor = add_via(&mut s, Point { x_nm: at.x_nm + 2 * r + default_clearance + 200_000, y_nm: at.y_nm });
+
+    let before = s.clearance_query(target, wide).unwrap();
+    let added = add_via(&mut s, at);
+    let after = s.clearance_query(target, wide).unwrap();
+    let delta = EditDelta::between_geometry_edits(&before, &after).unwrap();
+    let dirty = DirtyRegion::from_delta(&after, &delta).unwrap();
+    assert_eq!(dirty.max_clearance_nm(), wide);
+    assert_eq!(dirty.changed_indices(), &[index_by_name(&after, &added.to_string())]);
+    assert!(dirty.contains_index(index_by_name(&after, &wide_neighbor.to_string())));
+
+    let narrow = query(&s);
+    assert_eq!(narrow.authority().target(), after.authority().target());
+    assert_eq!(narrow.authority().revision(), after.authority().revision());
+    assert!(narrow.authority().clearance_nm() < wide);
+    let refused = DirtyRegion::from_delta(&narrow, &delta);
+    assert!(matches!(refused, Err(CommandError::InvalidParams(message)) if message.contains("different board rules")));
+}
+
 /// Detect different board-rule captures even when both queries have the same geometry and revision.
 #[test]
 fn geometry_delta_refuses_changed_board_rule_capture() {

@@ -7,7 +7,7 @@
 use crate::{
     CommandError,
     board::{
-        clearance::{ClearanceQuery, Object, ObjectKind},
+        clearance::{BindingMismatch, ClearanceQuery, Object, ObjectKind, QueryBinding},
         geometry::Contour,
         setup::LayerPurpose,
         view::BoardTarget,
@@ -56,11 +56,15 @@ pub struct ObjectChange {
 }
 
 /// Tracked object geometry differences between two immutable snapshots of the same board.
+///
+/// The delta is bound to the after query it was built from: its snapshot, session, revision,
+/// prepared objects and rule capture. It holds no strong reference to that snapshot.
 #[derive(Clone, Debug)]
 pub struct EditDelta {
     target: BoardTarget,
     from_revision: u64,
     to_revision: u64,
+    after: QueryBinding,
     changes: Vec<ObjectChange>,
 }
 
@@ -132,7 +136,7 @@ impl EditDelta {
             }
         }
 
-        Ok(Self { target, from_revision: before.authority().revision(), to_revision: after.authority().revision(), changes })
+        Ok(Self { target, from_revision: before.authority().revision(), to_revision: after.authority().revision(), after: after.binding(), changes })
     }
 
     /// Board addressed by both snapshots in this delta.
@@ -181,16 +185,24 @@ impl DirtyRegion {
         Self::from_delta(after, &delta)
     }
 
-    /// Expand a geometry delta using the same target query that supplied its after indices.
+    /// Expand a geometry delta using the after query that built it.
+    ///
+    /// Any other query is refused, even at the same board and revision: one from another session
+    /// or snapshot, or one with a different rule capture such as a smaller diagnostic clearance.
     /// This never expands a policy or connectivity change outside the geometric neighborhood.
     pub fn from_delta(after: &ClearanceQuery, delta: &EditDelta) -> Result<Self, CommandError> {
         let target = after.authority().target();
-        if target != delta.target {
-            return Err(CommandError::InvalidParams("edit delta does not match target board".into()));
-        }
-        if after.authority().revision() != delta.to_revision {
-            return Err(CommandError::InvalidParams("edit delta revision does not match target snapshot".into()));
-        }
+        delta.after.check(after).map_err(|mismatch| {
+            CommandError::InvalidParams(
+                match mismatch {
+                    BindingMismatch::Target => "edit delta does not match target board",
+                    BindingMismatch::Revision => "edit delta revision does not match target snapshot",
+                    BindingMismatch::Rules => "edit delta was built under different board rules or maximum clearance",
+                    BindingMismatch::Snapshot => "edit delta was built from another snapshot or session",
+                }
+                .into(),
+            )
+        })?;
 
         let objects = after.objects();
         let max_clearance_nm = after.authority().clearance_nm();

@@ -62,6 +62,13 @@ check. A copper edit that merges or splits physical islands can also change
 checks outside this neighborhood. An empty region does not prove that existing
 findings are still valid. The helper does not change the current DRC run path.
 
+An `EditDelta` is bound to the after query it was built from: the same snapshot,
+session, revision, prepared objects and rule capture. `DirtyRegion::from_delta`
+refuses any other query, even one at the same board and revision, such as a query
+from another session or one with a smaller diagnostic clearance. Build a new delta
+for a different query. Pad drill and plated slot edits that leave the land contour
+unchanged are not compared; only via drill sizes are.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe
