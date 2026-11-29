@@ -392,7 +392,12 @@ Its checkboxes also control symbols (including power/ground), wires, no-connect
 markers, local/global and hierarchical labels, and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
-change connectivity. Turning a category off clears its edit selection and cancels
+change connectivity. When a click or a selection box reaches only objects the
+filters leave out, the status bar names the filters that excluded them, such as
+"Selection filters exclude footprints", or says "Every selection filter is off",
+beside a **Reset filters** button that does what **Reset** does. A box that
+selects some objects or a click on empty canvas shows no hint; the next click or
+box and any filter change clear it. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's

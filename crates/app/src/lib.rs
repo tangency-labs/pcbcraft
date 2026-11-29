@@ -1525,6 +1525,7 @@ impl PcbApp {
             None
         };
         let mut cancel_pour = false;
+        let mut reset_filters = false;
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -1593,6 +1594,10 @@ impl PcbApp {
                 } else if self.views.active.workspace == Workspace::Board {
                     let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
                     ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
+                    if let Some(hint) = &self.views.active.board.filter_hint {
+                        ui.label(dim(hint.as_str()));
+                        reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
+                    }
                     if let Some(net) = &self.views.active.board.highlight_net {
                         ui.label(dim(format!("Net {net} highlighted · ` over empty space clears")));
                     }
@@ -1662,6 +1667,9 @@ impl PcbApp {
                     } else {
                         "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
                     }));
+                } else if let Some(hint) = &self.views.active.schematic.filter_hint {
+                    ui.label(dim(hint.as_str()));
+                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 } else if self.files.busy() {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
@@ -1711,6 +1719,12 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(target);
+            self.repaint_editors(ui.ctx());
+        }
+        if reset_filters {
+            if let Err(error) = self.reset_selection_filters(self.views.active.id()) {
+                self.message = Some(error);
+            }
             self.repaint_editors(ui.ctx());
         }
         self.preferences.units = unit;
@@ -1908,6 +1922,7 @@ impl PcbApp {
 
     /// Apply canvas input only to its originating view, sheet and revision. The shared session
     /// remains the sole mutation authority; stale input cannot alter selection or a new preview.
+    /// Each accepted click replaces the excluded-objects hint of the one before.
     fn view_click(&mut self, source: ViewInput, click: Click) {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
@@ -1916,6 +1931,12 @@ impl PcbApp {
         {
             return;
         }
+        if let Click::Excluded(click, excluded) = click {
+            self.view_click(source, *click);
+            self.views.active.schematic.filter_hint = self.views.active.filters.excluded_hint(Workspace::Schematic, excluded);
+            return;
+        }
+        self.views.active.schematic.filter_hint = None;
         if let Click::WirePoint(anchor, _) | Click::StartWire(anchor) = &click
             && let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(at) = anchor.position(&project)
