@@ -829,9 +829,11 @@ pub(super) fn show(
     {
         pcbcraft_chrome::selection::board_marquee(&p, window, crossing, hits.len());
         if released {
-            let excluded = (enabled && hits.is_empty())
-                .then(|| excluded_in_box(project, camera, rect, state, footprints, &hit_bounds, window, crossing, filters))
-                .unwrap_or_default();
+            let excluded = if enabled && hits.is_empty() {
+                excluded_in_box(project, camera, rect, state, footprints, &hit_bounds, window, crossing, filters)
+            } else {
+                Vec::new()
+            };
             if enabled {
                 out.items = Some(combine_box(&drag.base, hits, drag.add, drag.toggle));
             }
