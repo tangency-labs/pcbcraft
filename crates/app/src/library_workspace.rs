@@ -442,8 +442,9 @@ impl PcbApp {
     }
     /// Why a Sources tool cannot act on the selected source, or `None` when it can. Each text
     /// names its own tool, because the ribbon keys its buttons by this text. A folder that did
-    /// not load can only be removed; Delete also needs a writable folder registered on this
-    /// desktop. `library_source_action` and `begin_library_delete` check again when it runs.
+    /// not load cannot be deleted, even when its saved registration says writable; a remembered
+    /// one can still be relocated or removed. Delete also needs a writable folder registered on
+    /// this desktop. `library_source_action` and `begin_library_delete` check again when it runs.
     fn source_action_refusal(&self, action: Action, source: Option<&str>) -> Option<&'static str> {
         let tool = match action {
             Action::Refresh => 0,
@@ -493,8 +494,10 @@ impl PcbApp {
             } else {
                 "Only libraries added from a folder can be relocated"
             })
-        } else if matches!(action, Action::Delete) && !registration.is_some_and(|r| r.writable) {
-            Some(if failed {
+        } else if matches!(action, Action::Delete) && (failed || !registration.is_some_and(|r| r.writable)) {
+            Some(if failed && registration.is_some() {
+                "This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed."
+            } else if failed {
                 "This folder did not load as a library. Use Remove to take it off the list; no files are changed."
             } else if registration.is_none() {
                 "Only libraries added from a folder can be deleted"
