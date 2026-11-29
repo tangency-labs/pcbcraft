@@ -272,14 +272,24 @@ pub(super) struct ViewHost {
     pub(super) parked: Vec<ViewId>,
     pub(super) collapsed: Option<Layout>,
     pub(super) rects: Vec<(ViewId, Rect)>,
-    /// Shared project cards from the previous frame, in host coordinates.
-    pub(super) project_cards: Vec<Rect>,
+    /// Focused workspace cards from the previous frame, in host coordinates.
+    pub(super) workspace_cards: Vec<Rect>,
+    /// Window-edge 3D cards can cover a neighboring pane before it is painted.
+    pub(super) render_window_cards: Option<(ViewId, [Rect; 3])>,
 }
 
 impl ViewHost {
     /// Start a host with one visible view and no cached pane geometry.
     pub(super) fn new(id: ViewId) -> Self {
-        Self { layout: Layout::View(id), focused: id, parked: Vec::new(), collapsed: None, rects: Vec::new(), project_cards: Vec::new() }
+        Self {
+            layout: Layout::View(id),
+            focused: id,
+            parked: Vec::new(),
+            collapsed: None,
+            rects: Vec::new(),
+            workspace_cards: Vec::new(),
+            render_window_cards: None,
+        }
     }
 
     /// Whether this host currently displays more than one pane.

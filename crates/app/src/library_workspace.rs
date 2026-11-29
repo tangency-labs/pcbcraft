@@ -211,7 +211,8 @@ impl PcbApp {
                 self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
             }
         });
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
@@ -658,7 +659,8 @@ impl PcbApp {
                 .iter()
                 .min_by_key(|id| {
                     let data = loaded.as_array().into_iter().flatten().find(|s| s["source"].as_str() == Some(id.as_str()));
-                    (data.is_none_or(|s| s["builtin"] != true), data.and_then(|s| s["name"].as_str()).unwrap_or(id).to_lowercase())
+                    // The first row the tree shows: built-in before external, then by shown name.
+                    (data.is_none_or(|s| s["builtin"] != true), self.source_tree_name(id, data).to_lowercase(), id.to_string())
                 })
                 .cloned();
             state.selected = None;
@@ -713,7 +715,15 @@ impl PcbApp {
             target.library = Some(state);
         }
     }
+    /// Name a source row shows: the loaded library's name, else the name it was registered
+    /// with, else its source ID (a missing or failed folder without a name).
+    fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
+        data.and_then(|s| s["name"].as_str())
+            .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(id)
+    }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
+    /// Within each group, sources are ordered by their shown name, case-insensitively.
     fn library_tree(&self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
         egui::ScrollArea::vertical().id_salt("library_source_tree").auto_shrink([false, false]).show(ui, |ui| {
             self.project_library_tree(ui, state, loaded);
@@ -740,16 +750,16 @@ impl PcbApp {
                 if !open {
                     continue;
                 }
-                for id in ids {
-                    let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == *id);
-                    if data.is_some_and(|s| s["builtin"] == true) != builtin {
-                        continue;
-                    }
+                // Sources are listed by the name the row shows, not by their internal ID.
+                let mut rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| (id, loaded.as_array().into_iter().flatten().find(|s| s["source"] == *id)))
+                    .filter(|(_, data)| data.is_some_and(|s| s["builtin"] == true) == builtin)
+                    .map(|(id, data)| (id, data, self.source_tree_name(id, data)))
+                    .collect();
+                rows.sort_by_cached_key(|(id, _, name)| (name.to_lowercase(), (*id).clone()));
+                for (id, data, name) in rows {
                     let registration = self.library_sources.registered.iter().find(|r| r.source == *id);
-                    let name = data
-                        .and_then(|s| s["name"].as_str())
-                        .or_else(|| registration.map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
-                        .unwrap_or(id);
                     let status = self.library_sources.statuses.get(id).filter(|s| s.as_str() != "Available").map(String::as_str);
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());

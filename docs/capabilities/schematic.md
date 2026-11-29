@@ -24,6 +24,9 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
+- a component table (Analyze → Reports → Fields) with one row per physical component,
+  display-only filter and column sort, and a grouped field or footprint edit that is previewed
+  before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
 - mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
   selection center, snapped so pins stay on the grid.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
@@ -31,6 +34,10 @@
 - Local/global net labels with automatic orientation away from snapped pins and upright default
   global text, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
+  quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
+  copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
+  filter. See [text notes](../schematic/sheet-text.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.

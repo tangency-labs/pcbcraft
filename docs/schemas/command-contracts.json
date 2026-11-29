@@ -2319,6 +2319,14 @@
         "type": "object"
       }
     },
+    "part.inspect_fields": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "part.set_fields": {
       "params": {
         "additionalProperties": false,
@@ -11057,6 +11065,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "wires": {
                 "items": {
                   "pattern": "^wire-[1-9][0-9]*$",
@@ -11198,6 +11215,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "wires": {
                 "items": {
                   "pattern": "^wire-[1-9][0-9]*$",
@@ -11328,6 +11354,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "wires": {
                 "items": {
                   "pattern": "^wire-[1-9][0-9]*$",
@@ -11399,6 +11434,30 @@
         },
         "required": [
           "symbol",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.delete_text": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^text-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
           "expected_revision"
         ],
         "type": "object"
@@ -11899,6 +11958,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "wires": {
                 "items": {
                   "pattern": "^wire-[1-9][0-9]*$",
@@ -12055,6 +12123,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "wires": {
                 "items": {
                   "pattern": "^wire-[1-9][0-9]*$",
@@ -12200,6 +12277,15 @@
                   "type": "string"
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -13112,6 +13198,63 @@
         "type": "object"
       }
     },
+    "schematic.place_text": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "align": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "height_nm": {
+            "maximum": 10000000,
+            "minimum": 100000,
+            "type": "integer"
+          },
+          "rotation": {
+            "enum": [
+              0,
+              90,
+              180,
+              270
+            ],
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text",
+          "x_nm",
+          "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.place_unit": {
       "params": {
         "additionalProperties": false,
@@ -13269,6 +13412,15 @@
                   "type": "string"
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -13783,6 +13935,68 @@
         "type": "object"
       }
     },
+    "schematic.set_text": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "align": {
+            "enum": [
+              "start",
+              "middle",
+              "end"
+            ],
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "height_nm": {
+            "maximum": 10000000,
+            "minimum": 100000,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^text-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "rotation": {
+            "enum": [
+              0,
+              90,
+              180,
+              270
+            ],
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "x_nm",
+          "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.slice_wire": {
       "params": {
         "additionalProperties": false,
@@ -13902,6 +14116,15 @@
                   "type": "string"
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -15092,6 +15315,13 @@
           },
           "middle_drag_zoom": {
             "type": "boolean"
+          },
+          "panel_placement": {
+            "enum": [
+              "window_edges",
+              "focused_pane"
+            ],
+            "type": "string"
           },
           "panel_style": {
             "enum": [

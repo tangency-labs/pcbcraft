@@ -487,6 +487,7 @@ mod live {
     const SCROLL: &[&str] = &["zoom", "pan"];
     const ZOOM_AROUND: &[&str] = &["pointer", "center"];
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
+    const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
     const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
@@ -1272,6 +1273,7 @@ mod live {
                 setting("zoom_around", "The point that stays still while zooming", Kind::Choice(ZOOM_AROUND)),
                 setting("middle_drag_zoom", "Make middle-button drag zoom instead of panning", Kind::Bool),
                 setting("right_drag_pan", "Make right-button drag pan instead of selecting a box", Kind::Bool),
+                setting("panel_placement", "Where the focused workspace anchors its panels", Kind::Choice(PANEL_PLACEMENTS)),
                 setting("panel_style", "How the ribbon and edge panels are framed", Kind::Choice(PANEL_STYLES)),
                 setting(
                     "autosave_minutes",
@@ -1422,6 +1424,7 @@ mod live {
             "zoom_around": match preferences.navigation.zoom_around { ZoomAround::Pointer => "pointer", ZoomAround::Center => "center" },
             "middle_drag_zoom": preferences.navigation.middle_drag_zoom,
             "right_drag_pan": preferences.navigation.right_drag_pan,
+            "panel_placement": preferences.panel_placement,
             "panel_style": match preferences.panel_style { PanelStyle::Floating => "floating", PanelStyle::Compact => "compact" },
             "autosave_minutes": preferences.autosave_minutes,
             "save_to_project_minutes": preferences.save_to_project_minutes,
@@ -1508,6 +1511,10 @@ mod live {
         if let Some(pan) = params.get("right_drag_pan").and_then(Value::as_bool) {
             preferences.navigation.right_drag_pan = pan;
         }
+        if let Some(placement) = text("panel_placement") {
+            use crate::preferences::PanelPlacement;
+            preferences.panel_placement = if placement == "focused_pane" { PanelPlacement::FocusedPane } else { PanelPlacement::WindowEdges };
+        }
         if let Some(style) = text("panel_style") {
             preferences.panel_style = if style == "compact" { PanelStyle::Compact } else { PanelStyle::Floating };
         }
@@ -1526,6 +1533,7 @@ mod live {
             Tool::NoConnect { .. } => "no_connect",
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
+            Tool::Text { .. } => "text",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -2837,13 +2845,14 @@ mod live {
         fn preferences_round_trip_through_their_command_names() {
             let changed = updated_preferences(
                 Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
+            assert_eq!(inspected["panel_placement"], "focused_pane");
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);

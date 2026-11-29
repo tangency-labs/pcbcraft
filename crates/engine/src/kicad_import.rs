@@ -923,7 +923,7 @@ impl Builder {
                 }
             }
             if existing.is_none() {
-                self.set_fields(symbol, ordinal, annotated, placement, report)?;
+                self.set_fields(symbol, ordinal, annotated, c.power_terminal.is_some(), placement, report)?;
             } else {
                 let project = self.project()?;
                 let id = crate::schematic::symbol_id(ordinal);
@@ -950,6 +950,7 @@ impl Builder {
         symbol: &PlacedSymbol,
         ordinal: u64,
         annotated: bool,
+        power: bool,
         placement: &mut PlacementState,
         report: &mut Report,
     ) -> Result<(), CommandError> {
@@ -978,7 +979,7 @@ impl Builder {
                 .ok_or_else(|| CommandError::CapExceeded("no unreserved automatic reference number is available".into()))?;
         }
         let value = part.value().to_owned();
-        let metadata = metadata(symbol, report)?;
+        let metadata = metadata(symbol, power, report)?;
         let field_layout = field_layouts(symbol, native, report);
         let params = json!({"symbol": crate::schematic::symbol_id(ordinal), "reference": reference, "value": value,
             "metadata": metadata, "field_layout": field_layout});
@@ -1264,8 +1265,8 @@ fn pins_of(symbol: &PlacedSymbol, pins: &LibraryPins) -> Result<Vec<(String, Poi
 /// identities, the footprint link as an ordinary `KiCad footprint` field (assigning a footprint
 /// is separate work), the other fields by new identities, and the fitting attributes. A kept
 /// value holds at most 2,048 characters and no control characters; one changed to fit is noted
-/// in `report`.
-fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, CommandError> {
+/// in `report`. Power symbols remain schematic net markers and are excluded from the board and BOM.
+fn metadata(symbol: &PlacedSymbol, power: bool, report: &mut Report) -> Result<Value, CommandError> {
     let mut fields = serde_json::Map::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     for property in &symbol.properties {
@@ -1300,8 +1301,8 @@ fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, Command
     }
     Ok(json!({"fields": fields, "attributes": {
         "do_not_populate": symbol.dnp,
-        "exclude_from_bom": !symbol.in_bom,
-        "exclude_from_board": !symbol.on_board,
+        "exclude_from_bom": power || !symbol.in_bom,
+        "exclude_from_board": power || !symbol.on_board,
         "exclude_from_simulation": symbol.exclude_from_sim,
         "exclude_from_position_files": !symbol.in_pos_files,
     }}))
