@@ -9,9 +9,13 @@ files: Gerber X2 copper per layer, mask, paste and silkscreen for both sides, an
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
-profile includes the closed loops and omits open outline paths. Boards with copper
-zones or non-plated holes whose diameters round to zero in the drill file are refused
-before any output is returned.
+profile includes the closed loops and omits open outline paths. Copper zones are
+written from the board's current fill as conductor regions in their layer's copper
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
+not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
+the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+holes whose diameters round to zero in the drill file are also refused before any
+output is returned.
 File names are deterministic and unique after portable-name sanitization,
 including case-insensitive collisions with fixed-purpose output names. `apply`
 validates board and file generation, not ZIP construction; `execute` also returns
@@ -20,7 +24,13 @@ Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
 `diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
-match the files' hits. Neither operation writes files
+match the files' hits. `fabrication.outline` describes the board edge the outline
+file draws, in the same output frame: `contours` lists every closed Board Outline
+drawing (cut-outs included; open outline lines are not the edge and are left out)
+as its vertices, `min` and `max` are the lower-left and upper-right corners of
+the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
+and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
+Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
