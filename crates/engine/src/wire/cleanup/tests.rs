@@ -147,20 +147,26 @@ fn label_boxes_follow_style_and_rotation() {
 }
 
 /// A global flag is drawn at its default size whatever the name's height, so a smaller name
-/// leaves the box as it is and a larger one widens it.
+/// leaves the box as it is. An authored name is centred on its text anchor, so a larger one
+/// widens the box to both sides, also back past the electrical anchor.
 #[test]
-fn a_global_flag_box_is_never_smaller_than_its_outline() {
-    let label = |height_nm: Option<i64>| Label {
+fn an_authored_name_widens_its_label_box_around_the_text_anchor() {
+    let label = |style, height_nm: Option<i64>| Label {
         id: 1,
         name: "ABCDE".into(),
-        style: Style::Global,
+        style,
         at: p(10, 10),
         rotation: 0,
         text: height_nm.map(|height_nm| crate::schematic::fields::Layout { height_nm, ..Default::default() }),
     };
-    assert_eq!(label_box(&label(Some(GRID_NM / 2))), label_box(&label(None)));
-    let large = label_box(&label(Some(GRID_NM * 3)));
-    assert!(large.high.x_nm > label_box(&label(None)).high.x_nm && large.blocks(p(8, 11), p(20, 11)));
+    let flag = label_box(&label(Style::Global, None));
+    assert_eq!(label_box(&label(Style::Global, Some(GRID_NM / 2))), flag);
+    let large = label_box(&label(Style::Global, Some(GRID_NM * 3)));
+    assert!(large.high.x_nm > flag.high.x_nm && large.blocks(p(8, 11), p(20, 11)));
+    assert!(large.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(9, 8), p(9, 12)));
+    // A local name with authored text is centred too, where the default one reads away.
+    let (plain, centred) = (label_box(&label(Style::Local, None)), label_box(&label(Style::Local, Some(GRID_NM * 2))));
+    assert!(centred.blocks(p(8, 7), p(8, 11)) && !plain.blocks(p(8, 7), p(8, 11)) && plain.blocks(p(12, 7), p(12, 11)));
 }
 
 /// A body of one straight stroke still blocks a route across it over its whole length.

@@ -14,7 +14,7 @@ use super::{bounds, heal, interior, path_contains_point, valid_point};
 use crate::{
     CommandError, Project, Session,
     net_labels::{Label, Style},
-    schematic::{GRID_NM, Point, Wire},
+    schematic::{GRID_NM, Point, TextAlign, Wire},
     selection::Selection,
 };
 
@@ -85,6 +85,14 @@ impl Obstacle {
         Self { low: Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, high: Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) } }
     }
 
+    /// The smallest box holding both.
+    fn union(self, other: Self) -> Self {
+        Self {
+            low: Point { x_nm: self.low.x_nm.min(other.low.x_nm), y_nm: self.low.y_nm.min(other.low.y_nm) },
+            high: Point { x_nm: self.high.x_nm.max(other.high.x_nm), y_nm: self.high.y_nm.max(other.high.y_nm) },
+        }
+    }
+
     /// Whether the point lies strictly inside the box.
     fn contains(&self, at: Point) -> bool {
         self.low.x_nm < at.x_nm && at.x_nm < self.high.x_nm && self.low.y_nm < at.y_nm && at.y_nm < self.high.y_nm
@@ -102,14 +110,15 @@ impl Obstacle {
     }
 }
 
-/// The box a named-net label's glyph and name occupy, following the canvas layout: a local
-/// name sits one grid above its anchor and always reads horizontally; a global flag extends
-/// from its anchor along the label's rotation and is never smaller than its default outline.
+/// The box a named-net label's glyph and name occupy, following the canvas layout. Without
+/// authored text a local name sits one grid above its anchor and reads horizontally away
+/// from it; a global flag extends from its anchor along the label's rotation. An authored
+/// name is placed on its own alignment and rotation instead, so it can reach back past the
+/// anchor; a global flag keeps its default outline and the box also covers such a name.
 fn label_box(label: &Label) -> Obstacle {
     // shortcut: the name width is estimated at 0.6 of the text height per character and an
     // authored text offset is ignored; use real metrics once the engine owns text layout.
-    let height = label.text.as_ref().map_or(GRID_NM, |text| text.height_nm);
-    let wide = |height: i64| label.name.chars().count() as i64 * height * 6 / 10;
+    let wide = |height: i64, prefix: usize| (label.name.chars().count() + prefix) as i64 * height * 6 / 10;
     let turn = |x: i64, y: i64| match label.rotation {
         90 => (y, -x),
         180 => (-x, -y),
@@ -117,17 +126,28 @@ fn label_box(label: &Label) -> Obstacle {
         _ => (x, y),
     };
     let at = |(x, y): (i64, i64)| Point { x_nm: label.at.x_nm.saturating_add(x), y_nm: label.at.y_nm.saturating_add(y) };
+    // Middle alignment centres an authored name on its text anchor; any other alignment is
+    // taken to reach its full width either way. It reads along its own rotation.
+    let authored = |(x, y): (i64, i64)| {
+        label.text.as_ref().map(|text| {
+            let width = wide(text.height_nm, if text.show_name { "Net name: ".len() } else { 0 });
+            let reach = if text.align == TextAlign::Middle { width / 2 } else { width };
+            let (across, along) = if text.rotation % 180 == 0 { (reach, text.height_nm / 2) } else { (text.height_nm / 2, reach) };
+            Obstacle::new(at((x - across, y - along)), at((x + across, y + along)))
+        })
+    };
+    let width = wide(GRID_NM, 0);
     match label.style {
         Style::Local => {
             let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-            let reach = if label.rotation == 180 { -wide(height) } else { wide(height) };
-            Obstacle::new(at((x, y - height / 2)), at((x + reach, y + height / 2)))
+            authored((x, y)).unwrap_or_else(|| {
+                let reach = if label.rotation == 180 { -width } else { width };
+                Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
+            })
         }
         Style::Global => {
-            // The flag outline keeps its default size whatever the name's height; a larger
-            // name reaches beyond it.
-            let (length, half) = (wide(height.max(GRID_NM)) + GRID_NM * 14 / 10, (GRID_NM * 9 / 10).max(height / 2));
-            Obstacle::new(at(turn(0, -half)), at(turn(length, half)))
+            let flag = Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10)));
+            authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name))
         }
     }
 }
