@@ -1627,6 +1627,10 @@ impl PcbApp {
                     } else {
                         "Paste · Click to place · Esc cancel"
                     }));
+                } else if let Some(hint) = &self.views.active.schematic.filter_hint {
+                    // A Shift or Ctrl click keeps its selection, so the hint comes before the selection summaries.
+                    ui.label(dim(hint.as_str()));
+                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 } else if self.views.active.schematic.tool.is_none()
                     && !self.views.active.schematic.selection.no_connects.is_empty()
                     && self.views.active.schematic.selection.len() == self.views.active.schematic.selection.no_connects.len()
@@ -1667,9 +1671,6 @@ impl PcbApp {
                     } else {
                         "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
                     }));
-                } else if let Some(hint) = &self.views.active.schematic.filter_hint {
-                    ui.label(dim(hint.as_str()));
-                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 } else if self.files.busy() {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {

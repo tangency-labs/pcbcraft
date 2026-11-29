@@ -62,7 +62,9 @@ pub(super) fn excluded_at(
     {
         excluded.push("labels");
     }
-    if !filters.symbols && super::symbol_at(project, camera, canvas, point).is_some() {
+    if !filters.symbols
+        && (super::symbol_at(project, camera, canvas, point).is_some() || super::fields::at(ui, project, camera, canvas, point).is_some())
+    {
         excluded.push("symbols");
     }
     if !filters.wires && super::wires::at(project, camera, canvas, point).is_some() {

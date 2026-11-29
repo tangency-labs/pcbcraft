@@ -839,3 +839,95 @@ fn board_clicks_on_locked_or_all_filtered_objects_say_so() {
     click_canvas_at(&mut h, origin);
     assert!(shows_hint(&h, "Every selection filter is off"));
 }
+
+/// The first of `points` where a plain click with every filter on picks something `picked` sees.
+fn first_picked(h: &mut Harness<'static, PcbApp>, points: impl IntoIterator<Item = egui::Pos2>, picked: impl Fn(&PcbApp) -> bool) -> egui::Pos2 {
+    for point in points {
+        click_canvas_at(h, point);
+        if picked(h.state()) {
+            h.key_press(Key::Escape);
+            h.run();
+            return point;
+        }
+    }
+    panic!("no point picked");
+}
+
+/// With Footprints off, a click on a footprint's reference label, outside its body, names
+/// Footprints like a click on the body does.
+#[test]
+fn a_click_on_a_filtered_out_footprint_reference_label_says_so() {
+    let mut h = board_fixture();
+    let board = h.state().session.project().and_then(|p| p.board_target()).map(|target| target.board);
+    let footprint = h.state().session.project().and_then(|p| p.boards().next()).and_then(|b| b.footprints().next()).map(|f| f.id);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_REFERENCE_OFFSET,
+        &json!({"board":board,"footprint":footprint,"offset":{"x_nm":0,"y_nm":-4*GRID_NM},"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let (origin, top) = (at(&h, 0, 0), at(&h, 0, -4));
+    // The label sits above the body and four grid steps above its default place.
+    let label = first_picked(&mut h, (0..30).map(|step| egui::pos2(origin.x, top.y + 12. - 3. * step as f32)), |app| {
+        app.views.active.board.reference.selected.is_some() && app.views.active.board.selection.is_empty()
+    });
+    click(&mut h, "Select footprints");
+    click_canvas_at(&mut h, label);
+    assert!(h.state().views.active.board.reference.selected.is_none());
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+}
+
+/// A Shift-click on a filtered-out wire keeps the selected symbol and still shows the hint,
+/// ahead of the selected-symbol summary, until the next click.
+#[test]
+fn a_shift_click_on_a_filtered_out_wire_keeps_the_selection_and_shows_the_hint() {
+    let mut h = fixture();
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+    click(&mut h, "Select wires");
+    let wire = at(&h, 5, 10);
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(egui::Event::PointerMoved(wire));
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: wire, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1, "Shift keeps the selected symbol");
+    assert!(shows_hint(&h, "Selection filters exclude wires"));
+    click_canvas_at(&mut h, origin);
+    assert!(!shows_any_hint(&h));
+}
+
+/// With Symbols off, a click on a symbol's reference text, away from its body, names Symbols.
+#[test]
+fn a_click_on_a_filtered_out_symbol_field_says_so() {
+    let mut h = fixture();
+    let (symbol, reference, value) = {
+        let project = h.state().session.project().unwrap();
+        let placement = &project.symbols()[0];
+        let component = project.component(placement).unwrap();
+        (placement.id(), component.reference().to_owned(), component.value().to_owned())
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({"symbol":symbol,"reference":reference,"value":value,
+            "field_layout":{"reference":{"offset":{"x_nm":0,"y_nm":-10*GRID_NM},"visible":true,"show_name":false,"rotation":0,"align":"start","height_nm":GRID_NM}},
+            "expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let anchor = at(&h, 0, -10);
+    // Ten grid steps above the body, a pick can only be the moved reference text.
+    let points = (-4..=4).flat_map(|dy| [4., 8., 12.].map(|dx| anchor + egui::vec2(dx, 3. * dy as f32)));
+    let text = first_picked(&mut h, points, |app| app.views.active.schematic.selection.symbols.len() == 1);
+    click(&mut h, "Select symbols");
+    click_canvas_at(&mut h, text);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude symbols"));
+}
