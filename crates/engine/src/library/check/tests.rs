@@ -1781,9 +1781,18 @@ fn many_defective_parts_get_a_truncated_report_not_a_size_error() {
 
     let params = json!({"documents": documents});
     let mut session = Session::default();
+    let start = std::time::Instant::now();
     let desktop = session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap();
+    let elapsed = start.elapsed();
     assert_eq!(session.execute(CHECK, &params).unwrap(), desktop, "headless and desktop give the same report");
     let listed = desktop["findings"].as_array().unwrap();
+    let report_bytes = serde_json::to_vec(&desktop).unwrap().len();
+    println!(
+        "BENCH many_defective_parts parts={PARTS} listed={} omitted={} report_bytes={report_bytes} elapsed_ms={}",
+        listed.len(),
+        desktop["omitted"],
+        elapsed.as_millis()
+    );
     assert!(listed.len() > 4_000 && listed.len() < PARTS, "{} listed", listed.len());
     assert_eq!((&desktop["truncated"], &desktop["omitted"]), (&json!(true), &json!(PARTS - listed.len())));
     assert_eq!((&desktop["counts"]["error"], &desktop["totals"]["package.pad.unaccounted"]), (&json!(PARTS), &json!(PARTS)));
@@ -1793,7 +1802,7 @@ fn many_defective_parts_get_a_truncated_report_not_a_size_error() {
         assert_eq!(finding["subject"]["part"]["id"], format!("tps62130-rgt-{i:04}"), "listed findings are the report-order prefix");
         assert_eq!(finding["subject"]["number"], "17");
     }
-    assert!(serde_json::to_vec(&desktop).unwrap().len() <= MAX_REPORT_BYTES);
+    assert!(report_bytes <= MAX_REPORT_BYTES);
 }
 
 /// Numeric terminal and pad labels `1..=1024`, the shortest distinct spelling of a full package.
