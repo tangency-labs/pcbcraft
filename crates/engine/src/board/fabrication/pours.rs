@@ -30,11 +30,10 @@
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
-use crate::board::setup::LayerPurpose;
 use crate::board::{fill::ProblemKind, origin::Frame, view::BoardView};
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
     fmt::Write as _,
 };
@@ -146,7 +145,7 @@ impl Pours {
                 for cut_out in &cut_outs {
                     if !island.region.boolean(cut_out, Operation::Intersection).map_err(|error| refuse(error.to_string()))?.is_empty() {
                         return Err(refuse(
-                            "its fill reaches a board cut-out, a closed Board Outline drawing inside another, or comes closer to it than the \
+                            "its fill reaches a board cut-out or comes closer to it than the \
                              edge clearance. The profile and DRC treat the cut-out as a hole, but the fill treats every closed outline drawing \
                              as board and pours across it. Keep the zone outline at least the edge clearance away from the cut-out."
                                 .into(),
@@ -170,23 +169,31 @@ impl Pours {
     }
 }
 
-/// The board cut-outs, grown by the edge clearance. Closed Board Outline drawings nest by
-/// even-odd parity, as in DRC and the profile: a drawing inside an odd number of others is a
-/// cut-out, and one inside a cut-out is board again. The fill unites every closed drawing and
-/// pours across the cut-outs, so export refuses any island that reaches one rather than write
-/// copper the profile removes.
+/// The board cut-outs, grown by the edge clearance. Match DRC by treating closed drawings
+/// whose boundaries meet as one component, then nesting the components by even-odd parity.
+/// The fill unites every closed drawing and can pour across cut-outs, so refuse any island
+/// that reaches one.
 fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
-    let layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
-    let polygons = view
-        .drawings()
+    let outline = view.outline_edges();
+    let components = outline.closed_components();
+    if components.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let component_regions = components
         .into_iter()
-        .filter(|drawing| drawing.closed && layers.contains(&drawing.layer))
-        .map(|drawing| Regions::polygon(&drawing.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut nested = Vec::with_capacity(polygons.len());
-    for (index, polygon) in polygons.iter().enumerate() {
+        .map(|component| {
+            let regions = component
+                .into_iter()
+                .map(|polygon| Regions::polygon(&polygon.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Regions::union_all(&regions)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let mut nested = Vec::with_capacity(component_regions.len());
+    for (index, polygon) in component_regions.iter().enumerate() {
         let mut depth = 0;
-        for (other, around) in polygons.iter().enumerate() {
+        for (other, around) in component_regions.iter().enumerate() {
             if other != index && polygon.boolean(around, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
                 depth += 1;
             }
@@ -203,7 +210,7 @@ fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
         let operation = if depth % 2 == 0 { Operation::Union } else { Operation::Difference };
         board = board.boolean(polygon, operation).map_err(|error| error.to_string())?;
     }
-    let holes = Regions::union_all(&polygons)
+    let holes = Regions::union_all(&component_regions)
         .map_err(|error| error.to_string())?
         .boolean(&board, Operation::Difference)
         .map_err(|error| error.to_string())?;
@@ -277,13 +284,17 @@ fn pieces(edges: &[Edge], frame: Frame) -> Vec<Piece> {
 }
 
 /// Round one loop. Pieces whose end points round together are dropped, and each remaining arc
-/// gets its written centre. Fewer than two remaining segments is a collapsed loop.
+/// gets its written centre. Refuse collapsed loops and loops that touch themselves after rounding.
 fn written(pieces: &[Piece], stats: &mut Stats) -> Result<Vec<Segment>, String> {
     let starts: Vec<_> = pieces.iter().map(|piece| vertex(piece.start)).collect();
     let n = pieces.len();
     let kept: Vec<_> = (0..n).filter(|&i| starts[i] != starts[(i + 1) % n]).collect();
     if kept.len() < 2 {
         return Err("A copper zone island is too small to write at the 1 nm Gerber resolution.".into());
+    }
+    let mut vertices = BTreeSet::new();
+    if kept.iter().any(|&i| !vertices.insert(starts[i])) {
+        return Err("A copper zone boundary touches itself at the 1 nm Gerber resolution.".into());
     }
     Ok(kept
         .iter()
@@ -1016,6 +1027,20 @@ mod tests {
     use pcbcraft_geometry::planar::{Operation, Regions};
 
     const MM: i64 = 1_000_000;
+
+    /// Distinct nonconsecutive vertices can snap to the same Gerber coordinate.
+    #[test]
+    fn a_boundary_that_touches_itself_after_rounding_is_refused() {
+        let boundary = Boundary {
+            outer: [[-10000., -10000.], [-10000., 10000.], [0., 0.4], [10000., 10000.], [10000., -10000.], [0., -0.4]]
+                .into_iter()
+                .map(|start_nm| Edge::Line { start_nm })
+                .collect(),
+            holes: Vec::new(),
+        };
+        let result = contour(&boundary, Frame::BOARD_ZERO, &mut Stats::default());
+        assert!(result.is_err(), "export accepted a contour whose nonconsecutive edges touch: {result:?}");
+    }
 
     fn rect(x: i64, y: i64, w: i64, h: i64) -> Regions {
         Regions::polygon(&[[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| p.map(|v| v * MM / 10))).unwrap()

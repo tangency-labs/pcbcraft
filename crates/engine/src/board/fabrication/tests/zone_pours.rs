@@ -633,6 +633,35 @@ fn pours_reaching_a_board_cut_out_are_refused_before_any_file() {
     assert!(file(&plain.export_fabrication(&json!({})).unwrap(), "-Top.gbr").contains("G36*"));
 }
 
+/// A cut-out inside two overlapping outlines remains void under the shared outline classifier.
+#[test]
+fn a_cut_out_inside_overlapping_outlines_does_not_export_with_copper() {
+    let mut s = notched_board();
+    for polygon in [[(16, 24), (27, 24), (27, 34), (16, 34)], [(17, 27), (22, 27), (22, 32), (17, 32)]] {
+        let points = polygon.map(|(x, y)| at(x * MM, y * MM));
+        add_fabrication_drawing(&mut s, LayerPurpose::Outline, &points, true);
+    }
+    add_pours(&mut s, Connection::Solid, true);
+    let v = view(&s);
+    let probe = at(20 * MM, 30 * MM);
+    assert!(!v.outline_edges().contains(&crate::board::geometry::Contour::capsule(probe, probe, 0.)));
+    match v.fabrication() {
+        Err(message) => assert!(message.contains("cut-out"), "{message}"),
+        Ok(fabrication) => {
+            let profile = file(&fabrication.files, "-Outline.gbr");
+            assert_eq!(profile.lines().filter(|line| line.ends_with("D02*")).count(), 3);
+            let frame = fabrication.origin.frame();
+            let p = frame.to_output(probe);
+            let read = copper(&fabrication.files, true);
+            let (pours, _) = read_copper(&s, &read, frame);
+            assert!(
+                !pours.iter().any(|(contours, _)| inside(contours, [p.x_nm as f64, p.y_nm as f64])),
+                "exported top copper covers the cut-out rejected by the shared outline classifier",
+            );
+        }
+    }
+}
+
 /// The test reader refuses a pour contour that retraces one line and encloses nothing, and an
 /// arc whose centre is its start point, and still reads a two-segment contour that encloses
 /// area: an arc closed by its chord.
