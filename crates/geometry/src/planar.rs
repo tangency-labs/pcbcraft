@@ -97,6 +97,24 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Convert the substrate's validated, nested outline into planar material.
+    pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
+        let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
+            let points = points.into_iter().map(|point| point_mm(point.0)).collect::<Result<Vec<_>>>()?;
+            oriented_loop(&Loop2::polygon(&points), positive)?.ok_or_else(|| invalid("board outline has zero area"))
+        };
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                Ok(Region2 {
+                    outer: contour(region.outer, true)?,
+                    holes: region.holes.into_iter().map(|points| contour(points, false)).collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        checked_assembled(regions)
+    }
+
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
@@ -277,6 +295,36 @@ impl Regions {
             }
         }
         checked(regions).ok()
+    }
+
+    /// Reflect about the X axis when moving between PCB and Y-up display coordinates.
+    /// Reversing the reflected loops retains the material and hole winding.
+    pub fn reflect_y(&self) -> Result<Self> {
+        use solidcore_record::Seg2;
+
+        let reflect = |p: Vec2| Vec2::new(p.x, -p.y);
+        let map = |lp: &Loop2| {
+            let reflected = Loop2 {
+                segs: lp
+                    .segs
+                    .iter()
+                    .map(|&segment| match segment {
+                        Seg2::Line { a, b } => Seg2::Line { a: reflect(a), b: reflect(b) },
+                        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: reflect(center), radius, start: -start, sweep: -sweep },
+                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: reflect(p0), p1: reflect(p1), p2: reflect(p2), p3: reflect(p3) },
+                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: reflect(a), apex: reflect(apex), b: reflect(b), w },
+                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(reflect) },
+                    })
+                    .collect(),
+            };
+            solidcore_convert::record_loop2(&solidcore_convert::loop2(&reflected).reversed())
+        };
+        // Reflection preserves continuity and nesting, so only coordinates need rechecking.
+        let regions =
+            self.regions.iter().map(|region| Region2 { outer: map(&region.outer), holes: region.holes.iter().map(map).collect() }).collect();
+        let mut reflected = checked_coordinates(regions)?;
+        reflected.assembled = self.assembled;
+        Ok(reflected)
     }
 
     /// Reuse immutable loop envelopes during repeated point queries and candidate pruning.

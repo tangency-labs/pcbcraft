@@ -217,8 +217,38 @@ pub fn keep_dropdown_above(ui: &Ui, button: &egui::Response) {
 /// Draw a shared modal with a preferred content width bounded by the viewport. Callers retain
 /// their field focus, validation and actions; the title stays fixed while long bodies scroll.
 pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
+}
+
+/// Show a responsive form with a fixed action footer and a scrolling body. A backdrop click
+/// leaves the draft open, so it can only be dismissed with an explicit action or Escape.
+pub fn form_dialog_width<T>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    state: &mut T,
+    add: impl FnOnce(&mut Ui, &mut T),
+    footer: impl FnOnce(&mut Ui, &mut T),
+) -> bool {
+    modal_width(ctx, id, title, width, state, add, Some(footer))
+}
+
+/// Draw the shared header and scrolling body. When present, the footer stays outside the scroll
+/// area and its measured height accounts for wrapped action rows on narrow viewports.
+/// Only dialogs without a form footer close when the backdrop is clicked.
+fn modal_width<T>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    state: &mut T,
+    add: impl FnOnce(&mut Ui, &mut T),
+    footer: Option<impl FnOnce(&mut Ui, &mut T)>,
+) -> bool {
     use solidcraft_ui_kit::{self as kit, Container, Surface};
     let t = Tokens::get();
+    let backdrop_closes = footer.is_none();
     let mut closed = false;
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let modal = Container::new(ctx, Surface::Window).modal(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
@@ -233,18 +263,28 @@ pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add:
                 ui.set_style(field_style);
                 ui.set_width((width - 2.0 * t.space_16).max(0.0));
                 ui.spacing_mut().item_spacing.y = t.space_8;
-                let height = (ctx.content_rect().height() - header.height() - 4.0 * t.space_16).max(0.0);
+                let footer_id = ui.make_persistent_id("dialog_footer_height");
+                let reserved =
+                    footer.as_ref().map_or(0.0, |_| ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or(t.form_footer_height) + t.space_8);
+                let height = (ctx.content_rect().height() - header.height() - 4.0 * t.space_16 - reserved).max(0.0);
                 egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(
                     ui,
                     |ui| {
                         crate::workspace::describe_scroll_viewport(ui);
-                        add(ui);
+                        add(ui, state);
                     },
                 );
+                if let Some(footer) = footer {
+                    let height = ui.scope(|ui| footer(ui, state)).response.rect.height();
+                    if (height + t.space_8 - reserved).abs() >= 1.0 {
+                        ui.data_mut(|data| data.insert_temp(footer_id, height));
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
         });
     });
-    closed || modal.should_close()
+    closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
 }
 
 /// A save prompt returns a choice without owning the application's save or close lifecycle.

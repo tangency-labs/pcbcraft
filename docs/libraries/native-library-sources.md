@@ -70,8 +70,12 @@ folder, counts native item revisions and explains that projects keep their
 pinned copies. Pending editor changes from that library block deletion. The
 host rechecks the source and folder before moving it to system trash; failure
 retains the registration and reports an error. Linux/FreeBSD use the desktop
-`gio trash` service, macOS uses Finder, and Windows uses the recycle-bin API
-through PowerShell. An unavailable service has no permanent-delete fallback.
+`gio trash` service, macOS uses Finder, and Windows uses the Shell file operation
+API through Windows PowerShell. An unavailable service has no permanent-delete fallback.
+On Windows, PCBcraft counts the move as done only when the Shell confirms a new
+Recycle Bin entry. Where Windows would delete permanently instead (network drives,
+UNC paths, folders over the Recycle Bin size limit), the folder is kept and the
+error says so (#630).
 Built-in libraries cannot be refreshed, relocated, removed or deleted.
 
 For an individual generic or orderable part, return to **Browse**, select its row
@@ -443,7 +447,10 @@ Both are read-only shared engine operations and need no open project. Resolving
 a definition neither pins it into a project nor changes assignment/placement.
 Native part Value controls normalize the explicit primary quantity. The part
 selection form edits typed requirements, package and MPN; symbol-only Value
-controls retain free text.
+controls retain free text. Applying an MPN that misses a requirement is refused
+with one sentence per unmet field, such as "Resistance 100 mΩ does not meet
+4.7 kΩ to 5.1 kΩ."; `part.set_selection` keeps the structured findings in its
+refusal for agents.
 
 `schematic.place_part` accepts the exact part identity and `definition_digest`
 from `library.resolve_part`, coordinates and `expected_revision`. Optional

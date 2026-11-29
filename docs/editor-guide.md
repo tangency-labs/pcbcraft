@@ -87,6 +87,20 @@ Every workspace, including Home, the Parts Library and the symbol and footprint 
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
 
+**Report a bug**, **Help → Report an Issue…** and the report button in **About PCBCraft** open the same
+report form inside the app. Describe what happened, and optionally a summary, the steps to reproduce and the
+expected result. **Technical details** is filled in for you with the version, the desktop or browser host, the
+screen you are on (Home, or the workspace shown, such as Parts Library or 3D render) and whether a project is open; review and edit it before sharing.
+**Copy report** asks to copy the whole draft at any time. **Continue on GitHub** needs a description and asks
+your browser to open a new-issue form with the report filled in; no issue is created until you submit it there. A report too long for a
+link asks for the form with the title only and asks to copy the full report for you to paste. If either handoff
+is blocked, **Save report** keeps a Markdown copy on desktop or requests a browser download. The form shows the
+**Full report** after a handoff and stays open for another try. The report stays in the window that opened it and
+moves to the main window if its original window closes. A click outside the form
+keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
+draft and updates the generated details, and a held project action such as a delayed close waits until the
+form is closed. Neither action changes the open project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
@@ -408,7 +422,10 @@ survive split and detached layouts, and are kept in local project arrangements.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
-controls and panel style for Properties.
+controls and panel style for Properties. **Preferences → Appearance → Panel placement**
+chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
+in a split view. **Window edges** uses the full window, while **Focused pane** keeps
+the panels inside the focused pane.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -420,6 +437,8 @@ or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
 these belong to the selected component without changing its library definition.
+Field names are unique without regard to case and cannot be Reference, Value or
+Footprint; **OK** keeps the form open and shows the reason when a name is refused.
 HTTP(S) values have an open-link control beside the input, including custom fields.
 **Add link** creates an additional named field for documentation, supplier pages or
 other web URLs. Each link opens independently, while **D** opens the saved
@@ -1154,7 +1173,8 @@ PCBcraft saves and verifies the archive, switches to it, and keeps the original
 folder by default. Select **Move original folder to Trash** if you want to retire
 the folder after archiving. If the folder is in a Git working tree, contains other
 files, or has changed on disk, PCBcraft saves the archive and explains why it
-kept the original folder.
+kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
+for example on a network drive, is also kept instead of being deleted.
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
