@@ -87,6 +87,20 @@ Every workspace, including Home, the Parts Library and the symbol and footprint 
 same utilities in the same places: the version and **Report a bug** on wide windows, **Help** (except on the narrowest
 bars), **Preferences** and, on the desktop, the **Assistant** (**Ctrl+Shift+A**).
 
+**Report a bug**, **Help → Report an Issue…** and the report button in **About PCBCraft** open the same
+report form inside the app. Describe what happened, and optionally a summary, the steps to reproduce and the
+expected result. **Technical details** is filled in for you with the version, the desktop or browser host, the
+screen you are on (Home, or the workspace shown, such as Parts Library or 3D render) and whether a project is open; review and edit it before sharing.
+**Copy report** asks to copy the whole draft at any time. **Continue on GitHub** needs a description and asks
+your browser to open a new-issue form with the report filled in; no issue is created until you submit it there. A report too long for a
+link asks for the form with the title only and asks to copy the full report for you to paste. If either handoff
+is blocked, **Save report** keeps a Markdown copy on desktop or requests a browser download. The form shows the
+**Full report** after a handoff and stays open for another try. The report stays in the window that opened it and
+moves to the main window if its original window closes. A click outside the form
+keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
+draft and updates the generated details, and a held project action such as a delayed close waits until the
+form is closed. Neither action changes the open project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
