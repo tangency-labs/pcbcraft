@@ -31,10 +31,13 @@ opens the same fields in a form. A refused edit keeps its reason beside the
 fields and changes nothing.
 
 On a hovered or selected note, **E** opens its properties, **M** picks it up
-with its anchor on the pointer, **R** rotates it and **Delete** removes it; the
-right-click menu has the same actions. Dragging the lettering moves it. In a
+with its anchor on the pointer, **R** rotates it, **X** and **Y** mirror it about
+its anchor (the lettering moves to the anchor's other side) and **Delete**
+removes it; the right-click menu has the same actions. Dragging the lettering moves it. In a
 larger selection, notes move, mirror and delete with the rest of the group, and
-**Move to New Sheet…** carries selected notes to the new child sheet.
+**Move to New Sheet…** carries selected notes to the new child sheet. That
+command moves circuitry, so notes go along with at least one symbol or net
+label; notes alone are refused with that reason.
 
 The **Text** row of the Selection filters card controls whether notes can be
 selected. Turning it off clears a note selection; the notes stay visible.
