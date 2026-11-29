@@ -118,6 +118,27 @@ fn values_are_typed_as_json_after_the_command_id() {
     assert_eq!(name(&h), "Renamed");
 }
 
+/// The box stays where it is when the values hint or a refusal line appears under the list:
+/// the title and the field keep their places in all three states.
+#[test]
+fn command_search_box_does_not_move_when_a_hint_or_reason_appears() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let places = |h: &Harness<'_, PcbApp>| (h.get_by_label("Search commands").rect(), h.get_by_label("Search Commands").rect());
+    search(&mut h, "rename project");
+    let plain = places(&h);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.query_by_label_contains("needs name").is_some(), "the values hint is shown");
+    assert_eq!(places(&h), plain, "the values hint does not move the box");
+    h.input_mut().events.push(egui::Event::Text("oops".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.query_by_label_contains("not valid JSON").is_some(), "the reason is shown");
+    assert_eq!(places(&h), plain, "the reason does not move the box");
+}
+
 /// Commands run with the live connection's refusals: New Project is refused while the open
 /// project has unsaved changes, the box says why, and the project is kept.
 #[test]

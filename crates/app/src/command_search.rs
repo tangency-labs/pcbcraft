@@ -112,6 +112,18 @@ impl Search {
     }
 }
 
+/// Show the values hint or the reason a command did not run in a slot two text lines high that
+/// is reserved even when empty, so the box never moves or resizes as the note comes and goes.
+/// Text longer than the slot is clipped; hovering it shows the whole `full` text.
+fn note_line(ui: &mut egui::Ui, note: Option<(egui::RichText, String)>) {
+    let height = 2.0 * ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let Some((text, full)) = note else { return };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::top_down(egui::Align::Min)));
+    child.set_clip_rect(child.clip_rect().intersect(slot));
+    child.add(egui::Label::new(text).wrap()).on_hover_text(full);
+}
+
 impl PcbApp {
     /// Open command search over every command the live connection lists now, with the field
     /// focused and the first match highlighted.
@@ -169,11 +181,15 @@ impl PcbApp {
                     ui.label(shell::dim("No command matches"));
                 }
             });
-            if let Some(error) = &search.error {
-                ui.label(shell::error(error.as_str()));
-            } else if let Some(entry) = search.entry(search.index).filter(|entry| typed(&search.query).is_some() && !entry.needs.is_empty()) {
-                ui.label(shell::dim(format!("{} needs {}. Type the values as JSON, then press Enter.", entry.title, entry.needs.join(", "))));
-            }
+            let note = if let Some(error) = &search.error {
+                Some((shell::error(error.as_str()), error.clone()))
+            } else {
+                search.entry(search.index).filter(|entry| typed(&search.query).is_some() && !entry.needs.is_empty()).map(|entry| {
+                    let hint = format!("{} needs {}. Type the values as JSON, then press Enter.", entry.title, entry.needs.join(", "));
+                    (shell::dim(hint.as_str()), hint)
+                })
+            };
+            note_line(ui, note);
         });
         match clicked.or(enter.then_some(search.index)) {
             Some(row) => self.pick_command(ctx, search, row),
