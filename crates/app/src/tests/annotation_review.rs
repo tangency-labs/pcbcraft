@@ -214,3 +214,66 @@ fn annotate_with_only_a_locked_placeholder_does_not_claim_completion() {
     assert!(h.query_by_label("Every part in this scope already has a designator.").is_none());
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 }
+
+/// Displayed designator of every unit on each sheet, keyed by sheet name, from the session.
+fn sheet_references(h: &Harness<'_, PcbApp>) -> Vec<(String, Vec<String>)> {
+    let project = h.state().session.project().unwrap();
+    project
+        .sheets()
+        .map(|sheet| {
+            let on_sheet = project.for_sheet(sheet.target).unwrap();
+            let mut references: Vec<_> = on_sheet.symbols().iter().map(|unit| project.component(unit).unwrap().reference().to_owned()).collect();
+            references.sort();
+            (sheet.name.to_owned(), references)
+        })
+        .collect()
+}
+
+/// A dual amplifier with unit A on Main and unit B on Second shares one `U?` reference. Reviewing
+/// only Main names both sheets for the rename, and Apply changes exactly the sheets it named.
+#[test]
+fn annotate_current_sheet_names_every_sheet_of_a_shared_multi_unit_reference() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    app.place_catalog_symbol(&definition, json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    app.run(CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let (main, second) = {
+        let project = app.session.project().unwrap();
+        let mut sheets = project.sheets().map(|sheet| sheet.target);
+        (sheets.next().unwrap(), sheets.next().unwrap())
+    };
+    let part = app.session.project().unwrap().components().next().unwrap().id();
+    app.run(
+        pcbcraft_engine::PLACE_UNIT,
+        &json!({"sheet":second.id(),"component":part,"unit":"b","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let symbol = app.session.project().unwrap().for_sheet(main).unwrap().symbols()[0].id();
+    app.run(
+        SET_SYMBOL_FIELDS,
+        &json!({"sheet":main.id(),"symbol":symbol,"reference":"U?","designator_locked":false,"value":"fixture","expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(main), &app.session);
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let before = sheet_references(&h);
+    assert_eq!(before, [("Main".to_owned(), vec!["U?".to_owned()]), ("Second".to_owned(), vec!["U?".to_owned()])]);
+
+    open(&mut h);
+    click(&mut h, "Current sheet: Main");
+    h.get_by_label("U? → U1 · Main, Second");
+    click(&mut h, "Annotate");
+    let after = sheet_references(&h);
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(old, new)| old != new).map(|(old, _)| old.0.as_str()).collect();
+    assert_eq!(changed, ["Main", "Second"], "Apply changed exactly the sheets the preview named");
+    assert_eq!(after, [("Main".to_owned(), vec!["U1".to_owned()]), ("Second".to_owned(), vec!["U1".to_owned()])]);
+}

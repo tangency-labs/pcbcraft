@@ -19,7 +19,9 @@ in the same session. The numeric `revision` describes the previewed state and
 cannot authorize Apply.
 
 Each row gives the stable `part_instance` ID, the representative `symbol` ID,
-its `sheet` and `occurrence` UUIDs, its center `at` in integer nanometers,
+its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
+of the part in project order (also outside a sheet scope, because Apply renames
+the shared designator of every unit), its center `at` in integer nanometers,
 `locked`, and the `current` and `proposed` designators. A part with several
 placed units still has one designator and one row. The first in-scope unit is
 its representative: sheets follow project order, and units on each sheet
@@ -75,7 +77,9 @@ to preview only the sheet the view showed when the review opened; changing the
 scope previews again. Opening the review or changing its scope does not edit
 the project.
 
-The report lists each proposed change, such as `R? → R2 · Main`, every
+The report lists each proposed change with every sheet its shared designator
+changes on, such as `R? → R2 · Main` or `U? → U1 · Main, Second` for a part
+with units on two sheets, even when the scope is one sheet, every
 duplicate reference and missing number from the preview's `errors`, and locked
 placeholders that stay unnumbered. The row above it says what **Annotate** will
 do or why it is unavailable. **Annotate** sends `annotate.apply` with the

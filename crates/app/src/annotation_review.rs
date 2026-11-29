@@ -216,7 +216,18 @@ fn review(project: &Project, reply: &Value) -> Option<Review> {
     let names: BTreeMap<String, &str> = project.sheets().map(|sheet| (sheet.target.id().to_string(), sheet.name)).collect();
     let rows = preview["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
     let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
-    let sheet = |row: &Value| names.get(&text(row, "sheet")).map_or(String::new(), |name| format!(" · {name}"));
+    // Every sheet the shared designator changes on, not only the representative unit's sheet.
+    let sheet_names = |row: &Value| -> Vec<&str> {
+        row["sheets"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| id.as_str().and_then(|id| names.get(id)).copied())
+            .collect()
+    };
+    let listed = |sheets: Vec<&str>| if sheets.is_empty() { String::new() } else { format!(" · {}", sheets.join(", ")) };
+    let sheet = |row: &Value| listed(sheet_names(row));
     let message = |kind, text| form::Message { kind, text, probe: false, action: None };
     let mut report = Vec::new();
     let errors = preview["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -227,13 +238,15 @@ fn review(project: &Project, reply: &Value) -> Option<Review> {
             match error["code"].as_str() {
                 Some("duplicate_reference") => {
                     let parts = error["part_instances"].as_array().map_or(0, Vec::len);
-                    let mut sheets: Vec<_> = rows
-                        .iter()
-                        .filter(|row| error["part_instances"].as_array().is_some_and(|ids| ids.contains(&row["part_instance"])))
-                        .map(sheet)
-                        .collect();
-                    sheets.dedup();
-                    format!("{} is used by {parts} parts{}. Rename all but one by hand.", text(error, "reference"), sheets.concat())
+                    let mut sheets: Vec<&str> = Vec::new();
+                    for row in rows.iter().filter(|row| error["part_instances"].as_array().is_some_and(|ids| ids.contains(&row["part_instance"]))) {
+                        for name in sheet_names(row) {
+                            if !sheets.contains(&name) {
+                                sheets.push(name);
+                            }
+                        }
+                    }
+                    format!("{} is used by {parts} parts{}. Rename all but one by hand.", text(error, "reference"), listed(sheets))
                 }
                 Some("no_available_reference") => match claimants("part_instance").first() {
                     Some(row) => format!("No free number for {}{}.", text(row, "current"), sheet(row)),
@@ -276,10 +289,10 @@ mod tests {
         let sheet = project.sheets().next().unwrap();
         let reply = json!({"revision":4,"token":"t","annotation_preview":{
             "rows":[
-                {"part_instance":"component-1","sheet":sheet.target.id(),"locked":false,"current":"R1","proposed":"R1"},
-                {"part_instance":"component-2","sheet":sheet.target.id(),"locked":false,"current":"R1","proposed":"R1"},
-                {"part_instance":"component-3","sheet":sheet.target.id(),"locked":false,"current":"C?","proposed":"C?"},
-                {"part_instance":"component-4","sheet":sheet.target.id(),"locked":true,"current":"D?","proposed":"D?"}],
+                {"part_instance":"component-1","sheets":[sheet.target.id()],"locked":false,"current":"R1","proposed":"R1"},
+                {"part_instance":"component-2","sheets":[sheet.target.id()],"locked":false,"current":"R1","proposed":"R1"},
+                {"part_instance":"component-3","sheets":[sheet.target.id()],"locked":false,"current":"C?","proposed":"C?"},
+                {"part_instance":"component-4","sheets":[sheet.target.id()],"locked":true,"current":"D?","proposed":"D?"}],
             "errors":[
                 {"code":"duplicate_reference","reference":"R1","part_instances":["component-1","component-2"]},
                 {"code":"no_available_reference","part_instance":"component-3"}]}});
