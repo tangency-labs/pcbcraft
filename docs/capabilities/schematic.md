@@ -31,6 +31,10 @@
 - Local/global net labels with automatic orientation away from snapped pins and upright default
   global text, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
+  quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
+  copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
+  filter. See [text notes](../schematic/sheet-text.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.

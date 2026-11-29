@@ -384,12 +384,20 @@ contacts, unsupported connections and overly complex edits are rejected as a who
 local cleanup does not route around obstacles or resolve conflicting net names
 (named nets are separate work).
 
+## Text notes
+
+**Capture → Text** or **T** opens the Place text form: enter the text, choose
+**Place** and click the sheet. **R** turns the preview and **Esc** cancels it.
+A note has no electrical meaning. Click its lettering to select it and edit it
+in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
+note. See [text notes](schematic/sheet-text.md).
+
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.
 [Pins and Pads](schematic/pin-pad-selection.md) enable individual inspection selection and start off to preserve existing picking defaults.
 Its checkboxes also control symbols (including power/ground), wires, no-connect
-markers, local/global and hierarchical labels, and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
+markers, local/global and hierarchical labels, text notes and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
 change connectivity. Turning a category off clears its edit selection and cancels
