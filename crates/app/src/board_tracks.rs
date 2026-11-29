@@ -711,9 +711,8 @@ fn route_target(
     starting: bool,
 ) -> (Point, Option<RouteContact>) {
     let layer = Uuid::try_parse(layer).ok();
-    let on_layer = |layers: &Option<CopperLayers>| matches!((layer, layers), (Some(layer), Some(CopperLayers::Resolved { layers, .. })) if layers.contains(&layer));
-    let pads = view.footprints().flat_map(|footprint| footprint.pads).filter(|pad| on_layer(&pad.copper_layers)).filter_map(|pad| {
-        let land = pad.copper?.map(|corner| camera.screen(corner, rect));
+    let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
+        let land = pad.copper_land_on(layer?)?.corners.map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&land).contains(pointer);
         let distance = camera.screen(pad.center, rect).distance(pointer);
         (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, pad.center, RouteContact::Pad(pad.net)))

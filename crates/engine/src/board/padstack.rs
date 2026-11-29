@@ -21,6 +21,23 @@ pub struct LandGeometry {
     pub corner_radius_nm: i64,
 }
 
+/// A present override must be a named-field object. Omit the key for a uniform pad.
+pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LandGeometry>, D::Error> {
+    struct LandObject;
+    impl<'de> serde::de::Visitor<'de> for LandObject {
+        type Value = LandGeometry;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a copper land object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<LandGeometry, M::Error> {
+            LandGeometry::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(LandObject).map(Some)
+}
+
 fn zero(value: &i64) -> bool {
     *value == 0
 }
@@ -52,7 +69,7 @@ impl LandGeometry {
     }
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
-    fn place(self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
+    pub(super) fn place(self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
         PadLand {
             center: transform(center),
             corners: self.local_corners(center).map(transform),

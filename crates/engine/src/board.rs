@@ -314,7 +314,11 @@ impl Footprint {
                     record["unconnected"] = json!(true);
                 }
                 if let Some(physical) = physical {
-                    record["copper_layers"]=json!(view::CopperLayers::resolve(project.board.setup.as_ref(),physical.copper,self.bottom));
+                    let layers = view::CopperLayers::resolve(project.board.setup.as_ref(), physical.copper, self.bottom);
+                    if let Some((layer, land)) = view::opposite_land(self, physical, &layers) {
+                        record["opposite_copper"] = json!({"layer":layer,"land":land});
+                    }
+                    record["copper_layers"] = json!(layers);
                     if let Some(slot) = physical.plated_slot
                         && let Some(resolved) = slot.resolve(point, self.rotation, self.bottom)
                     {
@@ -436,6 +440,14 @@ impl Board {
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
     }
+    /// Whether the board contains placed pads with different copper lands by layer.
+    pub(super) fn has_padstacks(&self) -> bool {
+        self.definitions.values().any(|definition| definition.format == definition::PADSTACK_FORMAT)
+            && self
+                .footprints
+                .iter()
+                .any(|footprint| self.definition_for(footprint).is_some_and(|definition| definition.format == definition::PADSTACK_FORMAT))
+    }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
         if footprint.library.is_none() {
@@ -495,8 +507,16 @@ impl Board {
         self.assignments.insert(id, assignment);
         Ok(())
     }
-    /// Append a placement after identity, mapping shape and definition resolution succeed.
+    /// Append a placement after setup, identity, mapping shape and definition checks.
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
+        if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
+            return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        self.append_saved(footprint)
+    }
+
+    /// Assemble a saved placement before the decoder installs the board stackup.
+    pub(crate) fn append_saved(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.by_component.contains_key(&footprint.component) {
             return Err("component already has a footprint");
         }

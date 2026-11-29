@@ -130,6 +130,11 @@ impl Validation {
         changes: &Changes,
     ) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+        if view.project().board.has_padstacks() {
+            return Err(CommandError::Unavailable(
+                "Route replacement does not yet support layer-specific plated pads. Use ordinary track placement.".into(),
+            ));
+        }
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();

@@ -17,6 +17,8 @@ const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 /// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Format for definitions with at least one distinct opposite-side copper land.
+pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -80,6 +82,9 @@ pub struct RectPad {
     /// Finished plated obround hole, anchored at the pad centre and independent of the land.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_slot")]
     pub plated_slot: Option<super::slot::PlatedSlot>,
+    /// Concentric land on the side opposite mounting, for a circular plated hole.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
+    pub opposite_copper: Option<super::padstack::LandGeometry>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -285,7 +290,7 @@ pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -
 
 impl RectPad {
     /// Get the reusable shape shared by simple pads and individual padstack lands.
-    fn land(&self) -> super::padstack::LandGeometry {
+    pub(super) fn land(&self) -> super::padstack::LandGeometry {
         super::padstack::LandGeometry {
             width_nm: self.width_nm,
             height_nm: self.height_nm,
@@ -298,10 +303,12 @@ impl RectPad {
     /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
     fn valid(&self) -> bool {
         let land = self.land();
-        match (self.copper, self.drill_nm, self.plated_slot) {
-            (CopperBinding::ComponentSide, None, None) => land.valid(self.center),
-            (CopperBinding::AllCopper, Some(diameter), None) => super::padstack::PlatedPadStack::new(self.center, land, None, diameter).is_ok(),
-            (CopperBinding::AllCopper, None, Some(slot)) => land.valid(self.center) && self.encloses_slot(slot),
+        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper) {
+            (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
+            (CopperBinding::AllCopper, Some(diameter), None, opposite) => {
+                opposite != Some(land) && super::padstack::PlatedPadStack::new(self.center, land, opposite, diameter).is_ok()
+            }
+            (CopperBinding::AllCopper, None, Some(slot), None) => land.valid(self.center) && self.encloses_slot(slot),
             _ => false,
         }
     }
@@ -379,12 +386,20 @@ impl FootprintDefinition {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
+    /// Whether any physical pad has a distinct opposite-face land.
+    pub fn has_padstacks(&self) -> bool {
+        self.pads.iter().any(|pad| pad.opposite_copper.is_some())
+    }
+
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and 7. Only the current format 7 can carry an orientation statement, which stays
-    /// optional there. Pad and hole dimensions are validated separately.
+    /// and later. Versions 7 and 8 allow orientation. Version 8 is used only when a pad
+    /// has distinct opposite copper. Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
+        if (self.format == PADSTACK_FORMAT) != self.has_padstacks() {
+            return Err(format!("footprint format {PADSTACK_FORMAT} requires an opposite copper land and is required to store one"));
+        }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }

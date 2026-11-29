@@ -62,3 +62,119 @@ fn rejects_invalid_opposite_geometry_and_unsafe_placement() {
     let [front, back] = resolved.copper_layers() else { panic!("expected two copper layers") };
     assert_eq!(resolved.copper_land_on(*front), resolved.copper_land_on(*back));
 }
+
+/// Place a v8 library footprint through ordinary commands, reopen without the library source,
+/// and verify that routing and manufacturing use the effective lands of one physical pad.
+#[test]
+fn native_opposite_land_survives_offline_reopen_and_drills_once() {
+    use crate::board::{
+        definition::{PADSTACK_FORMAT, basic_components, read_saved, write_saved},
+        drc::tests::outline,
+        track::{CopperItems, islands_with_arcs, lands},
+    };
+    use crate::persistence::{decode_packed, encode_packed};
+    use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session};
+    use serde_json::json;
+
+    let mut definition = basic_components("header-1x02-254").unwrap().as_ref().clone();
+    definition.library = "original-padstack".into();
+    definition.id = "dual-face".into();
+    definition.revision = 1;
+    definition.format = PADSTACK_FORMAT.into();
+    let pad = &mut definition.pads[0];
+    pad.shape = PadShape::Circle;
+    pad.width_nm = FRONT_LAND.width_nm;
+    pad.height_nm = FRONT_LAND.height_nm;
+    pad.corner_radius_nm = 0;
+    pad.drill_nm = Some(DRILL_NM);
+    pad.opposite_copper = Some(LandGeometry { rotation: 0, ..OPPOSITE_LAND });
+    definition.validate().unwrap();
+    let file = write_saved(&definition).unwrap();
+    assert_eq!(read_saved(&file).unwrap().as_ref(), &definition);
+
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Original padstack","license":definition.license});
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":"padstack-fixture","documents":{
+                "library.json":manifest.to_string(),
+                "footprints/dual-face.json":String::from_utf8(file).unwrap()
+            }}),
+        )
+        .unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":session.revision()})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let component = session.project().unwrap().components().next().unwrap().id();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":session.revision()}))
+        .unwrap();
+    outline(&mut session);
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_packed(&packed).unwrap().project);
+    let board = offline.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { panic!("expected physical layers") };
+    let front_layer = layers[0];
+    let back_layer = layers[3];
+    assert_eq!(pad.copper_land_on(front_layer).unwrap().shape, PadShape::Circle);
+    assert_eq!(pad.copper_land_on(back_layer).unwrap().shape, PadShape::Rectangle);
+    let specimen = Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_100_000 };
+    assert!(!pad.copper_land_on(front_layer).unwrap().contains_point(specimen));
+    assert!(pad.copper_land_on(back_layer).unwrap().contains_point(specimen));
+    assert_eq!(pad.drill_nm, Some(DRILL_NM));
+
+    let track = |layer, x| crate::board::track::Track {
+        id: Uuid::from_u128(x),
+        layer,
+        start: specimen,
+        end: Point { x_nm: specimen.x_nm, y_nm: specimen.y_nm + 1_500_000 },
+        width_nm: 100_000,
+        locked: false,
+    };
+    let back_track = track(back_layer, 301);
+    let front_track = track(front_layer, 302);
+    let tracks = [back_track.clone(), front_track.clone()];
+    let lands = lands(board);
+    let (copper, _) = islands_with_arcs(CopperItems { lands: &lands, tracks: &tracks, vias: &[], arcs: &[] }).unwrap();
+    assert_eq!(copper.pads[&(footprint.id.clone(), pad.number.clone())], copper.tracks[&back_track.id]);
+    assert_ne!(copper.tracks[&front_track.id], copper.tracks[&back_track.id]);
+
+    let output = board.fabrication_outputs().unwrap();
+    let top = output.iter().find(|file| file.name.ends_with("-Top.gbr")).unwrap();
+    let bottom = output.iter().find(|file| file.name.ends_with("-Bottom.gbr")).unwrap();
+    assert!(top.contents.contains("C,1.500000"));
+    assert!(bottom.contents.contains("R,2.500000X2.500000"));
+    let drill = output.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
+    assert_eq!(drill.contents.lines().filter(|line| line.starts_with('X')).count(), 2);
+    assert_eq!(encode_packed(offline.snapshot().unwrap()).unwrap(), packed);
+}
+
+/// Optional overrides must be explicit and confined to a newer format and circular plated holes.
+#[test]
+fn version_eight_refuses_null_or_unqualified_overrides() {
+    use crate::board::definition::{PADSTACK_FORMAT, basic_components, read_saved};
+    use serde_json::json;
+    let definition = basic_components("header-1x02-254").unwrap();
+    let legacy = serde_json::to_value(definition.as_ref()).unwrap();
+    let mut next = legacy.clone();
+    next["format"] = json!(PADSTACK_FORMAT);
+    assert!(read_saved(next.to_string().as_bytes()).is_err());
+    next["pads"][0]["opposite_copper"] = serde_json::to_value(OPPOSITE_LAND).unwrap();
+    assert!(read_saved(next.to_string().as_bytes()).is_ok());
+    let mut incompatible = next.clone();
+    incompatible["format"] = legacy["format"].clone();
+    assert!(read_saved(incompatible.to_string().as_bytes()).is_err());
+    next["pads"][0]["opposite_copper"] = serde_json::Value::Null;
+    assert!(read_saved(next.to_string().as_bytes()).is_err());
+}

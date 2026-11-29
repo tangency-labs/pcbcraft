@@ -298,38 +298,24 @@ the document and resolves its layer purposes again. Neither operation reverses
 the authored physical stackup. General pad stacks and via manufacturing processes
 remain later work, but their references must use the same layer catalog.
 
-### Native padstack plan
+### Native padstacks
 
 [Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
-native contract. The engine now models and resolves a circular plated
-through-hole pad with distinct concentric copper lands on its mounting and
-opposite faces. This core model is available to engine callers before the
-versioned footprint format accepts per-layer land overrides. The pad number and
-terminal mapping belong to the pad as a whole. Each resolved land carries its
-own contour and center. The hole and its plated span
-are resolved independently, so several lands on one pad cannot create several
-drill hits, and removing a land does not erase the barrel.
+native contract. [Footprint format 8](../libraries/footprint-schema.md) stores a
+circular plated through-hole pad with different concentric lands on its
+mounting and opposite faces. The pad number and terminal mapping belong to
+the pad as a whole. Its inherited land applies to the mounting and inner
+layers. The opposite land resolves to a physical board layer UUID using the
+placement side and copper stack order. Contact routing joins the two land
+groups through one plated barrel. Copper checks, fills, board rendering
+and Gerber use each group's resolved geometry. Drilling still emits one hole.
 
-A reusable definition will use relative layer selectors. It will retain a
-default land, allow explicit overrides or omissions, and resolve them to board
-layer UUIDs in physical stack order. Mounting and opposite face selectors follow
-footprint flips. Inner-layer resolution and invalid bindings need explicit
-semantics before selecting particular inner layers in an authored definition.
-Mask and paste require their own aperture rules. The existing derivation from
-the same-side copper still applies to simple pads.
-
-The existing footprint format will continue to encode simple pads with the same
-bytes. An authored override needs a versioned definition so older readers can
-reject geometry they cannot interpret. Before accepting that format through
-library or project commands, every consumer needs the resolved lands and
-physical hole it actually uses. This includes board inspection, 2D and 3D
-rendering, contact, clearance, routing, fills, and fabrication. A missing
-consumer must refuse the construction before it produces a misleading result.
-
-Manufacturing now queries the effective land by physical layer instead of
-separately testing layer membership and reading unqualified geometry. The current
-fabrication path uses existing simple pads. The versioned override, separate
-mask and paste apertures, and per-layer contacts are subsequent work.
+Simple pads continue to use the existing footprint format. Version 8 limits
+the first override to one opposite-face land and derives nominal mask
+openings from same-side copper. Independent apertures, inner-layer overrides,
+other hole constructions, and padstack authoring in the editor remain part of
+#264. Operations that need additional per-layer contact or editing support
+explicitly refuse the new construction.
 
 ## Shared nets and cross-probing
 
