@@ -130,9 +130,9 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
             let source = plan.directory.child(parent, false).map_err(|e| e.to_string())?.ok_or("Native item directory disappeared.")?;
             let target = archive.child(parent, true).map_err(|e| e.to_string())?.ok_or("Could not create the recovery record directory.")?;
             let target_identity = target.identity().map_err(|e| e.to_string())?;
-            source.rename(name, &target, name).map_err(|e| e.to_string())?;
-            moved.push(Moved { source, parent: parent.into(), name: name.into(), target: target_identity });
             let expected = plan.documents.get(path).ok_or("Missing reviewed native bytes.")?;
+            source.rename(name, &target, name).map_err(|e| e.to_string())?;
+            moved.push(Moved { source, parent: parent.into(), name: name.into(), target: target_identity, reviewed: expected.clone() });
             target.confirm_file(name, expected.as_bytes()).map_err(|e| e.to_string())?;
         }
         for moved in &moved {
@@ -166,12 +166,14 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
 /// recovery directory for inspection instead of allowing a TempDir destructor to remove data.
 /// Only the source parent stays open; the recovery side is reopened by name so that no handle
 /// inside the recovery folder outlives staging (Windows can't move a folder with open handles).
-/// `target` is the identity of the recovery record directory captured during staging.
+/// `target` is the identity of the recovery record directory captured during staging, and
+/// `reviewed` holds the record's bytes as confirmed for deletion.
 struct Moved {
     source: Directory,
     parent: String,
     name: String,
     target: String,
+    reviewed: String,
 }
 /// Temporary name inside the recovery folder used to check hard-link support before staging.
 const HARD_LINK_PROBE: &str = "hard-link-check.tmp";
@@ -181,6 +183,8 @@ const HARD_LINK_PROBE: &str = "hard-link-check.tmp";
 /// The reopened recovery folder and each record directory must still have the identity
 /// captured during staging; otherwise nothing from them is published and the folder is kept,
 /// so a replacement planted under the same name never reaches the library.
+/// A record whose bytes no longer match the reviewed revision stays in the recovery folder,
+/// and the message names it, so rollback never publishes content nobody reviewed.
 fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
     if archive.identity().ok().as_deref() != Some(archive_identity) {
         return format!(
@@ -189,10 +193,17 @@ fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery
         );
     }
     let mut retained = false;
+    let mut changed = Vec::new();
     for moved in moved.iter().rev() {
         let restored = archive.child(&moved.parent, false).ok().flatten().is_some_and(|target| {
-            target.identity().ok().as_deref() == Some(moved.target.as_str())
-                && target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
+            if target.identity().ok().as_deref() != Some(moved.target.as_str()) {
+                return false;
+            }
+            if target.confirm_file(&moved.name, moved.reviewed.as_bytes()).is_err() {
+                changed.push(format!("{}/{}", moved.parent, moved.name));
+                return false;
+            }
+            target.publish_new(&moved.name, &moved.source, &moved.name).is_ok()
                 && moved.source.sync().is_ok()
                 && target.remove_file(&moved.name).is_ok()
         });
@@ -214,7 +225,14 @@ fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery
             retained = manifest_cleanup.is_err() || folder_cleanup.is_err();
         }
     }
-    if retained {
+    if !changed.is_empty() {
+        changed.reverse();
+        format!(
+            "{error}. These records changed after the deletion was reviewed and were kept in the recovery folder {}: {}. Refresh before retrying.",
+            recovery.display(),
+            changed.join(", ")
+        )
+    } else if retained {
         format!("{error}. Recovery folder retained at {}. Refresh before retrying.", recovery.display())
     } else {
         format!("{error}. Reviewed records were restored; refresh before retrying.")
@@ -345,6 +363,31 @@ mod tests {
             let kept = if whole_folder { moved_away.join(&path) } else { moved_away.join(path.split_once('/').unwrap().1) };
             assert_eq!(std::fs::read_to_string(kept).unwrap(), plan.documents[&path]);
         }
+    }
+    /// A staged record edited in place, with its record directory left intact, is not published
+    /// back into the library. It stays in the recovery folder, the message names it, and the
+    /// unchanged record is still restored.
+    #[test]
+    fn rollback_keeps_records_changed_after_review_in_recovery() {
+        let (_temp, root, key) = fixture();
+        let plan = prepare(&root, &key).unwrap();
+        let changed = plan.removal.files[0].clone();
+        let unchanged = plan.removal.files[1].clone();
+        let mut recovery = PathBuf::new();
+        let error = execute_with(&root, &plan, |archive| {
+            recovery = archive.to_path_buf();
+            let mut file = std::fs::OpenOptions::new().append(true).open(archive.join(&changed)).unwrap();
+            file.write_all(b"\n").unwrap();
+            Err("Simulated trash failure".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("Simulated trash failure"), "{error}");
+        assert!(error.contains("changed after the deletion was reviewed"), "{error}");
+        assert!(error.contains(&changed), "{error}");
+        assert!(!error.contains("Reviewed records were restored"), "{error}");
+        assert!(!root.join(&changed).exists());
+        assert_eq!(std::fs::read_to_string(recovery.join(&changed)).unwrap(), format!("{}\n", plan.documents[&changed]));
+        assert_eq!(std::fs::read_to_string(root.join(&unchanged)).unwrap(), plan.documents[&unchanged]);
     }
     /// Root replacement and record symlinks cannot redirect a reviewed operation to another folder.
     #[cfg(unix)]
