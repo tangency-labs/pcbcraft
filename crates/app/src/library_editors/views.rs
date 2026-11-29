@@ -312,7 +312,10 @@ impl PcbApp {
         if self.views.active.id() == view && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx()) {
             self.take_panel_escape(ui.ctx());
         }
+        // No item gap below the "Used by" row: nothing paints that strip, so it would show black.
+        let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.part_drawing_actions(ui, id);
+        ui.spacing_mut().item_spacing.y = spacing;
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
