@@ -1712,6 +1712,102 @@ mod tests {
         assert_eq!(corner(&h), (min, max));
     }
 
+    /// All painted shapes of the last frame, with nested shape lists flattened, in paint order.
+    fn painted(h: &egui_kittest::Harness<'_, crate::PcbApp>) -> Vec<egui::Shape> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                shape => out.push(shape.clone()),
+            }
+        }
+        let mut out = Vec::new();
+        h.output().shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut out));
+        out
+    }
+
+    /// A closed path filled with the symbol ink, as `Fill::Solid` paints it.
+    fn ink_fill(shape: &egui::Shape, ink: egui::Color32) -> bool {
+        matches!(shape, egui::Shape::Path(path) if path.closed && path.fill == ink)
+    }
+
+    /// An ink-coloured line that is not itself a filled area and lies entirely inside `inside`:
+    /// within a symbol body, these are the pin names.
+    fn ink_line_inside(shape: &egui::Shape, ink: egui::Color32, inside: Rect) -> bool {
+        match shape {
+            egui::Shape::Path(path) => {
+                !ink_fill(shape, ink)
+                    && path.stroke.width > 0.0
+                    && path.stroke.color == egui::epaint::ColorMode::Solid(ink)
+                    && path.points.iter().all(|p| inside.contains(*p))
+            }
+            egui::Shape::LineSegment { points, stroke } => stroke.width > 0.0 && stroke.color == ink && points.iter().all(|p| inside.contains(*p)),
+            _ => false,
+        }
+    }
+
+    /// While a solid-filled body is resized, its preview is painted in the fill pass, so the
+    /// pin names inside the body are still painted after it. The frame that releases the drag paints the
+    /// body once (the committed size), not the old snapshot and the preview together (#617).
+    #[test]
+    fn filled_resize_preview_keeps_pins_on_top_and_release_paints_one_body() {
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let body = {
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let item = doc.session.snapshot();
+            let (body, min, max) = item
+                .objects
+                .iter()
+                .find_map(|(id, p)| match p {
+                    Primitive::Rectangle { min, max } => Some((*id, *min, *max)),
+                    _ => None,
+                })
+                .expect("a new symbol has a rectangular body");
+            // The same body as a solid-filled symbol graphic, which the pin names overlap.
+            let primitive =
+                Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::Solid } };
+            doc.execute(doc.session.revision(), Action::Replace { object: body, primitive }).unwrap();
+            doc.select(Some(body)).unwrap();
+            body
+        };
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let area = h.get_by_label("Library canvas").rect();
+        let revision = h.state().library_editors.documents[&id].session.revision();
+        let (from, to, inside) = {
+            let doc = &h.state().library_editors.documents[&id];
+            let handles = shape_handles::handles(&doc.session.snapshot().objects[&body]);
+            let (min, max) = (doc.camera.screen(handles[0].1, area), doc.camera.screen(handles[2].1, area));
+            let step = doc.camera.snap_nm();
+            let to = doc.camera.screen(Point { x_nm: handles[2].1.x_nm + 2 * step, y_nm: handles[2].1.y_nm + step }, area);
+            // Inside the original body outline, clear of its stroke and the handles.
+            (max, to, Rect::from_two_pos(min, max).shrink(12.0))
+        };
+        h.hover_at(from);
+        h.run();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(matches!(h.state().library_editors.documents[&id].tool, Tool::ResizeShape { .. }));
+        let ink = Tokens::get().canvas_ink;
+        let shapes = painted(&h);
+        let fills: Vec<_> = shapes.iter().enumerate().filter(|(_, s)| ink_fill(s, ink)).map(|(i, _)| i).collect();
+        assert_eq!(fills.len(), 1, "only the preview is filled while resizing");
+        let names: Vec<_> = shapes.iter().enumerate().filter(|(_, s)| ink_line_inside(s, ink, inside)).map(|(i, _)| i).collect();
+        assert!(!names.is_empty(), "the pin names lie inside the body");
+        assert!(names.iter().all(|i| *i > fills[0]), "pin names {names:?} must be painted after the filled preview at {}", fills[0]);
+
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
+        assert_eq!(painted(&h).iter().filter(|s| ink_fill(s, ink)).count(), 1, "the release frame paints the body once");
+    }
+
     /// Rotating an uncommitted pin preview must not consume or skip an electrical number.
     #[test]
     fn placement_rotation_keeps_the_next_number_and_selected_defaults() {
