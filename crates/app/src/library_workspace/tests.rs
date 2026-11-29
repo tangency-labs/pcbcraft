@@ -134,6 +134,63 @@ fn adoption_review_is_refused_during_a_folder_operation() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// A disabled Sources tool names why in its tooltip and accessible name (#728): a folder
+/// that did not load can only be removed, a library loaded without a folder has nothing to
+/// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
+/// no folder actions. Hovering the disabled Delete library shows the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_source_actions_name_their_reason() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "empty-folder");
+    let failed = "This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(failed).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    h.get_by_label(failed).hover();
+    h.run();
+    assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label("Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(h.get_by_label("This library folder is read-only, so it cannot be deleted").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    for reason in [
+        "Built-in libraries ship with PCBcraft and need no refresh",
+        "Built-in libraries have no folder to relocate",
+        "Built-in libraries cannot be removed",
+        "Built-in libraries cannot be deleted",
+    ] {
+        assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    }
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    for tool in ["Refresh", "Relocate", "Remove", "Delete"] {
+        assert!(h.get_by_label(&format!("{tool} after the current library operation finishes")).accesskit_node().is_disabled());
+    }
+}
+
 /// The review is keyboard operable: Space selects, Tab moves to Preview and Apply, Enter acts.
 #[test]
 fn adoption_review_is_keyboard_operable() {
