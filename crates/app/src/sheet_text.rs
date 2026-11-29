@@ -13,6 +13,7 @@ use pcbcraft_engine::{
     sheet_text::{self as engine, Text},
 };
 use serde_json::json;
+use std::sync::Arc;
 
 /// Canvas, menu and ribbon actions share one typed routing path.
 #[derive(Clone, Copy, Debug)]
@@ -82,20 +83,71 @@ impl Edit {
     }
 }
 
+/// A note's lettering in sheet coordinates with its extent and stroke width.
+struct Lettering {
+    paths: Vec<Vec<Point>>,
+    min: Point,
+    max: Point,
+    stroke_nm: i64,
+}
+
+/// Every field that shapes the lettering, so an edited or moved note is laid out again.
+#[derive(Clone, Copy)]
+struct LayoutKey<'a>(&'a Text);
+
+impl std::hash::Hash for LayoutKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let text = self.0;
+        (text.text.as_str(), text.at.x_nm, text.at.y_nm, text.rotation, text.height_nm, text.align as u8).hash(state);
+    }
+}
+
+/// Lays out the stroke font once per note instead of on every paint and hit test.
+#[derive(Default)]
+struct Layout;
+
+impl<'a> egui::cache::ComputerMut<LayoutKey<'a>, Arc<Lettering>> for Layout {
+    fn compute(&mut self, key: LayoutKey<'a>) -> Arc<Lettering> {
+        let graphic = key.0.graphic();
+        let paths = graphic.paths();
+        let points = || paths.iter().flatten();
+        let (min, max) = match (points().map(|p| p.x_nm).min(), points().map(|p| p.y_nm).min()) {
+            (Some(x_nm), Some(y_nm)) => (
+                Point { x_nm, y_nm },
+                Point { x_nm: points().map(|p| p.x_nm).max().unwrap_or(x_nm), y_nm: points().map(|p| p.y_nm).max().unwrap_or(y_nm) },
+            ),
+            _ => (key.0.at, key.0.at),
+        };
+        Arc::new(Lettering { paths, min, max, stroke_nm: graphic.stroke_nm })
+    }
+}
+
+/// The cached lettering of one note; entries unused for a frame are dropped by egui.
+fn lettering(ctx: &egui::Context, text: &Text) -> Arc<Lettering> {
+    ctx.memory_mut(|memory| memory.caches.cache::<egui::cache::FrameCache<Arc<Lettering>, Layout>>().get(LayoutKey(text)).clone())
+}
+
 /// The screen box of a note's lettering, with a small margin so thin strokes stay pickable.
-pub(super) fn bounds(camera: &Camera, rect: Rect, text: &Text) -> Rect {
-    let points: Vec<Pos2> = text.graphic().paths().into_iter().flatten().map(|p| camera.screen(p, rect)).collect();
-    Rect::from_points(&points).expand(3.)
+pub(super) fn bounds(ctx: &egui::Context, camera: &Camera, rect: Rect, text: &Text) -> Rect {
+    let lettering = lettering(ctx, text);
+    Rect::from_two_pos(camera.screen(lettering.min, rect), camera.screen(lettering.max, rect)).expand(3.)
 }
 
 /// The topmost enabled note whose lettering box contains a screen point.
-fn at<'a>(project: &'a Project, camera: &Camera, rect: Rect, point: Pos2, filters: crate::selection_filters::Filters) -> Option<&'a Text> {
-    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(camera, rect, text).contains(point))
+fn at<'a>(
+    ctx: &egui::Context,
+    project: &'a Project,
+    camera: &Camera,
+    rect: Rect,
+    point: Pos2,
+    filters: crate::selection_filters::Filters,
+) -> Option<&'a Text> {
+    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, text).contains(point))
 }
 
 /// Whether the pointer is over an enabled note; shortcut routing leaves its keys to the canvas.
-pub(super) fn hovered(project: &Project, camera: &Camera, point: Pos2, filters: crate::selection_filters::Filters) -> bool {
-    camera.schematic_rect().is_some_and(|rect| at(project, camera, rect, point, filters).is_some())
+pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, point: Pos2, filters: crate::selection_filters::Filters) -> bool {
+    camera.schematic_rect().is_some_and(|rect| at(ctx, project, camera, rect, point, filters).is_some())
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
@@ -104,7 +156,13 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
     let tokens = Tokens::get();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
-        crate::definition_graphics::paint(&painter, &text.graphic(), |p| camera.screen(p, rect), scale, ink, egui::Color32::TRANSPARENT)
+        let lettering = lettering(ui.ctx(), text);
+        let stroke = egui::Stroke::new((lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
+        for path in &lettering.paths {
+            if path.len() >= 2 {
+                painter.add(egui::Shape::line(path.iter().map(|p| camera.screen(*p, rect)).collect(), stroke));
+            }
+        }
     };
     for text in project.texts() {
         draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
@@ -152,7 +210,7 @@ pub(super) fn input(
         && response.drag_started_by(egui::PointerButton::Primary)
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(text) = at(project, camera, rect, origin, filters)
+        && let Some(text) = at(ui.ctx(), project, camera, rect, origin, filters)
     {
         if selection.len() > 1 && selection.texts.contains(&text.object_id()) {
             return None;
@@ -170,7 +228,7 @@ pub(super) fn input(
     if selection.len() > 1 {
         return None;
     }
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(|p| at(project, camera, rect, p, filters)).cloned();
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(|p| at(ui.ctx(), project, camera, rect, p, filters)).cloned();
     let menu_id = response.id.with("sheet_text_context");
     if response.secondary_clicked() {
         ui.data_mut(|data| match &hit {

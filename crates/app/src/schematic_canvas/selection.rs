@@ -33,7 +33,7 @@ pub(super) fn at(
     {
         Selection::one_net_label(label.id)
     } else if let Some(text) =
-        project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(camera, canvas, text).contains(point))
+        project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point))
     {
         Selection::one_text(text.id)
     } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
@@ -77,7 +77,7 @@ pub(super) fn boxed(
         }
     }
     for text in project.texts().iter().filter(|_| filters.text) {
-        let bounds = crate::sheet_text::bounds(camera, canvas, text);
+        let bounds = crate::sheet_text::bounds(ui.ctx(), camera, canvas, text);
         if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
             hits.texts.insert(text.object_id());
         }

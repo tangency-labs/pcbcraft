@@ -2423,7 +2423,7 @@ impl PcbApp {
                         || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
                             hierarchy::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                                 || net_labels::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
-                                || sheet_text::hovered(&project, &self.views.active.camera, pointer, self.views.active.filters)
+                                || sheet_text::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                         })
                 });
             // Ctrl temporarily bypasses the wire grid without disabling tool controls.
