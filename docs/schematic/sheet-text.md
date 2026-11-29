@@ -41,6 +41,7 @@ label; notes alone are refused with that reason.
 
 The **Text** row of the Selection filters card controls whether notes can be
 selected. Turning it off clears a note selection; the notes stay visible.
+**Fit** brings every note's lettering into view, also a note beyond the paper.
 
 ## Copy, paste and export
 

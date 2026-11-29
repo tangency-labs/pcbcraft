@@ -111,16 +111,26 @@ impl<'a> egui::cache::ComputerMut<LayoutKey<'a>, Arc<Lettering>> for Layout {
     fn compute(&mut self, key: LayoutKey<'a>) -> Arc<Lettering> {
         let graphic = key.0.graphic();
         let paths = graphic.paths();
-        let points = || paths.iter().flatten();
-        let (min, max) = match (points().map(|p| p.x_nm).min(), points().map(|p| p.y_nm).min()) {
-            (Some(x_nm), Some(y_nm)) => (
-                Point { x_nm, y_nm },
-                Point { x_nm: points().map(|p| p.x_nm).max().unwrap_or(x_nm), y_nm: points().map(|p| p.y_nm).max().unwrap_or(y_nm) },
-            ),
-            _ => (key.0.at, key.0.at),
-        };
+        let [min, max] = corners(key.0, &paths);
         Arc::new(Lettering { paths, min, max, stroke_nm: graphic.stroke_nm })
     }
+}
+
+/// Model corners of drawn lettering paths, or the anchor when a note draws nothing.
+fn corners(text: &Text, paths: &[Vec<Point>]) -> [Point; 2] {
+    let points = || paths.iter().flatten();
+    match (points().map(|p| p.x_nm).min(), points().map(|p| p.y_nm).min()) {
+        (Some(x_nm), Some(y_nm)) => [
+            Point { x_nm, y_nm },
+            Point { x_nm: points().map(|p| p.x_nm).max().unwrap_or(x_nm), y_nm: points().map(|p| p.y_nm).max().unwrap_or(y_nm) },
+        ],
+        _ => [text.at, text.at],
+    }
+}
+
+/// Model corners of a note's lettering without the frame cache, for Fit, which has no context.
+pub(crate) fn extent(text: &Text) -> [Point; 2] {
+    corners(text, &text.graphic().paths())
 }
 
 /// The cached lettering of one note; entries unused for a frame are dropped by egui.
