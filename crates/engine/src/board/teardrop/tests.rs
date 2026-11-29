@@ -332,12 +332,9 @@ mod regeneration {
     /// so intent 1 is refused against via 2, leaving snapshot, revision, Undo and Redo unchanged.
     #[test]
     fn staged_teardrops_are_checked_in_id_order_against_indexed_base_copper_without_publishing() {
-        let layer_setup = {
-            let (session, _) = checked_site();
-            session
-        };
-        let copper_layer = crate::board::track::tests::copper_layers(&layer_setup)[0];
+        // Layer IDs are fresh per session: take the copper layer from the session under test.
         let mut session = crate::board::track::tests::routed_fixture();
+        let copper_layer = crate::board::track::tests::copper_layers(&session)[0];
         let board = view(&session).target.board;
         let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
         let corners = [point(-5_000_000, -5_000_000), point(25_000_000, -5_000_000), point(25_000_000, 45_000_000), point(-5_000_000, 45_000_000)];
@@ -1659,6 +1656,10 @@ mod regeneration {
 
         const GROUPS: usize = 6;
         let (mut session, intent) = checked_site();
+        // A board-setup edit does not regenerate teardrops, so it is refused while the intent is
+        // active: lift the intent, add the layer groups, then re-add the same checked intent.
+        let lift = json!({"board":intent.board.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[intent.id]}});
+        session.execute(EDIT_TEARDROPS, &lift).unwrap();
         let setup = session.project().unwrap().board_setup().unwrap().clone();
         let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
         let mut grouped = json!(setup);
@@ -1666,6 +1667,9 @@ mod regeneration {
             (0..GROUPS).map(|index| json!({"id":crate::fresh_id().unwrap(),"name":format!("Probe group {index}"),"layers":copper})).collect(),
         );
         session.apply(crate::SET_BOARD_SETUP, &json!({"setup":grouped,"expected_revision":session.revision()})).unwrap();
+        let restore = json!({"board":intent.board.board,"expected_revision":session.revision(),"edits":{"add":[Record::from(intent)],"remove":[]}});
+        session.execute(EDIT_TEARDROPS, &restore).unwrap();
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
 
         let before = session.snapshot().unwrap();
         let setup = before.board.setup.as_ref().unwrap();
