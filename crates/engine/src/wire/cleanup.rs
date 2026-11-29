@@ -104,12 +104,12 @@ impl Obstacle {
 
 /// The box a named-net label's glyph and name occupy, following the canvas layout: a local
 /// name sits one grid above its anchor and always reads horizontally; a global flag extends
-/// from its anchor along the label's rotation.
+/// from its anchor along the label's rotation and is never smaller than its default outline.
 fn label_box(label: &Label) -> Obstacle {
     // shortcut: the name width is estimated at 0.6 of the text height per character and an
     // authored text offset is ignored; use real metrics once the engine owns text layout.
     let height = label.text.as_ref().map_or(GRID_NM, |text| text.height_nm);
-    let width = label.name.chars().count() as i64 * height * 6 / 10;
+    let wide = |height: i64| label.name.chars().count() as i64 * height * 6 / 10;
     let turn = |x: i64, y: i64| match label.rotation {
         90 => (y, -x),
         180 => (-x, -y),
@@ -120,11 +120,29 @@ fn label_box(label: &Label) -> Obstacle {
     match label.style {
         Style::Local => {
             let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-            let reach = if label.rotation == 180 { -width } else { width };
+            let reach = if label.rotation == 180 { -wide(height) } else { wide(height) };
             Obstacle::new(at((x, y - height / 2)), at((x + reach, y + height / 2)))
         }
-        Style::Global => Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10))),
+        Style::Global => {
+            // The flag outline keeps its default size whatever the name's height; a larger
+            // name reaches beyond it.
+            let (length, half) = (wide(height.max(GRID_NM)) + GRID_NM * 14 / 10, (GRID_NM * 9 / 10).max(height / 2));
+            Obstacle::new(at(turn(0, -half)), at(turn(length, half)))
+        }
     }
+}
+
+/// The box a symbol occupies, from its body extent and pin ends. An axis without extent, as
+/// for a body of one straight stroke, is widened by one grid each way: a box without area
+/// would block nothing. `None` without any point.
+fn symbol_box(points: impl IntoIterator<Item = Point>) -> Option<Obstacle> {
+    let (low, high) = bounds(points)?;
+    let pad = |low: i64, high: i64| if low == high { GRID_NM } else { 0 };
+    let (x, y) = (pad(low.x_nm, high.x_nm), pad(low.y_nm, high.y_nm));
+    Some(Obstacle::new(
+        Point { x_nm: low.x_nm.saturating_sub(x), y_nm: low.y_nm.saturating_sub(y) },
+        Point { x_nm: high.x_nm.saturating_add(x), y_nm: high.y_nm.saturating_add(y) },
+    ))
 }
 
 /// Count direction changes, including a doubled-back leg.
@@ -140,8 +158,9 @@ fn length(path: &[Point]) -> i64 {
 }
 
 /// Count points where a leg of one route crosses the inside of a leg of the other. Shared
-/// ends, corners touching a leg and collinear overlaps are contacts, not crossings.
-fn crossings(a: &[Point], b: &[Point]) -> usize {
+/// ends, corners touching a leg and collinear overlaps are contacts, not crossings. Neither
+/// is a crossing on one of the `joined` named anchors, which connects both legs.
+fn crossings(a: &[Point], b: &[Point], joined: &BTreeSet<(i64, i64)>) -> usize {
     let inside = |low: i64, at: i64, high: i64| low.min(high) < at && at < low.max(high);
     a.windows(2)
         .flat_map(|leg| b.windows(2).map(move |other| (leg, other)))
@@ -151,6 +170,7 @@ fn crossings(a: &[Point], b: &[Point]) -> usize {
                 && upright[0].x_nm == upright[1].x_nm
                 && inside(flat[0].x_nm, upright[0].x_nm, flat[1].x_nm)
                 && inside(upright[0].y_nm, flat[0].y_nm, upright[1].y_nm)
+                && !joined.contains(&(upright[0].x_nm, flat[0].y_nm))
         })
         .count()
 }
@@ -188,6 +208,8 @@ struct Scene {
     /// Named-net label and power terminal anchors: each connects every wire leg through it,
     /// so a wire must keep running through exactly the ones it ran through.
     anchors: Vec<Point>,
+    /// The positions of `anchors`, for lookup.
+    joined: BTreeSet<(i64, i64)>,
 }
 
 impl Scene {
@@ -195,8 +217,8 @@ impl Scene {
     /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box.
     fn new(project: &Project) -> Self {
         let symbols = project.symbols.iter().filter_map(|symbol| {
-            let body = crate::schematic_pdf::body_bounds(symbol, &symbol.unit_definition().drawing);
-            bounds(body.into_iter().chain(symbol.pins())).map(|(low, high)| Obstacle::new(low, high))
+            let body = crate::schematic_pdf::body_extent(symbol, &symbol.unit_definition().drawing);
+            symbol_box(body.into_iter().flatten().chain(symbol.pins()))
         });
         let sheets = project.subsheets.iter().map(|block| {
             let size = project.sheet_symbol_size(block);
@@ -205,15 +227,15 @@ impl Scene {
         let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().map(label_box)).collect();
         let anchors: Vec<Point> = project.net_labels.iter().map(|label| label.at).chain(project.power_terminals().map(|(_, _, at)| at)).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
-        let named: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
+        let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
         let contacts = project
             .symbols
             .iter()
             .flat_map(|symbol| symbol.pins())
             .chain(project.hierarchy_endpoints().map(|(_, at)| at))
-            .filter(|at| !named.contains(&(at.x_nm, at.y_nm)))
+            .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
             .collect();
-        Self { obstacles, contacts, anchors }
+        Self { obstacles, contacts, anchors, joined }
     }
 
     /// The part of the scene a route inside the box `low..=high` can meet: obstacles reaching
@@ -224,10 +246,12 @@ impl Scene {
         let reaches = |obstacle: &Obstacle| {
             obstacle.low.x_nm <= high.x_nm && obstacle.high.x_nm >= low.x_nm && obstacle.low.y_nm <= high.y_nm && obstacle.high.y_nm >= low.y_nm
         };
+        let anchors: Vec<Point> = self.anchors.iter().copied().filter(inside).collect();
         Self {
             obstacles: self.obstacles.iter().copied().filter(reaches).collect(),
             contacts: self.contacts.iter().copied().filter(inside).collect(),
-            anchors: self.anchors.iter().copied().filter(inside).collect(),
+            joined: anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect(),
+            anchors,
         }
     }
 
@@ -254,7 +278,7 @@ impl Scene {
                     || inner.iter().any(|at| path_contains_point(other, *at))
                     || path.windows(2).any(|leg| other.windows(2).any(|run| heal::overlap(leg, run).is_some()))
             });
-        Score::new(blocked, others.iter().map(|other| crossings(path, other)).sum(), bends(path), length(path))
+        Score::new(blocked, others.iter().map(|other| crossings(path, other, &self.joined)).sum(), bends(path), length(path))
     }
 }
 
@@ -390,7 +414,7 @@ impl Project {
                         .is_some_and(|(min, max)| min.x_nm <= high.x_nm && max.x_nm >= low.x_nm && min.y_nm <= high.y_nm && max.y_nm >= low.y_nm);
                     if counted && meets {
                         budget = budget.checked_sub(routes[index].len().saturating_mul(route.len())).ok_or_else(dense)?;
-                        totals.crossings += crossings(&routes[index], route);
+                        totals.crossings += crossings(&routes[index], route, &scene.joined);
                     }
                 }
             }

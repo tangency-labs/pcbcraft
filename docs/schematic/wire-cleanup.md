@@ -36,7 +36,8 @@ The preview returns `wire_cleanup`:
 
 - `before` and `after`: `bends`, `crossings` and `length_nm` totals of the selected
   wires. A crossing is a place where a selected wire crosses another wire without
-  connecting to it.
+  connecting to it. Wires that cross on a label or power terminal anchor are connected
+  there and are not counted.
 - `wires`: each wire that would be redrawn, with its `id` and its `before` and
   `after` routes as point lists. Wires that keep their drawing are not listed.
 
@@ -77,5 +78,7 @@ gives the same result in the preview, the command and every client.
 - Hierarchical label text and symbol field text are not treated as obstacles.
 - The drawings in the review are left out for a sheet too large to draw; the counts
   are still shown.
+- When the review has to zoom far out to fit the changed wires, its drawings leave
+  out named-net labels, like other small text.
 - Crossings that need a symbol to move or a wire to become a label stay; the
   preview's `after.crossings` shows how many remain.

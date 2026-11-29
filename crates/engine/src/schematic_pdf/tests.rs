@@ -202,6 +202,10 @@ fn zero_area_turned_body_uses_centered_field_fallback() {
     let centered = [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)];
     assert_eq!(body_bounds(&symbol, &[horizontal]), centered);
     assert_eq!(body_bounds(&symbol, &[vertical]), centered);
+    // The extent itself keeps the whole stroke, for callers that need the drawn ink.
+    let [low, high] = body_extent(&symbol, &[Shape::Line(Point { x_nm: -4 * GRID_NM, y_nm: 0 }, Point { x_nm: 4 * GRID_NM, y_nm: 0 })]).unwrap();
+    assert_eq!((high.x_nm - low.x_nm) + (high.y_nm - low.y_nm), 8 * GRID_NM);
+    assert_eq!(body_extent(&symbol, &[]), None);
 }
 
 /// A saved net-name offset follows the contact's quarter-turn without turning the text itself.

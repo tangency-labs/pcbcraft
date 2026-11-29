@@ -145,3 +145,43 @@ fn label_boxes_follow_style_and_rotation() {
     let name = label_box(&label(Style::Local, 180));
     assert!(name.blocks(p(8, 10), p(8, 12)) && !name.blocks(p(11, 10), p(11, 12)) && !name.blocks(p(0, 10), p(20, 10)));
 }
+
+/// A global flag is drawn at its default size whatever the name's height, so a smaller name
+/// leaves the box as it is and a larger one widens it.
+#[test]
+fn a_global_flag_box_is_never_smaller_than_its_outline() {
+    let label = |height_nm: Option<i64>| Label {
+        id: 1,
+        name: "ABCDE".into(),
+        style: Style::Global,
+        at: p(10, 10),
+        rotation: 0,
+        text: height_nm.map(|height_nm| crate::schematic::fields::Layout { height_nm, ..Default::default() }),
+    };
+    assert_eq!(label_box(&label(Some(GRID_NM / 2))), label_box(&label(None)));
+    let large = label_box(&label(Some(GRID_NM * 3)));
+    assert!(large.high.x_nm > label_box(&label(None)).high.x_nm && large.blocks(p(8, 11), p(20, 11)));
+}
+
+/// A body of one straight stroke still blocks a route across it over its whole length.
+#[test]
+fn a_stroke_only_symbol_blocks_over_its_whole_length() {
+    let stroke = symbol_box([p(-4, 0), p(4, 0)]).unwrap();
+    assert!(stroke.blocks(p(3, -2), p(3, 2)) && !stroke.blocks(p(5, -2), p(5, 2)) && !stroke.blocks(p(-6, 1), p(6, 1)));
+    assert_eq!(symbol_box([p(0, 0), p(4, 3)]), Some(Obstacle::new(p(0, 0), p(4, 3))));
+    assert_eq!(symbol_box([]), None);
+}
+
+/// Two wires crossing on a label anchor are connected there, so that point is no crossing.
+#[test]
+fn a_crossing_on_a_named_anchor_is_a_connection() {
+    let mut s = session();
+    let flat = draw(&mut s, p(0, 40), &[], p(10, 40));
+    draw(&mut s, p(5, 36), &[], p(5, 44));
+    let preview = s.execute(PREVIEW, &json!({"items":wires(&[&flat])})).unwrap();
+    assert_eq!(preview["wire_cleanup"]["before"]["crossings"], 1);
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":p(5, 40).x_nm,"y_nm":p(5, 40).y_nm}));
+    let preview = s.execute(PREVIEW, &json!({"items":wires(&[&flat])})).unwrap();
+    assert_eq!(preview["wire_cleanup"]["before"]["crossings"], 0);
+    assert_eq!(preview["wire_cleanup"]["after"]["crossings"], 0);
+}
