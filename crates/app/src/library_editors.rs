@@ -712,8 +712,8 @@ impl PcbApp {
         let id = self.library_editors.open(item, false)?;
         self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here)
     }
-    /// Draw authoring chrome for the focused definition; its body shares the host's mixed
-    /// pane layout while project services and modal ownership remain with the main host.
+    /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
+    /// Show a modal here when this window owns it.
     pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) {
         let ctx = ui.ctx().clone();
         self.sync_library_focus();
@@ -931,7 +931,8 @@ impl PcbApp {
             let area = self.library_editors.active.and_then(|id| self.library_editors.documents.get(&id)).and_then(|doc| doc.camera.schematic_rect());
             self.host_assistant(&ctx, area, enabled && !self.library_editors.busy(), self.library_editors.active.is_some());
         }
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !matches!(self.dialog, Dialog::None) {
