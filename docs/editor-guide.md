@@ -446,6 +446,8 @@ or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
 these belong to the selected component without changing its library definition.
+Field names are unique without regard to case and cannot be Reference, Value or
+Footprint; **OK** keeps the form open and shows the reason when a name is refused.
 HTTP(S) values have an open-link control beside the input, including custom fields.
 **Add link** creates an additional named field for documentation, supplier pages or
 other web URLs. Each link opens independently, while **D** opens the saved
