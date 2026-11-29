@@ -2319,6 +2319,14 @@
         "type": "object"
       }
     },
+    "part.inspect_fields": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "part.set_fields": {
       "params": {
         "additionalProperties": false,
@@ -15092,6 +15100,13 @@
           },
           "middle_drag_zoom": {
             "type": "boolean"
+          },
+          "panel_placement": {
+            "enum": [
+              "window_edges",
+              "focused_pane"
+            ],
+            "type": "string"
           },
           "panel_style": {
             "enum": [

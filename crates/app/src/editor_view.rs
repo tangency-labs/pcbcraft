@@ -473,6 +473,19 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
+    /// Frame a file open in the current workspace and defer the PCB fit if it is still parked.
+    pub(super) fn fit_opened_project(&mut self) {
+        match self.workspace {
+            Workspace::Schematic => {
+                self.camera.request_fit();
+                if self.board.target.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
+            Workspace::Board => self.camera.request_initial_fit(),
+        }
+    }
+
     /// Explicitly retarget a view after the host validates the document's existence.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
@@ -769,6 +782,25 @@ impl EditorView {
         }
         let binding = self.binding.filter(|binding| Some(*binding) == Binding::current(session, self.workspace, self.board.target, self.sheet))?;
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })
+    }
+
+    /// Capture a board appearance target and revision, including a read-only 3D view.
+    pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(render) = &self.render {
+            let target = render.target()?;
+            session.project()?.board_view(target)?;
+            let source = ViewInput {
+                view: self.id,
+                target: Some(DocumentTarget::Board(target)),
+                definition: None,
+                input_epoch: self.input_epoch,
+                revision: session.revision(),
+            };
+            return Some((source, target));
+        }
+        let DocumentTarget::Board(target) = self.target()? else { return None };
+        Some((self.input(session)?, target))
     }
 
     /// Permit layout controls for definition and unavailable views without granting project edit

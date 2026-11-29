@@ -167,7 +167,8 @@ impl EditorViews {
                         None => None,
                     },
                     rects: Vec::new(),
-                    project_cards: Vec::new(),
+                    workspace_cards: Vec::new(),
+                    render_window_cards: None,
                 },
             );
         }
@@ -259,7 +260,7 @@ impl EditorViews {
 
     /// Allocate a distinct input identity and copy only the source's target and navigation.
     /// `replacement` retains the source's pending navigation while seeding a host left behind;
-    /// ordinary copies supersede pending navigation so split views start at the displayed zoom.
+    /// ordinary copies supersede explicit navigation requests but retain first-open PCB framing.
     fn duplicate(&mut self, source: ViewId, replacement: bool) -> Option<ViewId> {
         let id = ViewId(self.next_view);
         let next = self.next_view.checked_add(1)?;
@@ -1388,8 +1389,8 @@ impl PcbApp {
             && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
         {
             let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let project_card = foreground && !self.views.active.auxiliary() && host.project_cards.iter().any(|rect| rect.contains(pointer));
-            if project_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
+            let workspace_card = foreground && host.workspace_cards.iter().any(|rect| rect.contains(pointer));
+            if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
                 return;
             }
             self.activate_editor(ctx, *id);
@@ -1398,14 +1399,14 @@ impl PcbApp {
 
     /// Render split and detached panes with one document header each. A single main canvas
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
-    /// that owns its context and scroll area. Shared project panels use the host edges and
-    /// address the focused view. Each definition pane owns its Browser and Properties.
+    /// that owns its context and scroll area. Shared project panels address the focused view.
+    /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
             .hosts
             .get(&self.views.host)
-            .is_some_and(|host| host.layout.views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
+            .is_some_and(|host| host.layout.visible_views().iter().any(|id| self.views.view(*id).is_some_and(|view| view.auxiliary())));
         if self.session.project().is_none() && !has_auxiliary {
             self.canvas(ui);
             return;
@@ -1422,8 +1423,10 @@ impl PcbApp {
         };
         let headers = panes.len() > 1 || (!crate::IN_BROWSER && self.views.host != self.views.main);
         self.editor_drag_targets(ui, &panes);
-        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !has_auxiliary || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
-        let area = editor::panel_area(area, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
+        let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
+        let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
+        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
         let board_panel = board.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
@@ -1497,11 +1500,21 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
         }
+        let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
-            host.project_cards.clear();
+            previous_render_cards = host.render_window_cards.take();
+            host.workspace_cards.clear();
             if project_focus {
-                host.project_cards.extend(covered.iter().copied().filter(Rect::is_positive));
+                host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
+        }
+        // Use the same coverage regardless of which pane paints first.
+        if !focused_pane
+            && let Some((owner, cards)) = previous_render_cards
+            && owner == self.views.active.id()
+            && panes.iter().any(|(id, _)| *id == owner)
+        {
+            covered.extend(cards.into_iter().filter(Rect::is_positive));
         }
         for (id, rect) in panes {
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
@@ -1546,7 +1559,7 @@ impl PcbApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
-                    self.render_pane(ui, id);
+                    self.render_pane(ui, id, (!focused_pane).then_some(area));
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.manufacturing.is_some()) {
@@ -1700,6 +1713,10 @@ impl PcbApp {
                 let text_area = Rect::from_x_y_ranges(area.x_range(), f32::NEG_INFINITY..=f32::INFINITY);
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
+        }
+        if self.views.hosts.get(&self.views.host).and_then(|host| host.render_window_cards) != previous_render_cards {
+            // Coverage consumers see changed 3D card bounds on the next frame.
+            ui.ctx().request_repaint();
         }
         self.sync_library_focus();
         if !self.views.pending_reveal.is_empty() {

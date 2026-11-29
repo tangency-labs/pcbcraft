@@ -207,6 +207,16 @@ impl Project {
         component: &str,
         footprint: &definition::FootprintDefinition,
     ) -> Option<BTreeMap<String, crate::library::parts::PadIds>> {
+        self.default_footprint_choice(component, footprint).map(|(mapping, _)| mapping)
+    }
+
+    /// The suggestion of `default_footprint_mapping` with the unconnected pads it relies on: a
+    /// reused saved mapping keeps its saved list, and every other suggestion has none.
+    pub fn default_footprint_choice(
+        &self,
+        component: &str,
+        footprint: &definition::FootprintDefinition,
+    ) -> Option<(BTreeMap<String, crate::library::parts::PadIds>, Vec<String>)> {
         let id = component.strip_prefix("component-")?.parse::<u64>().ok()?;
         if component != format!("component-{id}") {
             return None;
@@ -225,8 +235,8 @@ impl Project {
                     .find(|placement| placement.component == id && placement.key().as_ref() == Some(&key))
                     .and_then(|placement| placement.mapping.as_ref().map(|mapping| (mapping, placement.unconnected_pads.as_slice())))
             });
-        if let Some((saved, _)) = saved.filter(|(mapping, unconnected)| mapping_covers(mapping, unconnected, symbol, footprint)) {
-            return Some(saved.clone());
+        if let Some((saved, unconnected)) = saved.filter(|(mapping, unconnected)| mapping_covers(mapping, unconnected, symbol, footprint)) {
+            return Some((saved.clone(), unconnected.to_vec()));
         }
         let defaults: Vec<MappingDefault> =
             serde_json::from_str(include_str!("../../../../libraries/basic-components/footprint-mapping-defaults.json")).ok()?;
@@ -238,10 +248,10 @@ impl Project {
                 && default.footprint.id == footprint.id
                 && default.footprint.revision == footprint.revision
         }) {
-            return mapping_covers(&default.mapping, &[], symbol, footprint).then_some(default.mapping);
+            return mapping_covers(&default.mapping, &[], symbol, footprint).then_some((default.mapping, Vec::new()));
         }
         let numbers = symbol.pins().iter().map(|pin| (pin.number.clone(), pin.number.clone().into())).collect();
-        mapping_covers(&numbers, &[], symbol, footprint).then_some(numbers)
+        mapping_covers(&numbers, &[], symbol, footprint).then_some((numbers, Vec::new()))
     }
 
     /// Publish source identities, pad numbers and provenance without copying full drawings into
@@ -266,6 +276,12 @@ impl Project {
     /// Report explicit choices and physical legacy placements as assignments without migrating
     /// their saved bytes. Marker-only legacy placements remain outside the physical catalog.
     pub fn footprint_assignments(&self) -> Vec<Value> {
+        self.effective_package_assignments().values().map(|a| a.inspect(self)).collect()
+    }
+
+    /// Explicit choices by component, plus the package of each physical legacy placement
+    /// that has no explicit choice. Saved bytes are not migrated.
+    pub(crate) fn effective_package_assignments(&self) -> BTreeMap<u64, Assignment> {
         let mut assignments = self.package_assignments().clone();
         for footprint in self.board.footprints() {
             if let Entry::Vacant(entry) = assignments.entry(footprint.component)
@@ -274,7 +290,7 @@ impl Project {
                 entry.insert(assignment);
             }
         }
-        assignments.values().map(|a| a.inspect(self)).collect()
+        assignments
     }
 }
 

@@ -102,14 +102,16 @@ pub struct PadView {
 }
 
 impl PadView {
+    /// Return the physical land contour used by connectivity and clearance checks.
+    pub fn copper_contour(&self) -> Option<super::geometry::Contour> {
+        self.copper.map(|corners| super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm))
+    }
+
     /// Test actual copper, including rotated round/oval/rounded corners. Legacy markers
     /// have no physical land and are inspected separately by their displayed center.
     /// Queries outside supported board coordinates return false.
     pub fn contains_point(&self, at: Point) -> bool {
-        crate::wire::valid_point(&at)
-            && self.copper.is_some_and(|corners| {
-                super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm).overlaps_segment(at, at, 0.)
-            })
+        crate::wire::valid_point(&at) && self.copper_contour().is_some_and(|contour| contour.overlaps_segment(at, at, 0.))
     }
 }
 

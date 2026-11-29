@@ -44,8 +44,8 @@ save the schematic and board together with shared undo/redo.
   circular non-plated footprint holes go in a separate drill file, in the same archive.
 - **Views:** work with schematic and PCB panes side by side, or use multiple
   desktop windows with independent cameras and a shared project session.
-- **3D preview:** inspect the board substrate, cutouts and round through holes in
-  the desktop [3D render workspace](docs/pcb-layout-workflow.md#preview-the-board-in-3d).
+- **3D preview:** inspect the board substrate, pads and round through holes, or view the tracks
+  and pads on selected copper layers in the desktop [3D render workspace](docs/pcb-layout-workflow.md#preview-the-board-in-3d).
 - **Libraries:** browse built-in, project-pinned and registered native libraries
   in Parts Library. Place generic or orderable parts, choose packages and assign
   footprints. Author symbols and footprints in their own workspaces, then publish
