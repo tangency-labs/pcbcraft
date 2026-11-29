@@ -2320,6 +2320,7 @@ impl PcbApp {
                         && self.views.active.board.placement.take().is_none()
                         && self.views.active.board.box_drag.take().is_none()))
             {
+                self.views.active.board.filter_hint = None;
                 self.select_board_items(Default::default());
             }
             // Backspace deletes like Delete (it is the delete key on Mac keyboards), except while a

@@ -776,8 +776,8 @@ fn board_fixture() -> Harness<'static, PcbApp> {
     h
 }
 
-/// PCB clicks and boxes on filtered-out footprints name Footprints; empty canvas and a filter
-/// change clear the hint.
+/// PCB clicks and boxes on filtered-out footprints name Footprints; empty canvas, Escape,
+/// Select All and a filter change clear the hint.
 #[test]
 fn board_clicks_and_boxes_on_filtered_out_footprints_say_so() {
     let mut h = board_fixture();
@@ -790,6 +790,16 @@ fn board_clicks_and_boxes_on_filtered_out_footprints_say_so() {
     let empty = at(&h, -6, -4);
     click_canvas_at(&mut h, empty);
     assert!(!shows_any_hint(&h), "{:?}", h.state().views.active.board.filter_hint);
+    for clear in [Key::Escape, Key::A] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude footprints"));
+        h.hover_at(empty);
+        h.key_press_modifiers(if clear == Key::A { Modifiers::COMMAND } else { Modifiers::NONE }, clear);
+        h.run();
+        assert!(!shows_any_hint(&h), "{clear:?} replaces the hint");
+    }
+    h.key_press(Key::Escape);
+    h.run();
     let (from, to) = window_corners(&h, (-8, -8), (8, 8));
     box_onto(&mut h, from, to, Interrupt::None);
     assert!(h.state().views.active.board.selection.is_empty());

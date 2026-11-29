@@ -461,11 +461,13 @@ impl PcbApp {
             view.filters.retain_unlocked_copper(board, &mut view.board.tracks.selected);
         }
     }
-    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters.
+    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters, and
+    /// replaces the hint of an earlier click or box that selected nothing.
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
         let selected = crate::board_canvas::all_visible(board, &self.views.active.board, self.views.active.filters, &self.board_appearance);
+        self.views.active.board.filter_hint = None;
         self.select_board_items(selected);
     }
 
