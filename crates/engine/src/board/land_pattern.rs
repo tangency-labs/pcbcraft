@@ -72,6 +72,11 @@ impl Limits {
 pub struct LandPatternInput {
     pub family: PackageFamily,
     pub density: DensityLevel,
+    /// Nominal body length of a chip package named by its metric size code, such as
+    /// 1,600,000 nm for a 1608 (0603 inch) part. It selects Table 3-5 or 3-6; the land
+    /// equations use the measured limits. Required for chips; gull-wing packages have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal_length_nm: Option<i64>,
     /// Overall terminal-to-terminal length `L`, or the lead span of a gull-wing package.
     pub lead_span: Limits,
     /// Length `T` of one terminal or of the lead's flat foot.
@@ -136,6 +141,7 @@ pub struct LandPattern {
 /// maximum, a tolerance outside 0 to 100 mm, terminals that meet inside the body, opposite lands
 /// that would meet after rounding, adjacent gull-wing lands that would touch, lands beyond the
 /// footprint size or coordinate limits, missing required fields, or fields for the wrong family.
+/// A chip's table comes from its explicit nominal package length, never from its measured limits.
 pub fn calculate(input: &LandPatternInput) -> Result<LandPattern, String> {
     validate(input)?;
     let (lead_span, terminal_length, terminal_width) = (input.lead_span, input.terminal_length, input.terminal_width);
@@ -200,7 +206,14 @@ fn validate(input: &LandPatternInput) -> Result<(), String> {
         PackageFamily::Chip if input.pitch_nm.is_some() || input.pin_count.is_some() || input.body_width.is_some() => {
             Err("a chip land pattern takes no pitch, pin count or body width".into())
         }
-        PackageFamily::Chip => Ok(()),
+        PackageFamily::Chip => {
+            let nominal = input.nominal_length_nm.ok_or("a chip land pattern needs a nominal package length")?;
+            if !(1..=MAX_OFFSET_NM).contains(&nominal) {
+                return Err(format!("nominal package length must be between 1 and {MAX_OFFSET_NM} nm"));
+            }
+            Ok(())
+        }
+        PackageFamily::GullWing if input.nominal_length_nm.is_some() => Err("a gull-wing land pattern takes no nominal package length".into()),
         PackageFamily::GullWing => {
             let pitch = input.pitch_nm.ok_or("a gull-wing land pattern needs a pitch")?;
             let pins = input.pin_count.ok_or("a gull-wing land pattern needs a pin count")?;
@@ -216,9 +229,10 @@ fn validate(input: &LandPatternInput) -> Result<(), String> {
 }
 
 /// Select the fillet goals of IPC-7351 Tables 3-2 and 3-3 (gull-wing above and up to 0.625 mm
-/// pitch) or 3-5 and 3-6 (chips from and below the 1608 metric nominal length). A gull-wing
-/// package whose minimum inner span `Smin` is at most its maximum body width uses the reduced
-/// heel goals of note 1 to Tables 3-2 and 3-3, unless its terminal length tolerance exceeds 0.5 mm.
+/// pitch) or 3-5 and 3-6 (chips whose stated nominal length is from and below the 1608 metric
+/// size). A gull-wing package whose minimum inner span `Smin` is at most its maximum body width
+/// uses the reduced heel goals of note 1 to Tables 3-2 and 3-3, unless its terminal length
+/// tolerance exceeds 0.5 mm.
 fn goals(input: &LandPatternInput, inner_span_min_nm: i64) -> Result<FilletGoals, String> {
     let level = |a: i64, b: i64, c: i64| match input.density {
         DensityLevel::A => a,
@@ -227,7 +241,7 @@ fn goals(input: &LandPatternInput, inner_span_min_nm: i64) -> Result<FilletGoals
     };
     let courtyard = level(500_000, 250_000, 100_000);
     Ok(match input.family {
-        PackageFamily::Chip if nominal(input.lead_span) >= CHIP_TABLE_3_5_MIN_LENGTH_NM => FilletGoals {
+        PackageFamily::Chip if input.nominal_length_nm.is_some_and(|length| length >= CHIP_TABLE_3_5_MIN_LENGTH_NM) => FilletGoals {
             table: "3-5",
             toe_nm: level(550_000, 350_000, 150_000),
             heel_nm: -50_000,
@@ -288,11 +302,6 @@ fn land(number: &str, x_nm: i64, y_nm: i64, length_nm: i64, width_nm: i64) -> La
 fn within_bounds(land: &Land) -> bool {
     let axis_fits = |center: i64, size: i64| (1..=MAX_OFFSET_NM).contains(&size) && center.abs() + (size + 1) / 2 <= MAX_OFFSET_NM;
     axis_fits(land.center.x_nm, land.width_nm) && axis_fits(land.center.y_nm, land.height_nm)
-}
-
-/// Middle of a validated dimension range.
-fn nominal(limits: Limits) -> i64 {
-    limits.min_nm + limits.tolerance() / 2
 }
 
 /// Round a computed length to the nearest nanometer, halves away from zero.

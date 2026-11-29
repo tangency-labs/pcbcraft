@@ -12,6 +12,7 @@ fn chip_0603() -> LandPatternInput {
     LandPatternInput {
         family: PackageFamily::Chip,
         density: DensityLevel::B,
+        nominal_length_nm: Some(1_600_000),
         lead_span: limits(1_500_000, 1_700_000),
         terminal_length: limits(200_000, 500_000),
         terminal_width: limits(700_000, 900_000),
@@ -28,6 +29,7 @@ fn soic8() -> LandPatternInput {
     LandPatternInput {
         family: PackageFamily::GullWing,
         density: DensityLevel::B,
+        nominal_length_nm: None,
         lead_span: limits(5_800_000, 6_200_000),
         terminal_length: limits(400_000, 1_270_000),
         terminal_width: limits(310_000, 510_000),
@@ -139,15 +141,41 @@ fn density_levels_select_their_table_columns() {
     }
 }
 
-/// Table 3-5 starts at the 1608 metric nominal length; one nanometer shorter uses Table 3-6.
+/// Table 3-5 starts at the stated 1608 metric nominal length; one nanometer shorter uses Table 3-6.
 #[test]
 fn chip_table_switches_at_the_1608_nominal_length() {
     assert_eq!(calculate(&chip_0603()).unwrap().goals.table, "3-5");
-    let shorter = LandPatternInput { lead_span: limits(1_500_000, 1_699_998), ..chip_0603() };
+    let shorter = LandPatternInput { nominal_length_nm: Some(1_599_999), ..chip_0603() };
     assert_eq!(
         calculate(&shorter).unwrap().goals,
         FilletGoals { table: "3-6", toe_nm: 100_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 150_000 }
     );
+}
+
+/// Asymmetric data-sheet limits, in the shape of a 1.50-1.65 mm 1608 resistor, have a 1.575 mm
+/// midpoint. The stated 1608 size still selects Table 3-5, while the lands use the measured limits.
+#[test]
+fn stated_chip_size_selects_the_table_for_asymmetric_limits() {
+    let asymmetric = LandPatternInput { lead_span: limits(1_500_000, 1_650_000), ..chip_0603() };
+    let pattern = calculate(&asymmetric).unwrap();
+    assert_eq!(pattern.goals, FilletGoals { table: "3-5", toe_nm: 350_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 250_000 });
+    // Zmax = Lmin + 2 JT + sqrt(CL² + F² + P²) with CL = 0.15 mm: 1.50 + 0.70 + 0.187082869 mm.
+    assert_near(pattern.outer_nm, 2_387_082.869, "Zmax");
+    let smaller = LandPatternInput { nominal_length_nm: Some(1_000_000), ..asymmetric };
+    assert_eq!(calculate(&smaller).unwrap().goals.table, "3-6");
+}
+
+/// A chip needs its nominal size in range; a gull-wing package takes none.
+#[test]
+fn nominal_package_length_is_required_for_chips_only() {
+    let missing = LandPatternInput { nominal_length_nm: None, ..chip_0603() };
+    assert_eq!(calculate(&missing).unwrap_err(), "a chip land pattern needs a nominal package length");
+    for nominal_length_nm in [0, MAX_OFFSET_NM + 1] {
+        let input = LandPatternInput { nominal_length_nm: Some(nominal_length_nm), ..chip_0603() };
+        assert_eq!(calculate(&input).unwrap_err(), "nominal package length must be between 1 and 100000000 nm");
+    }
+    let gull_wing = LandPatternInput { nominal_length_nm: Some(1_600_000), ..soic8() };
+    assert_eq!(calculate(&gull_wing).unwrap_err(), "a gull-wing land pattern takes no nominal package length");
 }
 
 /// Narrow synthetic leads at a given pitch, for the fine-pitch table and the land gap.

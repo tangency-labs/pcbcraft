@@ -125,8 +125,13 @@ span tolerance is its RMS value `CS = √(CL² + 2·CT²)`, added to `Smin` to g
 
 | Family | Toe, heel and side goals | Lands |
 |---|---|---|
-| `chip` | Table 3-5 from a 1608 metric (0603) nominal length, Table 3-6 below it | Pad 1 left and pad 2 right on the X axis |
+| `chip` | Table 3-5 from a 1608 metric (0603) `nominal_length_nm`, Table 3-6 below it | Pad 1 left and pad 2 right on the X axis |
 | `gull_wing` | Table 3-2 above 0.625 mm pitch, Table 3-3 at or below it | Two rows along Y; pin 1 at the top of the left row, numbered counterclockwise |
+
+A chip's table follows the stated `nominal_length_nm` of its size code (1608
+is 1,600,000 nm), not the midpoint of its measured limits: a 1608 part with a
+1.50 to 1.65 mm length still uses Table 3-5. The land equations use the measured
+limits. Chips require this field; gull-wing packages refuse it.
 
 The `density` level selects the A (most), B (nominal) or C (least) column. A
 gull-wing package whose `Smin` does not clear its maximum body width uses the
@@ -143,7 +148,8 @@ a two-pin package has only one land per row, so this check does not apply.
 The calculation also refuses reversed or out-of-range limits and tolerances, a
 missing or out-of-range gull-wing pitch, a missing pin count or one that is odd
 or outside 2 to 1024,
-chip inputs that carry gull-wing fields, terminals that meet inside the body, opposite lands that would meet after nanometer rounding,
+a missing or out-of-range chip `nominal_length_nm`, inputs that carry the other
+family's fields, terminals that meet inside the body, opposite lands that would meet after nanometer rounding,
 and lands that exceed the native footprint's size or coordinate limits. The
 actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
