@@ -376,6 +376,8 @@ fn failed_pick_keeps_the_folder_name_until_removed() {
     manager.poll(&mut session, &egui::Context::default());
     assert_eq!(manager.statuses["native-1"], pcbcraft_storage::library::NOT_A_LIBRARY);
     assert_eq!(manager.failed_names["native-1"], "my-parts");
+    assert_eq!(manager.display_name("native-1", None), "my-parts");
     manager.remove("native-1", &mut session);
     assert!(manager.failed_names.is_empty());
+    assert_eq!(manager.display_name("native-1", None), "native-1");
 }

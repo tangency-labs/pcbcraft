@@ -116,6 +116,15 @@ impl Sources {
         }
     }
 
+    /// Name to show for a source: its catalog name, then its registered name, then the folder
+    /// name of a first read that failed, and only then the internal source ID.
+    pub(super) fn display_name<'a>(&'a self, id: &'a str, catalog_name: Option<&'a str>) -> &'a str {
+        catalog_name
+            .or_else(|| self.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|name| !name.is_empty()))
+            .or_else(|| self.failed_names.get(id).map(String::as_str))
+            .unwrap_or(id)
+    }
+
     /// Include unavailable and pending registrations in the limit, so repeated failed additions
     /// cannot grow personal settings or the manager list beyond the catalog's source bound.
     pub(super) fn can_add(&self, session: &pcbcraft_engine::Session) -> bool {

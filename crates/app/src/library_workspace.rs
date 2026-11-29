@@ -757,13 +757,11 @@ impl PcbApp {
             target.library = Some(state);
         }
     }
-    /// Name a source row shows: the loaded library's name, else the name it was registered
-    /// with, else its source ID (a missing or failed folder without a name).
+    /// Name a source row shows, as [`crate::native_sources::Sources::display_name`] resolves it: the
+    /// loaded library's name, its registered name, the folder name of a failed first read, and
+    /// only then its source ID.
     fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
-        data.and_then(|s| s["name"].as_str())
-            .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
-            .or_else(|| self.library_sources.failed_names.get(id).map(String::as_str))
-            .unwrap_or(id)
+        self.library_sources.display_name(id, data.and_then(|s| s["name"].as_str()))
     }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
     /// Within each group, sources are ordered by their shown name, case-insensitively.
@@ -910,10 +908,7 @@ impl PcbApp {
         };
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == source);
         let registration = self.library_sources.registered.iter().find(|r| r.source == source);
-        chrome::title(
-            ui,
-            data.and_then(|s| s["name"].as_str()).or_else(|| registration.map(|r| r.name.as_str()).filter(|s| !s.is_empty())).unwrap_or(source),
-        );
+        chrome::title(ui, self.library_sources.display_name(source, data.and_then(|s| s["name"].as_str())));
         let builtin = data.is_some_and(|s| s["builtin"] == true);
         let kind = if builtin {
             "Built-in"
