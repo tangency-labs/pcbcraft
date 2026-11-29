@@ -2882,7 +2882,14 @@ impl PcbApp {
                         view.camera.request_fit();
                     }
                     self.home = false;
-                    self.dialog = Dialog::None;
+                    // A report draft is discarded only by its own Close or Escape; its generated
+                    // details now describe the opened project.
+                    let details = self.report_details();
+                    if let Dialog::Report(draft) = &mut self.dialog {
+                        draft.refresh_details(details);
+                    } else {
+                        self.dialog = Dialog::None;
+                    }
                     self.message = None;
                     self.file_notice = Some(self.files.open_notice());
                 }

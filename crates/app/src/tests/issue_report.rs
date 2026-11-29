@@ -170,3 +170,45 @@ fn a_backdrop_click_keeps_a_filled_draft() {
     h.run();
     assert!(h.query_by_label("Continue on GitHub").is_none());
 }
+
+/// A project open that completes while the report form is open keeps the typed draft. Its
+/// generated technical details move to the opened project, and text the user added stays.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_project_open_that_completes_keeps_the_draft_and_refreshes_its_details() {
+    let (_copy, project_json) = dual_led_copy();
+    let mut h = harness();
+    h.state_mut().open_report();
+    let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("the report form is open") };
+    assert!(draft.details.contains("Project: none"), "{}", draft.details);
+    draft.description = "Wire ends jump".into();
+    draft.details.push_str("\nSeen on a demo board");
+    // An open already running when the form opened, adopted by the next frame's poll.
+    let (ctx, revision) = (h.ctx.clone(), h.state().session.revision());
+    h.state_mut().files.open_startup_path(project_json, revision, &ctx).unwrap();
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("the completed open dropped the report draft") };
+    assert_eq!(draft.description, "Wire ends jump");
+    assert!(draft.details.contains("Screen: Schematic\n") && draft.details.contains("Project: open"), "{}", draft.details);
+    assert!(draft.details.ends_with("\nSeen on a demo board"), "{}", draft.details);
+}
+
+/// An action held until a file operation ends (here Open, after a Don't Save answer) also waits for
+/// an open report draft: it runs once the form is closed, never in place of it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_held_project_action_waits_for_the_report_draft() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.state_mut().open_report();
+    let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("the report form is open") };
+    draft.description = "Wire ends jump".into();
+    h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Open));
+    h.run();
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("the held Open replaced the report draft") };
+    assert_eq!(draft.description, "Wire ends jump");
+    click(&mut h, "Close");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::OpenLocation), "the held Open runs once the form is closed");
+}

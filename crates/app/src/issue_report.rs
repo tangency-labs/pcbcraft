@@ -26,6 +26,9 @@ pub(crate) struct Draft {
     pub steps: String,
     pub expected: String,
     pub details: String,
+    /// The technical details as the app last generated them, so a refresh can find and replace
+    /// them inside text the user added to.
+    generated: String,
     /// What the last Copy or Continue did, shown under the actions.
     pub notice: Option<&'static str>,
 }
@@ -40,7 +43,20 @@ pub(crate) enum Outcome {
 impl Draft {
     /// Start a draft with generated technical details the user can review and edit.
     pub fn new(details: String) -> Self {
-        Self { details: limited(&details, MAX_FIELD), ..Self::default() }
+        let details = limited(&details, MAX_FIELD);
+        Self { generated: details.clone(), details, ..Self::default() }
+    }
+
+    /// Replace the generated technical details with `details` after the app state they describe
+    /// changed, such as a project open completing while the form is open. Text the user added
+    /// around them is kept; details the user rewrote are left as they are.
+    pub fn refresh_details(&mut self, details: String) {
+        let details = limited(&details, MAX_FIELD);
+        if let Some(at) = self.details.find(&self.generated) {
+            self.details.replace_range(at..at + self.generated.len(), &details);
+            self.details = limited(&self.details, MAX_FIELD);
+        }
+        self.generated = details;
     }
 
     /// The issue title: the summary, else the description's first line, else a plain label.
@@ -219,6 +235,18 @@ mod tests {
         let (url, _) = issue_url("t", &"x".repeat(edge - 1));
         assert!(SIGN_IN_PREFIX.len() + encode(&url).len() <= MAX_SIGN_IN_URL);
         assert!(!fits(edge));
+    }
+
+    /// A refresh replaces only the generated details: added notes stay, rewritten details stay.
+    #[test]
+    fn a_refresh_replaces_only_the_generated_details() {
+        let mut draft = Draft::new("Screen: Home\nProject: none".into());
+        draft.details.push_str("\nSeen on a demo board");
+        draft.refresh_details("Screen: Schematic\nProject: open".into());
+        assert_eq!(draft.details, "Screen: Schematic\nProject: open\nSeen on a demo board");
+        draft.details = "Written by hand".into();
+        draft.refresh_details("Screen: PCB Layout\nProject: open".into());
+        assert_eq!(draft.details, "Written by hand");
     }
 
     /// The details keep their characters but cannot close the fenced block early.
