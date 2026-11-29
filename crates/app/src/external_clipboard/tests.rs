@@ -133,16 +133,15 @@ fn a_dialog_dropdown_reopened_after_a_click_in_the_dialog_stays_on_top() {
     h.run();
     h.event(Event::Paste("A\nB".into()));
     h.run();
-    let global = |h: &egui_kittest::Harness<'_, PcbApp>| matches!(&h.state().dialog, Dialog::ExternalPasteOptions(d) if d.global);
     let scope = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Scope").rect().center();
     same_frame_click(&mut h, scope);
     let option = h.query_all_by_label("Global").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
-    assert!(global(&h), "the first open takes the pick");
+    assert!(matches!(&h.state().dialog, Dialog::ExternalPasteOptions(d) if d.global), "the first open selects Global");
     let spacing = h.get_by_label("Spacing").rect().center();
     same_frame_click(&mut h, spacing);
     same_frame_click(&mut h, scope);
     let option = h.query_all_by_label("Local").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
-    assert!(!global(&h), "the reopened list was hidden behind the dialog and the pick missed it");
+    assert!(matches!(&h.state().dialog, Dialog::ExternalPasteOptions(d) if !d.global), "the reopened list selects Local and keeps the dialog open");
 }
