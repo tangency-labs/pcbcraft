@@ -107,7 +107,7 @@ fn annotate_reviews_project_or_current_sheet_and_applies_one_undo_step() {
 fn annotate_refuses_a_stale_or_replaced_preview_and_changes_nothing() {
     let (mut h, sheets) = fixture();
     open(&mut h);
-    // Another client edits the design while the review is open.
+    // An edit reaches the session behind the open review (the desktop editor refuses its own).
     h.state_mut().session.apply("project.rename", &json!({"name":"Renamed"})).unwrap();
     h.run();
     let after_edit = h.state().session.snapshot().unwrap();
@@ -122,7 +122,7 @@ fn annotate_refuses_a_stale_or_replaced_preview_and_changes_nothing() {
     h.get_by_label(&format!("R? → R2 · {}", sheets.shown));
     assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
 
-    // Another client's preview replaces this dialog's token without changing the revision.
+    // A preview made behind the review replaces its token without changing the revision.
     h.state_mut().session.execute(pcbcraft_engine::annotation::PREVIEW, &json!({})).unwrap();
     click(&mut h, "Annotate");
     h.get_by_label("Another preview replaced this one. Preview again before annotating.");
@@ -170,7 +170,7 @@ fn annotate_says_when_nothing_needs_numbers_and_close_changes_nothing() {
     click(&mut h, "Close");
     let annotated = h.state().session.snapshot().unwrap();
     open(&mut h);
-    h.get_by_label("Every part in this scope already has a designator. Nothing to annotate.");
+    h.get_by_label("Every part in this scope already has a designator.");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     click(&mut h, "Annotate");
     assert!(Arc::ptr_eq(&annotated, &h.state().session.snapshot().unwrap()));

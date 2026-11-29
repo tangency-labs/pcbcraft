@@ -247,7 +247,7 @@ fn review(project: &Project, reply: &Value) -> Option<Review> {
         }
     }
     if renames == 0 && errors.is_empty() {
-        report.push(message(form::Kind::Info, "Every part in this scope already has a designator. Nothing to annotate.".into()));
+        report.push(message(form::Kind::Info, "Every part in this scope already has a designator.".into()));
     }
     Some(Review { token, revision, renames, errors: errors.len(), report })
 }
