@@ -56,6 +56,11 @@ pub(crate) enum Tool {
         /// Pointer-to-anchor offset for a held drag; keyboard pickup finishes on a click.
         drag: Option<Vec2>,
     },
+    /// A new free text note follows the pointer until a click places it.
+    Text {
+        text: pcbcraft_engine::sheet_text::Text,
+        revision: u64,
+    },
     SheetGesture {
         drag: Box<crate::hierarchy::Drag>,
         revision: u64,
@@ -117,6 +122,7 @@ impl Tool {
             Self::NoConnect { revision, .. }
             | Self::Field { revision, .. }
             | Self::NetLabel { revision, .. }
+            | Self::Text { revision, .. }
             | Self::SheetGesture { revision, .. }
             | Self::Hierarchy { revision, .. }
             | Self::PlaceSymbol { revision, .. }
@@ -148,6 +154,10 @@ pub(crate) enum Click {
     NetLabelDrag(pcbcraft_engine::net_labels::Label, Vec2),
     NetLabelCancel,
     NetLabelRotate(u16),
+    TextCommit(pcbcraft_engine::sheet_text::Text),
+    TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
+    TextCancel,
+    TextRotate,
     GrabSheetGesture(Box<crate::hierarchy::Drag>),
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
@@ -445,6 +455,11 @@ pub(crate) fn show(
     } else {
         None
     };
+    let text_pointer = if matches!(&tool, Some(Tool::Text { .. })) {
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
+    } else {
+        None
+    };
     let net_label_preview = if let (Some(Tool::NetLabel { label, .. }), Some(pose)) = (&tool, label_placement)
         && label.id != 0
     {
@@ -524,6 +539,7 @@ pub(crate) fn show(
     overlap_index.paint(ui, response.id, project, camera, rect);
     crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
     crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, editing);
+    crate::sheet_text::paint(ui, rect, camera, project, tool.as_ref(), text_pointer, selected);
     crate::hierarchy::paint(&painter, rect, camera, project, tool.as_ref(), response.hover_pos().filter(|_| filters.sheets), selected_hierarchy);
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag
@@ -623,6 +639,10 @@ pub(crate) fn show(
 
     if let Some(click) =
         crate::net_labels::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+    {
+        return click;
+    }
+    if let Some(click) = crate::sheet_text::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
     {
         return click;
     }
@@ -1171,6 +1191,7 @@ pub(crate) fn show(
         Tool::NoConnect { .. }
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
+        | Tool::Text { .. }
         | Tool::SheetGesture { .. }
         | Tool::Hierarchy { .. }
         | Tool::Move { .. }

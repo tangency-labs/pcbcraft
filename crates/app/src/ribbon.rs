@@ -118,7 +118,7 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool(Action::Symbol, "Symbol", Icon::Symbol, "Add symbol (A)", "A"),
             tool(Action::Ground, "Ground", Icon::Ground, "Place ground", ""),
-            tool(Action::Text, "Text", Icon::Text, "Text placement is not available yet.", "T"),
+            tool(Action::Text, "Text", Icon::Text, "Place text (T)", "T"),
         ],
         extras: &[],
     },
@@ -214,6 +214,7 @@ impl Action {
                 | Self::Rules
                 | Self::Ground
                 | Self::Label
+                | Self::Text
                 | Self::Symbol
                 | Self::Sources
                 | Self::Updates
@@ -288,6 +289,7 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some()
+                        || app.views.active.schematic.selection.single_text().is_some()
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
@@ -322,6 +324,7 @@ impl Action {
             Self::Subsheet => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Sheet, .. })),
             Self::Wire => matches!(app.views.active.schematic.tool, Some(Tool::Wire { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
+            Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
             Self::AutoHeal => app.preferences.auto_heal_wires,
             _ => false,
         }
@@ -390,6 +393,7 @@ impl PcbApp {
             Action::Symbol => self.parts.focus_search(),
             Action::Ground => self.begin_ground(ctx),
             Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
+            Action::Text => self.begin_text(),
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
             Action::MoveToNewSheet => self.begin_split_sheet(),
@@ -420,6 +424,19 @@ impl PcbApp {
                             source,
                             label,
                             if action == Action::Move { crate::net_labels::Action::Move } else { crate::net_labels::Action::Rotate },
+                        );
+                    }
+                } else if let Some(text) = self
+                    .views
+                    .active
+                    .snapshot(&self.session)
+                    .and_then(|p| p.texts().iter().find(|t| Some(t.id) == self.views.active.schematic.selection.single_text()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.text_action(
+                            source,
+                            text,
+                            if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
                         );
                     }
                 } else {

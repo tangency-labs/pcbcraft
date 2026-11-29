@@ -488,6 +488,9 @@ impl PcbApp {
             Dialog::NetLabel(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::Text(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::Footprint(edit) => {
                 self.views.bind(edit.source.view());
             }
