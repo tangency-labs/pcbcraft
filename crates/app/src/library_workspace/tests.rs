@@ -179,14 +179,14 @@ fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
     click(&mut h, "Refresh library");
     settle(&mut h);
     assert!(writable(&h), "the saved registration still says writable");
-    let reason =
-        "This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
+    let reason = "Delete library: This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
     assert!(h.get_by_label(reason).accesskit_node().is_disabled());
     assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
     assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
 }
 
-/// A disabled Sources tool names why in its tooltip and accessible name (#728): a folder
+/// A disabled Sources tool names why, after its own name, in its tooltip and accessible
+/// name (#728): a folder
 /// that did not load can only be removed, a library loaded without a folder has nothing to
 /// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
 /// no folder actions. Hovering the disabled Delete library shows the same text.
@@ -206,15 +206,15 @@ fn disabled_source_actions_name_their_reason() {
         h.run();
     }
     click(&mut h, "empty-folder");
-    let failed = "This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    let failed = "Delete library: This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
     assert!(h.get_by_label(failed).accesskit_node().is_disabled());
     assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
     h.get_by_label(failed).hover();
     h.run();
     assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
     click(&mut h, "Native Parts Demo");
-    assert!(h.get_by_label("Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
-    assert!(h.get_by_label("Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Delete library: Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Relocate: Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
     h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
         source: "example-parts".into(),
         path: empty.path().to_str().unwrap().into(),
@@ -222,24 +222,19 @@ fn disabled_source_actions_name_their_reason() {
         writable: false,
     });
     h.run();
-    assert!(h.get_by_label("This library folder is read-only, so it cannot be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Delete library: This library folder is read-only").accesskit_node().is_disabled());
     assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
     click(&mut h, "Built-in");
     click(&mut h, "Basic components");
-    for reason in [
-        "Built-in libraries ship with PCBcraft and need no refresh",
-        "Built-in libraries have no folder to relocate",
-        "Built-in libraries cannot be removed",
-        "Built-in libraries cannot be deleted",
-    ] {
-        assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Built-in libraries are read-only")).accesskit_node().is_disabled());
     }
     click(&mut h, "Native Parts Demo");
     let generation = h.state().session.libraries().generation();
     let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
     h.run();
-    for tool in ["Refresh", "Relocate", "Remove", "Delete"] {
-        assert!(h.get_by_label(&format!("{tool} after the current library operation finishes")).accesskit_node().is_disabled());
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Wait for the current library operation to finish")).accesskit_node().is_disabled());
     }
 }
 

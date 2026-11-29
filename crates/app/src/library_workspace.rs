@@ -241,24 +241,24 @@ impl PcbApp {
                 Action::Refresh,
                 ToolIcon::LibraryRefresh,
                 "Refresh",
-                refresh.unwrap_or(if crate::IN_BROWSER { "Reopen library" } else { "Refresh library" }),
+                refresh.as_deref().unwrap_or(if crate::IN_BROWSER { "Reopen library" } else { "Refresh library" }),
                 refresh.is_none(),
             ),
             (
                 Action::Relocate,
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Relocate),
                 "Relocate",
-                relocate.unwrap_or("Relocate library"),
+                relocate.as_deref().unwrap_or("Relocate library"),
                 relocate.is_none(),
             ),
             (
                 Action::Remove,
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Remove),
                 "Remove",
-                remove.unwrap_or("Remove library registration"),
+                remove.as_deref().unwrap_or("Remove library registration"),
                 remove.is_none(),
             ),
-            (Action::Delete, ToolIcon::Delete, "Delete library", delete.unwrap_or("Delete library folder"), delete.is_none()),
+            (Action::Delete, ToolIcon::Delete, "Delete library", delete.as_deref().unwrap_or("Delete library folder"), delete.is_none()),
         ];
         let layouts = [
             (Action::Split, ToolIcon::SplitView, "Split", "Split Library workspace", true),
@@ -440,73 +440,55 @@ impl PcbApp {
             self.message = self.library_source_action(ui.ctx(), action, source).err();
         }
     }
-    /// Why a Sources tool cannot act on the selected source, or `None` when it can. Each text
-    /// names its own tool, because the ribbon keys its buttons by this text. A folder that did
-    /// not load cannot be deleted, even when its saved registration says writable; a remembered
-    /// one can still be relocated or removed. Delete also needs a writable folder registered on
-    /// this desktop. `library_source_action` and `begin_library_delete` check again when it runs.
-    fn source_action_refusal(&self, action: Action, source: Option<&str>) -> Option<&'static str> {
-        let tool = match action {
-            Action::Refresh => 0,
-            Action::Relocate => 1,
-            Action::Remove => 2,
-            Action::Delete => 3,
+    /// Why a Sources tool cannot act on the selected source, or `None` when it can. The ribbon
+    /// uses the text as the tool's tooltip, accessible name and key, so it starts with the
+    /// tool's name: a screen reader names the action, and each tool's text stays unique. A
+    /// folder that did not load cannot be deleted, even when its saved registration says
+    /// writable; a remembered one can still be relocated or removed. Delete also needs a
+    /// writable folder registered on this desktop. `library_source_action` and
+    /// `begin_library_delete` check again when the tool runs.
+    fn source_action_refusal(&self, action: Action, source: Option<&str>) -> Option<String> {
+        let name = match action {
+            Action::Refresh => "Refresh",
+            Action::Relocate => "Relocate",
+            Action::Remove => "Remove",
+            Action::Delete => "Delete library",
             _ => return None,
         };
         let Some(id) = source else {
-            return Some(
-                [
-                    "Select a library to refresh it",
-                    "Select a library to relocate it",
-                    "Select a library to remove it",
-                    "Select a library to delete it",
-                ][tool],
-            );
+            return Some(format!("{name}: Select a library first"));
         };
         let loaded = self.session.libraries().inspect();
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == id);
         let registration = self.library_sources.registered.iter().find(|r| r.source == id && !r.path.is_empty());
         // Checked after the busy test: an idle source missing from the catalog failed to load.
         let failed = !data.is_some_and(|s| s["available"] == true);
-        if data.is_some_and(|s| s["builtin"] == true) {
-            Some(
-                [
-                    "Built-in libraries ship with PCBcraft and need no refresh",
-                    "Built-in libraries have no folder to relocate",
-                    "Built-in libraries cannot be removed",
-                    "Built-in libraries cannot be deleted",
-                ][tool],
-            )
+        let reason = if data.is_some_and(|s| s["builtin"] == true) {
+            "Built-in libraries are read-only"
         } else if crate::IN_BROWSER && matches!(action, Action::Relocate | Action::Delete) {
-            Some(if matches!(action, Action::Delete) { "Delete library needs the desktop app" } else { "Relocate library needs the desktop app" })
+            "Needs the desktop app"
         } else if self.library_sources.busy() || self.library_mutation_busy() {
-            Some(
-                [
-                    "Refresh after the current library operation finishes",
-                    "Relocate after the current library operation finishes",
-                    "Remove after the current library operation finishes",
-                    "Delete after the current library operation finishes",
-                ][tool],
-            )
+            "Wait for the current library operation to finish"
         } else if matches!(action, Action::Relocate) && registration.is_none() {
-            Some(if failed {
+            if failed {
                 "This folder did not load as a library. Use Refresh to choose its folder again, or Remove to take it off the list."
             } else {
                 "Only libraries added from a folder can be relocated"
-            })
+            }
         } else if matches!(action, Action::Delete) && (failed || !registration.is_some_and(|r| r.writable)) {
-            Some(if failed && registration.is_some() {
+            if failed && registration.is_some() {
                 "This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed."
             } else if failed {
                 "This folder did not load as a library. Use Remove to take it off the list; no files are changed."
             } else if registration.is_none() {
                 "Only libraries added from a folder can be deleted"
             } else {
-                "This library folder is read-only, so it cannot be deleted"
-            })
+                "This library folder is read-only"
+            }
         } else {
-            None
-        }
+            return None;
+        };
+        Some(format!("{name}: {reason}"))
     }
     /// Execute a source action after the presentation pass, with availability checked again.
     fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
