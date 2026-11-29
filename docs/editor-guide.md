@@ -422,7 +422,10 @@ survive split and detached layouts, and are kept in local project arrangements.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
-controls and panel style for Properties.
+controls and panel style for Properties. **Preferences → Appearance → Panel placement**
+chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
+in a split view. **Window edges** uses the full window, while **Focused pane** keeps
+the panels inside the focused pane.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or

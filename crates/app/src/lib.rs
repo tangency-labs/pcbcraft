@@ -1744,8 +1744,7 @@ impl PcbApp {
             self.set_view_snap(id, snap);
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
-            self.cancel_copper_pour(target);
-            self.repaint_editors(ui.ctx());
+            self.cancel_copper_pour(ui.ctx(), target);
         }
         self.preferences.units = unit;
     }
@@ -2360,9 +2359,9 @@ impl PcbApp {
             }
             if !self.views.active.board.editing_footprint() {
                 if pressed(&REMOVE_POURS) {
-                    self.unfill_zones();
+                    self.unfill_zones(ctx);
                 } else if pressed(&POUR_COPPER) {
-                    self.refill_zones();
+                    self.refill_zones(ctx);
                 }
             }
             if pressed(&PLACE_VIA) {
@@ -2896,7 +2895,7 @@ impl PcbApp {
                 project_files::Update::Opened => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
-                        view.camera.request_fit();
+                        view.fit_opened_project();
                     }
                     self.home = false;
                     // A report draft is discarded only by its own Close or Escape; its generated

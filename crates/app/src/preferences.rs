@@ -104,6 +104,14 @@ pub enum PaperBackground {
     Uniform,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPlacement {
+    #[default]
+    WindowEdges,
+    FocusedPane,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -163,6 +171,7 @@ pub struct Preferences {
     /// the window edge and each other. Cards placed over the canvas always float, and each view
     /// retains its own dock side and floating positions.
     pub panel_style: PanelStyle,
+    pub panel_placement: PanelPlacement,
     /// Minutes between recovery snapshots of unsaved work, one of
     /// [`INTERVAL_MINUTES`]. They go to the recovery recorder, not the ordinary project save.
     /// 0, the default, attaches no recorder and records nothing; a long synchronous GUI edit
@@ -200,6 +209,7 @@ impl Default for Preferences {
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
+            panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
             save_to_project_minutes: 0,
         }
@@ -549,6 +559,7 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.board_grid_style = defaults.board_grid_style;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
+            preferences.panel_placement = defaults.panel_placement;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
@@ -680,6 +691,13 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Floating separates the ribbon and panels into cards. Compact joins them to the window edge and each other. Cards over the canvas stay floating.",
         );
+        settings::row_with_keywords(ui, "Panel placement", &["split", "pane", "window", "edges", "3d"], |ui| {
+            settings::segmented(
+                ui,
+                &mut preferences.panel_placement,
+                &[(PanelPlacement::WindowEdges, "Window edges"), (PanelPlacement::FocusedPane, "Focused pane")],
+            );
+        });
     });
     settings::section(ui, "Canvas", |ui| {
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
@@ -887,6 +905,7 @@ mod tests {
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 1,
         };
@@ -894,6 +913,7 @@ mod tests {
             let preferences = Preferences { board_grid_style: style, ..preferences };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
+        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -1041,6 +1061,7 @@ mod tests {
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 10,
         };
