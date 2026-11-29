@@ -741,6 +741,15 @@ impl Outline {
         !crosses && gap >= clearance_nm as f64 && self.contains(contour)
     }
 
+    /// Group closed outline polygons whose boundaries meet, as used by the board containment test.
+    pub(super) fn closed_components(&self) -> Vec<Vec<&[Point]>> {
+        let mut components = vec![Vec::new(); self.component_count];
+        for (polygon, &component) in self.polygons.iter().zip(&self.component) {
+            components[component].push(polygon.as_slice());
+        }
+        components
+    }
+
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
