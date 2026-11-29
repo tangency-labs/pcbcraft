@@ -21,6 +21,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
+          import itertools
           import json
           import os
           import re
@@ -36,10 +37,37 @@ jobs:
               "area: agents": r"\bmcp\b",
               "area: checks": r"\b(?:drc|erc)\b",
               "area: interchange": r"\b(?:kicad|altium|eagle)\b.*\b(?:import|export)\w*\b|\b(?:import|export)\w*\b.*\b(?:kicad|altium|eagle)\b",
-              "area: libraries": r"\b(?:parts library|library browser|symbol editor|footprint editor)\b",
+              "area: libraries": r"^librar(?:y|ies)\s*:|\b(?:parts library|library browser|symbol editor|footprint editor)\b",
               "area: pcb layout": r"\b(?:update pcb|pcb layout|board editor)\b",
               "area: schematic": r"\b(?:schematics?|sheet editor)\b",
           }
+
+          issue_ref = r"#[1-9][0-9]{0,9}"
+          part_of = re.compile(
+              rf" {{0,3}}part of[ \t]+{issue_ref}"
+              rf"(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+){issue_ref})*\.?[ \t]*",
+              re.IGNORECASE,
+          )
+
+          def partial_issue_numbers(body):
+              """Read standalone Part of lines outside comments and fenced code blocks."""
+              numbers = set()
+              fence = None
+              body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
+              for line in body.splitlines():
+                  marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+                  if marker:
+                      run, rest = marker.groups()
+                      if fence is None:
+                          fence = run
+                      elif run.startswith(fence) and not rest.strip():
+                          fence = None
+                  elif fence is None and part_of.fullmatch(line):
+                      for ref in re.findall(issue_ref, line):
+                          number = int(ref[1:])
+                          if number not in numbers:
+                              numbers.add(number)
+                              yield number
 
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
               event = json.load(source)
@@ -49,7 +77,8 @@ jobs:
           repository = os.environ["GITHUB_REPOSITORY"]
           title = item["title"].lower()
           existing = {label["name"] for label in item["labels"]}
-          linked = set()
+          closing_labels = set()
+          partial_labels = set()
 
           if pr is not None:
               owner, name = repository.split("/", 1)
@@ -58,7 +87,7 @@ jobs:
                   repository(owner: $owner, name: $name) {
                     pullRequest(number: $number) {
                       closingIssuesReferences(first: 20) {
-                        nodes { repository { nameWithOwner } labels(first: 50) { nodes { name } } }
+                        nodes { number repository { nameWithOwner } labels(first: 50) { nodes { name } } }
                       }
                     }
                   }
@@ -70,15 +99,33 @@ jobs:
                   text=True,
               )
               issues = json.loads(result)["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]
+              closing_numbers = set()
               for issue in issues:
                   if issue["repository"]["nameWithOwner"].lower() == repository.lower():
-                      linked.update(label["name"] for label in issue["labels"]["nodes"])
+                      closing_numbers.add(issue["number"])
+                      closing_labels.update(label["name"] for label in issue["labels"]["nodes"])
+
+              # Bound API reads and use only numeric issue references in this repository.
+              partial_numbers = (n for n in partial_issue_numbers(pr.get("body") or "") if n not in closing_numbers)
+              for issue_number in itertools.islice(partial_numbers, 20):
+                  result = subprocess.run(
+                      ["gh", "api", f"repos/{repository}/issues/{issue_number}"],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if result.returncode:
+                      if result.stderr.rstrip().endswith("(HTTP 404)"):
+                          continue
+                      raise SystemExit(result.stderr)
+                  issue = json.loads(result.stdout)
+                  if "pull_request" not in issue:
+                      partial_labels.update(label["name"] for label in issue["labels"])
 
           labels = {label for label, pattern in areas.items() if re.search(pattern, title)}
-          labels.update(label for label in linked if label.startswith("area: "))
+          labels.update(label for label in closing_labels | partial_labels if label.startswith("area: "))
           if not existing.intersection(kinds):
               explicit = next((label for label, pattern in kinds.items() if re.search(pattern, title)), None)
-              inherited = linked.intersection(kinds)
+              inherited = closing_labels.intersection(kinds) or partial_labels.intersection(kinds)
               if explicit:
                   labels.add(explicit)
               elif len(inherited) == 1:
