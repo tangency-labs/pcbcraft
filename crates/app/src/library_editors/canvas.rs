@@ -850,6 +850,10 @@ impl Document {
         let mut drag_invalid: Option<Point> = None;
         let mut path_preview = None;
         let mut path_alignment = None;
+        // Objects the preview replaces, fixed while the drag tool is still active: the release
+        // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
+        let mut replaced = std::collections::BTreeSet::new();
+        let mut resizing = None;
         if let Some(point) = pointer.filter(|_| over && !path_cancelled) {
             let canvas = PathCanvas { camera: &self.camera, rect: area };
             let bypass = ui.input(|input| input.modifiers.alt);
@@ -910,6 +914,17 @@ impl Document {
                 }
                 _ => Vec::new(),
             };
+            match &self.tool {
+                Tool::Move { object, .. } | Tool::DragCourtyardVertex { object, .. } => {
+                    replaced.insert(*object);
+                }
+                Tool::ResizeShape { object, .. } => {
+                    replaced.insert(*object);
+                    resizing = Some(*object);
+                }
+                Tool::MoveGroup { objects, .. } => replaced.extend(objects.iter().copied()),
+                _ => {}
+            }
             if response.clicked() || response.drag_stopped() {
                 let result = match self.tool.clone() {
                     // A release that ends a drag with no live tool (Escape cancelled the move,
@@ -1227,12 +1242,14 @@ impl Document {
             .iter()
             .filter(|(_, p)| !is_courtyard(p) && filled(p))
             .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
-        let is_moving = |id: &u64| {
-            matches!(&self.tool, Tool::Move { object, .. } | Tool::DragCourtyardVertex { object, .. } | Tool::ResizeShape { object, .. } if object == id)
-                || matches!(&self.tool, Tool::MoveGroup { objects, .. } if objects.contains(id))
-        };
+        let is_moving = |id: &u64| replaced.contains(id);
+        // A resize preview replaces exactly one object, so it is painted in that object's place
+        // and keeps the fill ordering; only its handles go to the foreground below.
+        let resized_in_place = resizing.filter(|_| preview.len() == 1);
         for (id, p) in objects {
-            if (path_preview != Some(*id) && !is_moving(id)) || preview.is_empty() {
+            if resized_in_place == Some(*id) {
+                paint(&painter, &preview[0], &self.camera, area, true);
+            } else if (path_preview != Some(*id) && !is_moving(id)) || preview.is_empty() {
                 paint(&painter, p, &self.camera, area, self.selection.contains(id));
                 if self.selected == Some(*id)
                     && let Some(path) = DefinitionPath::of(p)
@@ -1252,10 +1269,11 @@ impl Document {
             }
         }
         for p in &preview {
-            paint(&painter, p, &self.camera, area, true);
-            if matches!(self.tool, Tool::ResizeShape { .. }) {
+            if resized_in_place.is_some() {
                 board::drawing_vertices(&painter, shape_handles::handles(p).into_iter().map(|(_, at)| self.camera.screen(at, area)));
+                continue;
             }
+            paint(&painter, p, &self.camera, area, true);
             if path_preview.is_some()
                 && let Some(path) = DefinitionPath::of(p)
             {
