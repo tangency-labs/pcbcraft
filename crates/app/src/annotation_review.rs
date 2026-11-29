@@ -110,7 +110,7 @@ impl PcbApp {
         let can_apply = current && !read_only && edit.review.as_ref().is_some_and(|review| review.renames > 0 && review.errors == 0);
         if stale != edit.stale {
             edit.stale = stale;
-            // A change made outside the dialog adds a line; settle it before the next click.
+            // An edit made outside the dialog changes the status; show it before the next click.
             self.repaint_editors(ctx);
         }
         let mut sheet_scope = edit.sheet_scope;
@@ -127,6 +127,8 @@ impl PcbApp {
                 options.push((true, label.as_str()));
             }
             settings::segmented(ui, &mut sheet_scope, &options);
+            let space = pcbcraft_chrome::Tokens::get().space_8;
+            ui.add_space(space);
             // One status row above the report, always present, so a changed state never
             // moves the report or pushes the reason out of the bounded body.
             ui.horizontal(|ui| {
@@ -141,6 +143,7 @@ impl PcbApp {
                     (None, None) => {}
                 }
             });
+            ui.add_space(space);
             if let Some(review) = &edit.review {
                 let messages: Vec<_> = review.report.iter().collect();
                 if form::report(ui, &messages, &mut edit.filters, false, true).copy {
