@@ -359,6 +359,9 @@ impl Project {
         let chosen: Vec<usize> = self.wires.iter().enumerate().filter(|(_, wire)| selected.contains(&wire.ordinal)).map(|(index, _)| index).collect();
         let scene = Scene::new(self);
         let mut routes = original.clone();
+        // The box around each route, refreshed whenever that route changes.
+        let frames: Vec<_> = original.iter().map(|route| bounds(route.iter().copied())).collect();
+        let mut boxes = frames.clone();
         let mut budget = WORK_BUDGET;
         let dense = || CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into());
         for _ in 0..PASSES {
@@ -370,20 +373,20 @@ impl Project {
                 }
                 // Every candidate stays inside this box, so only routes, obstacles, contacts
                 // and anchors reaching into it can touch or cross one.
-                let Some((low, high)) = bounds(current.iter().copied()) else { continue };
+                let Some((low, high)) = boxes[index] else { continue };
                 let margin = (CHANNEL_MARGIN + 1) * GRID_NM;
                 let (min, max) = (
                     Point { x_nm: low.x_nm.saturating_sub(margin), y_nm: low.y_nm.saturating_sub(margin) },
                     Point { x_nm: high.x_nm.saturating_add(margin), y_nm: high.y_nm.saturating_add(margin) },
                 );
-                let near = |route: &[Point]| {
-                    bounds(route.iter().copied())
+                let near = |other: usize| {
+                    boxes[other]
                         .is_some_and(|(low, high)| low.x_nm <= max.x_nm && high.x_nm >= min.x_nm && low.y_nm <= max.y_nm && high.y_nm >= min.y_nm)
                 };
                 let others: Vec<&[Point]> = routes
                     .iter()
                     .enumerate()
-                    .filter(|(other, route)| *other != index && route.len() >= 2 && near(route))
+                    .filter(|(other, route)| *other != index && route.len() >= 2 && near(*other))
                     .map(|(_, route)| route.as_slice())
                     .collect();
                 let local = scene.within(min, max);
@@ -411,6 +414,7 @@ impl Project {
                     .filter(|(score, _)| !score.blocked && *score < kept)
                     .min_by_key(|(score, _)| *score);
                 if let Some((_, path)) = best {
+                    boxes[index] = bounds(path.iter().copied());
                     routes[index] = path;
                     changed = true;
                 }
@@ -420,8 +424,7 @@ impl Project {
             }
         }
         // Only routes whose boxes meet can cross; those comparisons share the work bound.
-        let mut totals = |routes: &[Vec<Point>]| -> Result<Totals, CommandError> {
-            let boxes: Vec<_> = routes.iter().map(|route| bounds(route.iter().copied())).collect();
+        let mut totals = |routes: &[Vec<Point>], boxes: &[Option<(Point, Point)>]| -> Result<Totals, CommandError> {
             let mut totals = Totals::default();
             for &index in &chosen {
                 totals.bends += bends(&routes[index]);
@@ -445,7 +448,7 @@ impl Project {
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        Ok(Cleanup { before: totals(&original)?, after: totals(&routes)?, wires })
+        Ok(Cleanup { before: totals(&original, &frames)?, after: totals(&routes, &boxes)?, wires })
     }
 
     /// Apply a cleanup planned on this same project: each listed wire takes its new bends.
