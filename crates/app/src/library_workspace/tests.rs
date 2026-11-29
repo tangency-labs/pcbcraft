@@ -1049,3 +1049,19 @@ fn parts_library_file_menu_matches_the_project_state() {
         assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
     }
 }
+
+/// Library notices sit in the painted status bar at the bottom of the window, not in the
+/// unpainted band under the ribbon, and the next Parts Library action replaces an old one
+/// so it no longer looks current (#614).
+#[test]
+fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
+    let mut h = fixture(1400.);
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    let notice = h.get_by_label("Old library error").rect();
+    assert!(notice.top() > 950. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Refresh library");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library error").is_none());
+}

@@ -190,18 +190,17 @@ impl PcbApp {
                 loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
             sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
             sources.extend(self.library_sources.statuses.keys().cloned());
+            // Messages live in the painted status bar, as in the schematic and board; the band
+            // under the ribbon has no surface of its own.
+            let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
             shell::status_bar(
                 ui,
                 |ui| {
                     ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
+                    shell::status_message(ui, message, notice);
                 },
                 |_| {},
             );
-            if let Some(message) = self.message.as_ref() {
-                ui.label(egui::RichText::new(message).color(pcbcraft_chrome::Tokens::get().error));
-            } else if let Some(notice) = self.library_editors.notice() {
-                ui.label(notice);
-            }
             let area = ui.available_rect_before_wrap();
             self.editor_workspace(ui, area);
             #[cfg(not(target_arch = "wasm32"))]
@@ -400,6 +399,11 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        }
+        // A new action replaces the previous library notice, so an old result or error never
+        // looks current; the action sets its own notice or message when it has something to say.
+        if acquisition.is_some() || authoring_action.is_some() || action.is_some() {
+            self.library_editors.notice = None;
         }
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder).err();

@@ -2098,3 +2098,21 @@ fn definition_menus_separate_file_operations_from_library_actions() {
         }
     }
 }
+
+/// A menu choice or shortcut in a symbol or footprint editor replaces an older shell message
+/// and library notice, and the editor shows messages in its bottom status bar (#614).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editor_messages_are_in_the_status_bar_and_replaced_by_the_next_intent() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some("Open or create a project to use this workspace.".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let message = h.get_by_label("Open or create a project to use this workspace.").rect();
+    assert!(message.top() > 900. - 48., "message drawn at {message:?}, not in the bottom status bar");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Open or create a project to use this workspace.").is_none());
+}
