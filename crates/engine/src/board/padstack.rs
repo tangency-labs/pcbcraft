@@ -63,11 +63,6 @@ impl LandGeometry {
         })
     }
 
-    /// Check whether a centered circular opening has a positive ring.
-    fn encloses_circular_drill(self, diameter_nm: i64) -> bool {
-        diameter_nm > 0 && diameter_nm < self.width_nm.min(self.height_nm)
-    }
-
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
         PadLand {
@@ -93,7 +88,13 @@ pub struct PlatedPadStack {
 impl PlatedPadStack {
     /// Validate both lands against the same local center and finished circular hole.
     pub fn new(center: Point, default_land: LandGeometry, opposite_land: Option<LandGeometry>, drill_nm: i64) -> Result<Self, &'static str> {
-        let valid = |land: LandGeometry| land.valid(center) && land.encloses_circular_drill(drill_nm);
+        let valid = |land: LandGeometry| {
+            // Integer rotation can round the projected land in either direction.
+            land.valid(center)
+                && drill_nm > 0
+                && drill_nm < land.width_nm.min(land.height_nm)
+                && land.place(center, &|point| point).contour().boundary_margin_nm(center) > drill_nm as f64 / 2.
+        };
         if !valid(default_land) {
             return Err("the default copper land must enclose the plated drill with a positive annular ring");
         }

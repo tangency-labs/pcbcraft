@@ -305,8 +305,12 @@ impl RectPad {
         let land = self.land();
         match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper) {
             (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
-            (CopperBinding::AllCopper, Some(diameter), None, opposite) => {
-                opposite != Some(land) && super::padstack::PlatedPadStack::new(self.center, land, opposite, diameter).is_ok()
+            // Keep the authored-dimension check for uniform pads saved by older versions.
+            (CopperBinding::AllCopper, Some(diameter), None, None) => {
+                land.valid(self.center) && diameter > 0 && diameter < self.width_nm.min(self.height_nm)
+            }
+            (CopperBinding::AllCopper, Some(diameter), None, Some(opposite)) => {
+                opposite != land && super::padstack::PlatedPadStack::new(self.center, land, Some(opposite), diameter).is_ok()
             }
             (CopperBinding::AllCopper, None, Some(slot), None) => land.valid(self.center) && self.encloses_slot(slot),
             _ => false,

@@ -289,7 +289,7 @@ pub(super) struct Land {
 impl Land {
     /// Minimum ring at a centered round drill on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
-        self.asymmetric_drill_nm.map(|drill| (self.size_nm.0.min(self.size_nm.1) - drill) as f64 / 2.)
+        self.asymmetric_drill_nm.map(|drill| self.contour().boundary_margin_nm(self.center) - drill as f64 / 2.)
     }
 
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
@@ -338,7 +338,7 @@ impl<'a> BoardView<'a> {
         let footprint = &mut board.footprints[index];
         (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) = (position.x_nm, position.y_nm, rotation, bottom);
         let Some(after) = next.board_view(self.target) else { return Ok(Vec::new()) };
-        Ok(carry(self, after, &BTreeSet::from([id.to_owned()])))
+        carry(self, after, &BTreeSet::from([id.to_owned()])).map_err(str::to_owned)
     }
 
     /// Resolve one unambiguous intended net per copper island, including explicit isolated vias
@@ -1010,6 +1010,7 @@ struct CarryPad {
     max_y: f64,
     from: [Point; 4],
     to: Option<[Point; 4]>,
+    changed_contour: Option<PadContour>,
     contour: PadContour,
 }
 
@@ -1035,7 +1036,7 @@ impl CarryIndex {
             key.1 = true;
             let opposite = land.asymmetric_drill_nm.and_then(|_| new.get(&key));
             for layer in &land.layers {
-                let to = normal.into_iter().chain(opposite).find(|moved| moved.layers.contains(layer)).map(|moved| moved.corners);
+                let destination = normal.into_iter().chain(opposite).find(|moved| moved.layers.contains(layer));
                 grouped.entry(*layer).or_default().push(CarryPad {
                     order,
                     min_x,
@@ -1043,7 +1044,8 @@ impl CarryIndex {
                     max_x,
                     max_y,
                     from: land.corners,
-                    to,
+                    to: destination.map(|moved| moved.corners),
+                    changed_contour: destination.filter(|moved| moved.opposite != land.opposite).map(Land::contour),
                     contour: contour.clone(),
                 });
             }
@@ -1069,8 +1071,8 @@ impl CarryIndex {
     }
 
     /// Resolve a track endpoint against the first matching moved pad on its layer.
-    fn follow(&self, track: &Track, end: Point) -> Point {
-        let Some(layer_pads) = self.by_layer.get(&track.layer) else { return end };
+    fn follow(&self, track: &Track, end: Point) -> Result<Point, &'static str> {
+        let Some(layer_pads) = self.by_layer.get(&track.layer) else { return Ok(end) };
         let radius = track.width_nm as f64 / 2.;
         let x = end.x_nm as f64;
         let y = end.y_nm as f64;
@@ -1091,10 +1093,12 @@ impl CarryIndex {
                 best = Some((pad.order, pad));
             }
         }
-        match best {
-            Some((_, pad)) => pad.to.map_or(end, |to| reframe(end, &pad.from, &to)),
-            None => end,
+        let Some((_, pad)) = best else { return Ok(end) };
+        let at = pad.to.map_or(end, |to| reframe(end, &pad.from, &to));
+        if pad.changed_contour.as_ref().is_some_and(|contour| !contour.overlaps_segment(at, at, radius)) {
+            return Err("this flip would disconnect an attached track from its pad");
         }
+        Ok(at)
     }
 }
 
@@ -1179,7 +1183,8 @@ impl CarryPass {
         let tracks = old_view.tracks();
         let end_index = self.track_next.saturating_add(budget).min(tracks.len());
         for track in &tracks[self.track_next..end_index] {
-            let (start, end) = (index.follow(track, track.start), index.follow(track, track.end));
+            let start = index.follow(track, track.start).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
+            let end = index.follow(track, track.end).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
             if (start, end) != (track.start, track.end) {
                 let moved_track = Track { start, end, ..track.clone() };
                 moved_track.validate().map_err(|_| CommandError::InvalidParams("this move would collapse or overextend an attached track".into()))?;
@@ -1210,22 +1215,23 @@ impl CarryPass {
 /// overlapped one of their pads on the track's layer keeps its place on that pad; the rest of
 /// the track stretches. An end whose pad no longer reaches the track's layer, such as an SMD
 /// pad flipped to the other side, stays where it was. Only tracks that change are returned.
-pub(super) fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<Track> {
+fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Result<Vec<Track>, &'static str> {
     let old = carrying_lands(before, moved);
     if old.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let new: BTreeMap<_, _> =
         lands(after).into_iter().filter(|land| moved.contains(&land.key.0)).map(|land| ((land.key.clone(), land.opposite), land)).collect();
     let index = CarryIndex::new(old, &new);
-    before
-        .tracks()
-        .iter()
-        .filter_map(|track| {
-            let (start, end) = (index.follow(track, track.start), index.follow(track, track.end));
-            ((start, end) != (track.start, track.end)).then(|| Track { start, end, ..track.clone() })
-        })
-        .collect()
+    let mut carried = Vec::new();
+    for track in before.tracks() {
+        let start = index.follow(track, track.start)?;
+        let end = index.follow(track, track.end)?;
+        if (start, end) != (track.start, track.end) {
+            carried.push(Track { start, end, ..track.clone() });
+        }
+    }
+    Ok(carried)
 }
 
 /// Capture moved pad contours once for contact-preserving footprint/group translation.
@@ -1279,7 +1285,7 @@ pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSe
 fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<BTreeSet<Uuid>, CommandError> {
     let Some(target) = before.board_target() else { return Ok(BTreeSet::new()) };
     let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(BTreeSet::new()) };
-    let carried = carry(old, new, moved);
+    let carried = carry(old, new, moved).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
     for track in &carried {
         track.validate().map_err(|_| CommandError::InvalidParams("this move would collapse or overextend an attached track".into()))?;
     }

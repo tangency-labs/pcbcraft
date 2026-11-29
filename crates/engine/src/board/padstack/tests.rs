@@ -63,16 +63,8 @@ fn rejects_invalid_opposite_geometry_and_unsafe_placement() {
     assert_eq!(resolved.copper_land_on(*front), resolved.copper_land_on(*back));
 }
 
-/// Place a v8 library footprint through ordinary commands, reopen without the library source,
-/// and verify that routing and manufacturing use the effective lands of one physical pad.
-#[test]
-fn native_opposite_land_survives_offline_reopen_and_drills_once() {
-    use crate::board::{
-        definition::{PADSTACK_FORMAT, basic_components, read_saved, write_saved},
-        drc::tests::outline,
-        track::{CopperItems, islands_with_arcs, lands},
-    };
-    use crate::persistence::{decode_packed, encode_packed};
+fn placed_padstack() -> crate::Session {
+    use crate::board::definition::{PADSTACK_FORMAT, basic_components, read_saved, write_saved};
     use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session};
     use serde_json::json;
 
@@ -117,6 +109,51 @@ fn native_opposite_land_survives_offline_reopen_and_drills_once() {
     session
         .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":session.revision()}))
         .unwrap();
+    session
+}
+
+#[test]
+fn a_flip_that_would_detach_an_off_center_track_leaves_the_board_unchanged() {
+    use crate::board::track::{ADD_TRACKS, tests::view};
+    use crate::persistence::encode_packed;
+    use serde_json::json;
+
+    let mut session = placed_padstack();
+    let footprint = view(&session).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { panic!("expected physical layers") };
+    let layer = *layers.last().unwrap();
+    let start = Point { x_nm: pad.center.x_nm - 1_000_000, y_nm: pad.center.y_nm + 1_000_000 };
+    let end = Point { x_nm: start.x_nm - 1_500_000, y_nm: start.y_nm };
+    let id = footprint.id;
+    let position = footprint.position;
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":[start,end],"expected_revision":session.revision()})).unwrap();
+
+    let revision = session.revision();
+    let before = encode_packed(session.snapshot().unwrap()).unwrap();
+    let preview = view(&session).carried_tracks(&id, position, 0, true);
+    assert!(preview.unwrap_err().contains("would disconnect an attached track"));
+    let result = session.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":id,"x_nm":position.x_nm,"y_nm":position.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert!(result.unwrap_err().to_string().contains("would disconnect an attached track"));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Place a v8 library footprint through ordinary commands, reopen without the library source,
+/// and verify that routing and manufacturing use the effective lands of one physical pad.
+#[test]
+fn native_opposite_land_survives_offline_reopen_and_drills_once() {
+    use crate::Session;
+    use crate::board::{
+        drc::tests::outline,
+        track::{CopperItems, islands_with_arcs, lands},
+    };
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = placed_padstack();
     outline(&mut session);
     let packed = encode_packed(session.snapshot().unwrap()).unwrap();
     let mut offline = Session::default();
@@ -177,4 +214,13 @@ fn version_eight_refuses_null_or_unqualified_overrides() {
     assert!(read_saved(incompatible.to_string().as_bytes()).is_err());
     next["pads"][0]["opposite_copper"] = serde_json::Value::Null;
     assert!(read_saved(next.to_string().as_bytes()).is_err());
+}
+
+#[test]
+fn odd_rectangular_land_needs_a_positive_projected_ring() {
+    let tangent = LandGeometry { width_nm: DRILL_NM + 1, rotation: 0, ..OPPOSITE_LAND };
+    let positive = LandGeometry { width_nm: DRILL_NM + 2, ..tangent };
+    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(tangent), DRILL_NM).is_err());
+    assert!(PlatedPadStack::new(CENTER, tangent, Some(OPPOSITE_LAND), DRILL_NM).is_err());
+    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(positive), DRILL_NM).is_ok());
 }
