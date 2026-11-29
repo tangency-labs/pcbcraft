@@ -2124,3 +2124,41 @@ fn failed_open_is_shown_in_the_active_workspace() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
 }
+
+/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
+/// error reaches the shell. The refusal clears the open target, a later save error stays a
+/// library notice, and that newer result replaces the shown open error instead of hiding
+/// behind it. An unrelated shell message is never cleared by a library result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_open_is_reported_and_newer_library_results_replace_it() {
+    let ctx = Context::default();
+    let mut app = PcbApp::default();
+    let item = Item::new(Kind::Footprint).unwrap();
+    app.library_editors.open(item.clone(), true).unwrap();
+    // The frame loop places that first document before any later open completes.
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message.as_deref(), Some(refused));
+    assert_eq!(app.library_editors.open_target, None);
+
+    let send = app.library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some("Could not save"));
+
+    app.message = Some("Unrelated problem".into());
+    let send = app.library_editors.files.stand_in();
+    send.send(Ok(io::Outcome::Exported("Exported library item".into()))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some("Exported library item"));
+}
