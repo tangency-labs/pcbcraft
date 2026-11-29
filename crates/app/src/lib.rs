@@ -1083,10 +1083,13 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter.
-    fn report_dialog_host(&self) -> Option<editor_layout::HostId> {
+    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// Command search falls back to the main window once its originating editor is closed.
+    fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
     }
@@ -3088,7 +3091,7 @@ impl PcbApp {
         let integrated = std::mem::replace(&mut self.integrated_titlebar, integrated_titlebar);
         let enabled = !self.project_action_pending()
             && (main || (!self.home && !had_dialog))
-            && self.report_dialog_host().is_none()
+            && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled);
@@ -3128,7 +3131,7 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host())
-            .or_else(|| self.report_dialog_host())
+            .or_else(|| self.window_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);

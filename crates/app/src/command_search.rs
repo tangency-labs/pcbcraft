@@ -8,7 +8,7 @@ use pcbcraft_chrome::{controls, shell};
 use pcbcraft_mcp::live::call_editor;
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, live_control::LiveEditor};
+use crate::{Dialog, PcbApp, editor_view::ViewId, live_control::LiveEditor};
 
 /// A command as the box lists it, read from its `engine.commands` descriptor.
 #[derive(Clone, Debug)]
@@ -55,6 +55,9 @@ pub(super) struct Search {
     /// Why the last Enter did not run a command.
     error: Option<String>,
     entries: Vec<Entry>,
+    /// The editor that opened the box. Its window draws the box, and commands run from it fill
+    /// in that editor's view and sheet; a closed editor leaves both to the main window.
+    pub(super) view: Option<ViewId>,
 }
 
 /// A line typed as `id {values}`: the id and the text from the first brace on, or `None` for a
@@ -137,7 +140,8 @@ impl PcbApp {
         match call_editor(&mut LiveEditor { app: self, ctx }, &json!({"method": "engine.commands"})) {
             Ok(listed) => {
                 let entries = listed.as_array().into_iter().flatten().filter_map(Entry::from_descriptor).collect();
-                self.dialog = Dialog::CommandSearch(Box::new(Search { focus: true, entries, ..Search::default() }));
+                self.dialog =
+                    Dialog::CommandSearch(Box::new(Search { focus: true, entries, view: Some(self.views.active.id()), ..Search::default() }));
             }
             Err(failure) => self.message = Some(failure.message().to_owned()),
         }

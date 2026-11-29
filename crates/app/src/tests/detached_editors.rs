@@ -2384,3 +2384,42 @@ fn the_issue_report_opens_in_the_initiating_detached_window() {
     assert_eq!(draft.description, "Detached window report");
     h.get_by_label("Continue on GitHub");
 }
+
+/// Command search belongs to the window that opened it: Ctrl+K in a detached sheet draws the box
+/// there, and a command run from it fills in that window's sheet, not the main window's.
+#[test]
+fn command_search_opened_in_a_detached_window_runs_on_its_sheet() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    h.run();
+    detach(&mut h);
+    let at = child_rect(&peer, "Power").center();
+    child_click_at(&mut h, &peer, at);
+    h.run();
+    let main_symbols = h.state().session.project().unwrap().symbols().len();
+    child_key(&mut h, &peer, Key::K, Modifiers::COMMAND);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "Ctrl+K in the detached window opens command search");
+    // Type into whichever window shows the box, so the sheet check also reads a misplaced box.
+    let line = r#"schematic.place_resistor {"x_nm": 0, "y_nm": 0}"#;
+    let in_main = h.query_by_label("Search commands").is_some();
+    if in_main {
+        focus(&mut h, &peer, false);
+        h.input_mut().events.push(Event::Text(line.into()));
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    } else {
+        child_rect(&peer, "Search commands");
+        peer.borrow_mut().events.push(Event::Text(line.into()));
+        h.run();
+        child_key(&mut h, &peer, Key::Enter, Modifiers::NONE);
+        h.run();
+    }
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.symbols().len(), main_symbols, "the resistor went to the main window's sheet: {:?}", h.state().message);
+    assert_eq!(project.for_sheet(power).unwrap().symbols().len(), 1, "{:?}", h.state().message);
+    assert!(!in_main, "the detached window's command search was drawn in the main window");
+}
