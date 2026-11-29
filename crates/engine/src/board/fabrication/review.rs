@@ -285,8 +285,14 @@ fn xy(value: &str, parse: fn(&str) -> Result<i64, String>) -> Result<Point, Stri
 
 /// Charge every materialized mark against a shared package budget.
 fn add(marks: &mut Vec<Mark>, mark: Mark, budget: &mut usize) -> Result<(), String> {
-    *budget = budget.checked_sub(1).ok_or("Fabrication geometry exceeds the review limit")?;
+    charge(budget, 1)?;
     marks.push(mark);
+    Ok(())
+}
+
+/// Take `units` of work from the shared package budget, refusing the package once it runs out.
+fn charge(budget: &mut usize, units: usize) -> Result<(), String> {
+    *budget = budget.checked_sub(units).ok_or("Fabrication geometry exceeds the review limit")?;
     Ok(())
 }
 
