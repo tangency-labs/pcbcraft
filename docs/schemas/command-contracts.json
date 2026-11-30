@@ -9406,6 +9406,15 @@
                             "type": "array",
                             "uniqueItems": true
                           },
+                          "texts": {
+                            "items": {
+                              "pattern": "^text-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "wires": {
                             "items": {
                               "pattern": "^wire-[1-9][0-9]*$",
@@ -9515,6 +9524,15 @@
                               "type": "string"
                             },
                             "maxItems": 4096,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "texts": {
+                            "items": {
+                              "pattern": "^text-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
                             "type": "array",
                             "uniqueItems": true
                           },
