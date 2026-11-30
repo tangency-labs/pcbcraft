@@ -1504,7 +1504,12 @@ fn drawing(
         .iter()
         .filter_map(|pad| {
             let resolved = visible_pad_land(pad, colors);
-            if (pad.copper.is_some() && resolved.is_none()) || (pad.copper.is_none() && !legacy_visible) {
+            if pad.copper.is_some() && resolved.is_none() {
+                let opening_visible = pad.through_hole && pad.copper_layers.as_ref().is_some_and(|membership| colors.copper(membership).is_some());
+                if !opening_visible {
+                    return None;
+                }
+            } else if pad.copper.is_none() && !legacy_visible {
                 return None;
             }
             let shape = resolved.map_or(pad.shape, |(land, _)| land.shape);

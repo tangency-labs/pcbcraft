@@ -395,7 +395,7 @@ impl GraphicDrawing {
 /// Bounds include pads and fixed technical graphics. Legacy markers retain their
 /// generous selection affordance; physical dimensions are never inflated to match that affordance.
 pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center: Pos2) -> Rect {
-    if pads.iter().all(|p| p.copper.is_none()) && graphics.is_empty() {
+    if pads.iter().all(|p| p.copper.is_none() && p.drill_radius.is_none() && p.plated_slot.is_none()) && graphics.is_empty() {
         return marker_bounds(&pads.iter().map(|p| p.center).collect::<Vec<_>>(), center);
     }
     let mut bounds = Rect::from_pos(center);
@@ -405,6 +405,10 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
             for point in points {
                 bounds = bounds.union(Rect::from_pos(point));
             }
+        } else if let Some((ends, radius)) = pad.plated_slot {
+            bounds = bounds.union(Rect::from_two_pos(ends[0], ends[1]).expand(radius));
+        } else if let Some(radius) = pad.drill_radius {
+            bounds = bounds.union(Rect::from_pos(pad.center).expand(radius));
         }
     }
     for graphic in graphics.iter().filter(|graphic| !graphic.reference) {
@@ -522,9 +526,11 @@ pub fn footprint_in_bounds(
                 _ => land_opening(p, &context, pad, points, color),
             }
         } else {
-            p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
-            p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
-            p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            if !plated_opening(p, &context, pad) {
+                p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
+                p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
+                p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            }
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), t.board_ink);
         }
     }
@@ -539,6 +545,14 @@ pub fn footprint_in_bounds(
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.
 fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2; 4], color: Color32) {
+    plated_opening(p, context, pad);
+    let mut label_painter = p.clone();
+    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
+    pad_label(&label_painter, pad, points, color);
+}
+
+/// Paint a physical plated opening even when its displayed layer omits copper.
+fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
     let t = Tokens::get();
     let hole_edge = Stroke::new(0.7, t.board_ink.gamma_multiply(0.5));
     if let Some((ends, radius)) = pad.plated_slot.filter(|(ends, _)| ends[0] != ends[1]) {
@@ -548,10 +562,10 @@ fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2;
     } else if let Some(radius) = pad.plated_slot.map(|(_, radius)| radius).or(pad.drill_radius) {
         p.circle_filled(pad.center, radius, t.board_canvas);
         context.circle_stroke(pad.center, radius, hole_edge);
+    } else {
+        return false;
     }
-    let mut label_painter = p.clone();
-    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
-    pad_label(&label_painter, pad, points, color);
+    true
 }
 
 /// Explain an empty board once in the canvas; normal populated views need no instructional copy.

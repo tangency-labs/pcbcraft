@@ -120,14 +120,49 @@ impl Draft {
             });
             self.numbers.remove(".pad.corner_radius_nm");
         }
-        if pad && let Ok(mut authored) = serde_json::from_value::<pcbcraft_engine::board::definition::RectPad>(self.value["pad"].clone()) {
-            let before = authored.clone();
+        if pad && let Some(mut authored) = self.pad_for_stack() {
+            let before = (authored.pad_stack.clone(), authored.opposite_copper);
             crate::pad_properties::stack_fields(ui, ui.make_persistent_id(("pad-stack", self.object)), &mut authored, Unit::Mm, None);
-            if before != authored {
-                self.value["pad"] = json!(authored);
+            if (&before.0, before.1) != (&authored.pad_stack, authored.opposite_copper)
+                && let Some(fields) = self.value["pad"].as_object_mut()
+            {
+                for (key, value) in [("pad_stack", json!(authored.pad_stack)), ("opposite_copper", json!(authored.opposite_copper))] {
+                    if value.is_null() {
+                        fields.remove(key);
+                    } else {
+                        fields.insert(key.into(), value);
+                    }
+                }
             }
         }
     }
+
+    /// Use parsed dimensions to initialize a land without consuming the user's buffered text.
+    /// Invalid fields keep their last value in this view and are reported by Apply.
+    fn pad_for_stack(&self) -> Option<pcbcraft_engine::board::definition::RectPad> {
+        use pcbcraft_engine::board::{
+            MAX_REFERENCE_OFFSET_NM,
+            definition::{PadShape, RectPad},
+        };
+        let mut pad = self.value["pad"].clone();
+        for (field, range) in [
+            ("width_nm", 1..=MAX_REFERENCE_OFFSET_NM),
+            ("height_nm", 1..=MAX_REFERENCE_OFFSET_NM),
+            ("rotation", 0..=359),
+            ("corner_radius_nm", 0..=MAX_REFERENCE_OFFSET_NM),
+        ] {
+            let mut value = pad[field].clone();
+            if resolve(&mut value, &self.numbers, &format!(".pad.{field}")).is_ok() && value.as_i64().is_some_and(|number| range.contains(&number)) {
+                pad[field] = value;
+            }
+        }
+        let mut authored: RectPad = serde_json::from_value(pad).ok()?;
+        if authored.shape == PadShape::Circle {
+            authored.height_nm = authored.width_nm;
+        }
+        Some(authored)
+    }
+
     /// Parse all typed lengths once at Apply; native schema validation then checks the transaction.
     pub(super) fn action(&self) -> Result<Action, String> {
         let mut value = self.value.clone();
@@ -635,6 +670,30 @@ fn reconcile_pad_type(pad: &mut Value, kind: &str) {
 #[cfg(test)]
 mod pad_type_tests {
     use super::*;
+
+    /// Custom copper copies the typed dimensions and leaves invalid text for Apply to report.
+    #[test]
+    fn pad_stack_custom_uses_buffered_dimensions() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::{authoring::Primitive, board::padstack::LayerFeature};
+        let item = Item::new(Kind::Footprint).unwrap();
+        let mut draft = Draft::new(&item, Some(1), 0);
+        draft.numbers.insert(".pad.width_nm".into(), ("1".into(), "2.4 mm".into()));
+        draft.numbers.insert(".pad.height_nm".into(), ("1".into(), "1.8 mm".into()));
+        draft.numbers.insert(".pad.rotation".into(), ("0".into(), "invalid angle".into()));
+        let mut h = Harness::builder().with_size(egui::vec2(900., 700.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true), draft);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Copper land").click();
+        h.run();
+        h.get_by_label("Custom").click();
+        h.run();
+        let draft = h.state_mut();
+        assert!(draft.action().unwrap_err().contains("whole number"));
+        draft.numbers.remove(".pad.rotation");
+        let Action::Replace { primitive: Primitive::Pad { pad }, .. } = draft.action().unwrap() else { panic!("expected updated pad") };
+        let LayerFeature::Shape { land } = pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
+        assert_eq!((pad.width_nm, pad.height_nm), (2_400_000, 1_800_000));
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
+    }
 
     /// Keep editable process apertures while removing only copper the new pad type cannot use.
     #[test]

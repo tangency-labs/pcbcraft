@@ -181,7 +181,14 @@ fn points(primitive: &Primitive) -> Vec<Point> {
             Point { x_nm: center.x_nm + radius_nm, y_nm: center.y_nm + radius_nm },
         ],
         Primitive::Polyline { points } => points.clone(),
-        Primitive::Pad { pad } => mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec()),
+        Primitive::Pad { pad } => {
+            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec());
+            if let Some(diameter) = pad.drill_nm {
+                let radius = (diameter + 1) / 2;
+                points.extend([-radius, radius].map(|delta| Point { x_nm: pad.center.x_nm + delta, y_nm: pad.center.y_nm + delta }));
+            }
+            points
+        }
         Primitive::NonPlatedHole { hole } => rectangle(hole.center, hole.diameter_nm, hole.diameter_nm, 0),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation),
         Primitive::Silkscreen { path } => path.points.clone(),
@@ -1564,6 +1571,25 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
+    #[test]
+    fn pad_stack_bounds_include_drill_without_mounting_copper() {
+        use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+        let item = Item::new(Kind::Footprint).unwrap();
+        let Primitive::Pad { mut pad } = item.objects[&1].clone() else { panic!("expected pad") };
+        pad.copper = CopperBinding::AllCopper;
+        pad.drill_nm = Some(400_000);
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        let center = pad.center;
+        let samples = points(&Primitive::Pad { pad });
+        for offset in [-200_000, 200_000] {
+            assert!(samples.contains(&Point { x_nm: center.x_nm + offset, y_nm: center.y_nm + offset }));
+        }
+    }
+
     /// Rotating an uncommitted pin preview must not consume or skip an electrical number.
     #[test]
     fn placement_rotation_keeps_the_next_number_and_selected_defaults() {
