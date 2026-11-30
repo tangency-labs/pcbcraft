@@ -1142,12 +1142,13 @@ fn board_footprint_padstack_and_format_checks_are_step_bounded_and_exact() {
     assert_eq!(super::documents::check_board_document_size(&invalid).unwrap_err(), expected_err);
 }
 
-/// Saving a cold-cache no-pairs project with `DocumentsEncoder::step(256)` scales linearly
-/// across project size, keeps no-pairs `project.json` free of `net_registry`, and matches
-/// `encode_documents` byte-for-byte.
+/// Saving a cold-cache no-pairs project with non-empty `net_registry.records` via
+/// `DocumentsEncoder::step(256)` enters phase 39 (`RegistryValidation` -> `GraphBuilder` ->
+/// `borrowed_electrical_connectivity()`), warms `named_graph` incrementally, scales linearly
+/// across project size, omits `pairs`, and matches `encode_documents` byte-for-byte.
 #[test]
 fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
-    use crate::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+    use crate::{ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     use std::time::Instant;
 
     let measure = |scale: usize| -> (usize, u128, u128) {
@@ -1156,18 +1157,26 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
         let front = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
         let sheet_id = s.project().unwrap().sheet_target().id();
+        let mut symbol_ids = Vec::with_capacity(16 * scale);
         for i in 0..(16 * scale) as i64 {
-            let x = (i % 16) * 5_080_000;
-            let y = (i / 16) * 5_080_000;
+            let x = (i % 16) * 10_160_000;
+            let y = (i / 16) * 10_160_000;
             apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
             let symbol = s.project().unwrap().symbols().last().unwrap().id();
+            symbol_ids.push(symbol.clone());
             apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
+        }
+        for pair in 0..(8 * scale) {
+            let from = json!({"symbol": symbol_ids[pair * 2], "terminal": "1"});
+            let to = json!({"symbol": symbol_ids[pair * 2 + 1], "terminal": "1"});
+            apply(&mut s, CONNECT_PINS, json!({"from": from, "to": to}));
+            apply(&mut s, crate::nets::PROMOTE, json!({"anchor": from}));
         }
         for i in 0..(256 * scale) as i64 {
             let col = i % 32;
             let row = i / 32;
             let x0 = col * 5_080_000;
-            let y = (row + 10) * 2_540_000;
+            let y = (row + 24) * 2_540_000;
             apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":x0,"y_nm":y},"to":{"x_nm":x0 + 2_540_000,"y_nm":y},"bends":[]}));
             apply(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":x0,"y_nm":y},{"x_nm":x0 + 2_540_000,"y_nm":y}]}));
         }
@@ -1182,10 +1191,95 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         }
 
         let expected = documents(&s);
-        let cold = decode_documents(&expected).unwrap();
-        assert!(cold.net_registry.records.is_empty() && cold.net_registry.pairs.is_empty());
+        let decoded = decode_documents(&expected).unwrap();
+        let make_cold = || {
+            let mut project = (*decoded).clone();
+            project.named_graph = Arc::default();
+            Arc::new(project)
+        };
 
-        let mut encoder = DocumentsEncoder::new(cold);
+        if scale == 1 {
+            let cold_probe = make_cold();
+            assert_eq!(cold_probe.net_registry.records.len(), 8);
+            assert!(cold_probe.net_registry.pairs.is_empty());
+            assert!(cold_probe.named_graph.get().is_none(), "connectivity cache must start cold before Save");
+
+            let mut probe = DocumentsEncoder::new(cold_probe.clone());
+            let mut build_graph_steps = 0_usize;
+            let mut validate_record_steps = 0_usize;
+            let mut meter_record_steps = 0_usize;
+            let mut warmed_during_build_graph = false;
+            let mut entered_build_graph = false;
+            let probe_docs = loop {
+                if let Some(docs) = probe.step(1).unwrap() {
+                    break docs;
+                }
+                match probe.registry_validation_stage() {
+                    Some("build_graph") => {
+                        entered_build_graph = true;
+                        build_graph_steps += 1;
+                        if cold_probe.named_graph.get().is_some() {
+                            warmed_during_build_graph = true;
+                        }
+                    }
+                    Some("validate_records") => validate_record_steps += 1,
+                    Some("meter_records") => meter_record_steps += 1,
+                    _ => {
+                        if !entered_build_graph {
+                            assert!(cold_probe.named_graph.get().is_none(), "named_graph must not warm before phase 39 build_graph");
+                        }
+                    }
+                }
+            };
+            assert!(build_graph_steps > 1, "phase 39 build_graph must span multiple steps");
+            assert!(validate_record_steps >= 8, "phase 39 must validate all promoted net records");
+            assert!(meter_record_steps >= 8, "phase 39 must meter all promoted net records");
+            assert!(warmed_during_build_graph, "phase 39 GraphBuilder must warm the cold connectivity cache");
+            assert!(cold_probe.named_graph.get().is_some());
+            assert_eq!(probe_docs, expected);
+
+            let cold_pre_cancel = make_cold();
+            let mut pre_cancelled = DocumentsEncoder::new(cold_pre_cancel.clone());
+            while pre_cancelled.registry_validation_stage() != Some("scan_records") {
+                assert!(pre_cancelled.step(1).unwrap().is_none());
+            }
+            assert!(pre_cancelled.step(1).unwrap().is_none());
+            drop(pre_cancelled);
+            assert!(cold_pre_cancel.named_graph.get().is_none(), "dropping before build_graph must leave the cold connectivity cache unpopulated");
+            let mut resumed_pre = DocumentsEncoder::new(cold_pre_cancel.clone());
+            let resumed_pre_docs = loop {
+                if let Some(docs) = resumed_pre.step(256).unwrap() {
+                    break docs;
+                }
+            };
+            assert!(cold_pre_cancel.named_graph.get().is_some());
+            assert_eq!(resumed_pre_docs, expected);
+
+            let cold_mid_cancel = make_cold();
+            let mut mid_cancelled = DocumentsEncoder::new(cold_mid_cancel.clone());
+            while mid_cancelled.registry_validation_stage() != Some("build_graph") {
+                assert!(mid_cancelled.step(1).unwrap().is_none());
+            }
+            assert!(cold_mid_cancel.named_graph.get().is_none(), "entering build_graph must not warm named_graph before GraphBuilder phase 0 runs");
+            assert!(mid_cancelled.step(1).unwrap().is_none());
+            assert_eq!(mid_cancelled.registry_validation_stage(), Some("build_graph"));
+            drop(mid_cancelled);
+            assert!(cold_mid_cancel.named_graph.get().is_some(), "GraphBuilder phase 0 initializes named_graph through OnceLock::get_or_init");
+            let mut resumed_mid = DocumentsEncoder::new(cold_mid_cancel.clone());
+            let resumed_mid_docs = loop {
+                if let Some(docs) = resumed_mid.step(256).unwrap() {
+                    break docs;
+                }
+            };
+            assert_eq!(resumed_mid_docs, expected);
+        }
+
+        let cold = make_cold();
+        assert_eq!(cold.net_registry.records.len(), 8 * scale);
+        assert!(cold.net_registry.pairs.is_empty());
+        assert!(cold.named_graph.get().is_none(), "connectivity cache must start cold before step(256) Save");
+
+        let mut encoder = DocumentsEncoder::new(cold.clone());
         let mut batches = 0_usize;
         let mut max_batch_us = 0_u128;
         let start = Instant::now();
@@ -1199,8 +1293,12 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
             }
         };
         let total_us = start.elapsed().as_micros();
+        assert!(cold.named_graph.get().is_some(), "step(256) Save must warm the cold connectivity cache");
         assert_eq!(encoded, expected);
-        assert!(!std::str::from_utf8(&encoded[ENTRY_POINT]).unwrap().contains("net_registry"));
+        let instances_path = cold.instances_document_path().unwrap_or_else(|| ENTRY_POINT.to_owned());
+        let instances_text = std::str::from_utf8(&encoded[&instances_path]).unwrap();
+        assert!(instances_text.contains("\"net_registry\""));
+        assert!(!instances_text.contains("\"pairs\""));
         (batches, total_us, max_batch_us)
     };
 
