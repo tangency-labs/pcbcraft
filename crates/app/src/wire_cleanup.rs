@@ -50,7 +50,7 @@ impl Edit {
 
 /// Whether the selection is one the cleanup commands accept: wires and nothing else.
 pub(super) fn selects_only_wires(items: &Selection) -> bool {
-    !items.wires.is_empty() && items.symbols.is_empty() && items.net_labels.is_empty() && items.no_connects.is_empty()
+    !items.wires.is_empty() && items.len() == items.wires.len()
 }
 
 /// "1 wire", "3 wires": counts in the summary line.

@@ -26,7 +26,7 @@ view changed while the review was open, choose **Cancel**, then choose
 | `schematic.preview_wire_cleanup` | Read-only. Reports what a cleanup of `items` would change. |
 | `schematic.clean_up_wires` | Applies that cleanup at `expected_revision` as one undo step. |
 
-Both take `items` with one to 256 wire IDs and no symbols, labels or markers, and
+Both take `items` with one to 256 wire IDs and no symbols, labels, markers or text notes, and
 `sheet` when the project has several sheets. A larger or mixed selection, an unknown
 wire and a stale revision are refused without changing the project. So is a
 selection in a region so dense that comparing its routes would exceed a fixed work
@@ -75,7 +75,8 @@ gives the same result in the preview, the command and every client.
 - Cleanup only tries routes with at most two bends. A connection that needs more
   keeps its drawing.
 - Label boxes use an estimated name width and ignore an authored text offset.
-- Hierarchical label text and symbol field text are not treated as obstacles.
+- Hierarchical label text, symbol field text and text notes are not treated as
+  obstacles.
 - The drawings in the review are left out for a sheet too large to draw; the counts
   are still shown.
 - When the review has to zoom far out to fit the changed wires, its drawings leave

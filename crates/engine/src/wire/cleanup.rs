@@ -343,7 +343,7 @@ impl Project {
     /// nothing else; a selection in a region too dense to compare within the work bound is
     /// refused as a whole.
     pub fn wire_cleanup(&self, items: &Selection) -> Result<Cleanup, CommandError> {
-        if !items.symbols.is_empty() || !items.net_labels.is_empty() || !items.no_connects.is_empty() || items.wires.is_empty() {
+        if items.wires.is_empty() || items.len() != items.wires.len() {
             return Err(CommandError::InvalidParams("select one or more wires to clean up".into()));
         }
         if items.wires.len() > MAX_WIRES {

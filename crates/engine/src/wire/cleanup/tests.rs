@@ -120,7 +120,12 @@ fn invalid_cleanups_change_nothing() {
     let wire = draw(&mut s, p(0, 0), &[p(0, 3), p(4, 3)], p(4, 0));
     let before = s.snapshot().unwrap();
     let revision = s.revision();
-    for items in [json!({"symbols":["symbol-9"],"wires":[wire]}), json!({"symbols":[],"wires":[]}), wires(&["wire-999"])] {
+    for items in [
+        json!({"symbols":["symbol-9"],"wires":[wire]}),
+        json!({"symbols":[],"wires":[wire],"texts":["text-1"]}),
+        json!({"symbols":[],"wires":[]}),
+        wires(&["wire-999"]),
+    ] {
         assert!(s.apply(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).is_err());
         assert!(s.execute(PREVIEW, &json!({"items":items})).is_err());
     }
