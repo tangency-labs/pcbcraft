@@ -1555,7 +1555,10 @@ fn paint_symbol(
         let (x, y) = turn(x, y, turns, mirrored);
         pos2(center.x + x * step, center.y + y * step)
     };
-    for shape in &graphics {
+    let is_background =
+        |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
+    // Body fills sit behind the symbol's ink even when the source lists them later.
+    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
         match shape {
             Shape::Graphic(graphic) => {
                 if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
