@@ -25,6 +25,13 @@ pub use cache::FillJob;
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 
+/// Subtract display openings with the same local grouping used by copper fill. Only
+/// overlapping source envelopes need to share a Boolean, so dense independent holes
+/// can stay separate. Returns a derived region without changing the board.
+pub fn subtract_display_openings(stock: &Regions, openings: Vec<Regions>) -> Result<Regions, String> {
+    Cuts::new(openings).subtract(stock.clone(), None)
+}
+
 /// Numerical reserve outside requested copper/edge clearances. The offset kernel's 0.1 nm
 /// loop tolerance and derived floating coordinates never authorize rounding into an obstacle.
 pub const CLEARANCE_RESERVE_NM: i64 = 2;

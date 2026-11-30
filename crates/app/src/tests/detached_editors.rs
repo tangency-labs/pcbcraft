@@ -2361,3 +2361,26 @@ fn detached_parts_save_as_focuses_project_dialog_owner() {
     h.step();
     assert!(!requests_root_focus(h.output()) && !requests_root_focus(&peer.borrow().output), "an open dialog should not keep requesting focus");
 }
+
+/// The reporter belongs to the window whose app-bar button opened it.
+#[test]
+fn the_issue_report_opens_in_the_initiating_detached_window() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    let pos = child_rect(&peer, "Report a bug").center();
+    child_click_at(&mut h, &peer, pos);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Report(_)), "the report button should open a draft");
+    assert!(h.query_by_label("Continue on GitHub").is_none(), "the detached library's report appeared in the main window");
+    child_rect(&peer, "Continue on GitHub");
+    let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("report not open") };
+    assert_eq!(draft.host, HostId(1));
+    draft.description = "Detached window report".into();
+    h.state_mut().close_editor_host(HostId(1), &ctx);
+    h.run();
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("closing the window dropped the report") };
+    assert_eq!(draft.description, "Detached window report");
+    h.get_by_label("Continue on GitHub");
+}

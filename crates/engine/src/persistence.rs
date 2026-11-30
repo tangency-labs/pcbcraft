@@ -342,6 +342,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 unconnected_pads: Vec::new(),
                 id: record.id,
                 component: record.symbol,
+                board_reference: None,
                 definition: record.definition,
                 definition_revision: record.definition_revision,
                 pin_1_pad: record.pin_1_pad,
@@ -355,6 +356,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 reference_offset: None,
                 reference_text: None,
                 test_points: BTreeMap::new(),
+                pad_overrides: BTreeMap::new(),
             })
             .collect(),
     });
@@ -1049,16 +1051,18 @@ fn validate_with_hierarchy(
                 return Err("accepted board baseline belongs to another project".into());
             }
         }
-        if board.footprints.len() > layout.baseline.as_ref().map_or(components.len(), |baseline| baseline.components.len()) {
+        if board.footprints.iter().filter(|footprint| footprint.schematic_owner().is_some()).count()
+            > layout.baseline.as_ref().map_or(components.len(), |baseline| baseline.components.len())
+        {
             return Err("board has more footprints than schematic components".to_owned());
         }
         board.footprints.sort_unstable_by_key(|footprint| footprint.id);
         for footprint in board.footprints {
             validate_id(&mut ids, footprint.id)?;
-            if let Some(baseline) = &layout.baseline {
-                baseline.validate_footprint(&footprint)?;
-            } else {
-                match components.get(&footprint.component) {
+            if let Some(owner) = footprint.schematic_owner()
+                && layout.baseline.is_none()
+            {
+                match components.get(&owner) {
                     None => return Err("footprint points to a missing component".to_owned()),
                     Some(component) if component.metadata.attributes.exclude_from_board => {
                         return Err("a board footprint points to a component excluded from the board".into());
@@ -1072,7 +1076,7 @@ fn validate_with_hierarchy(
                     Some(_) => {}
                 }
             }
-            layout.append(footprint).map_err(str::to_owned)?;
+            layout.append_saved(footprint).map_err(str::to_owned)?;
         }
     }
 
@@ -1094,6 +1098,7 @@ fn validate_with_hierarchy(
             no_connect_ends: Arc::default(),
             page: None,
             parameters: Arc::default(),
+            texts: Arc::default(),
         }]),
         sheet_index: 0,
         name,

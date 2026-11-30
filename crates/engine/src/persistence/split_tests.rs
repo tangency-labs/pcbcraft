@@ -546,10 +546,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => CURRENT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => CURRENT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::BOARD_ONLY_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::CURRENT_FORMAT,
+        path if path.starts_with("library/footprints/") => crate::board::definition::LAYER_PADSTACK_FORMAT,
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.
@@ -581,7 +581,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", CURRENT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::BOARD_ONLY_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -981,4 +981,234 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(reopened.net_registry, large.net_registry);
         assert_eq!(encode_documents(reopened).unwrap(), one_shot);
     }
+}
+
+/// A sheet with both live generated legs and free text notes must keep the wire-index drain
+/// on phase 25 separate from the optional `texts` array, yield incrementally for each note,
+/// allow cancellation mid-notes, and round-trip byte-for-byte.
+#[test]
+fn sheet_texts_and_generated_legs_stream_without_phase_collision() {
+    let mut s = session();
+    let sheet_id = s.project().unwrap().sheet_target().id();
+    for index in 0..12_i64 {
+        let y_nm = (index + 100) * 2_540_000;
+        apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":y_nm},"to":{"x_nm":2_540_000,"y_nm":y_nm},"bends":[]}));
+    }
+    for index in 0..8_i64 {
+        apply(&mut s, "schematic.place_text", json!({"sheet":sheet_id,"text":format!("Note {index}"),"x_nm":index * 2_540_000,"y_nm":0}));
+    }
+    let mut snapshot = s.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let sheet_data = &mut Arc::make_mut(&mut project.sheets)[0];
+    let legs: Vec<crate::wire::GeneratedLeg> = sheet_data
+        .wires
+        .iter()
+        .filter(|wire| wire.bends().is_some())
+        .map(|wire| {
+            let [other, end] = wire.endpoints();
+            crate::wire::GeneratedLeg { wire: wire.ordinal(), end, other, bends: wire.bends().map(|bends| bends.to_vec()) }
+        })
+        .collect();
+    let live_count = legs.len();
+    let wire_count = sheet_data.wires.len();
+    assert!(live_count >= 12);
+    sheet_data.generated_legs = Arc::new(legs);
+
+    let max_calls = 512 + 8 * (wire_count + live_count + 8);
+    let mut encoder = DocumentsEncoder::new(snapshot.clone());
+    let mut saw_phase_23 = false;
+    let mut saw_phase_24 = false;
+    let mut drain_steps = 0_usize;
+    let mut text_cursors = Vec::new();
+    let incremental = bounded_document_steps("sheet legs + texts save", max_calls, || {
+        let encoded = encoder.step(1)?;
+        let leg_progress = encoder.generated_leg_scan_progress();
+        let text_progress = encoder.sheet_text_progress();
+        assert!(!(leg_progress.is_some() && text_progress.is_some()), "generated-leg drain and sheet text streaming must use distinct phases");
+        if let Some((phase, _, _, _)) = leg_progress {
+            match phase {
+                23 => saw_phase_23 = true,
+                24 => saw_phase_24 = true,
+                25 => drain_steps += 1,
+                other => panic!("unexpected generated-leg phase {other}"),
+            }
+        }
+        if let Some(cursor) = text_progress {
+            text_cursors.push(cursor);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert!(saw_phase_23 && saw_phase_24, "generated-leg indexing and matching must both run");
+    assert_eq!(drain_steps, wire_count + 1, "phase 25 must drain every wire index entry before writing the sheet header");
+    assert_eq!(text_cursors, (0..=8).collect::<Vec<_>>(), "sheet texts must stream one note per step");
+
+    let mut cancelled = DocumentsEncoder::new(snapshot.clone());
+    let mut paused_mid_texts = false;
+    for _ in 0..max_calls {
+        assert!(cancelled.step(1).unwrap().is_none());
+        if cancelled.sheet_text_progress() == Some(4) {
+            paused_mid_texts = true;
+            break;
+        }
+    }
+    assert!(paused_mid_texts, "encoder should yield mid-texts");
+    drop(cancelled);
+
+    let one_shot = encode_documents(snapshot).unwrap();
+    assert_eq!(incremental, one_shot);
+    let sheet_path = sheet(&one_shot);
+    let parsed: Value = serde_json::from_slice(&one_shot[&sheet_path]).unwrap();
+    assert_eq!(parsed["generated_legs"].as_array().unwrap().len(), live_count);
+    assert_eq!(parsed["texts"].as_array().unwrap().len(), 8);
+    let reopened = decode_documents(&one_shot).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), one_shot);
+}
+
+/// Metered board checks validate pad stacks and select the board write format one footprint
+/// per step, stay cancellable mid-pass, match `check_board_document_size`, and preserve exact bytes.
+#[test]
+fn board_footprint_padstack_and_format_checks_are_step_bounded_and_exact() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Footprint checks","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    const FOOTPRINTS: usize = 10;
+    for index in 0..FOOTPRINTS as i64 {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index * 5_080_000,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        apply(
+            &mut s,
+            PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index * 5_000_000,"y_nm":0}),
+        );
+    }
+
+    let plain = s.snapshot().unwrap();
+    let mut encoder = DocumentsEncoder::new(plain.clone());
+    let mut seen_indices = Vec::new();
+    let plain_docs = bounded_document_steps("plain footprint check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_footprint_checks_progress() {
+            seen_indices.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_indices, (0..=FOOTPRINTS).collect::<Vec<_>>(), "phase 31 must check one footprint per step");
+    assert_eq!(plain_docs, encode_documents(plain.clone()).unwrap());
+    let plain_board: Value = serde_json::from_slice(&plain_docs[&board_path(&plain_docs)]).unwrap();
+    assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&plain).is_ok());
+
+    let mut cancelled = DocumentsEncoder::new(plain.clone());
+    let mut paused = false;
+    for _ in 0..2048 {
+        assert!(cancelled.step(1).unwrap().is_none());
+        if cancelled.board_footprint_checks_progress() == Some(FOOTPRINTS / 2) {
+            paused = true;
+            break;
+        }
+    }
+    assert!(paused, "encoder should yield mid-footprint validation");
+    drop(cancelled);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let last_id = s.project().unwrap().board_view(target).unwrap().footprints().last().unwrap().id;
+    let mut override_pad = s.project().unwrap().board_view(target).unwrap().pad_properties(&last_id, "1").unwrap().default.clone();
+    override_pad.width_nm += 50_000;
+    apply(&mut s, crate::board::padstack::SET_PAD_PROPERTIES, json!({"footprint":last_id,"pad":"1","properties":override_pad}));
+    let overridden = s.snapshot().unwrap();
+    let overridden_docs = encode_documents(overridden.clone()).unwrap();
+    let overridden_board: Value = serde_json::from_slice(&overridden_docs[&board_path(&overridden_docs)]).unwrap();
+    assert_eq!(overridden_board["format"], super::documents::PAD_OVERRIDE_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&overridden).is_ok());
+    assert_eq!(encode_documents(decode_documents(&overridden_docs).unwrap()).unwrap(), overridden_docs);
+
+    let mut board_only = (*overridden).clone();
+    let last_fp = Arc::make_mut(&mut board_only.board).footprints_mut().last_mut().unwrap();
+    last_fp.board_reference = Some("FID1".into());
+    let board_only = Arc::new(board_only);
+    let board_only_docs = encode_documents(board_only.clone()).unwrap();
+    let board_only_json: Value = serde_json::from_slice(&board_only_docs[&board_path(&board_only_docs)]).unwrap();
+    assert_eq!(board_only_json["format"], super::documents::BOARD_ONLY_FORMAT);
+    assert!(super::documents::check_board_document_size(&board_only).is_ok());
+
+    let mut invalid = (*overridden).clone();
+    let bad_fp = Arc::make_mut(&mut invalid.board).footprints_mut().last_mut().unwrap();
+    bad_fp.pad_overrides.get_mut("1").unwrap().number = "99".into();
+    let invalid = Arc::new(invalid);
+    let expected_err = crate::board::padstack::validate_board(&invalid.board).unwrap_err();
+    assert_eq!(encode_documents(invalid.clone()).unwrap_err(), expected_err);
+    assert_eq!(super::documents::check_board_document_size(&invalid).unwrap_err(), expected_err);
+}
+
+/// Saving a cold-cache no-pairs project with `DocumentsEncoder::step(256)` scales linearly
+/// across project size, keeps no-pairs `project.json` free of `net_registry`, and matches
+/// `encode_documents` byte-for-byte.
+#[test]
+fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
+    use crate::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+    use std::time::Instant;
+
+    let measure = |scale: usize| -> (usize, u128, u128) {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"name":"No-pairs scale","create_board":true})).unwrap();
+        apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let front = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+        let sheet_id = s.project().unwrap().sheet_target().id();
+        for i in 0..(16 * scale) as i64 {
+            let x = (i % 16) * 5_080_000;
+            let y = (i / 16) * 5_080_000;
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            let symbol = s.project().unwrap().symbols().last().unwrap().id();
+            apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
+        }
+        for i in 0..(256 * scale) as i64 {
+            let col = i % 32;
+            let row = i / 32;
+            let x0 = col * 5_080_000;
+            let y = (row + 10) * 2_540_000;
+            apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":x0,"y_nm":y},"to":{"x_nm":x0 + 2_540_000,"y_nm":y},"bends":[]}));
+            apply(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":x0,"y_nm":y},{"x_nm":x0 + 2_540_000,"y_nm":y}]}));
+        }
+        for i in 0..(32 * scale) as i64 {
+            let col = i % 32;
+            let row = i / 32;
+            apply(
+                &mut s,
+                "schematic.place_text",
+                json!({"sheet":sheet_id,"text":format!("Note {i}"),"x_nm":col * 5_080_000,"y_nm":-((row + 2) * 2_540_000)}),
+            );
+        }
+
+        let expected = documents(&s);
+        let cold = decode_documents(&expected).unwrap();
+        assert!(cold.net_registry.records.is_empty() && cold.net_registry.pairs.is_empty());
+
+        let mut encoder = DocumentsEncoder::new(cold);
+        let mut batches = 0_usize;
+        let mut max_batch_us = 0_u128;
+        let start = Instant::now();
+        let encoded = loop {
+            let step_start = Instant::now();
+            let result = encoder.step(256).unwrap();
+            max_batch_us = max_batch_us.max(step_start.elapsed().as_micros());
+            batches += 1;
+            if let Some(docs) = result {
+                break docs;
+            }
+        };
+        let total_us = start.elapsed().as_micros();
+        assert_eq!(encoded, expected);
+        assert!(!std::str::from_utf8(&encoded[ENTRY_POINT]).unwrap().contains("net_registry"));
+        (batches, total_us, max_batch_us)
+    };
+
+    let (batches_1, total_1, max_1) = measure(1);
+    let (batches_4, total_4, max_4) = measure(4);
+    assert!(batches_4 > batches_1, "larger project should span more step(256) batches");
+    assert!(batches_4 <= batches_1 * 5, "step(256) batch count grew super-linearly: {batches_1} -> {batches_4}");
+    eprintln!(
+        "no_pairs_cold_save_step_256 scale=1 batches={batches_1} total_us={total_1} max_batch_us={max_1} | scale=4 batches={batches_4} total_us={total_4} max_batch_us={max_4}"
+    );
 }

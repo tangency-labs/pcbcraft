@@ -169,6 +169,17 @@ impl PcbApp {
                         state.reference.show(ui, &footprint, input, unit, enabled, pcbcraft_chrome::properties::form_body_height(area));
                     return;
                 }
+                if let Some(pad) = pad {
+                    let address = pad.inspect();
+                    if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
+                        && target.pad_properties(footprint, number).is_some()
+                    {
+                        if let Some(params) = crate::pad_properties::placed(ui, target, footprint, number, unit, revision, settings_enabled) {
+                            copper_edit = Some((pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params));
+                        }
+                        return;
+                    }
+                }
                 if state.zones.selected.is_some() {
                     copper_edit = egui::ScrollArea::vertical()
                         .id_salt(("zone_properties", view_id))

@@ -820,6 +820,9 @@ impl Session {
                     .to_owned(),
             ));
         }
+        if !before.same_topology(&setup) {
+            super::padstack::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
+        }
         let silkscreen = params
             .get("silkscreen")
             .map(|settings| serde_json::from_value(settings.clone()).map_err(|e| CommandError::InvalidParams(e.to_string())))

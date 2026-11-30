@@ -1090,6 +1090,40 @@ fn multiunit_symbol_editor_selects_and_adds_units_through_shared_actions() {
     }
 }
 
+/// A pin placed with the Pin tool in an added unit takes a number no unit uses, so the
+/// part-wide name and electrical type of the main unit's pin 1 stay as authored.
+#[test]
+fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
+    use pcbcraft_engine::{authoring::Primitive, schematic::ElectricalType};
+    let mut app = PcbApp::default();
+    let id = app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    app.run_window_command(&Context::default(), "app.library_focus", &json!({"document":id})).unwrap();
+    let Primitive::Pin { number, at, alternates, appearance, .. } = app.library_editors.documents[&id].session.snapshot().objects[&1].clone() else {
+        panic!("pin 1 expected")
+    };
+    assert_eq!(number, "1");
+    let vcc = Primitive::Pin { number, name: Some("VCC".into()), electrical_type: ElectricalType::PowerIn, alternates, at, appearance };
+    app.library_editors.edit(id, 0, Action::Replace { object: 1, primitive: vcc.clone() }).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Add unit");
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().unit, "unit-1");
+    crate::tests::click(&mut h, "Pin");
+    let area = h.get_by_label("Library canvas").rect();
+    let at = h.state().library_editors.documents[&id].camera.screen(pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }, area);
+    h.hover_at(at);
+    h.run();
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    let item = h.state().library_editors.documents[&id].session.snapshot();
+    let placed: Vec<_> =
+        item.objects.values().filter_map(|p| if let Primitive::Pin { number, .. } = p { Some(number.as_str()) } else { None }).collect();
+    assert_eq!(placed, ["3"], "the new pin must not reuse a number of the main unit");
+    assert_eq!(item.other_units["main"][&1], vcc, "the main unit's pin 1 must keep its name and electrical type");
+}
+
 /// Normalized Copy/Paste events reach the same internal clipboard operations as the raw-key
 /// path: canvas targeting still gates them, one event performs one operation and pending
 /// property fields still refuse paste.

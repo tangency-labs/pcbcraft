@@ -1,6 +1,6 @@
 # Fabrication drill files
 
-**Manufacture › Fabrication › Outputs** and `pcb.export_fabrication` keep
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` keep
 plated pad drills and through vias in `-PTH.drl`. If the board contains circular
 non-plated footprint holes, `-NPTH.drl` contains just those holes and the
 fabrication archive's manifest lists both files. A board without those holes

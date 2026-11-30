@@ -197,6 +197,24 @@ fn component_field_changes_survive_inspect_false() {
     }
 }
 
+/// The component table's rows come back with inspection suppressed, so an agent reads the same
+/// table the GUI shows.
+#[test]
+fn component_table_rows_survive_inspect_false() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let result = crate::backend::call_session(
+        &mut session,
+        "engine.execute",
+        &json!({"command":pcbcraft_engine::part_instances::INSPECT_FIELDS,"inspect":false,"params":{}}),
+    )
+    .unwrap();
+    assert_eq!(result["revision"], json!(session.revision()));
+    assert_eq!(result["components"], json!(session.project().unwrap().component_rows()));
+    assert_eq!(result["components"][0]["reference"], "R1");
+}
+
 /// Annotation previews stay identical with inspection omitted; their distinct session-local
 /// tokens authorize only the originating session and apply one edit on either dispatcher.
 #[cfg(not(target_arch = "wasm32"))]
@@ -357,6 +375,34 @@ fn split_sheet_applies_through_mcp_as_one_undo_step() {
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(session.project().unwrap().sheets().len(), before.sheets().len());
     assert_eq!(session.project().unwrap().symbols().len(), 2);
+}
+
+/// Sheet text commands run through MCP like the canvas: inspection shows the note, an edit and
+/// a delete are single undo steps, and invalid text comes back as invalid_params.
+#[test]
+fn sheet_text_commands_are_shared_with_mcp() {
+    use pcbcraft_engine::sheet_text::{ADD, DELETE, SET};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let place =
+        json!({"command":ADD,"params":{"sheet":sheet,"text":"Test point","x_nm":0,"y_nm":0,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &place).unwrap();
+    let text = session.project().unwrap().inspect_schematic()["texts"][0].clone();
+    assert_eq!(text["text"], "Test point");
+    let id = text["id"].as_str().unwrap().to_owned();
+    let edit = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":"TP1","x_nm":0,"y_nm":0,"rotation":90,"expected_revision":session.revision()},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &edit).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().texts()[0].rotation, 90);
+    let empty = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":" ","x_nm":0,"y_nm":0,"expected_revision":session.revision()}});
+    assert_eq!(crate::backend::call_session(&mut session, "engine.execute", &empty).unwrap_err().code(), "invalid_params");
+    let delete = json!({"command":DELETE,"params":{"sheet":sheet,"id":id,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &delete).unwrap();
+    assert!(session.project().unwrap().texts().is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
 }
 
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
@@ -3013,4 +3059,80 @@ fn the_live_client_refuses_the_kicad_import_without_connecting() {
     let refused = remote.execute(request).unwrap_err();
     assert_eq!(refused.code(), "unavailable", "{refused}");
     assert!(refused.message().contains("headless"), "{refused}");
+}
+
+/// MCP runs the editor's shove-aware connected drag: one revision-checked reshape stretches the
+/// connected pair, pushes the neighboring rail exactly as the engine command does, refuses a
+/// stale retry without a change, and undoes as one step.
+#[test]
+fn connected_shove_drag_over_mcp_matches_the_editor_command() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let p = |x: i64, y: i64| json!({"x_nm":x * 100_000,"y_nm":y * 100_000});
+    let mut add = |points: Value, width: i64| {
+        let old: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).collect();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":board.board,"layer":layer,"width_nm":width,"points":points,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+        setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).find(|id| !old.contains(id)).unwrap()
+    };
+    let a = add(json!([p(20, 20), p(80, 20)]), 250_000);
+    let b = add(json!([p(20, 40), p(20, 20)]), 250_000);
+    let rail = add(json!([p(0, 0), p(100, 0)]), 500_000);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let params = json!({"board":board.board,"tracks":[{"track":a,"start":p(20,1),"end":p(80,1)},{"track":b,"start":p(20,40),"end":p(20,1)}],
+        "mode":"shove","expected_revision":before["revision"]});
+
+    let dragged = call(&mut server, "execute", json!({"command":pcbcraft_engine::RESHAPE_TRACKS,"params":params}));
+    assert_ne!(dragged["isError"], true, "{dragged}");
+    let dragged = body(&dragged);
+    assert_eq!(dragged["revision"], before["revision"].as_u64().unwrap() + 1);
+    let tracks = dragged["project"]["boards"][0]["tracks"].as_array().unwrap();
+    let track = |id: Value| tracks.iter().find(|t| t["id"] == id).unwrap();
+    assert_eq!((&track(json!(a))["start"], &track(json!(a))["end"]), (&p(20, 1), &p(80, 1)));
+    assert_eq!(track(json!(b))["end"], p(20, 1));
+    assert_ne!(track(json!(rail))["end"], p(100, 0), "the rail is pushed away");
+
+    let mut editor_params = params.clone();
+    editor_params["expected_revision"] = json!(setup.revision());
+    setup.apply(pcbcraft_engine::RESHAPE_TRACKS, &editor_params).unwrap();
+    // New displaced segments get fresh IDs; compare their geometry and every retained ID.
+    let kept = [json!(a), json!(b), json!(rail)];
+    let shape = |tracks: Vec<Value>| {
+        let mut shapes: Vec<_> = tracks
+            .into_iter()
+            .map(|mut t| {
+                if !kept.contains(&t["id"]) {
+                    t["id"] = Value::Null;
+                }
+                t.to_string()
+            })
+            .collect();
+        shapes.sort();
+        shapes
+    };
+    let editor = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.inspect()).collect();
+    assert_eq!(shape(tracks.clone()), shape(editor));
+
+    let stale = call(&mut server, "execute", json!({"command":pcbcraft_engine::RESHAPE_TRACKS,"params":params}));
+    assert_eq!(stale["isError"], true);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }

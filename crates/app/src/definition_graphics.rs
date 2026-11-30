@@ -43,7 +43,7 @@ pub(super) fn symbol_text(graphic: &Graphic, turns: u8, mirrored: bool) -> Graph
         }
         (at.x_nm, at.y_nm) = rotate(at.x_nm, at.y_nm, turns);
         let mut degrees = (i32::from(*rotation) - 90 * i32::from(turns % 4)).rem_euclid(360);
-        if degrees > 90 && degrees <= 270 {
+        if (90..270).contains(&degrees) {
             degrees = (degrees + 180) % 360;
             *align = match align {
                 TextAlign::Start => TextAlign::End,
@@ -110,5 +110,9 @@ mod tests {
         assert!(matches!(rotated.geometry, Geometry::Text { at: Point { x_nm: -2_000_000, y_nm: 0 }, rotation: 0, align: TextAlign::End, .. }));
         assert!(matches!(original.geometry, Geometry::Text { rotation: 0, align: TextAlign::Start, .. }));
         assert_eq!(symbol_text(&original, 4, false), original);
+        let vertical = symbol_text(&original, 1, false);
+        assert!(matches!(vertical.geometry, Geometry::Text { rotation: 270, align: TextAlign::Start, .. }));
+        let other_vertical = symbol_text(&original, 3, false);
+        assert!(matches!(other_vertical.geometry, Geometry::Text { rotation: 270, align: TextAlign::End, .. }));
     }
 }

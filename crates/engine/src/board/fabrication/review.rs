@@ -137,6 +137,8 @@ pub enum Finding {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub generator_version: String,
+    /// The package came from explicitly selected outputs, so the default file set is optional.
+    pub selected_outputs: bool,
     pub layers: Vec<Layer>,
     pub findings: Vec<Finding>,
     pub bounds: Option<[Point; 2]>,
@@ -207,21 +209,21 @@ impl Package {
             layers.push(Layer { name, ..layer });
         }
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let findings = preflight(&layers);
-        Ok(Self { generator_version: manifest.generator_version, layers, findings, bounds })
+        let findings = preflight(&layers, manifest.selected_outputs);
+        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
     }
 }
 
 /// Check the presence of essential layers and closure of exported outline centerlines.
 /// Coincident strokes contribute only one edge, independent of plot direction.
-fn preflight(layers: &[Layer]) -> Vec<Finding> {
+fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (role, finding) in [
         (LayerRole::TopCopper, Finding::MissingTopCopper),
         (LayerRole::BottomCopper, Finding::MissingBottomCopper),
         (LayerRole::PlatedDrill, Finding::MissingPlatedDrill),
     ] {
-        if !layers.iter().any(|layer| layer.role == role) {
+        if !selected_outputs && !layers.iter().any(|layer| layer.role == role) {
             findings.push(finding);
         }
     }
@@ -239,7 +241,9 @@ fn preflight(layers: &[Layer]) -> Vec<Finding> {
         }
     }
     if profiles.is_empty() {
-        findings.push(Finding::MissingOutline);
+        if !selected_outputs {
+            findings.push(Finding::MissingOutline);
+        }
     } else if degrees.is_empty() {
         findings.push(Finding::EmptyOutline);
     } else {
@@ -285,8 +289,14 @@ fn xy(value: &str, parse: fn(&str) -> Result<i64, String>) -> Result<Point, Stri
 
 /// Charge every materialized mark against a shared package budget.
 fn add(marks: &mut Vec<Mark>, mark: Mark, budget: &mut usize) -> Result<(), String> {
-    *budget = budget.checked_sub(1).ok_or("Fabrication geometry exceeds the review limit")?;
+    charge(budget, 1)?;
     marks.push(mark);
+    Ok(())
+}
+
+/// Take `units` of work from the shared package budget, refusing the package once it runs out.
+fn charge(budget: &mut usize, units: usize) -> Result<(), String> {
+    *budget = budget.checked_sub(units).ok_or("Fabrication geometry exceeds the review limit")?;
     Ok(())
 }
 

@@ -116,6 +116,10 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
+/// Sparse individual pad properties require a reader that understands board overrides.
+pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+/// Board-only placements use a local reference instead of a schematic owner.
+pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -361,6 +365,8 @@ struct SheetDocument {
     page: Option<crate::sheets::page::Record>,
     #[serde(default, deserialize_with = "present")]
     parameters: Option<crate::parameters::Parameters>,
+    #[serde(default, deserialize_with = "present")]
+    texts: Option<Vec<crate::sheet_text::Text>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -858,6 +864,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if explicit_pins != has_pin_positions {
             return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
         }
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -964,6 +974,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         for block in metadata.subsheets.iter() {
             validate_id(&mut hierarchy_ids, block.id)?;
         }
+        let mut texts = sheet.texts.take().unwrap_or_default();
+        texts.sort_by_key(|text| text.id);
+        for text in &texts {
+            validate_id(&mut hierarchy_ids, text.id)?;
+        }
+        metadata.texts = Arc::new(texts);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -995,6 +1011,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
+    metadata.validate_texts()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1086,7 +1103,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let has_island_policy = board.format == CURRENT_BOARD_FORMAT;
+    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
+        return Err("board.json: board-only footprints require board format 61".into());
+    }
+    let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
+    if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+        return Err("board.json: pad overrides require board format 60".into());
+    }
+    let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
@@ -1398,8 +1423,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            Some(value),
+        ) => Some(decode_setup(&value, false)?),
+        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1518,7 +1546,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::LAYER_PADSTACK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1631,6 +1659,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 no_connect_ends: Arc::new(ends.into_iter().collect()),
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
+                texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1664,6 +1693,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
@@ -1723,6 +1754,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
     zones.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project_data.board).zones = zones;
+    crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1852,7 +1884,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2102,6 +2134,18 @@ impl DocumentsEncoder {
             7 => (board.tracks.len(), self.board_rows.index.saturating_sub(1)),
             _ => (board.tracks.len(), board.vias.len()),
         }
+    }
+
+    /// Number of free text notes emitted while streaming the optional sheet `texts` array.
+    #[cfg(test)]
+    pub(crate) fn sheet_text_progress(&self) -> Option<usize> {
+        (self.phase == SHEET_TEXTS).then_some(self.cursor as usize)
+    }
+
+    /// Number of board footprints checked for pad stacks and write-format selection in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_footprint_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 7).then_some(self.board_checks.index)
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -2595,12 +2639,21 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, &id)?;
                         self.cursor = id;
                     } else {
+                        self.finish_sheet_texts()?;
+                    }
+                }
+                SHEET_TEXTS => {
+                    if let Some(text) = self.project.sheets[self.sheet_cursor].texts.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, text)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
-                        board_metadata_header(&mut self.bytes, &self.project)?;
+                        let format = self.board_checks.board_format(&self.project.board);
+                        board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
                         }
@@ -2864,7 +2917,7 @@ impl DocumentsEncoder {
     /// Records remain incremental, with the ordinary sheet close shared by all formats.
     fn finish_sheet_routes(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].no_connect_ends.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_texts();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"no_connect_ends\": [\n");
         self.cursor = 0;
@@ -2873,6 +2926,18 @@ impl DocumentsEncoder {
         Ok(())
     }
 
+    /// Append free text notes last, only on sheets that have them, so a sheet without notes
+    /// keeps its exact bytes.
+    fn finish_sheet_texts(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].texts.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_TEXTS;
+        Ok(())
+    }
     /// Advance to the next list and reset its ordering cursor and separator state.
     fn next(&mut self) {
         self.phase += 1;
@@ -2892,6 +2957,7 @@ impl DocumentsEncoder {
     }
 }
 
+const SHEET_TEXTS: u8 = 41;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3053,7 +3119,7 @@ impl BoardSizeCheck {
                     }
                 }
                 SIZE_HEADER => {
-                    let done = self.header.step(&mut self.bytes, project)?;
+                    let done = self.header.step(&mut self.bytes, project, self.checks.board_format(board))?;
                     self.unit(&mut budget);
                     if done {
                         self.phase = SIZE_BASELINE;
@@ -3143,11 +3209,11 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     Ok(())
 }
 
-/// Emit the current header for folder saves and packed saves in one call. The board size check
+/// Emit the selected header for folder saves and packed saves in one call. The board size check
 /// steps the same [`BoardHeaderSteps`] one unit at a time, so both count identical bytes.
-fn board_metadata_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
+fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {
     let mut header = BoardHeaderSteps::default();
-    while !header.step(bytes, project)? {}
+    while !header.step(bytes, project, format)? {}
     Ok(())
 }
 
@@ -3159,11 +3225,11 @@ const HEADER_GROUPS: u8 = 4;
 const HEADER_CLOSE: u8 = 5;
 const HEADER_DONE: u8 = 6;
 
-/// Resumable board metadata header. Zone, arc and teardrop checks ran in the preceding metered
-/// passes; optional records are omitted when absent. One step writes the format line and setup
-/// opener, one setup material, layer, stratum or layer group record (with the list delimiters
-/// that follow it), or the stackup thickness fields and setup closer. A board without a setup
-/// writes its whole header in the opening step.
+/// Resumable board metadata header. Zone, arc, teardrop, pad-stack and write-format checks ran in
+/// the preceding metered passes; optional records are omitted when absent. One step writes the
+/// format line and setup opener, one setup material, layer, stratum or layer group record (with
+/// the list delimiters that follow it), or the stackup thickness fields and setup closer. A board
+/// without a setup writes its whole header in the opening step.
 #[derive(Default)]
 struct BoardHeaderSteps {
     phase: u8,
@@ -3203,13 +3269,13 @@ impl BoardHeaderSteps {
     }
 
     /// Advance by one header unit. Returns true once the header is complete.
-    fn step(&mut self, bytes: &mut impl Write, project: &Project) -> Result<bool, String> {
+    fn step(&mut self, bytes: &mut impl Write, project: &Project, format: &str) -> Result<bool, String> {
         let io = |error: std::io::Error| error.to_string();
         let board = &project.board;
         let mut wrote = false;
         loop {
             if self.phase == HEADER_OPEN {
-                write!(bytes, "{{\n  \"format\": \"{CURRENT_BOARD_FORMAT}\",\n").map_err(io)?;
+                write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(io)?;
                 let Some(setup) = &board.setup else {
                     self.enter(HEADER_DONE);
                     return Ok(true);
@@ -3310,8 +3376,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     Ok(())
 }
 
-/// Check zone, arc and teardrop ownership before the header without visiting all board
-/// records in one encoder step.
+/// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
+/// all board records in one encoder step.
 #[derive(Default)]
 struct BoardChecks {
     phase: u8,
@@ -3323,6 +3389,9 @@ struct BoardChecks {
     skip_zone_rows: bool,
     /// The caller already validated and derived every teardrop intent.
     skip_teardrops: bool,
+    copper_order: Option<Vec<uuid::Uuid>>,
+    has_board_only: bool,
+    has_pad_overrides: bool,
 }
 
 impl BoardChecks {
@@ -3336,16 +3405,18 @@ impl BoardChecks {
     fn steps_lower_bound(&self, project: &Project) -> usize {
         let board = &project.board;
         let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
+        let footprints = board.footprints().len();
         if !self.needs_copper_ids(board) {
-            return 3usize.saturating_add(zones);
+            return 3usize.saturating_add(zones).saturating_add(footprints);
         }
         let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
-        7usize
+        8usize
             .saturating_add(zones)
             .saturating_add(board.tracks.len())
             .saturating_add(board.vias.len())
             .saturating_add(board.arcs.len())
             .saturating_add(teardrops)
+            .saturating_add(footprints)
     }
 
     /// Check one row's board ownership and validity, or release one membership entry.
@@ -3354,6 +3425,7 @@ impl BoardChecks {
         match self.phase {
             0 => {
                 self.zones.check_count(project)?;
+                self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
             1 => {
@@ -3368,7 +3440,7 @@ impl BoardChecks {
                     if !self.needs_copper_ids(board) {
                         // Only arc and teardrop checks use copper identities; do not spend one
                         // encoder record per track and via collecting none.
-                        self.phase = 6;
+                        self.phase = 7;
                     }
                 }
             }
@@ -3427,12 +3499,33 @@ impl BoardChecks {
             }
             6 => {
                 if self.copper_ids.pop_first().is_none() && self.teardrop_sites.pop_first().is_none() {
+                    self.advance();
+                }
+            }
+            7 => {
+                if let Some(footprint) = board.footprints().get(self.index) {
+                    crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref())?;
+                    self.has_board_only |= footprint.board_reference.is_some();
+                    self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+                    self.index += 1;
+                } else {
                     return Ok(true);
                 }
             }
             _ => return Err("Unexpected board check phase.".into()),
         }
         Ok(false)
+    }
+
+    /// Select the board write format from the metered footprint pass without rescanning placements.
+    fn board_format(&self, board: &crate::board::Board) -> &'static str {
+        if self.has_board_only {
+            BOARD_ONLY_FORMAT
+        } else if board.pad_override_format || self.has_pad_overrides {
+            PAD_OVERRIDE_BOARD_FORMAT
+        } else {
+            CURRENT_BOARD_FORMAT
+        }
     }
 
     fn advance(&mut self) {
@@ -4085,14 +4178,14 @@ mod tests {
 
         // The stepped header writes one record per step and pauses between consecutive groups.
         let mut whole_header = Vec::new();
-        board_metadata_header(&mut whole_header, &project).unwrap();
+        board_metadata_header(&mut whole_header, &project, super::CURRENT_BOARD_FORMAT).unwrap();
         let mut header = BoardHeaderSteps::default();
         let mut stepped = Vec::new();
         let mut header_steps = 0usize;
         let mut group_steps = 0usize;
         loop {
             let _ = take_board_record_writes();
-            let done = header.step(&mut stepped, &project).unwrap();
+            let done = header.step(&mut stepped, &project, super::CURRENT_BOARD_FORMAT).unwrap();
             let record_writes = take_board_record_writes();
             assert!(record_writes <= 1);
             header_steps += 1;
@@ -4149,7 +4242,7 @@ mod tests {
         let mut capped = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         let mut header = BoardHeaderSteps::default();
         let error = loop {
-            match header.step(&mut capped, &project) {
+            match header.step(&mut capped, &project, super::CURRENT_BOARD_FORMAT) {
                 Ok(true) => panic!("the capped header must not finish"),
                 Ok(false) => {}
                 Err(error) => break error,
@@ -4158,7 +4251,7 @@ mod tests {
         assert_eq!(header.phase, HEADER_GROUPS, "the cap falls inside the group list");
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
-        assert_eq!(board_metadata_header(&mut capped_whole, &project).unwrap_err(), error);
+        assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
         assert!(error.contains("16 MiB"), "{error}");
     }
 

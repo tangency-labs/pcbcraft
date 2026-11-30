@@ -4,9 +4,8 @@
 editable, net-addressed outlines on one copper layer. [Fill #232](https://github.com/tangency-labs/pcbcraft/issues/232)
 derives conductive material inside a closed Board Outline, with clearance holes,
 thermal or solid pad connections, priority and minimum island area. Short diagonal
-boundary hatching continues to identify the authored outline. Fabrication export
-rejects boards containing zones until Gerber zone output is available in
-[#233](https://github.com/tangency-labs/pcbcraft/issues/233).
+boundary hatching continues to identify the authored outline. [Fabrication output #233](https://github.com/tangency-labs/pcbcraft/issues/233)
+writes the poured copper into each copper layer's Gerber file.
 
 ## Drawing and editing
 
@@ -132,6 +131,55 @@ analytic zone checking use disposable same-build Web Workers, with cancellation,
 a 30-second timeout and no foreground geometry fallback. Worker failure leaves
 fill unavailable until another edit or explicit refill. These bounds do not
 promise a maximum duration for an individual native kernel operation.
+
+## Fabrication output
+
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
+current fill, the same material DRC checks, into the copper Gerber file of each
+zone's layer. Export never pours copper itself. While the fill for the current
+board is still being calculated, or after **Remove pours**, it is refused with a
+message naming **Pour copper**; it is also refused when the fill failed or a
+zone has no fill because its net is not active. A zone whose fill completed
+without keeping any island, for example because **Remove unconnected islands**
+removed them all, writes no copper and does not block the export.
+
+The fill treats every closed Board Outline drawing as board. DRC and fabrication
+export group closed drawings whose boundaries meet, then apply even-odd nesting
+to find cut-outs. A closed outline inside a cut-out is board again. A zone whose
+fill reaches a cut-out, or comes closer to it than the edge clearance, is refused
+before any file is written, with a message naming the zone's net and layer; keep
+the zone outline that far away from the cut-out.
+
+Each filled island is one dark region (`G36`/`G37`) tagged `.AperFunction,Conductor`
+and carrying its zone's net as `.N`, the same name its pads carry. Every outer
+boundary and hole of the island is one contour; holes join their outer boundary by
+cut-ins, pairs of coincident segments, as the Gerber specification requires
+(§4.10), so no clear polarity is written. Cut-ins are horizontal; when one would
+meet a circular edge tangentially, which the specification forbids, or would leave
+an arc piece that cannot be written within tolerance, all cut-ins of that contour
+turn to another direction. Circular boundary pieces stay
+circular arcs (`G75` with `G02`/`G03`), split at quarter turns. Every vertex and arc
+centre is rounded once to the file's 1 nm resolution, so lines and the arcs that
+stay arcs lie within about 2 nm of the fill. Arcs whose end points are less than
+about 2.4 µm apart are written as lines, so the processing tolerance of the Gerber
+specification (±0.5 µm per coordinate, §4.14.2) cannot turn one into a nearly full
+circle. Such an arc that bulges into copper becomes its chord; one that bulges into
+a clearance becomes two lines through the point where its end tangents meet, so the
+written copper never enters the clearance. These lines may lie further from the
+fill, up to the 100 nm limit below.
+Export never changes the fill: a zone that cannot be written within 100 nm of it,
+such as a tiny clearance circle that would become a square, or whose edges come
+within about 2.4 µm of each other without meeting, such as a copper strip that
+narrow between two clearances or a notch whose sides are joined by a short floor,
+is refused with a message naming the zone's net and layer. A boundary that
+touches itself after rounding is also refused. Processing may move
+each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
+meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
+so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
+a cut-in and the edge it lands on, and edges of one boundary joined by less
+than 2.41 µm of that boundary that turns by at most a right angle are exempt. The
+drill files and boards without zones are unchanged. The Manufacturing review draws
+pour regions; it flattens arcs to within 1 µm for display only.
 
 ## Shared commands
 
