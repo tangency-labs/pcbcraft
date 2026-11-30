@@ -211,7 +211,8 @@ impl PcbApp {
                 self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
             }
         });
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
@@ -224,12 +225,10 @@ impl PcbApp {
         let mut tab = self.views.active.library.as_ref().map_or(0, |s| s.tab);
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
-        let loaded = self.session.libraries().inspect();
-        let builtin = source.is_some_and(|id| loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true));
-        let folder = source.is_some_and(|id| self.library_sources.registered.iter().any(|r| r.source == id && !r.path.is_empty()));
-        let writable = source.is_some_and(|id| self.library_sources.registered.iter().any(|r| r.source == id && r.writable));
-        let external = source.is_some() && !builtin;
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        // A source tool that cannot act names why in its tooltip and accessible name.
+        let [refresh, relocate, remove, delete] =
+            [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
         let tools = [
             (
                 Action::Add,
@@ -242,30 +241,24 @@ impl PcbApp {
                 Action::Refresh,
                 ToolIcon::LibraryRefresh,
                 "Refresh",
-                if crate::IN_BROWSER { "Reopen library" } else { "Refresh library" },
-                external && idle,
+                refresh.as_deref().unwrap_or(if crate::IN_BROWSER { "Reopen library" } else { "Refresh library" }),
+                refresh.is_none(),
             ),
             (
                 Action::Relocate,
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Relocate),
                 "Relocate",
-                "Relocate library",
-                external && folder && idle && !crate::IN_BROWSER,
+                relocate.as_deref().unwrap_or("Relocate library"),
+                relocate.is_none(),
             ),
             (
                 Action::Remove,
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Remove),
                 "Remove",
-                "Remove library registration",
-                external && idle,
+                remove.as_deref().unwrap_or("Remove library registration"),
+                remove.is_none(),
             ),
-            (
-                Action::Delete,
-                ToolIcon::Delete,
-                "Delete library",
-                "Delete library folder",
-                external && folder && writable && idle && !crate::IN_BROWSER,
-            ),
+            (Action::Delete, ToolIcon::Delete, "Delete library", delete.as_deref().unwrap_or("Delete library folder"), delete.is_none()),
         ];
         let layouts = [
             (Action::Split, ToolIcon::SplitView, "Split", "Split Library workspace", true),
@@ -446,6 +439,56 @@ impl PcbApp {
             let source = self.views.active.library.as_ref().and_then(|s| s.source.clone());
             self.message = self.library_source_action(ui.ctx(), action, source).err();
         }
+    }
+    /// Why a Sources tool cannot act on the selected source, or `None` when it can. The ribbon
+    /// uses the text as the tool's tooltip, accessible name and key, so it starts with the
+    /// tool's name: a screen reader names the action, and each tool's text stays unique. A
+    /// folder that did not load cannot be deleted, even when its saved registration says
+    /// writable; a remembered one can still be relocated or removed. Delete also needs a
+    /// writable folder registered on this desktop. `library_source_action` and
+    /// `begin_library_delete` check again when the tool runs.
+    fn source_action_refusal(&self, action: Action, source: Option<&str>) -> Option<String> {
+        let name = match action {
+            Action::Refresh => "Refresh",
+            Action::Relocate => "Relocate",
+            Action::Remove => "Remove",
+            Action::Delete => "Delete library",
+            _ => return None,
+        };
+        let Some(id) = source else {
+            return Some(format!("{name}: Select a library first"));
+        };
+        let loaded = self.session.libraries().inspect();
+        let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == id);
+        let registration = self.library_sources.registered.iter().find(|r| r.source == id && !r.path.is_empty());
+        // Checked after the busy test: an idle source missing from the catalog failed to load.
+        let failed = !data.is_some_and(|s| s["available"] == true);
+        let reason = if data.is_some_and(|s| s["builtin"] == true) {
+            "Built-in libraries are read-only"
+        } else if crate::IN_BROWSER && matches!(action, Action::Relocate | Action::Delete) {
+            "Needs the desktop app"
+        } else if self.library_sources.busy() || self.library_mutation_busy() {
+            "Wait for the current library operation to finish"
+        } else if matches!(action, Action::Relocate) && registration.is_none() {
+            if failed {
+                "This folder did not load as a library. Use Refresh to choose its folder again, or Remove to take it off the list."
+            } else {
+                "Only libraries added from a folder can be relocated"
+            }
+        } else if matches!(action, Action::Delete) && (failed || !registration.is_some_and(|r| r.writable)) {
+            if failed && registration.is_some() {
+                "This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed."
+            } else if failed {
+                "This folder did not load as a library. Use Remove to take it off the list; no files are changed."
+            } else if registration.is_none() {
+                "Only libraries added from a folder can be deleted"
+            } else {
+                "This library folder is read-only"
+            }
+        } else {
+            return None;
+        };
+        Some(format!("{name}: {reason}"))
     }
     /// Execute a source action after the presentation pass, with availability checked again.
     fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
@@ -658,7 +701,8 @@ impl PcbApp {
                 .iter()
                 .min_by_key(|id| {
                     let data = loaded.as_array().into_iter().flatten().find(|s| s["source"].as_str() == Some(id.as_str()));
-                    (data.is_none_or(|s| s["builtin"] != true), data.and_then(|s| s["name"].as_str()).unwrap_or(id).to_lowercase())
+                    // The first row the tree shows: built-in before external, then by shown name.
+                    (data.is_none_or(|s| s["builtin"] != true), self.source_tree_name(id, data).to_lowercase(), id.to_string())
                 })
                 .cloned();
             state.selected = None;
@@ -713,7 +757,15 @@ impl PcbApp {
             target.library = Some(state);
         }
     }
+    /// Name a source row shows: the loaded library's name, else the name it was registered
+    /// with, else its source ID (a missing or failed folder without a name).
+    fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
+        data.and_then(|s| s["name"].as_str())
+            .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(id)
+    }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
+    /// Within each group, sources are ordered by their shown name, case-insensitively.
     fn library_tree(&self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
         egui::ScrollArea::vertical().id_salt("library_source_tree").auto_shrink([false, false]).show(ui, |ui| {
             self.project_library_tree(ui, state, loaded);
@@ -740,16 +792,16 @@ impl PcbApp {
                 if !open {
                     continue;
                 }
-                for id in ids {
-                    let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == *id);
-                    if data.is_some_and(|s| s["builtin"] == true) != builtin {
-                        continue;
-                    }
+                // Sources are listed by the name the row shows, not by their internal ID.
+                let mut rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| (id, loaded.as_array().into_iter().flatten().find(|s| s["source"] == *id)))
+                    .filter(|(_, data)| data.is_some_and(|s| s["builtin"] == true) == builtin)
+                    .map(|(id, data)| (id, data, self.source_tree_name(id, data)))
+                    .collect();
+                rows.sort_by_cached_key(|(id, _, name)| (name.to_lowercase(), (*id).clone()));
+                for (id, data, name) in rows {
                     let registration = self.library_sources.registered.iter().find(|r| r.source == *id);
-                    let name = data
-                        .and_then(|s| s["name"].as_str())
-                        .or_else(|| registration.map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
-                        .unwrap_or(id);
                     let status = self.library_sources.statuses.get(id).filter(|s| s.as_str() != "Available").map(String::as_str);
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());

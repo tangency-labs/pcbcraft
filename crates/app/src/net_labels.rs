@@ -198,6 +198,7 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     placement: Option<Placement>,
     selected: &pcbcraft_engine::selection::Selection,
+    net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
 ) {
     let painter = ui.painter_at(rect);
@@ -220,7 +221,13 @@ pub(super) fn paint(
             visual(label.style),
             label.rotation,
             camera.unit_step(),
-            if selected.net_labels.contains(&label.object_id()) { Tokens::get().accent } else { Tokens::get().text },
+            if selected.net_labels.contains(&label.object_id()) {
+                Tokens::get().accent
+            } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
+                Tokens::get().schematic_highlight
+            } else {
+                Tokens::get().text
+            },
             attached.contains(&label.id),
             appearance.as_ref(),
         );

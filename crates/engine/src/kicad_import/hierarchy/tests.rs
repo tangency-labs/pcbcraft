@@ -463,3 +463,33 @@ fn coincident_symbol_pins_and_hierarchy_ports_are_refused_on_either_side() {
     let error = verify_nets(claims_join, &imported.project).unwrap_err().to_string();
     assert!(error.contains("terminal or port connections") && error.contains("port Child / IN"), "{error}");
 }
+
+/// A sheet with explicit parent pin positions keeps them when it gains a note: both records
+/// share sheet format 12, reopen unchanged, and deleting the note returns the sheet to format 11.
+#[test]
+fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
+    let root = project(&format!(
+        r#"(sheet (uuid "{A}") (at 10 20) (size 25 25)
+          (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+          (pin "OUT" output (at 35 23.23 0)))"#
+    ));
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+    let mut session = crate::Session::default();
+    session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+    let project = session.project().unwrap();
+    let target = project.child_sheet(project.sheet_symbols()[0].id).unwrap();
+    let path = format!("sheets/{}.json", target.id());
+    let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(before[&path].clone()).unwrap().contains("pcbcraft-sheet/11"));
+    let revision = session.revision();
+    session
+        .apply("schematic.place_text", &serde_json::json!({"sheet":target.id(),"text":"Interface","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        .unwrap();
+    let docs = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let saved = String::from_utf8(docs[&path].clone()).unwrap();
+    assert!(saved.contains("pcbcraft-sheet/11") && saved.contains("parent_pin") && saved.contains("\"Interface\""), "{saved}");
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+    session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
+}

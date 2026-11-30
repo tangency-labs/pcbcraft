@@ -139,8 +139,8 @@ for (const item of cases) {
             with self.subTest(invalid=value):
                 self.assertFalse(validator.is_valid(value))
 
-    def test_format_7_is_format_6_with_an_optional_orientation(self):
-        """Format 7 accepts a plain definition or a closed orientation object, with round holes or slots."""
+    def test_format_7_accepts_orientation_and_artwork_only_footprints(self):
+        """Format 7 accepts authored orientation, supported holes and artwork-only definitions."""
         npth, slots, historical, schema = [
             json.loads((ROOT / f"docs/schemas/footprint-v{version}.schema.json").read_text())
             for version in (4, 5, 6, 7)
@@ -162,7 +162,11 @@ for (const item of cases) {
         slotted_pad = dict(value["pads"][0], copper="all_copper", plated_slot=slot)
         validator.validate(dict(value, pads=[slotted_pad, value["pads"][1]], non_plated_holes=[hole]))
         self.assertFalse(validator.is_valid(dict(value, pads=[dict(slotted_pad, drill_nm=125000)])))
-        self.assertFalse(validator.is_valid(dict(value, pads=[])), "a package needs a pad or a hole")
+        artwork_only = dict(value, pads=[])
+        del artwork_only["orientation"]
+        validator.validate(artwork_only)
+        empty = {key: item for key, item in artwork_only.items() if key not in ("artwork", "silkscreen")}
+        self.assertFalse(validator.is_valid(empty), "a footprint needs a pad, a hole, or artwork")
         self.assertFalse(validator.is_valid(dict(value, non_plated_holes=[])))
         self.assertFalse(Draft202012Validator(npth, registry=registry).is_valid(dict(value, format="pcbcraft-footprint/4", non_plated_holes=[hole])))
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/6")), "format 6 has no orientation")

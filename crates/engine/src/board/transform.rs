@@ -82,11 +82,7 @@ pub(crate) fn require_unlocked_placements<'a>(
         let footprint = placement.ok_or_else(|| CommandError::NotFound("unknown footprint ID".into()))?;
         if footprint.locked {
             let id = footprint.id;
-            let reference = project
-                .components
-                .get(&footprint.component)
-                .map(|part| part.reference())
-                .or_else(|| project.board.baseline.as_ref()?.components.get(&footprint.component).map(|part| part.reference.as_str()));
+            let reference = footprint.reference_on(project);
             locked.push(match reference {
                 Some(reference) => format!("{reference} (footprint-{id})"),
                 None => format!("footprint-{id}"),
@@ -102,7 +98,10 @@ pub(crate) fn require_unlocked_placements<'a>(
 
 /// Historical selection-only alignment and distribution envelope, using pad rectangle corners.
 fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
-    bounds_with_pad_points(footprint, footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper.into_iter().flatten())))
+    bounds_with_pad_points(
+        footprint,
+        footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper_lands().flat_map(|land| land.corners))),
+    )
 }
 
 /// The fixed-reference modes bound actual copper on both the anchor and the movers. Round
@@ -112,15 +111,17 @@ fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
     let origin = footprint.position;
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
-        let extrema = pad.copper.map(|corners| {
-            let contour = super::geometry::Contour::pad(relative(pad.center), corners.map(relative), pad.shape, pad.corner_radius_nm, pad.size_nm);
+        let extrema = pad.copper_lands().flat_map(|land| {
+            let contour =
+                super::geometry::Contour::pad(relative(land.center), land.corners.map(relative), land.shape, land.corner_radius_nm, land.size_nm);
+
             let [left, top, right, bottom] = contour.bounds();
             [
                 Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 },
                 Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 },
             ]
         });
-        std::iter::once(pad.center).chain(extrema.into_iter().flatten())
+        std::iter::once(pad.center).chain(extrema)
     });
     bounds_with_pad_points(footprint, points)
 }
@@ -280,19 +281,15 @@ impl Session {
         let mut next = project.clone();
         let board = Arc::make_mut(&mut next.board);
         for footprint in board.footprints.iter().filter(|f| ids.contains(&f.id)) {
-            if let (Some(library), Some(mapping)) = (&footprint.library, &footprint.mapping) {
-                board.assignments.entry(footprint.component).or_insert_with(|| super::assignment::Assignment {
-                    unconnected_pads: footprint.unconnected_pads.clone(),
-                    component: footprint.component,
-                    library: library.clone(),
-                    definition: footprint.definition.clone(),
-                    definition_revision: footprint.definition_revision,
-                    mapping: mapping.clone(),
-                });
+            if let Some(owner) = footprint.schematic_owner()
+                && let std::collections::btree_map::Entry::Vacant(slot) = board.assignments.entry(owner)
+                && let Some(assignment) = super::assignment::Assignment::from_placement(footprint)
+            {
+                slot.insert(assignment);
             }
         }
         board.footprints.retain(|f| !ids.contains(&f.id));
-        board.by_component = board.footprints.iter().enumerate().map(|(i, f)| (f.component, i)).collect();
+        board.reindex_footprints();
         self.change(next)?;
         Ok(())
     }

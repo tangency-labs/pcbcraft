@@ -393,7 +393,10 @@ impl BoardFragment {
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
         }
-        let components: BTreeSet<_> = footprints.iter().map(|f| f.component).collect();
+        let components: BTreeSet<_> = footprints.iter().filter_map(Footprint::schematic_owner).collect();
+        if footprints.iter().any(|footprint| footprint.schematic_owner().is_none()) {
+            return Err(invalid("board-only footprints are not yet supported by board Copy or Cut; use Move to relocate them"));
+        }
         if components.iter().any(|id| !project.component_is_board_eligible(*id)) {
             return Err(invalid("a copied footprint must have a live board-eligible schematic component"));
         }

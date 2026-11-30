@@ -21,6 +21,9 @@ pub struct Selection {
     /// Independently selectable intent; deleting a marker never deletes its pin or wire.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub no_connects: BTreeSet<crate::no_connect::Attachment>,
+    /// Free text notes, `text-N`; they carry no connections.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub texts: BTreeSet<String>,
 }
 
 impl Selection {
@@ -49,6 +52,16 @@ impl Selection {
         Self { net_labels: [format!("net-label-{id}")].into(), ..Self::default() }
     }
 
+    /// Select exactly one free text note.
+    pub fn one_text(id: u64) -> Self {
+        Self { texts: [format!("text-{id}")].into(), ..Self::default() }
+    }
+
+    /// The sole free text note, only when no other object is selected.
+    pub fn single_text(&self) -> Option<u64> {
+        if self.len() == 1 { self.texts.first().and_then(|id| parse_id(id, "text-")) } else { None }
+    }
+
     /// The sole named-net anchor, only when no other object is selected.
     pub fn single_net_label(&self) -> Option<u64> {
         if self.len() == 1 { self.net_labels.first().and_then(|id| parse_id(id, "net-label-")) } else { None }
@@ -60,11 +73,12 @@ impl Selection {
             && self.wires.is_subset(&other.wires)
             && self.net_labels.is_subset(&other.net_labels)
             && self.no_connects.is_subset(&other.no_connects)
+            && self.texts.is_subset(&other.texts)
     }
 
-    /// Total number of selected symbols, wires, named-net anchors and no-connect markers.
+    /// Total number of selected symbols, wires, named-net anchors, no-connect markers and texts.
     pub fn len(&self) -> usize {
-        self.symbols.len() + self.wires.len() + self.net_labels.len() + self.no_connects.len()
+        self.symbols.len() + self.wires.len() + self.net_labels.len() + self.no_connects.len() + self.texts.len()
     }
 
     /// Whether no item is selected.
@@ -88,7 +102,12 @@ impl Selection {
             return hits.clone();
         }
         let mut result = self.clone();
-        for (out, incoming) in [(&mut result.symbols, &hits.symbols), (&mut result.wires, &hits.wires), (&mut result.net_labels, &hits.net_labels)] {
+        for (out, incoming) in [
+            (&mut result.symbols, &hits.symbols),
+            (&mut result.wires, &hits.wires),
+            (&mut result.net_labels, &hits.net_labels),
+            (&mut result.texts, &hits.texts),
+        ] {
             for id in incoming {
                 if toggle && out.contains(id) {
                     out.remove(id);
@@ -114,16 +133,17 @@ impl Selection {
             self.no_connects.retain(|target| markers.contains(target));
         }
         self.net_labels.retain(|id| project.net_labels().iter().any(|label| label.object_id() == *id));
+        self.texts.retain(|id| parse_id(id, "text-").is_some_and(|id| project.texts().binary_search_by_key(&id, |text| text.id).is_ok()));
         self.symbols.retain(|id| parse_id(id, "symbol-").and_then(|id| project.symbol_index(id)).is_some());
         self.wires.retain(|id| parse_id(id, "wire-").is_some_and(|id| project.wires.binary_search_by_key(&id, |wire| wire.ordinal).is_ok()));
     }
 
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
-    /// Optional `net_labels` and `no_connects` lists extend the original symbol/wire contract.
+    /// Optional `net_labels`, `no_connects` and `texts` lists extend the original symbol/wire contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if object.keys().any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects")) {
+        if object.keys().any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts")) {
             return None;
         }
         let read = |key: &str, prefix: &str, limit| -> Option<BTreeSet<String>> {
@@ -162,6 +182,7 @@ impl Selection {
             } else {
                 BTreeSet::new()
             },
+            texts: if object.contains_key("texts") { read("texts", "text-", crate::sheet_text::MAX_TEXTS)? } else { BTreeSet::new() },
         })
     }
 
@@ -170,7 +191,9 @@ impl Selection {
         let mut found = self.clone();
         found.retain(project);
         if self.is_empty() || &found != self {
-            Err(CommandError::InvalidParams("selection must contain existing symbols, wires, named-net anchors or no-connect markers".to_owned()))
+            Err(CommandError::InvalidParams(
+                "selection must contain existing symbols, wires, named-net anchors, no-connect markers or texts".to_owned(),
+            ))
         } else {
             Ok(())
         }
@@ -216,6 +239,12 @@ impl Selection {
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
                 label.at = translated(label.at, delta)?;
+            }
+        }
+        for text in Arc::make_mut(&mut next.sheet_mut().texts) {
+            if self.texts.contains(&text.object_id()) {
+                text.at = translated(text.at, delta)?;
+                text.validate().map_err(CommandError::InvalidParams)?;
             }
         }
         next.sheet_mut().connectivity = Arc::default();
@@ -281,21 +310,31 @@ impl Selection {
     /// vertices, so one symbol keeps its origin as Mirror Symbol does. Doubling keeps an odd span
     /// exact. A reflected group's doubled center lies as far past the pivot as the original lay
     /// before it, so a tie on one side is a tie on the other and both round to the same even
-    /// step: a repeated mirror reuses the pivot even for half-grid positions.
+    /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
+    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
             MirrorAxis::Vertical => point.y_nm,
         };
+        if let Some(id) = self.single_text() {
+            let text =
+                project.texts().iter().find(|text| text.id == id).ok_or_else(|| CommandError::InvalidParams("missing selected text".to_owned()))?;
+            return coordinate(text.at)
+                .checked_mul(2)
+                .ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()));
+        }
         let symbols = project.symbols().iter().filter(|symbol| self.symbols.contains(&symbol.id())).map(|symbol| symbol.position);
         let labels = project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())).map(|label| label.at);
         let routes = project.wires().iter().filter(|wire| self.wires.contains(&wire.id())).flat_map(|wire| project.wire_path(wire));
+        let texts = project.texts().iter().filter(|text| self.texts.contains(&text.object_id())).map(|text| text.at);
         let (low, high) = symbols
             .chain(labels)
             .chain(routes)
+            .chain(texts)
             .map(coordinate)
             .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
-            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire or named-net anchor".to_owned()))?;
+            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor or text".to_owned()))?;
         let sum = low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))?;
         let (steps, rest) = (sum.div_euclid(GRID_NM), sum.rem_euclid(GRID_NM));
         let steps = if 2 * rest > GRID_NM || (2 * rest == GRID_NM && steps % 2 != 0) { steps + 1 } else { steps };
@@ -374,6 +413,12 @@ impl Selection {
                 };
             }
         }
+        for text in Arc::make_mut(&mut next.sheet_mut().texts) {
+            if self.texts.contains(&text.object_id()) {
+                *text = text.mirrored(reflect(text.at)?, axis);
+                text.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
         let junctions = self.route_junctions(&base);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
             if junctions.contains(id) {
@@ -446,7 +491,11 @@ fn reflected(point: Point, axis: MirrorAxis, doubled: i64) -> Result<Point, Comm
 
 /// Whether a group candidate changed any authored schematic geometry.
 fn group_changed(project: &Project, next: &Project) -> bool {
-    next.symbols != project.symbols || next.wires != project.wires || next.junctions != project.junctions || next.net_labels != project.net_labels
+    next.symbols != project.symbols
+        || next.wires != project.wires
+        || next.junctions != project.junctions
+        || next.net_labels != project.net_labels
+        || next.texts != project.texts
 }
 
 impl Session {
@@ -498,6 +547,7 @@ impl Session {
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| {
             !items.wires.contains(&wire.id())
                 && wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol))

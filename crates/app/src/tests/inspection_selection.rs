@@ -651,3 +651,214 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
     h.run();
     assert_eq!(fills(&h, base), 1);
 }
+
+/// An inspected pad exposes its own edit scope and can restore its footprint default.
+#[test]
+fn selected_pad_properties_can_reset_the_placed_override() {
+    let mut h = super::board_tracks::routable();
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let (source, at) = first_pad(&h);
+    let Source::Pad(pad) = source else { panic!("expected pad source") };
+    let address = pad.pad.inspect();
+    let footprint = address["footprint"].as_str().unwrap();
+    let number = address["pad"].as_str().unwrap();
+    click_at(&mut h, at, Modifiers::NONE);
+    assert!(h.query_by_label("Pad Properties").is_some());
+    assert!(h.query_by_label("Footprint default").is_some());
+    let mut custom = h.state().session.project().unwrap().boards().next().unwrap().pad_properties(footprint, number).unwrap().effective.clone();
+    custom.width_nm += 10_000;
+    if custom.shape == pcbcraft_engine::board::definition::PadShape::Circle {
+        custom.height_nm = custom.width_nm;
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint,"pad":number,"properties":custom,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Board override").is_some());
+    h.get_by_label("Reset to footprint").click();
+    h.run();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert!(!board.pad_properties(footprint, number).unwrap().overridden);
+}
+
+/// Physical pads and footprints both expose Properties through a double-click and their context menu.
+#[test]
+fn board_properties_open_for_footprint_and_pad_pointer_actions() {
+    for (pads, context_menu) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = super::board_tracks::routable();
+        let view = h.state().views.active.id();
+        h.state_mut().set_selection_filters(view, &json!({"pads":pads})).unwrap();
+        h.state_mut().views.active.board.properties_collapsed = true;
+        h.run();
+        let (_, pad_at) = first_pad(&h);
+        let at = if pads {
+            pad_at
+        } else {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            h.state().views.active.camera.screen(board.footprints().next().unwrap().position, h.get_by_label("PCB canvas").rect())
+        };
+        let before = document(&h);
+        h.hover_at(at);
+        // Let the ribbon click from fixture setup age out of egui's click counter.
+        h.run_steps(24);
+        if context_menu {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+            h.get_by_label(if pads { "Pad Properties…" } else { "Footprint Properties…" }).click();
+        } else {
+            // The harness advances a quarter second per frame by default, too slow for two clicks.
+            let start = h.ctx.input(|input| input.time);
+            for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+                h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            h.input_mut().time = None;
+        }
+        h.run();
+        assert!(h.state().views.active.board.properties_collapsed);
+        assert!(matches!(h.state().dialog, crate::Dialog::BoardProperties(_)), "pads={pads}, context menu={context_menu}");
+        assert!(h.query_by_label(if pads { "Pad Properties" } else { "Footprint Properties" }).is_some());
+        assert!(h.query_by_label("2D preview").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(matches!(h.state().dialog, crate::Dialog::None));
+        assert_eq!(document(&h), before);
+    }
+}
+
+#[test]
+fn footprint_properties_stages_rotation_until_apply() {
+    let mut h = super::board_tracks::routable();
+    let placed = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().next().unwrap();
+        (footprint.id, footprint.rotation)
+    };
+    let (id, _) = placed(&h);
+    let before = document(&h);
+    for apply in [false, true] {
+        h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Footprint(id.clone()));
+        h.run();
+        assert!(h.query_by_label("2D preview").is_some());
+        click(&mut h, "Footprint rotation");
+        h.get_by_label("Footprint rotation").type_text("90");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(document(&h), before);
+        click(&mut h, if apply { "Apply" } else { "Cancel" });
+        assert!(matches!(h.state().dialog, crate::Dialog::None));
+        if apply {
+            assert_eq!(placed(&h).1, 90);
+            assert_eq!(h.state().session.revision(), before.revision + 1);
+        } else {
+            assert_eq!(document(&h), before);
+        }
+    }
+}
+
+#[test]
+fn pad_properties_previews_width_before_updating_the_placement() {
+    let mut h = super::board_tracks::routable();
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    let (source, _) = first_pad(&h);
+    let Source::Pad(target) = source else { panic!("expected physical pad") };
+    let address = target.pad.inspect();
+    let footprint = address["footprint"].as_str().unwrap();
+    let number = address["pad"].as_str().unwrap();
+    let width = |h: &Harness<'_, PcbApp>| {
+        h.state().session.project().unwrap().boards().next().unwrap().pad_properties(footprint, number).unwrap().effective.width_nm
+    };
+    let painted_width = |h: &Harness<'_, PcbApp>| {
+        let preview = h.get_by_label("2D preview").rect();
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.fill == pcbcraft_chrome::Tokens::get().accent => {
+                    let bounds = egui::Rect::from_points(&path.points);
+                    preview.contains_rect(bounds).then(|| bounds.width())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let before = document(&h);
+    let width_nm = width(&h) - 10_000;
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(target.pad));
+    h.run();
+    let old_preview = painted_width(&h);
+    h.get_by_role_and_label(egui::Role::SpinButton, "Width").click();
+    h.run();
+    h.event(egui::Event::Text(format!("{}", width_nm as f64 / 1_000_000.)));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(painted_width(&h) < old_preview);
+    assert_eq!(document(&h), before);
+    click(&mut h, "Apply");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(width(&h), width_nm);
+    assert_eq!(h.state().session.revision(), before.revision + 1);
+}
+
+/// The disposable pose and committed flip agree on where an SMD mounting override appears.
+#[test]
+fn pad_stack_flip_preview_matches_committed_mounting_side() {
+    use pcbcraft_engine::{
+        board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+        schematic::Point,
+    };
+
+    let mut h = super::board_tracks::routable();
+    let (footprint, position, layer, mut properties) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let layer = board.setup().unwrap().copper_stack().next().unwrap().layer;
+        (footprint.id.clone(), footprint.position, layer, board.pad_properties(&footprint.id, "1").unwrap().effective.clone())
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry: properties.land(), offset: Point { x_nm: 60_000, y_nm: 30_000 } } },
+        }],
+        ..PadStack::default()
+    }));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let previewed = {
+        let app = h.state();
+        let board = app.session.project().unwrap().boards().next().unwrap();
+        let source = app.views.active.input(&app.session).unwrap();
+        let mut preview = board.footprint(&footprint).unwrap();
+        crate::board_canvas::preview_footprint(&mut preview, source, board.setup(), position, 0, true);
+        assert!(preview.pads[0].copper_land_on(layer).is_none());
+        preview.pads[0].clone()
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":footprint,"x_nm":position.x_nm,"y_nm":position.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.setup().unwrap().copper_stack().last().unwrap().layer;
+    let placed = board.footprint(&footprint).unwrap();
+    assert!(previewed.copper_land_on(layer).is_some());
+    assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
+}
