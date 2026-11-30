@@ -30,6 +30,19 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
+To import the matching board's embedded packages at the same time, use
+`pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
+converted footprints in the project, including front and back placements,
+supported per-layer copper and process openings, plated slots and round
+non-plated holes. The converter compares board and schematic connections by
+terminal identity before writing the destination. Unsupported pad geometry or
+a footprint without a matching board-eligible schematic component stops the
+import with a source reference.
+
+The report lists artwork and manufacturing settings that were left out.
+This stage uses the source copper layer order with a native stackup preset.
+It leaves board outlines, tracks, vias and zones for later import stages.
+
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
 would block the window while it runs, and a request can expire before it

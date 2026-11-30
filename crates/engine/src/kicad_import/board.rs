@@ -1,0 +1,443 @@
+//! Convert embedded package geometry onto its matching imported schematic in one snapshot.
+
+use super::Imported;
+use crate::{
+    CommandError,
+    board::{
+        self,
+        definition::{self, Artwork, CircularNpth, CopperBinding, FootprintDefinition, GraphicPurpose, PadShape, RectPad},
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
+        setup::BoardSetup,
+        slot::PlatedSlot,
+    },
+    library::parts::PadIds,
+    library_graphics::{Fill, Geometry, Graphic},
+    netlist::TerminalRef,
+    schematic::{PinNumber, Point},
+};
+use pcbcraft_kicad::board::{self as source, PadKind, PadNet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
+
+/// Maximum board input that the footprint reader can accept.
+pub const MAX_TEXT_BYTES: usize = 32 << 20;
+
+/// Add pinned native placements to a matching schematic. Return only the complete candidate.
+/// This imports packages and their copper layer order. Other board geometry has its own import stages.
+pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandError> {
+    let source = source::read_board_footprints(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
+    if copper.first().map(String::as_str) != Some("F.Cu")
+        || copper.last().map(String::as_str) != Some("B.Cu")
+        || copper.iter().collect::<BTreeSet<_>>().len() != copper.len()
+    {
+        return Err(CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into()));
+    }
+    let setup = BoardSetup::preset(copper.len() as u64)?;
+    if imported.project.board_target().is_some() {
+        return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
+    }
+    let mut scratch = crate::Session::default();
+    scratch.open_snapshot(imported.project.clone());
+    scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
+    let mut project = scratch.open_project()?.clone();
+    let mut board = (*project.board).clone();
+    let components: BTreeMap<_, _> = project
+        .components
+        .iter()
+        .filter(|(id, _)| project.component_is_board_eligible(**id))
+        .map(|(id, part)| (part.reference(), (*id, part)))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut terminals = BTreeSet::new();
+    let mut source_nets = BTreeMap::<String, BTreeSet<TerminalRef>>::new();
+    let mut next = project.allocation_high_water();
+    let library = format!("kicad-{}", project.id().simple());
+    for footprint in &source.footprints {
+        let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
+        if !seen.insert(&footprint.reference) {
+            return Err(error("duplicate reference designator".into()));
+        }
+        let &(component, part) =
+            components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?;
+        next = next
+            .checked_add(1)
+            .filter(|id| *id <= crate::MAX_OBJECT_ID)
+            .ok_or_else(|| CommandError::CapExceeded("no remaining footprint identities".into()))?;
+        let bottom = match footprint.layer.as_str() {
+            "F.Cu" => false,
+            "B.Cu" => true,
+            _ => return Err(error("placement is on an unsupported layer".into())),
+        };
+        let rotation = degrees(footprint.at.angle_mdeg).map_err(|why| error(why.into()))?;
+        let id = format!("placement-{next}");
+        let mut definition = FootprintDefinition {
+            format: definition::CURRENT_FORMAT.into(),
+            library: library.clone(),
+            id,
+            revision: 1,
+            name: format!("Imported {}", footprint.reference),
+            license: "NOASSERTION".into(),
+            source: definition::Source {
+                kind: "kicad-board".into(),
+                reference: footprint.library_id.clone().unwrap_or_else(|| "Embedded footprint".into()),
+                locator: footprint.uuid.clone().unwrap_or_else(|| footprint.reference.clone()),
+            },
+            pads: Vec::new(),
+            non_plated_holes: Vec::new(),
+            graphics: Vec::new(),
+            artwork: Vec::new(),
+            silkscreen: Vec::new(),
+            reference: None,
+            reference_offset: None,
+            orientation: None,
+        };
+        let mut mapping = BTreeMap::<String, Vec<String>>::new();
+        let mut unconnected = Vec::new();
+        let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
+        let mut first = BTreeSet::new();
+        let mut fallback_numbers = (1..=2 * footprint.pads.len()).map(|index| format!("IMP{index}"));
+        for (index, pad) in footprint.pads.iter().enumerate() {
+            let address = || format!("pad {:?} (record {})", pad.number, index + 1);
+            let pad_error = |why: &str| error(format!("{}: {why}", address()));
+            let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
+            let anchor = local(pad.at.position, bottom);
+            if pad.kind == PadKind::NonPlated {
+                let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
+                if drill.oval || drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
+                    return Err(pad_error("only centered circular non-plated holes are supported"));
+                }
+                definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0] });
+                continue;
+            }
+            let source_number = PinNumber::new(&pad.number).is_some();
+            let number = if source_number && first.insert(pad.number.as_str()) {
+                pad.number.clone()
+            } else {
+                fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
+            };
+            let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper).map_err(|why| pad_error(&why))?;
+            let net = source_net(pad.net.as_ref());
+            if part.definition.pin_index(&pad.number).is_some() {
+                let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
+                terminals.insert(terminal.clone());
+                if let Some(net) = net {
+                    source_nets.entry(net).or_default().insert(terminal);
+                }
+                mapping.entry(pad.number.clone()).or_default().push(number);
+            } else {
+                if net.is_some() {
+                    return Err(pad_error("its connected pad has no matching schematic terminal"));
+                }
+                unconnected.push(number);
+            }
+            definition.pads.push(native);
+        }
+        for artwork in &footprint.artwork {
+            if let Some(artwork) = convert_artwork(artwork, bottom) {
+                definition.artwork.push(artwork);
+            } else {
+                imported.report.note("footprint artwork on an unsupported layer or outside native drawing limits left out");
+            }
+        }
+        if definition.has_padstacks() {
+            definition.format = definition::LAYER_PADSTACK_FORMAT.into();
+        }
+        definition.validate().map_err(error)?;
+        let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
+        crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
+        let mut placed = board::Footprint::new(next, component, 0, local(footprint.at.position, false));
+        placed.library = Some(library.clone());
+        placed.definition.clone_from(&definition.id);
+        placed.mapping = Some(mapping);
+        placed.unconnected_pads = unconnected;
+        placed.rotation = rotation;
+        placed.bottom = bottom;
+        board.definitions.insert(definition.key(), Arc::new(definition));
+        board.append(placed).map_err(|why| error(why.into()))?;
+    }
+    verify_nets(&project, &terminals, source_nets)?;
+    board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
+    project.board = Arc::new(board);
+    project.numeric_id_high_water = Some(next);
+    for (note, count) in source.notes.iter() {
+        imported.report.add(note, count);
+    }
+    imported.report.note("board stack material and thickness replaced by the native layer-count preset");
+    imported.report.note("board outline, drawings, routing and zones left out");
+    imported.project = Arc::new(project);
+    Ok(imported)
+}
+
+/// Preserve the distinction between named, legacy-numbered and disconnected board nets.
+fn source_net(net: Option<&PadNet>) -> Option<String> {
+    match net? {
+        PadNet::Single(net) if !net.is_empty() && net != "0" => Some(format!("name:{net}")),
+        PadNet::CodeAndName { code, name } if *code != 0 => Some(if name.is_empty() { format!("code:{code}") } else { format!("name:{name}") }),
+        _ => None,
+    }
+}
+
+/// Compare connected terminal sets independent of generated display names or numeric codes.
+fn verify_nets(
+    project: &crate::Project,
+    terminals: &BTreeSet<TerminalRef>,
+    source_nets: BTreeMap<String, BTreeSet<TerminalRef>>,
+) -> Result<(), CommandError> {
+    let native = project.netlist().map_err(CommandError::InvalidParams)?;
+    let native_groups: BTreeSet<BTreeSet<_>> = native
+        .netlist
+        .nets
+        .into_iter()
+        .map(|net| net.terminals.into_iter().filter(|terminal| terminals.contains(terminal)).collect::<BTreeSet<_>>())
+        .filter(|group| group.len() > 1)
+        .collect();
+    let source_groups: BTreeSet<_> = source_nets.into_values().filter(|group| group.len() > 1).collect();
+    if native_groups != source_groups {
+        let first = source_groups.symmetric_difference(&native_groups).next().and_then(|group| group.first());
+        let address = first
+            .and_then(|terminal| {
+                let id = crate::schematic::wiring::parse_id(&terminal.part, "component-")?;
+                Some(format!(" near {} pad {}", project.components.get(&id)?.reference(), terminal.terminal))
+            })
+            .unwrap_or_default();
+        return Err(CommandError::InvalidParams(format!("KiCad board and schematic disagree on connected terminals{address}")));
+    }
+    Ok(())
+}
+
+/// Copy mounting-side technical art through the same local transform as the pads.
+fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
+    use source::ArtworkShape;
+    let (face, layer) = source.layer.split_once('.')?;
+    if face != if bottom { "B" } else { "F" } {
+        return None;
+    }
+    let purpose = match layer {
+        "SilkS" => GraphicPurpose::Silkscreen,
+        "Fab" => GraphicPurpose::Fabrication,
+        "CrtYd" => GraphicPurpose::Courtyard,
+        _ => return None,
+    };
+    let at = |point| local(point, bottom);
+    let geometry = match &source.shape {
+        ArtworkShape::Line(a, b) => Geometry::Line { from: at(*a), to: at(*b) },
+        ArtworkShape::Rectangle(a, b) => {
+            let a = at(*a);
+            let b = at(*b);
+            Geometry::Rectangle {
+                min: Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) },
+                max: Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) },
+            }
+        }
+        ArtworkShape::Circle(center, end) => {
+            let center = at(*center);
+            let end = at(*end);
+            Geometry::Circle {
+                center,
+                radius_nm: ((end.x_nm as f64 - center.x_nm as f64).hypot(end.y_nm as f64 - center.y_nm as f64)).round() as i64,
+            }
+        }
+        ArtworkShape::Polygon(points) => Geometry::Polyline { points: points.iter().copied().map(at).collect(), closed: true },
+    };
+    let graphic = Graphic { geometry, stroke_nm: source.stroke_nm, fill: Fill::None };
+    graphic.validate(definition::MAX_OFFSET_NM).ok()?;
+    Some(Artwork { purpose, graphic })
+}
+
+/// Undo KiCad's already-flipped local coordinates for native mirror-on-placement.
+fn local(point: pcbcraft_kicad::Point, bottom: bool) -> Point {
+    Point { x_nm: if bottom { -point.x_nm } else { point.x_nm }, y_nm: point.y_nm }
+}
+
+/// Native placed footprints and copper lands require whole degrees.
+fn degrees(angle: i32) -> Result<u16, &'static str> {
+    if angle % 1_000 != 0 {
+        return Err("fractional-degree rotation exceeds native placement precision");
+    }
+    Ok((angle.rem_euclid(360_000) / 1_000) as u16)
+}
+
+/// Convert the land's written geometry and the independent finished hole.
+fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bottom: bool, copper: &[String]) -> Result<RectPad, String> {
+    if pad.altered_shape {
+        return Err("custom primitives or altered pad corners are unsupported".into());
+    }
+    let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
+    let base = land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?;
+    let plated = pad.kind == PadKind::Plated;
+    let mounting = if bottom { "B.Cu" } else { "F.Cu" };
+    let opposite = if bottom { "F.Cu" } else { "B.Cu" };
+    let has_layer = |layer: &str, wildcard: &str| pad.layers.iter().any(|name| name == layer || name == wildcard);
+    if !plated && pad.layers.iter().any(|name| name.ends_with(".Cu") && name != mounting) {
+        return Err("surface copper is on a layer other than its mounting face".into());
+    }
+    let (drill_nm, plated_slot) = match pad.drill {
+        None => (None, None),
+        Some(drill) if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 => return Err("offset drills are not supported by this converter".into()),
+        Some(drill) if drill.oval => {
+            let [x, y] = drill.size_nm;
+            let angle = (u32::from(rotation) * 1_000 + if x < y { 90_000 } else { 0 }) % 360_000;
+            (None, Some(PlatedSlot::new(x.min(y), x.max(y), angle).map_err(|e| e.to_string())?))
+        }
+        Some(drill) => (Some(drill.size_nm[0]), None),
+    };
+    let mut stack = PadStack::default();
+    let mut resolved_lands = BTreeMap::new();
+    if let Some(source) = &pad.padstack {
+        for entry in &source.layers {
+            let geometry = land(&entry.shape, entry.size_nm, entry.roundrect_ratio, rotation)?;
+            if !copper.contains(&entry.layer) {
+                return Err(format!("unsupported pad-stack layer {}", entry.layer));
+            }
+            resolved_lands.insert(entry.layer.as_str(), geometry);
+        }
+    }
+    let sides = if plated { copper.iter().map(String::as_str).collect::<Vec<_>>() } else { vec![mounting] };
+    for (index, layer) in sides.iter().copied().enumerate() {
+        let relative = if bottom && plated { sides.len() - index - 1 } else { index };
+        let selector = if relative == 0 {
+            CopperSelector::Mounting
+        } else if relative + 1 == sides.len() {
+            CopperSelector::Opposite
+        } else {
+            CopperSelector::Inner { index: relative as u8 }
+        };
+        let feature = if !has_layer(layer, "*.Cu") {
+            Some(LayerFeature::Omitted)
+        } else {
+            resolved_lands.get(layer).filter(|&&shape| shape != base).map(|&geometry| shape(geometry))
+        };
+        if let Some(feature) = feature {
+            stack.copper.push(CopperOverride { layer: selector, feature });
+        }
+    }
+    for (layer, is_mounting) in [(mounting, true), (opposite, false)] {
+        let copper_present = has_layer(layer, "*.Cu");
+        let face = &layer[..1];
+        let geometry = resolved_lands.get(layer).copied().unwrap_or(base);
+        let mask = aperture(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry);
+        let paste = aperture(has_layer(&format!("{face}.Paste"), "*.Paste"), copper_present && !plated, geometry);
+        if is_mounting {
+            stack.mounting_mask = mask;
+            stack.mounting_paste = paste;
+        } else {
+            stack.opposite_mask = mask;
+            stack.opposite_paste = paste;
+        }
+    }
+    if plated_slot.is_some() && !stack.copper.is_empty() {
+        return Err("copper overrides on plated slots are not supported by the native model".into());
+    }
+    let native = RectPad {
+        number,
+        center,
+        width_nm: base.width_nm,
+        height_nm: base.height_nm,
+        rotation,
+        shape: base.shape,
+        copper: if plated { CopperBinding::AllCopper } else { CopperBinding::ComponentSide },
+        corner_radius_nm: base.corner_radius_nm,
+        drill_nm,
+        plated_slot,
+        opposite_copper: None,
+        pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
+    };
+    if !native.valid() {
+        return Err("land geometry or finished hole cannot be represented exactly".into());
+    }
+    Ok(native)
+}
+
+/// Preserve an explicit opening or omission only where the native default would differ.
+fn aperture(present: bool, inherited: bool, geometry: LandGeometry) -> Option<LayerFeature> {
+    match (present, inherited) {
+        (true, false) => Some(shape(geometry)),
+        (false, true) => Some(LayerFeature::Omitted),
+        _ => None,
+    }
+}
+
+/// Make a centered override of the supplied shape.
+fn shape(geometry: LandGeometry) -> LayerFeature {
+    LayerFeature::Shape { land: OffsetLand { geometry, offset: ZERO } }
+}
+
+/// Resolve the supported source land shapes in nanometers.
+fn land(shape: &str, [width_nm, height_nm]: [i64; 2], ratio: Option<f64>, rotation: u16) -> Result<LandGeometry, String> {
+    let (shape, corner_radius_nm) = match shape {
+        "rect" => (PadShape::Rectangle, 0),
+        "circle" => (PadShape::Circle, 0),
+        "oval" => (PadShape::Oval, 0),
+        "roundrect" => {
+            let ratio = ratio.ok_or("rounded rectangle has no corner ratio")?;
+            (PadShape::RoundedRectangle, (width_nm.min(height_nm) as f64 * ratio).round() as i64)
+        }
+        _ => return Err(format!("unsupported land shape {shape}")),
+    };
+    Ok(LandGeometry { width_nm, height_nm, rotation, shape, corner_radius_nm })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEMATIC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
+    const BOARD: &str = r#"(kicad_pcb (version 20260206)
+      (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+      (footprint "Original:Test" (layer "F.Cu") (at 10 10 90) (property "Reference" "R1")
+        (pad "1" thru_hole circle (at 1 2 90) (size 1.5 1.5) (drill 0.5) (layers "*.Cu" "*.Mask")
+          (padstack (mode custom) (layer "B.Cu" (shape oval) (size 2 1.5))))
+        (pad "1" smd rect (at 1 4 90) (size 0.6 0.8) (layers "F.Cu" "F.Mask" "F.Paste"))
+        (pad "2" smd rect (at 3 2 90) (size 0.6 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (net "joined"))
+        (fp_line (start 3 2) (end 4 5) (stroke (width 0.12) (type default)) (layer "F.Fab")))
+      (footprint "Original:Test" (layer "B.Cu") (at 20 20 90) (property "Reference" "R2")
+        (pad "1" smd rect (at -2 1 90) (size 0.6 0.8) (layers "B.Cu" "B.Mask" "B.Paste") (net "joined"))
+        (pad "2" smd rect (at 2 1 90) (size 0.6 0.8) (layers "B.Cu" "B.Mask" "B.Paste"))
+        (pad "" smd rect (at 0 3 90) (size 1 1) (layers "B.Paste"))
+        (pad "2" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask"))
+        (pad "" np_thru_hole circle (at -4 1 90) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+
+    /// Preserve both footprint poses, pin multiplicity and per-layer geometry through offline reopen.
+    #[test]
+    fn converted_kicad_footprints_round_trip() {
+        let converted = import(super::super::import(SCHEMATIC, "Footprint fixture").unwrap(), BOARD).unwrap();
+        let board = converted.project.board_view(converted.project.board_target().unwrap()).unwrap();
+        let front = board.footprints().find(|footprint| footprint.reference == "R1").unwrap();
+        let back = board.footprints().find(|footprint| footprint.reference == "R2").unwrap();
+        assert!(!front.bottom && back.bottom);
+        assert_eq!(front.pads[0].center, Point { x_nm: 12_000_000, y_nm: 9_000_000 });
+        assert_eq!(back.pads[0].center, Point { x_nm: 21_000_000, y_nm: 22_000_000 });
+        assert_eq!(back.non_plated_holes[0].diameter_nm, 1_000_000);
+        let order: Vec<_> = board.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        assert_eq!(order.len(), 4);
+        assert_eq!(front.pads[0].copper_land_on(order[3]).unwrap().size_nm, (2_000_000, 1_500_000));
+        assert_eq!(front.pads[0].copper_land_on(order[1]).unwrap().size_nm, (1_500_000, 1_500_000));
+        assert_eq!(front.pads[0].drill_nm, Some(500_000));
+        let paste_only = &back.pads[2];
+        assert!(paste_only.copper_lands().next().is_none());
+        assert!(paste_only.aperture_override(crate::board::setup::Side::Back, true).flatten().is_some());
+        assert_eq!(back.pads[3].plated_slot.unwrap().width_nm(), 600_000);
+        let placement = &converted.project.board.footprints()[0];
+        assert_eq!(placement.mapping.as_ref().unwrap()["1"].pads().len(), 2);
+        assert!(front.graphics.iter().any(|graphic| graphic.purpose == GraphicPurpose::Fabrication));
+        let bytes = crate::persistence::encode_packed(converted.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap();
+        assert_eq!(crate::persistence::encode_packed(reopened.project).unwrap(), bytes);
+    }
+
+    /// Refuse unreliable terminal joins and invalid lands with a source address.
+    #[test]
+    fn converted_kicad_footprints_refuse_mismatches() {
+        let fresh = || super::super::import(SCHEMATIC, "Footprint fixture").unwrap();
+        let incompatible = BOARD.replacen("(net \"joined\")", "(net \"other\")", 1);
+        assert!(import(fresh(), &incompatible).unwrap_err().to_string().contains("board and schematic disagree"));
+        let unsupported = BOARD.replacen("thru_hole circle", "thru_hole custom", 1);
+        let error = import(fresh(), &unsupported).unwrap_err().to_string();
+        assert!(error.contains("R1") && error.contains("pad \"1\"") && error.contains("unsupported land"));
+    }
+}

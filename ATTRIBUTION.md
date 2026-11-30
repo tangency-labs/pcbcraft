@@ -1984,3 +1984,7 @@ private. No KiCad implementation or implementation-derived fixtures were used.
 The per-layer pad example in the board reader tests was independently authored.
 Its opposite-side copper fields were checked by resaving an original specimen
 with the KiCad 10.0.8 CLI and inspecting the resulting board file.
+
+The native footprint conversion was checked against the project owner's private
+board and KiCad's IPC-2581 export. The conversion regressions use an original
+board specimen and the existing original divider schematic.

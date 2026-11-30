@@ -14,6 +14,8 @@ const MAX_PADS: usize = 65_536;
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardFootprints {
     pub version: u32,
+    /// Canonical copper layer names in physical order when a layer table is present.
+    pub copper_layers: Vec<String>,
     pub footprints: Vec<Footprint>,
     pub notes: Notes,
 }
@@ -29,6 +31,23 @@ pub struct Footprint {
     pub uuid: Option<String>,
     pub schematic_path: Option<String>,
     pub pads: Vec<Pad>,
+    pub artwork: Vec<Artwork>,
+}
+
+/// An unfilled local footprint graphic on a named KiCad layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artwork {
+    pub layer: String,
+    pub stroke_nm: i64,
+    pub shape: ArtworkShape,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtworkShape {
+    Line(Point, Point),
+    Rectangle(Point, Point),
+    Circle(Point, Point),
+    Polygon(Vec<Point>),
 }
 
 /// Coordinates as written in the file. Footprint positions are board-relative and pad positions
@@ -57,6 +76,8 @@ pub struct Pad {
     pub kind: PadKind,
     /// KiCad's source shape token. Custom primitives and chamfering need separate decoding.
     pub shape: String,
+    /// Whether this land carries additional primitives or corner alterations.
+    pub altered_shape: bool,
     pub at: Pose,
     pub size_nm: [i64; 2],
     pub layers: Vec<String>,
@@ -115,6 +136,7 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
         return Err(Error::WrongFormat("a KiCad board"));
     }
     let mut version = None;
+    let mut copper_layers = None;
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
     let mut pad_count = 0;
@@ -131,6 +153,13 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
                         .ok_or_else(|| Error::InvalidRecord("board version is invalid".into()))?,
                 );
             }
+            Some("layers") => {
+                if copper_layers.is_some() {
+                    return Err(Error::InvalidRecord("board has repeated layer tables".into()));
+                }
+                copper_layers =
+                    Some(item.args().iter().filter_map(|layer| layer.text(0)).filter(|name| name.ends_with(".Cu")).map(str::to_owned).collect());
+            }
             Some("footprint") => {
                 if footprints.len() == MAX_FOOTPRINTS {
                     return Err(Error::TooLarge(format!("the board has more than {MAX_FOOTPRINTS} footprints")));
@@ -146,7 +175,7 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
         }
     }
     let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
-    Ok(BoardFootprints { version, footprints, notes })
+    Ok(BoardFootprints { version, copper_layers: copper_layers.unwrap_or_default(), footprints, notes })
 }
 
 /// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
@@ -186,8 +215,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
             Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
         })?;
-        if pad.child("options").is_some() || pad.child("primitives").is_some() || pad.child("chamfer").is_some() || pad.child("rect_delta").is_some()
-        {
+        if parsed.altered_shape {
             notes.add("custom or altered pad shape geometry left out");
         }
         if has_manufacturing_settings(pad) {
@@ -198,13 +226,47 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     if has_manufacturing_settings(node) {
         notes.add("footprint manufacturing settings left out");
     }
+    let mut artwork = Vec::new();
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
         if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
-            notes.add("footprint artwork left out");
+            if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {
+                artwork.push(graphic);
+            } else {
+                notes.add("footprint artwork left out");
+            }
         }
     }
-    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, pads })
+    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, pads, artwork })
+}
+
+/// Decode supported unfilled geometry, retaining unknown and filled shapes as reported omissions.
+fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
+    if node.child("fill").and_then(|fill| fill.text(0)).is_some_and(|fill| !matches!(fill, "none" | "no")) {
+        return None;
+    }
+    let at = |key| node.child(key).and_then(point);
+    let shape = match node.head()? {
+        "fp_line" => ArtworkShape::Line(at("start")?, at("end")?),
+        "fp_rect" => ArtworkShape::Rectangle(at("start")?, at("end")?),
+        "fp_circle" => ArtworkShape::Circle(at("center")?, at("end")?),
+        "fp_poly" => {
+            let points = node.child("pts")?.all("xy").take(65).map(point).collect::<Option<Vec<_>>>()?;
+            if !(3..=64).contains(&points.len()) {
+                return None;
+            }
+            ArtworkShape::Polygon(points)
+        }
+        _ => return None,
+    };
+    let stroke_nm = node
+        .child("stroke")
+        .and_then(|stroke| stroke.child("width"))
+        .or_else(|| node.child("width"))
+        .and_then(|width| width.text(0)?.parse().ok())
+        .and_then(nm)?;
+    let layer = required_word(node, "layer").ok()?.to_owned();
+    Some(Artwork { layer, stroke_nm, shape })
 }
 
 /// Identify settings that require separate conversion at the footprint or pad level.
@@ -267,7 +329,8 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         .transpose()?;
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
-    Ok(Pad { number, uuid, kind, shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+    let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
+    Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
 }
 
 /// Accept a per-layer override only when its complete geometry can be retained.
