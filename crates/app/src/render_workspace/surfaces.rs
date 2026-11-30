@@ -150,6 +150,9 @@ fn visit_mask_over_copper(
 
 /// Use the effective land on configured boards and the mounting side on legacy boards.
 fn outer_pad_land(pad: &PadView, bottom: bool, side: Side, layer: Option<uuid::Uuid>) -> Option<PadLand> {
+    if let Some(opening) = pad.aperture_override(side, false) {
+        return opening;
+    }
     match pad.copper_layers.as_ref() {
         Some(CopperLayers::Resolved { .. }) => pad.copper_land_on(layer?),
         Some(CopperLayers::Unconfigured { binding: CopperBinding::AllCopper }) => pad.default_copper_land(),

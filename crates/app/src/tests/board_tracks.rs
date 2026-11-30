@@ -1094,6 +1094,33 @@ fn overlap_cycle_selects_tracks_across_visible_layers() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// An explicit missing land on the active copper plane leaves a physical drill in the canvas.
+#[test]
+fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
+    use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES};
+    let mut h = routable_with("header-1x02-254");
+    let (footprint, point, number, mut properties) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        (footprint.id.clone(), pad.center, pad.number.clone(), board.pad_properties(&footprint.id, &pad.number).unwrap().effective.clone())
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":number,"properties":properties,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let center = at(&h, point);
+    let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
+}
+
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
 #[test]
 fn overlap_cycle_selects_via_inside_footprint_envelope() {

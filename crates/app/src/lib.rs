@@ -26,6 +26,7 @@ mod board_nudge;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
+mod board_properties;
 mod board_reference;
 mod board_rules;
 mod board_setup;
@@ -63,6 +64,7 @@ mod net_inspector;
 mod net_labels;
 mod no_connect;
 mod output_setup;
+mod pad_properties;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -290,6 +292,7 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -610,6 +613,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+            && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
+        {
+            let address = pad.pad.inspect();
+            (address["footprint"] == params["footprint"]
+                && address["pad"] == params["pad"]
+                && (params["board"].is_null() || address["board"] == params["board"]))
+                .then_some((self.views.active.id(), *source))
+        } else {
+            None
+        };
         let result = if let Some(state) = nudge {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
         } else {
@@ -624,6 +638,11 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+        if self.message.is_none()
+            && let Some((view, pad)) = selected_pad
+        {
+            let _ = self.select_inspection(view, vec![pad], "replace");
+        }
     }
 
     /// Start a symbol preview at the current project revision.
@@ -2656,6 +2675,7 @@ impl PcbApp {
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
@@ -3120,6 +3140,10 @@ impl PcbApp {
         let dialog_host = self
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
+            .or_else(|| match &self.dialog {
+                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                _ => None,
+            })
             .or_else(|| self.copper_pour_host())
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())

@@ -766,7 +766,8 @@ impl PcbApp {
                 })
             })
             .inner;
-        if (pick.inspection.is_some()
+        if (pick.properties.is_some()
+            || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
             || pick.items.is_some()
@@ -778,13 +779,18 @@ impl PcbApp {
             || pick.drawing_edit.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
-            && (enabled || owner_enabled && (pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+            && (enabled
+                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(target) = pick.properties {
+                self.open_board_properties(target);
+                self.repaint_editors(ui.ctx());
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);

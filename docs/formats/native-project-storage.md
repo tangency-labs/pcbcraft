@@ -357,8 +357,11 @@ same historical records.
 
 ### Current board records
 
-All normal board saves and packed exports use `pcbcraft-board/59`, even when
-no zones are present. It retains the board/43 vocabulary, including optional
+Normal board saves and packed exports use `pcbcraft-board/59`, even when
+no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
+and store a `pad_overrides` object on each affected footprint, keyed by its
+physical pad number. Reset removes the override and retains the board's format.
+Format 59 retains the board/43 vocabulary, including optional
 [test-point marks](#test-point-records), and adds an explicit
 `remove_unconnected_islands` boolean to each zone's options. Format 42 remains
 readable and refuses test-point marks. The `footprints` array is required and

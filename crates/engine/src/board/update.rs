@@ -879,6 +879,9 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
             proposed.components.get(&footprint.component).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
         // A different physical definition must be marked again; matching pad labels are not proof of equal probe access.
         if footprint.library != package.library || footprint.definition != package.definition || footprint.definition_revision != package.revision {
+            if !footprint.pad_overrides.is_empty() {
+                return Err(format!("Reset board-local pad overrides on footprint {} before applying a different package.", footprint.id));
+            }
             footprint.test_points.clear();
         }
         footprint.library = package.library.clone();

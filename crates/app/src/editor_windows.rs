@@ -479,6 +479,9 @@ impl PcbApp {
             self.views.bind(source.view());
         }
         match &self.dialog {
+            Dialog::BoardProperties(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NativePart(edit) => {
                 self.views.bind(edit.source.view());
             }

@@ -1,5 +1,6 @@
 //! Immutable, board-addressed presentation and correspondence over the native model.
 
+use super::setup::Side;
 use crate::{Project, schematic::Point, selection::Selection};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +59,7 @@ impl CopperLayers {
     /// Resolve library copper binding in physical stack order. Mounting-side lands use the
     /// front copper of a top-side placement and the back copper of a bottom-side one;
     /// all-copper lands span the stack.
-    pub(crate) fn resolve(setup: Option<&super::setup::BoardSetup>, binding: super::definition::CopperBinding, bottom: bool) -> Self {
+    pub fn resolve(setup: Option<&super::setup::BoardSetup>, binding: super::definition::CopperBinding, bottom: bool) -> Self {
         use super::{
             definition::CopperBinding,
             setup::{Side, Stratum},
@@ -93,8 +94,9 @@ pub struct PadView {
     pub copper_layers: Option<CopperLayers>,
     pub shape: super::definition::PadShape,
     pub corner_radius_nm: i64,
-    /// Resolved opposite land and physical layer when the pad has an override.
-    pub opposite_copper: Option<Box<(Uuid, PadLand)>>,
+    /// Effective overrides, keyed by physical layer and stored sparsely for simple pads.
+    pub stack: Option<Box<ResolvedPadStack>>,
+    pub(crate) cardinal: bool,
     pub drill_nm: Option<i64>,
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
@@ -111,6 +113,41 @@ pub struct PadLand {
     pub size_nm: (i64, i64),
     pub shape: super::definition::PadShape,
     pub corner_radius_nm: i64,
+    /// Whether the authored pad turn is individually cardinal before placement.
+    #[serde(skip)]
+    pub(crate) cardinal: bool,
+}
+
+/// Resolved copper and manufacturing apertures shared by board consumers.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ResolvedPadStack {
+    /// An entry without a land explicitly suppresses the shared default on that layer.
+    pub copper: Vec<(Uuid, Option<PadLand>)>,
+    /// Index order is front mask, back mask, front paste, back paste.
+    apertures: [Option<Option<PadLand>>; 4],
+}
+
+impl ResolvedPadStack {
+    /// Transform disposable geometry for previews and remap copper layers on a flip.
+    pub fn transform(&mut self, map: impl Fn(Point) -> Point, layer: impl Fn(Uuid) -> Uuid, flip: bool) {
+        let move_land = |land: &mut PadLand| {
+            land.center = map(land.center);
+            land.corners = land.corners.map(&map);
+        };
+        for (id, land) in &mut self.copper {
+            *id = layer(*id);
+            if let Some(land) = land {
+                move_land(land);
+            }
+        }
+        for land in self.apertures.iter_mut().flatten().flatten() {
+            move_land(land);
+        }
+        if flip {
+            self.apertures.swap(0, 1);
+            self.apertures.swap(2, 3);
+        }
+    }
 }
 
 impl PadLand {
@@ -132,8 +169,8 @@ impl PadView {
         if !layers.contains(&layer) {
             return None;
         }
-        if let Some((_, land)) = self.opposite_copper.as_deref().filter(|(key, _)| *key == layer) {
-            return Some(*land);
+        if let Some((_, land)) = self.copper_overrides().iter().find(|(key, _)| *key == layer) {
+            return *land;
         }
         self.default_copper_land()
     }
@@ -146,12 +183,29 @@ impl PadView {
             size_nm: self.size_nm,
             shape: self.shape,
             corner_radius_nm: self.corner_radius_nm,
+            cardinal: self.cardinal,
         })
     }
 
     /// Distinct copper geometries for extent calculations spanning all layers.
-    pub fn copper_lands(&self) -> impl Iterator<Item = PadLand> + use<> {
-        self.default_copper_land().into_iter().chain(self.opposite_copper.as_deref().map(|(_, land)| *land))
+    pub fn copper_lands(&self) -> impl Iterator<Item = PadLand> + use<'_> {
+        let inherits = match &self.copper_layers {
+            Some(CopperLayers::Resolved { layers, .. }) => layers.len() > self.copper_overrides().len(),
+            _ => true,
+        };
+        self.default_copper_land().filter(|_| inherits).into_iter().chain(self.copper_overrides().iter().filter_map(|(_, land)| *land))
+    }
+
+    /// Resolved replacements and explicit omissions, independent of the shared copper land.
+    pub fn copper_overrides(&self) -> &[(Uuid, Option<PadLand>)] {
+        self.stack.as_ref().map_or(&[], |stack| stack.copper.as_slice())
+    }
+
+    /// A technical-layer override is independent of copper. None means use the traditional
+    /// copper-derived behavior. A present empty aperture suppresses that default.
+    pub fn aperture_override(&self, side: Side, paste: bool) -> Option<Option<PadLand>> {
+        let index = usize::from(side == Side::Back) + usize::from(paste) * 2;
+        self.stack.as_ref()?.apertures[index]
     }
 
     /// Return the physical land contour used by connectivity and clearance checks.
@@ -413,7 +467,7 @@ impl<'a> BoardView<'a> {
                     .map(|(pad, center, physical)| {
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
                         let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
-                        let opposite_copper = physical.and_then(|pad| opposite_land(footprint, pad, copper_layers.as_ref()?)).map(Box::new);
+                        let stack = physical.and_then(|pad| resolve_pad_stack(footprint, pad, copper_layers.as_ref()?)).map(Box::new);
                         let net = pins.get(pad.as_str()).and_then(|&pin| {
                             if let Some((baseline, index)) = &accepted {
                                 index.get(&(footprint.component, pin)).and_then(|index| baseline.net_name(*index))
@@ -427,7 +481,8 @@ impl<'a> BoardView<'a> {
                             copper,
                             size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
                             copper_layers,
-                            opposite_copper,
+                            stack,
+                            cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
                             shape: physical.map_or(super::definition::PadShape::Rectangle, |p| p.shape),
                             corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
                             drill_nm: physical.and_then(|p| p.drill_nm),
@@ -639,6 +694,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
         })
         .collect();
+    let pads = || definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad));
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
             if artwork.graphic.closed()
@@ -649,7 +705,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             }
             if artwork.purpose == super::definition::GraphicPurpose::Silkscreen {
                 let style = super::silkscreen::Settings { stroke_width_nm: artwork.graphic.stroke_nm, ..style };
-                result.extend(super::silkscreen::clipped(vec![points], &definition.pads, style).into_iter().map(|path| GraphicView {
+                result.extend(super::silkscreen::clipped(vec![points], pads(), style).into_iter().map(|path| GraphicView {
                     purpose: artwork.purpose,
                     side,
                     points: path.into_iter().map(|p| footprint.point(p)).collect(),
@@ -685,7 +741,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             points
         })
         .collect();
-    result.extend(super::silkscreen::clipped(paths, &definition.pads, style).into_iter().map(|path| GraphicView {
+    result.extend(super::silkscreen::clipped(paths, pads(), style).into_iter().map(|path| GraphicView {
         purpose: super::definition::GraphicPurpose::Silkscreen,
         side,
         points: path.into_iter().map(|point| footprint.point(point)).collect(),
@@ -706,7 +762,13 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, footprint.reference_text.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
-        .reference_paths_with(reference, style, offset, footprint.reference_text.as_ref())
+        .reference_paths_with(
+            reference,
+            style,
+            offset,
+            footprint.reference_text.as_ref(),
+            definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+        )
         .into_iter()
         .map(|path| GraphicView {
             purpose: super::definition::GraphicPurpose::Silkscreen,
@@ -718,6 +780,33 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             reference: true,
         })
         .collect()
+}
+
+/// Resolve both legacy and general stacks into the same physical-layer representation.
+pub(super) fn resolve_pad_stack(
+    footprint: &super::Footprint,
+    pad: &super::definition::RectPad,
+    membership: &CopperLayers,
+) -> Option<ResolvedPadStack> {
+    if let Some(stack) = &pad.pad_stack {
+        let transform = |point| footprint.point(point);
+        let mut resolved = ResolvedPadStack::default();
+        if let CopperLayers::Resolved { layers, .. } = membership {
+            resolved.copper.extend(stack.copper.iter().filter_map(|entry| {
+                let id = entry.layer.resolve(layers, footprint.bottom)?;
+                Some((id, entry.feature.place(pad.center, &transform)))
+            }));
+        }
+        resolved.apertures = [stack.mounting_mask, stack.opposite_mask, stack.mounting_paste, stack.opposite_paste]
+            .map(|feature| feature.map(|feature| feature.place(pad.center, &transform)));
+        if footprint.bottom {
+            resolved.apertures.swap(0, 1);
+            resolved.apertures.swap(2, 3);
+        }
+        return Some(resolved);
+    }
+    let (layer, land) = opposite_land(footprint, pad, membership)?;
+    Some(ResolvedPadStack { copper: vec![(layer, Some(land))], ..ResolvedPadStack::default() })
 }
 
 /// Resolve the opposite face by physical order, using the same placement transform as the default land.

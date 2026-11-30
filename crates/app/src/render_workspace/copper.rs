@@ -97,10 +97,10 @@ pub(super) fn visit(
     for footprint in footprints {
         for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
             let Some(base) = pad.default_copper_land() else { continue };
-            let override_layer = pad.opposite_copper.as_deref().map(|(layer, _)| *layer);
+            let overrides = pad.copper_overrides();
             let sides: Vec<_> = match &pad.copper_layers {
                 Some(CopperLayers::Resolved { layers, .. }) => {
-                    layers.iter().filter(|&&id| Some(id) != override_layer).filter_map(|id| faces.get(id).copied()).collect()
+                    layers.iter().filter(|id| overrides.iter().all(|(layer, _)| layer != *id)).filter_map(|id| faces.get(id).copied()).collect()
                 }
                 Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => match binding {
                     CopperBinding::AllCopper => vec![front, back],
@@ -126,10 +126,10 @@ pub(super) fn visit(
                 Ok(())
             };
             emit_land(base, &sides)?;
-            if let Some((layer, land)) = pad.opposite_copper.as_deref()
-                && let Some(face) = faces.get(layer)
-            {
-                emit_land(*land, std::slice::from_ref(face))?;
+            for (layer, land) in overrides {
+                if let (Some(land), Some(face)) = (land, faces.get(layer)) {
+                    emit_land(*land, std::slice::from_ref(face))?;
+                }
             }
         }
     }

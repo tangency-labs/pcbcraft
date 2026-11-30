@@ -19,6 +19,8 @@ pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
 /// Format for definitions with at least one distinct opposite-side copper land.
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
+/// General per-layer copper lands and independent process apertures.
+pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -85,6 +87,9 @@ pub struct RectPad {
     /// Concentric land on the side opposite mounting, for a circular plated hole.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
     pub opposite_copper: Option<super::padstack::LandGeometry>,
+    /// Optional per-layer copper and process aperture overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub pad_stack: Option<Box<super::padstack::PadStack>>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -290,7 +295,7 @@ pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -
 
 impl RectPad {
     /// Get the reusable shape shared by simple pads and individual padstack lands.
-    pub(super) fn land(&self) -> super::padstack::LandGeometry {
+    pub fn land(&self) -> super::padstack::LandGeometry {
         super::padstack::LandGeometry {
             width_nm: self.width_nm,
             height_nm: self.height_nm,
@@ -300,9 +305,43 @@ impl RectPad {
         }
     }
 
+    /// Resolve the authored local land on the mounting face, including deliberate omissions.
+    pub fn mounting_land(&self) -> Option<super::padstack::OffsetLand> {
+        use super::padstack::{CopperSelector, LayerFeature, OffsetLand};
+        match self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Mounting)) {
+            Some(entry) => match entry.feature {
+                LayerFeature::Shape { land } => Some(land),
+                LayerFeature::Omitted => None,
+            },
+            None => Some(OffsetLand { geometry: self.land(), offset: Point { x_nm: 0, y_nm: 0 } }),
+        }
+    }
+
+    /// Carry a saved opposite-face land into the general per-layer editor model.
+    pub fn adopt_legacy_stack(&mut self) {
+        use super::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        // Keep an invalid mixed representation intact so native validation can reject it.
+        if self.pad_stack.is_none()
+            && let Some(geometry) = self.opposite_copper.take()
+        {
+            self.pad_stack = Some(Box::new(PadStack {
+                copper: vec![CopperOverride {
+                    layer: CopperSelector::Opposite,
+                    feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+                }],
+                ..PadStack::default()
+            }));
+        }
+    }
+
     /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let land = self.land();
+        if let Some(stack) = &self.pad_stack
+            && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
+        {
+            return false;
+        }
         match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper) {
             (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
             // Keep the authored-dimension check for uniform pads saved by older versions.
@@ -335,17 +374,18 @@ impl FootprintDefinition {
     /// Resolve generated reference strokes in local coordinates for editing and fabrication.
     /// Apply both the library default and the placement displacement before clipping to copper.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
-        self.reference_paths_with(text, style, offset, None)
+        self.reference_paths_with(text, style, offset, None, self.pads.iter())
     }
 
     /// Apply local print overrides at the reference anchor before footprint mirroring and rotation.
     /// Visibility affects only generated ink; component identity and the physical pads remain separate.
-    pub(crate) fn reference_paths_with(
+    pub(crate) fn reference_paths_with<'a>(
         &self,
         text: &str,
         style: super::silkscreen::Settings,
         offset: Point,
         appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
         let appearance = super::reference::Resolved::new(Some(self), text, style, appearance);
         if !appearance.visible {
@@ -361,7 +401,14 @@ impl FootprintDefinition {
         if !super::valid_reference_offset(default) {
             return Vec::new();
         }
-        let top_pad = self.pads.iter().map(|p| p.center.y_nm - p.width_nm.max(p.height_nm) / 2).min().unwrap_or(0);
+        let top_pad = pads
+            .clone()
+            .filter_map(|pad| {
+                let land = pad.mounting_land()?;
+                Some(land.center(pad.center)?.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2)
+            })
+            .min()
+            .unwrap_or(0);
         let top_line = self.silkscreen.iter().flat_map(|path| &path.points).map(|p| p.y_nm - outline_stroke_nm / 2).min().unwrap_or(top_pad);
         let lettering = if appearance.font == "pcbcraft-technical-1" { super::silkscreen::lettering } else { super::silkscreen::legacy_lettering };
         let mut paths = lettering(&appearance.text, 0, style);
@@ -377,7 +424,7 @@ impl FootprintDefinition {
             point.x_nm = x + default.x_nm + offset.x_nm;
             point.y_nm = local_y + default.y_nm + y + offset.y_nm;
         }
-        super::silkscreen::clipped(paths, &self.pads, style)
+        super::silkscreen::clipped(paths, pads, style)
     }
 
     /// Return the exact identity used by placements and pinned project copies.
@@ -392,18 +439,20 @@ impl FootprintDefinition {
 
     /// Whether any physical pad has a distinct opposite-face land.
     pub fn has_padstacks(&self) -> bool {
-        self.pads.iter().any(|pad| pad.opposite_copper.is_some())
+        self.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.is_some())
     }
 
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
     /// and later. Versions 7 and 8 allow orientation. Version 8 is used only when a pad
     /// has distinct opposite copper. Pad and hole dimensions are validated separately.
     fn validate_format(&self) -> Result<(), String> {
-        if (self.format == PADSTACK_FORMAT) != self.has_padstacks() {
-            return Err(format!("footprint format {PADSTACK_FORMAT} requires an opposite copper land and is required to store one"));
+        let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
+        let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
+        if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
+            return Err("footprint format does not match its authored pad stack".into());
         }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT | PADSTACK_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }

@@ -261,3 +261,200 @@ fn odd_rectangular_land_needs_a_positive_projected_ring() {
     assert!(PlatedPadStack::new(CENTER, tangent, Some(OPPOSITE_LAND), DRILL_NM).is_err());
     assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(positive), DRILL_NM).is_ok());
 }
+
+/// A local override changes the addressed physical pad and preserves its drill, connections,
+/// library data, and layer-specific manufacturing intent through native Save/Open.
+#[test]
+fn placed_pad_stack_overrides_survive_offline_and_reset() {
+    use crate::board::track::{ADD_TRACKS, tests::view};
+    use crate::persistence::{decode_packed, encode_packed};
+    use serde_json::json;
+
+    let mut session = placed_padstack(FRONT_LAND, LandGeometry { rotation: 0, ..OPPOSITE_LAND });
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let second_component = session.project().unwrap().components().last().unwrap().id();
+    session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":second_component,"library":"original-padstack","definition":"dual-face",
+        "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            crate::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":second_component,"x_nm":20_000_000,"y_nm":10_000_000,
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let other = view(&session).footprints().find(|footprint| footprint.component == second_component).unwrap().id;
+    let first = view(&session).footprints().next().unwrap();
+    let footprint = first.id;
+    let center = first.pads[0].center;
+    let order = copper_order(view(&session).setup().unwrap());
+    let default = view(&session).pad_properties(&footprint, "1").unwrap().default.clone();
+    let mut revised = default.clone();
+    revised.adopt_legacy_stack();
+    let stack = revised.pad_stack.as_deref_mut().unwrap();
+    stack.copper.extend([
+        CopperOverride {
+            layer: CopperSelector::Inner { index: 1 },
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 1_800_000, height_nm: 1_400_000, rotation: 0, ..OPPOSITE_LAND },
+                    offset: Point { x_nm: 80_000, y_nm: 0 },
+                },
+            },
+        },
+        CopperOverride { layer: CopperSelector::Inner { index: 2 }, feature: LayerFeature::Omitted },
+    ]);
+    stack.mounting_mask = Some(LayerFeature::Shape {
+        land: OffsetLand { geometry: LandGeometry { width_nm: 2_000_000, height_nm: 2_000_000, ..FRONT_LAND }, offset: Point { x_nm: 0, y_nm: 0 } },
+    });
+    stack.opposite_mask = Some(LayerFeature::Omitted);
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":revised,"expected_revision":session.revision()})).unwrap();
+
+    let board = view(&session);
+    let pad = board.footprint(&footprint).unwrap().pads.remove(0);
+    assert_eq!(pad.drill_nm, Some(DRILL_NM));
+    assert_eq!(pad.copper_land_on(order[1]).unwrap().center.x_nm, center.x_nm + 80_000);
+    assert!(pad.copper_land_on(order[2]).is_none());
+    assert_eq!(pad.aperture_override(crate::board::setup::Side::Front, false).flatten().unwrap().size_nm, (2_000_000, 2_000_000));
+    assert_eq!(pad.aperture_override(crate::board::setup::Side::Back, false), Some(None));
+    assert_eq!(board.pad_properties(&footprint, "1").unwrap().default, &default);
+    assert!(!board.pad_properties(&footprint, "2").unwrap().overridden);
+
+    assert_eq!(board.pad_properties(&other, "1").unwrap().effective, &default);
+    assert!(!board.pad_properties(&other, "1").unwrap().overridden);
+
+    let beyond = Point { x_nm: center.x_nm, y_nm: center.y_nm + 2_000_000 };
+    session.apply(ADD_TRACKS, &json!({"layer":order[2],"width_nm":100_000,"points":[center,beyond],"expected_revision":session.revision()})).unwrap();
+    let board = view(&session);
+    let islands = board.copper().unwrap();
+    assert_eq!(islands.pads[&(footprint.clone(), "1".to_owned())], islands.tracks[&board.tracks()[0].id]);
+
+    let bytes = encode_packed(session.snapshot().unwrap()).unwrap();
+    let mut reopened = crate::Session::default();
+    reopened.open_snapshot(decode_packed(&bytes).unwrap().project);
+    assert_eq!(encode_packed(reopened.snapshot().unwrap()).unwrap(), bytes);
+    assert!(view(&reopened).pad_properties(&footprint, "1").unwrap().overridden);
+    reopened.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":reopened.revision()})).unwrap();
+    assert_eq!(view(&reopened).pad_properties(&footprint, "1").unwrap().effective, &default);
+    reopened.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(encode_packed(reopened.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Fabrication uses separate process geometry, including an aperture on the opposite face
+/// from the only copper land. Flipping mirrors these relative settings onto the other faces.
+#[test]
+fn surface_pad_mask_and_paste_export_independently_and_follow_flips() {
+    use crate::board::{drc::tests::outline, track::tests::view};
+    use serde_json::json;
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (command, mut params) in [
+        (crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})),
+        (crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})),
+        (
+            crate::PLACE_FOOTPRINT,
+            json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":10_000_000}),
+        ),
+    ] {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    }
+    outline(&mut session);
+    let placement = view(&session).footprints().next().unwrap();
+    let id = placement.id;
+    let origin = placement.position;
+    let mut pad = view(&session).pad_properties(&id, "1").unwrap().effective.clone();
+    let disc = |width_nm| LayerFeature::Shape {
+        land: OffsetLand { geometry: LandGeometry { width_nm, height_nm: width_nm, ..FRONT_LAND }, offset: Point { x_nm: 0, y_nm: 0 } },
+    };
+    pad.pad_stack = Some(Box::new(PadStack {
+        mounting_mask: Some(disc(900_000)),
+        mounting_paste: Some(LayerFeature::Omitted),
+        opposite_paste: Some(disc(250_000)),
+        ..PadStack::default()
+    }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":pad,"expected_revision":session.revision()})).unwrap();
+    for bottom in [false, true] {
+        if bottom {
+            session
+                .apply(
+                    crate::SET_FOOTPRINT_TRANSFORM,
+                    &json!({"footprint":id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":90,
+                "side":"back","expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let output = view(&session).fabrication_outputs().unwrap();
+        let file = |suffix| &output.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
+        let (mounting_mask, other_paste, mounting_copper) =
+            if bottom { ("-Mask_Bottom.gbr", "-Paste_Top.gbr", "-Bottom.gbr") } else { ("-Mask_Top.gbr", "-Paste_Bottom.gbr", "-Top.gbr") };
+        assert!(file(mounting_mask).contains("C,0.900000*%"));
+        assert!(file(other_paste).contains("C,0.250000*%"));
+        assert!(!file(mounting_copper).contains("C,0.900000*%"));
+        assert!(!file("-PTH.drl").lines().any(|line| line.starts_with('X')));
+    }
+}
+
+/// A width-only override on an unconfigured board survives a native round trip.
+#[test]
+fn pad_stack_reopen_allows_uniform_override_without_stackup() {
+    use crate::board::track::tests::view;
+    use crate::persistence::{decode_packed, encode_packed};
+    use serde_json::json;
+
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    session
+        .apply(crate::PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = view(&session);
+    assert!(board.setup().is_none());
+    let footprint = board.footprints().next().unwrap().id;
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.width_nm += 30_000;
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+    let encoded = encode_packed(session.snapshot().unwrap()).unwrap();
+    let project = decode_packed(&encoded).unwrap().project;
+    let reopened = project.board_view(project.board_target().unwrap()).unwrap();
+    assert!(reopened.setup().is_none());
+    assert_eq!(reopened.pad_properties(&footprint, "1").unwrap().effective, &properties);
+
+    properties.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    assert!(
+        session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+            .is_err()
+    );
+    assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), encoded);
+}
+
+/// Bounds include effective copper even when every physical layer replaces or omits its default.
+#[test]
+fn pad_stack_bounds_exclude_a_fully_shadowed_land() {
+    use crate::board::track::tests::view;
+    use serde_json::json;
+
+    let mut session = placed_padstack(FRONT_LAND, OPPOSITE_LAND);
+    let board = view(&session);
+    let footprint = board.footprints().next().unwrap().id;
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    let stack = properties.pad_stack.as_mut().unwrap();
+    stack.copper.extend(
+        [CopperSelector::Mounting, CopperSelector::Inner { index: 1 }, CopperSelector::Inner { index: 2 }]
+            .map(|layer| CopperOverride { layer, feature: LayerFeature::Omitted }),
+    );
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+    let pad = view(&session).footprint(&footprint).unwrap().pads.remove(0);
+    assert_eq!(pad.copper_lands().map(|land| land.size_nm).collect::<Vec<_>>(), [(OPPOSITE_LAND.width_nm, OPPOSITE_LAND.height_nm)]);
+}
