@@ -502,6 +502,56 @@ fn drawing_publication_opens_reviewed_part_reference_update() {
     assert_eq!(std::fs::read_dir(path.join("parts")).unwrap().count(), 2);
 }
 
+/// A drawing opened from its published revision, edited and published again offers the parts
+/// that use the opened revision, for symbols and footprints alike.
+#[test]
+fn edited_drawing_publication_offers_parts_using_the_opened_revision() {
+    use pcbcraft_engine::authoring::{Item, publishing as publisher};
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let path = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&path).unwrap();
+    let symbol = app.session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let footprint = app.session.libraries().footprint("basic-components", "header-1x02-254", 3).unwrap();
+    for mut item in [Item::from_symbol(&symbol).unwrap(), Item::from_footprint(&footprint).unwrap()] {
+        item.id = if item.kind == pcbcraft_engine::authoring::Kind::Symbol { symbol.id.clone() } else { footprint.id.clone() };
+        item.library = "workshop".into();
+        let prepared = publisher::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        pcbcraft_storage::library::publishing::publish(&path, &prepared).unwrap();
+    }
+    app.session.install_library_source("workshop", Arc::new(pcbcraft_storage::library::load(&path).unwrap())).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.symbol = Some(Reference { library: "workshop".into(), id: "connector".into(), revision: 1 });
+    p.packages.get_mut("header").unwrap().footprint = Reference { library: "workshop".into(), id: "header-1x02-254".into(), revision: 1 };
+    app.replace_part_document(id, 2, record).unwrap();
+    app.publish_library_item(&ctx, id, 3, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    app.library_editors.close_part(id, false).unwrap();
+    for (kind, browse, item) in [(Kind::Symbol, 1, "connector"), (Kind::Footprint, 2, "header-1x02-254")] {
+        // Open the published r1 through Parts Library > Edit, then change its drawing.
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+        let view = app.views.active.id();
+        app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop","type":browse,"item":item})).unwrap();
+        app.edit_catalog_selection(&ctx, false).unwrap();
+        let editors = &crate::window_commands::inspect_editor(&app)["library_editors"];
+        let doc = editors["active"].as_u64().unwrap();
+        let state = &editors["documents"].as_array().unwrap().iter().find(|entry| entry["document"] == doc).unwrap()["state"];
+        let objects: Vec<u64> = state["item"]["objects"].as_object().unwrap().keys().map(|key| key.parse().unwrap()).collect();
+        let transform = json!({"pivot":{"x_nm":0,"y_nm":0},"offset":{"x_nm":2_540_000,"y_nm":0},"quarter_turns":0,"mirror_x":false,"mirror_y":false});
+        let revision = app.library_editors.document_revision(doc).unwrap();
+        let action = json!({"operation":"transform","objects":objects,"transform":transform});
+        app.run_window_command(&ctx, "app.library_edit", &json!({"document":doc,"expected_revision":revision,"action":action})).unwrap();
+        let revision = app.library_editors.document_revision(doc).unwrap();
+        app.publish_library_item(&ctx, doc, revision, "workshop", false).unwrap();
+        finish(&mut app, &ctx);
+        assert_eq!(app.library_editors.published_drawing(doc).unwrap().1.revision, 2, "{:?}", app.library_editors.notice());
+        let offered: Vec<_> =
+            app.part_updates.iter().map(|update| (update.kind, update.old.revision, update.new.revision, update.name.as_str())).collect();
+        assert_eq!(offered, [(kind, 1, 2, "Original connector")], "publishing an edited r2 must offer the part that uses r1");
+        app.part_updates.clear();
+    }
+}
 /// Real mapping choices preserve explicit pad ownership and disable publication until every
 /// terminal is mapped again, using the same menus and engine validator as live clients.
 #[test]

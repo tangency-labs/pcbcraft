@@ -258,6 +258,17 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens may still be running before abandoning is refused |
 
+Use `view.highlight_net` with a view ID, its `history_root_revision`, the
+current `expected_revision`, and a `target` from the addressed document.
+A schematic target is `{"kind":"wire","wire":"wire-5"}` or
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
+`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+to clear the probe. `inspect_editor.views[].highlighted_net` reports the
+source view, display name, and counterpart state for panes showing the net.
+The command uses the same probe handler and **Follow selection** preference as
+the canvas. It preserves zoom, focus, edit selection, revision and history.
+
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
 

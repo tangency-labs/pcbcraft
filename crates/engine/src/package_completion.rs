@@ -366,7 +366,7 @@ fn plan_moves<'a>(
         .board
         .footprints()
         .iter()
-        .map(|footprint| footprint.component)
+        .filter_map(crate::board::Footprint::schematic_owner)
         .filter(|id| !project.board.baseline.as_ref().is_some_and(|baseline| baseline.components.contains_key(id)))
         .collect();
     for (&id, owner) in owners {

@@ -298,6 +298,25 @@ the document and resolves its layer purposes again. Neither operation reverses
 the authored physical stackup. General pad stacks and via manufacturing processes
 remain later work, but their references must use the same layer catalog.
 
+### Native padstacks
+
+[Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
+native contract. [Footprint format 8](../libraries/footprint-schema.md) stores a
+circular plated through-hole pad with different concentric lands on its
+mounting and opposite faces. The pad number and terminal mapping belong to
+the pad as a whole. Its inherited land applies to the mounting and inner
+layers. The opposite land resolves to a physical board layer UUID using the
+placement side and copper stack order. Contact routing joins the two land
+groups through one plated barrel. Copper checks, fills, board rendering
+and Gerber use each group's resolved geometry. Drilling still emits one hole.
+
+Simple pads continue to use the existing footprint format. Version 8 limits
+the first override to one opposite-face land and derives nominal mask
+openings from same-side copper. Independent apertures, inner-layer overrides,
+other hole constructions, and padstack authoring in the editor remain part of
+#264. Operations that need additional per-layer contact or editing support
+explicitly refuse the new construction.
+
 ## Shared nets and cross-probing
 
 Current connectivity consists of derived terminal groups without persistent net

@@ -317,7 +317,7 @@ impl BoardView<'_> {
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
         self.check_dimensions(rules, class_rules.as_ref(), &mut found);
-        self.check_slot_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
+        self.check_plated_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
         self.check_shorts(&geometry.lands, members, items, &mut found);
@@ -402,17 +402,22 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot ring minima on the same resolved geometry used for copper preparation.
-    fn check_slot_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         for land in lands {
-            let Some(slot) = land.plated_slot else { continue };
+            let (kind, ring) = if let Some(slot) = land.plated_slot {
+                ("Plated slot", slot.annular_ring_nm(&land.contour()))
+            } else if let Some(ring) = land.circular_ring_nm() {
+                ("Plated pad", ring)
+            } else {
+                continue;
+            };
             let key = format!("{}:{}", land.key.0, land.key.1);
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
-            let ring = slot.annular_ring_nm(&land.contour());
             if ring < minimum as f64 {
                 found.push(Violation {
                     kind: Kind::AnnularRing,
-                    message: format!("Plated slot annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
+                    message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
                     items: vec![key],
                     nets: Vec::new(),
@@ -739,6 +744,15 @@ impl Outline {
         }
         let (gap, crosses) = edge_gap(&self.edges, contour);
         !crosses && gap >= clearance_nm as f64 && self.contains(contour)
+    }
+
+    /// Group closed outline polygons whose boundaries meet, as used by the board containment test.
+    pub(super) fn closed_components(&self) -> Vec<Vec<&[Point]>> {
+        let mut components = vec![Vec::new(); self.component_count];
+        for (polygon, &component) in self.polygons.iter().zip(&self.component) {
+            components[component].push(polygon.as_slice());
+        }
+        components
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when

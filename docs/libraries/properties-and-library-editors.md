@@ -160,7 +160,8 @@ electrical numbers in row order. The whole operation is one validated undo step.
 Duplicate and paste have a cancellable placement preview. The internal clipboard
 works between documents of the same kind. Pin/pad repeat placement inherits the
 selected prototype's dimensions, type and orientation while allocating an unused
-number. Selected pin names remain unchanged so users can name related signals.
+number; in a multi-unit symbol that is a number no unit uses yet. Selected pin names
+remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
 Drawing and movement snap to the editor grid; symbol attachment points retain the

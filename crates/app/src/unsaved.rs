@@ -116,9 +116,10 @@ impl PcbApp {
     /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// If the delayed prompt displaces a remap form, retire its captured review.
+    /// If the delayed prompt displaces a remap form, retire its captured review. An open report
+    /// draft holds the action until its own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
-        if self.files.busy() {
+        if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;
         }
         let Some(waiting) = self.waiting.take() else { return };

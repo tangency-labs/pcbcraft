@@ -51,6 +51,24 @@ pub struct DisplayMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// One piece of a region boundary in board nanometres. It ends where the next piece of its
+/// loop starts; the last piece ends at the loop's first point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// A straight piece from `start_nm`.
+    Line { start_nm: [f64; 2] },
+    /// A circular piece from `start_nm` about `center_nm` with radius `radius_nm`, sweeping
+    /// `sweep_rad` radians (positive: counter-clockwise).
+    Arc { start_nm: [f64; 2], center_nm: [f64; 2], radius_nm: f64, sweep_rad: f64 },
+}
+
+/// The exact boundary of one region: its outer loop and the loops of its holes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boundary {
+    pub outer: Vec<Edge>,
+    pub holes: Vec<Vec<Edge>>,
+}
+
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
 /// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
@@ -79,6 +97,24 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Convert the substrate's validated, nested outline into planar material.
+    pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
+        let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
+            let points = points.into_iter().map(|point| point_mm(point.0)).collect::<Result<Vec<_>>>()?;
+            oriented_loop(&Loop2::polygon(&points), positive)?.ok_or_else(|| invalid("board outline has zero area"))
+        };
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                Ok(Region2 {
+                    outer: contour(region.outer, true)?,
+                    holes: region.holes.into_iter().map(|points| contour(points, false)).collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        checked_assembled(regions)
+    }
+
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
@@ -211,6 +247,33 @@ impl Regions {
         })
     }
 
+    /// Read every region's exact boundary in board nanometres, in the stored region, loop and
+    /// segment order, without rounding or approximating any curve. Each region's outer loop is
+    /// counter-clockwise and its holes clockwise, as the kernel stores them. Returns
+    /// `operation_failed` when a loop contains a free-form curve (a Bézier or conic piece),
+    /// which has no exact line/arc representation.
+    pub fn boundaries(&self) -> Result<Vec<Boundary>> {
+        let edges = |lp: &Loop2| -> Result<Vec<Edge>> {
+            lp.segs
+                .iter()
+                .map(|segment| match *segment {
+                    solidcore_record::Seg2::Line { a, .. } => Ok(Edge::Line { start_nm: nm(a) }),
+                    solidcore_record::Seg2::Arc { center, radius, start, sweep } => Ok(Edge::Arc {
+                        start_nm: nm(center + Vec2::new(start.cos() * radius, start.sin() * radius)),
+                        center_nm: nm(center),
+                        radius_nm: radius * NM_PER_MM as f64,
+                        sweep_rad: sweep,
+                    }),
+                    _ => Err(GeometryError::new(ErrorCode::OperationFailed, "planar boundary contains a free-form curve")),
+                })
+                .collect()
+        };
+        self.regions
+            .iter()
+            .map(|region| Ok(Boundary { outer: edges(&region.outer)?, holes: region.holes.iter().map(edges).collect::<Result<_>>()? }))
+            .collect()
+    }
+
     /// Place a local line/arc profile on the board without recomputing its curves.
     /// Bounds and closure are checked in the new frame. Unsupported curves or a
     /// translation outside the model range can use the caller's absolute construction.
@@ -232,6 +295,36 @@ impl Regions {
             }
         }
         checked(regions).ok()
+    }
+
+    /// Reflect about the X axis when moving between PCB and Y-up display coordinates.
+    /// Reversing the reflected loops retains the material and hole winding.
+    pub fn reflect_y(&self) -> Result<Self> {
+        use solidcore_record::Seg2;
+
+        let reflect = |p: Vec2| Vec2::new(p.x, -p.y);
+        let map = |lp: &Loop2| {
+            let reflected = Loop2 {
+                segs: lp
+                    .segs
+                    .iter()
+                    .map(|&segment| match segment {
+                        Seg2::Line { a, b } => Seg2::Line { a: reflect(a), b: reflect(b) },
+                        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: reflect(center), radius, start: -start, sweep: -sweep },
+                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: reflect(p0), p1: reflect(p1), p2: reflect(p2), p3: reflect(p3) },
+                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: reflect(a), apex: reflect(apex), b: reflect(b), w },
+                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(reflect) },
+                    })
+                    .collect(),
+            };
+            solidcore_convert::record_loop2(&solidcore_convert::loop2(&reflected).reversed())
+        };
+        // Reflection preserves continuity and nesting, so only coordinates need rechecking.
+        let regions =
+            self.regions.iter().map(|region| Region2 { outer: map(&region.outer), holes: region.holes.iter().map(map).collect() }).collect();
+        let mut reflected = checked_coordinates(regions)?;
+        reflected.assembled = self.assembled;
+        Ok(reflected)
     }
 
     /// Reuse immutable loop envelopes during repeated point queries and candidate pruning.
@@ -627,6 +720,11 @@ fn point_mm(point: [i64; 2]) -> Result<Vec2> {
         return Err(invalid("coordinate exceeds the supported range"));
     }
     Ok(Vec2::new(point[0] as f64 / NM_PER_MM as f64, point[1] as f64 / NM_PER_MM as f64))
+}
+
+/// Convert a kernel millimetre point to board nanometres without rounding.
+fn nm(point: Vec2) -> [f64; 2] {
+    [point.x * NM_PER_MM as f64, point.y * NM_PER_MM as f64]
 }
 
 /// Invalid arguments have one stable command-facing error code.

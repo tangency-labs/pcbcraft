@@ -582,3 +582,40 @@ fn technical_layer_colors_reach_edges_silkscreen_and_ribbon_patches() {
     }));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// The PCB ribbon opens the active mask's picker and resets that face independently.
+#[test]
+fn ribbon_layer_color_edits_the_active_mask_and_resets_to_green() {
+    let mut h = board();
+    let front = layer(&h, "Front mask");
+    let back = layer(&h, "Back mask");
+    let appearance = |h: &Harness<'_, PcbApp>, id: &str| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let layer = board.layers().into_iter().find(|layer| layer.id.to_string() == id).unwrap();
+        h.state().board_appearance.color(board, &layer)
+    };
+    let green = pcbcraft_chrome::board::SOLDER_MASK_GREEN;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_eq!(appearance(&h, &front), green);
+    assert_eq!(appearance(&h, &back), green);
+
+    click(&mut h, "Expand Manufacturing");
+    click(&mut h, "Activate layer Front mask");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(front.as_str()));
+    click(&mut h, "Color…");
+    hex_field(&mut h, "#51293C");
+    click(&mut h, "Apply color");
+    assert_eq!(appearance(&h, &front), egui::Color32::from_rgb(0x51, 0x29, 0x3C));
+    assert_eq!(appearance(&h, &back), green);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(front.as_str()));
+
+    h.set_size(egui::vec2(700., 900.));
+    h.run();
+    let field = h.get_by_label("Active layer").rect();
+    let picker = h.get_by_label("Color…").rect();
+    assert!(field.right() <= picker.left(), "the compact ribbon keeps the picker beside the field");
+    click(&mut h, "Color…");
+    click(&mut h, "Reset to default");
+    assert_eq!(appearance(&h, &front), green);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}

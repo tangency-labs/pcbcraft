@@ -23,6 +23,8 @@ struct Target<'a> {
     part: &'a PartInstance,
     unit: &'a SymbolPlacement,
     sheet: Uuid,
+    /// Every sheet holding a unit of the part, in project order; its shared designator changes on all.
+    sheets: Vec<Uuid>,
     occurrence: Uuid,
 }
 
@@ -33,6 +35,7 @@ struct Row<'a> {
     part_instance: String,
     symbol: String,
     sheet: Uuid,
+    sheets: Vec<Uuid>,
     occurrence: Uuid,
     at: Point,
     locked: bool,
@@ -75,11 +78,26 @@ fn targets(project: &Project, scope: Option<SheetTarget>) -> Vec<Target<'_>> {
             if seen.insert(unit.component)
                 && let Some(part) = project.components.get(&unit.component)
             {
-                targets.push(Target { part, unit, sheet: sheet.sheet_id, occurrence: occurrences[&sheet.sheet_id] });
+                let sheets = part_sheets(project, unit.component);
+                targets.push(Target { part, unit, sheet: sheet.sheet_id, sheets, occurrence: occurrences[&sheet.sheet_id] });
             }
         }
     }
     targets
+}
+
+/// List, in project order, every sheet holding a unit of `part`, including sheets outside a
+/// narrower scope: Apply renames the shared designator of all its units. The part/unit index and
+/// each sheet's sorted placements make this a binary search per placed unit and sheet.
+fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
+    let symbols: Vec<u64> =
+        project.units.range((part, String::new())..).take_while(|((owner, _), _)| *owner == part).map(|(_, symbol)| *symbol).collect();
+    project
+        .sheets
+        .iter()
+        .filter(|sheet| symbols.iter().any(|symbol| sheet.symbols.binary_search_by_key(symbol, |unit| unit.ordinal).is_ok()))
+        .map(|sheet| sheet.sheet_id)
+        .collect()
 }
 
 /// Find the first free canonical designator in the engine's allowed number range. Valid symbol
@@ -130,6 +148,7 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
             part_instance: part.id(),
             symbol: target.unit.id(),
             sheet: target.sheet,
+            sheets: target.sheets.clone(),
             occurrence: target.occurrence,
             at: target.unit.position,
             locked: part.designator_locked(),
