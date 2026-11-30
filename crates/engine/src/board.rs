@@ -93,13 +93,17 @@ impl Pad {
     }
 }
 
-/// A placement links a component to one immutable definition and an explicit terminal-to-pad map.
+/// A placement pins one immutable definition. Schematic-owned placements also map terminals to pads.
 /// Legacy records retain their original two-pad vocabulary and byte encoding.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Footprint {
     pub(crate) id: u64,
+    #[serde(default, skip_serializing_if = "zero_component")]
     pub(crate) component: u64,
+    /// A physical designator for a placement that belongs only to the board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) board_reference: Option<String>,
     pub(crate) definition: String,
     pub(crate) definition_revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,12 +157,18 @@ fn zero_pad(pad: &u8) -> bool {
     *pad == 0
 }
 
+/// Omit a schematic owner on a board-only placement.
+fn zero_component(component: &u64) -> bool {
+    *component == 0
+}
+
 impl Footprint {
     /// Construct the retained legacy marker definition and its two-pin mapping.
     pub(crate) fn new(id: u64, component: u64, pin_1_pad: u8, position: Point) -> Self {
         Self {
             id,
             component,
+            board_reference: None,
             definition: FOOTPRINT_DEFINITION.into(),
             definition_revision: FOOTPRINT_REVISION,
             library: None,
@@ -195,12 +205,43 @@ impl Footprint {
                     && self.unconnected_pads.is_empty()
             }
         };
+        let owner = match &self.board_reference {
+            Some(reference) => {
+                self.component == 0
+                    && self.library.is_some()
+                    && self.mapping.as_ref().is_some_and(BTreeMap::is_empty)
+                    && crate::schematic::check_reference(reference).is_ok()
+            }
+            None => self.component != 0,
+        };
         identity
+            && owner
             && self.rotation < 360
             && (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&self.x_nm)
             && (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&self.y_nm)
             && self.reference_offset.is_none_or(|offset| offset != DEFAULT_REFERENCE_OFFSET && valid_reference_offset(offset))
             && self.reference_text.as_ref().is_none_or(|text| self.library.is_some() && text.validate().is_ok())
+    }
+
+    /// Return the logical owner only for placements originating in the schematic.
+    pub(crate) fn schematic_owner(&self) -> Option<u64> {
+        (self.component != 0).then_some(self.component)
+    }
+
+    /// Resolve a designator from the board itself, the live schematic, or accepted history.
+    pub(crate) fn reference_on<'a>(&'a self, project: &'a crate::Project) -> Option<&'a str> {
+        self.board_reference.as_deref().or_else(|| {
+            project
+                .components
+                .get(&self.component)
+                .map(|part| part.reference())
+                .or_else(|| project.board.baseline.as_ref()?.components.get(&self.component).map(|part| part.reference.as_str()))
+        })
+    }
+
+    /// Board-only placements are independent of updates from the schematic.
+    pub(crate) fn pending_removal(&self, project: &crate::Project) -> bool {
+        self.schematic_owner().is_some_and(|owner| !project.component_is_board_eligible(owner))
     }
     /// The authored placement reference point in board coordinates, before output offsets.
     fn reference_point(&self) -> Point {
@@ -305,7 +346,7 @@ impl Footprint {
         let terminals = project.first_component_terminals(self.component);
         let unconnected: BTreeSet<_> = self.unconnected_pads.iter().map(String::as_str).collect();
         let mut value = json!({"id":format!("footprint-{}",self.id),"board":project.board_target().map(|target|target.board),
-            "component":format!("component-{}",self.component),"definition":self.definition,"definition_revision":self.definition_revision,
+            "component":self.schematic_owner().map(|id| format!("component-{id}")),"definition":self.definition,"definition_revision":self.definition_revision,
             "x_nm":self.x_nm,"y_nm":self.y_nm,"rotation":self.rotation,"side":if self.bottom {"back"} else {"front"},"locked":self.locked,
             "pins":self.projected_pads(definition).map(|(pad, point, physical)| {
                 let terminal = pins.get(pad.as_str()).and_then(|pin| terminals.get(*pin)).copied();
@@ -342,6 +383,9 @@ impl Footprint {
                 }
                 record
             }).collect::<Vec<_>>()});
+        if let Some(reference) = &self.board_reference {
+            value["board_reference"] = json!(reference);
+        }
         if let Some(library) = &self.library {
             value["library"] = json!(library);
             value["mapping"] = json!(self.mapping);
@@ -362,17 +406,12 @@ impl Footprint {
                     "center":hole.center,"diameter_nm":hole.diameter_nm,"shape":"circle","span":"through","plating":"non_plated","net":null
                 })).collect::<Vec<_>>());
             }
-            let name = project
-                .components
-                .get(&self.component)
-                .map(|component| component.reference())
-                .or_else(|| project.board.baseline.as_ref()?.components.get(&self.component).map(|component| component.reference.as_str()))
-                .unwrap_or_default();
+            let name = self.reference_on(project).unwrap_or_default();
             value["reference_appearance"] =
                 json!(reference::Resolved::new(Some(definition), name, project.board.silkscreen.unwrap_or_default(), self.reference_text.as_ref()));
         }
         if let Some(baseline) = &project.board.baseline {
-            let pending_removal = !project.component_is_board_eligible(self.component);
+            let pending_removal = self.pending_removal(project);
             if pending_removal {
                 value["accepted_component"] = json!(baseline.components.get(&self.component));
             }
@@ -534,7 +573,11 @@ impl Board {
 
     /// Assemble a saved placement before the decoder installs the board stackup.
     pub(crate) fn append_saved(&mut self, footprint: Footprint) -> Result<(), &'static str> {
-        if self.by_component.contains_key(&footprint.component) {
+        if self.footprints.len() >= crate::schematic::MAX_SYMBOLS {
+            return Err("board footprint count exceeds the supported limit");
+        }
+        let owner = footprint.schematic_owner();
+        if owner.is_some_and(|owner| self.by_component.contains_key(&owner)) {
             return Err("component already has a footprint");
         }
         if !footprint.valid()
@@ -543,12 +586,27 @@ impl Board {
         {
             return Err("invalid footprint definition, pad mapping, position, or ID");
         }
-        if self.baseline.as_ref().is_some_and(|baseline| baseline.validate_footprint(&footprint).is_err()) {
+        if owner.is_none() {
+            let definition = self.definition_for(&footprint).ok_or("missing board-only footprint definition")?;
+            let expected: BTreeSet<_> = definition.pads.iter().map(|pad| pad.number.as_str()).collect();
+            let unconnected: BTreeSet<_> = footprint.unconnected_pads.iter().map(String::as_str).collect();
+            if expected != unconnected || unconnected.len() != footprint.unconnected_pads.len() {
+                return Err("board-only footprint pads must all be explicitly unconnected");
+            }
+        }
+        if owner.is_some() && self.baseline.as_ref().is_some_and(|baseline| baseline.validate_footprint(&footprint).is_err()) {
             return Err("new or changed packages require a reviewed board update");
         }
-        self.by_component.insert(footprint.component, self.footprints.len());
+        if let Some(owner) = owner {
+            self.by_component.insert(owner, self.footprints.len());
+        }
         self.footprints.push(footprint);
         Ok(())
+    }
+
+    /// Rebuild the schematic ownership index after a placement deletion.
+    pub(crate) fn reindex_footprints(&mut self) {
+        self.by_component = self.footprints.iter().enumerate().filter_map(|(index, footprint)| Some((footprint.schematic_owner()?, index))).collect();
     }
     /// Whether retiring this component keeps its accepted physical placement for review.
     pub(super) fn retains_retired_component(&self, component: u64) -> bool {
@@ -567,7 +625,7 @@ impl Board {
         }
         if self.by_component.remove(&component).is_some() || assigned {
             self.footprints.retain(|f| f.component != component);
-            self.by_component = self.footprints.iter().enumerate().map(|(i, f)| (f.component, i)).collect();
+            self.reindex_footprints();
             let used = self.used_package_keys();
             self.definitions.retain(|key, _| used.contains(key));
         }

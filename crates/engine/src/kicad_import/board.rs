@@ -26,7 +26,7 @@ const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 /// Maximum board input that the footprint reader can accept.
 pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
-/// Add pinned native placements to a matching schematic. Return only the complete candidate.
+/// Add pinned native placements to a matching schematic, including board-only mechanical parts.
 /// This imports packages and their copper layer order. Other board geometry has its own import stages.
 pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandError> {
     let source = source::read_board_footprints(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -59,11 +59,15 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     let library = format!("kicad-{}", project.id().simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
-        if !seen.insert(&footprint.reference) {
-            return Err(error("duplicate reference designator".into()));
-        }
-        let &(component, part) =
-            components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?;
+        let owner = if footprint.board_only {
+            crate::schematic::check_reference(&footprint.reference).map_err(error)?;
+            None
+        } else {
+            if !seen.insert(&footprint.reference) {
+                return Err(error("duplicate reference designator".into()));
+            }
+            Some(*components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?)
+        };
         next = next
             .checked_add(1)
             .filter(|id| *id <= crate::MAX_OBJECT_ID)
@@ -112,6 +116,10 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
             let pad_error = |why: &str| error(format!("{}: {why}", address()));
             let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
             let anchor = local(pad.at.position, bottom);
+            let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
+            if owner.is_none() && net.is_some() {
+                return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
+            }
             if pad.kind == PadKind::NonPlated {
                 let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
                 if drill.oval || drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
@@ -127,14 +135,13 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
             let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper).map_err(|why| pad_error(&why))?;
-            let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
             if !pad.number.is_empty()
                 && let Some(net) = net
                 && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
             {
                 return Err(pad_error("same pad number is assigned to different nets"));
             }
-            if part.definition.pin_index(&pad.number).is_some() {
+            if let Some((component, _)) = owner.filter(|(_, part)| part.definition.pin_index(&pad.number).is_some()) {
                 let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
                 terminals.insert(terminal.clone());
                 if let Some(net) = net {
@@ -159,10 +166,16 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
         if definition.has_padstacks() {
             definition.format = definition::LAYER_PADSTACK_FORMAT.into();
         }
+        if owner.is_none() && definition.pads.is_empty() && definition.non_plated_holes.is_empty() && definition.artwork.is_empty() {
+            return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
+        }
         definition.validate().map_err(error)?;
         let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
-        crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
-        let mut placed = board::Footprint::new(next, component, 0, local(footprint.at.position, false));
+        if let Some((_, part)) = owner {
+            crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
+        }
+        let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
+        placed.board_reference = footprint.board_only.then(|| footprint.reference.clone());
         placed.library = Some(library.clone());
         placed.definition.clone_from(&definition.id);
         placed.mapping = Some(mapping);
@@ -423,6 +436,7 @@ fn land(shape: &str, [width_nm, height_nm]: [i64; 2], ratio: Option<f64>, rotati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const SCHEMATIC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
     const BOARD: &str = r#"(kicad_pcb (version 20260206)
@@ -439,6 +453,79 @@ mod tests {
         (pad "" smd rect (at 0 3 90) (size 1 1) (layers "B.Paste"))
         (pad "2" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask"))
         (pad "" np_thru_hole circle (at -4 1 90) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+
+    const MECHANICAL_SCHEMATIC: &str = r#"(kicad_sch (version 20231120)
+        (lib_symbols
+            (symbol "Test:Resistor" (property "Reference" "R") (property "Value" "Resistor")
+                (symbol "Resistor_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1"))
+                    (pin passive line (at 2.54 0 180) (length 1.27) (name "~") (number "2")))))
+        (symbol (lib_id "Test:Resistor") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+    const MECHANICAL_BOARD: &str = r#"(kicad_pcb (version 20260206)
+        (footprint "Original:Resistor" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.5 1.5) (drill 0.75) (layers "*.Cu" "*.Mask"))
+            (pad "2" thru_hole circle (at 5 0) (size 1.5 1.5) (drill 0.75) (layers "*.Cu" "*.Mask")))
+        (footprint "Original:Mount" (attr through_hole board_only) (layer "B.Cu") (at 20 25 90) (property "Reference" "H1")
+            (pad "" np_thru_hole circle (at -2 1 90) (size 2 2) (drill 2) (layers "*.Cu" "*.Mask")))
+        (footprint "Original:Fiducial" (attr smd board_only) (layer "F.Cu") (at 15 10) (property "Reference" "FID1")
+            (pad "" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
+        (footprint "Original:Logo" (attr board_only) (layer "B.Cu") (at 35 25) (property "Reference" "LOGO1")
+            (fp_line (start 0 0) (end 1 2) (stroke (width 0.12) (type solid)) (layer "B.SilkS"))))"#;
+
+    /// Import separate mechanical geometry, then remove a real part through Update PCB.
+    #[test]
+    fn board_only_placements_reopen_and_survive_schematic_updates() {
+        use crate::persistence::{decode_packed, encode_packed};
+        use crate::{APPLY_UPDATE, PREVIEW_UPDATE};
+        let converted = import(super::super::import(MECHANICAL_SCHEMATIC, "Mechanical").unwrap(), MECHANICAL_BOARD).unwrap();
+        let saved = encode_packed(converted.project).unwrap();
+        let project = decode_packed(&saved).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), saved);
+        assert_eq!(project.components.len(), 1);
+        assert_eq!(project.footprint_assignments().len(), 1);
+        let board = project.boards().next().unwrap();
+        let footprints: Vec<_> = board.footprints().collect();
+        let [resistor, mounting, fiducial, logo] = footprints.as_slice() else { panic!("expected four footprints") };
+        assert_eq!(resistor.pads[0].drill_nm, Some(750_000));
+        assert!(mounting.bottom);
+        assert_eq!(mounting.rotation, 90);
+        assert_eq!(mounting.non_plated_holes, [CircularNpth { center: Point { x_nm: 21_000_000, y_nm: 27_000_000 }, diameter_nm: 2_000_000 }]);
+        assert_eq!(fiducial.pads.len(), 1);
+        assert!(fiducial.pads[0].net.is_none());
+        assert!(logo.pads.is_empty());
+        assert!(logo.graphics.iter().any(|graphic| graphic.purpose == GraphicPurpose::Silkscreen));
+        for footprint in &footprints[1..] {
+            assert!(board.footprint_part(&footprint.id).is_none());
+            assert!(!footprint.pending_removal);
+        }
+        let board_only = project.board.footprints()[1..].to_vec();
+
+        let symbol = project.symbols()[0].id();
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        session.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+        let reviewed = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(APPLY_UPDATE, &json!({"plan_token":reviewed["board_update_preview"]["plan_token"],"expected_revision":session.revision()}))
+            .unwrap();
+        let reopened = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap().project;
+        assert!(reopened.components.is_empty());
+        assert_eq!(reopened.board.footprints(), board_only);
+        assert!(reopened.footprint_assignments().is_empty());
+    }
+
+    /// An absent symbol without an explicit source designation can still be a wrong board.
+    #[test]
+    fn board_only_import_refuses_unmarked_or_electrically_connected_orphans() {
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Mechanical").unwrap();
+        let unmarked = MECHANICAL_BOARD.replace("(attr through_hole board_only)", "(attr through_hole)");
+        let error = import(fresh(), &unmarked).unwrap_err().to_string();
+        assert!(error.contains("H1") && error.contains("no matching board-eligible schematic component"), "{error}");
+        let connected = MECHANICAL_BOARD.replace("(layers \"F.Cu\" \"F.Mask\")))", "(layers \"F.Cu\" \"F.Mask\") (net \"0\")))");
+        let error = import(fresh(), &connected).unwrap_err().to_string();
+        assert!(error.contains("FID1") && error.contains("board-only pad has an explicit net"), "{error}");
+    }
 
     #[test]
     fn roundrect_with_zero_radius_imports_as_rectangle() {

@@ -1988,3 +1988,7 @@ with the KiCad 10.0.8 CLI and inspecting the resulting board file.
 The native footprint conversion was checked against the project owner's private
 board and KiCad's IPC-2581 export. The conversion regressions use an original
 board specimen and the existing original divider schematic.
+
+The board-only placement conversion uses the published [footprint attributes](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/)
+to identify footprints kept outside the schematic. The mounting hole, fiducial
+and logo used in the regression are original PCBcraft fixtures.

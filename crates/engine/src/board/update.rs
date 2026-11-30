@@ -710,7 +710,7 @@ impl crate::Session {
         }
         let source = capture_source(project)?;
         let mut choices = Baseline::current_choices(project);
-        for footprint in project.board.footprints().iter().filter(|footprint| !project.component_is_board_eligible(footprint.component)) {
+        for footprint in project.board.footprints().iter().filter(|footprint| footprint.pending_removal(project)) {
             // Adoption describes actual physical state, not an excluded component's
             // independently retained desired package choice.
             choices.insert(footprint.component, Package::from_footprint(footprint));
@@ -856,7 +856,9 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         return Err("board update no longer matches the current schematic".into());
     }
     if project.board.footprints().iter().any(|footprint| {
-        accepted.components.get(&footprint.component).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        footprint.schematic_owner().is_some_and(|owner| {
+            accepted.components.get(&owner).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        })
     }) {
         return Err("existing footprint differs from its accepted source package".into());
     }
@@ -872,11 +874,11 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
-    board.footprints.retain(|footprint| proposed.components.contains_key(&footprint.component));
-    board.by_component = board.footprints.iter().enumerate().map(|(index, footprint)| (footprint.component, index)).collect();
+    board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
+    board.reindex_footprints();
     for footprint in &mut board.footprints {
-        let package =
-            proposed.components.get(&footprint.component).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
+        let Some(owner) = footprint.schematic_owner() else { continue };
+        let package = proposed.components.get(&owner).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
         // A different physical definition must be marked again; matching pad labels are not proof of equal probe access.
         if footprint.library != package.library || footprint.definition != package.definition || footprint.definition_revision != package.revision {
             if !footprint.pad_overrides.is_empty() {

@@ -772,7 +772,7 @@ impl BoardView<'_> {
             .flat_map(|footprint| {
                 let placement = self.placement(&footprint.id);
                 let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
-                let reference = footprint.reference;
+                let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                 let placed_cardinal = footprint.rotation.is_multiple_of(90);
                 footprint.pads.into_iter().filter_map(move |pad| {
                     pad.copper?;
@@ -798,7 +798,7 @@ impl BoardView<'_> {
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
-                gerber.object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| {
+                gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
                     gerber.pad(land, *placed_cardinal && land.cardinal, function)
                 })?;
             }

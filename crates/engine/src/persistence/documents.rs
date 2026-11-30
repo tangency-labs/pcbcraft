@@ -118,6 +118,8 @@ const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 /// Sparse individual pad properties require a reader that understands board overrides.
 pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+/// Board-only placements use a local reference instead of a schematic owner.
+pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1101,7 +1103,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_pad_overrides = board.format == PAD_OVERRIDE_BOARD_FORMAT;
+    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
+        return Err("board.json: board-only footprints require board format 61".into());
+    }
+    let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
     if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
         return Err("board.json: pad overrides require board format 60".into());
     }
@@ -1417,10 +1423,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => {
-            Some(decode_setup(&value, false)?)
-        }
-        (PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            Some(value),
+        ) => Some(decode_setup(&value, false)?),
+        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1681,7 +1688,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
-    Arc::make_mut(&mut project_data.board).pad_override_format = supports_pad_overrides;
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
@@ -1865,7 +1873,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = PAD_OVERRIDE_BOARD_FORMAT;
+    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2811,7 +2819,9 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
     crate::board::padstack::validate_board(board)?;
-    let format = if board.pad_override_format || board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+    let format = if board.footprints().iter().any(|footprint| footprint.board_reference.is_some()) {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
         PAD_OVERRIDE_BOARD_FORMAT
     } else {
         CURRENT_BOARD_FORMAT

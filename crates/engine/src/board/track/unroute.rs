@@ -265,9 +265,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     for footprint in project.board.footprints() {
         yield_unit().await;
         // Match the resolved footprint view, but skip graphics and unused display-net names.
-        if !project.components.contains_key(&footprint.component)
-            && !project.board.baseline.as_ref().is_some_and(|baseline| baseline.components.contains_key(&footprint.component))
-        {
+        if footprint.reference_on(project).is_none() {
             continue;
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };

@@ -35,9 +35,15 @@ To import the matching board's embedded packages at the same time, use
 converted footprints in the project, including front and back placements,
 supported per-layer copper and process openings, plated slots and round
 non-plated holes. The converter compares board and schematic connections by
-terminal identity before writing the destination. Unsupported pad geometry or
-a footprint without a matching board-eligible schematic component stops the
-import with a source reference.
+terminal identity before writing the destination. Footprints explicitly marked
+**Not in schematic** in KiCad, such as mounting holes and fiducials, stay on
+the PCB without creating schematic parts or being removed by Update PCB.
+Unsupported pad geometry, a board-only pad with an explicit net, or an
+unmatched footprint without that designation stops the import with a source
+reference.
+
+Board-only logos can carry supported stroke artwork. A footprint with no
+supported pads, holes or artwork reports an error with its reference.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the

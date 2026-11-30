@@ -60,7 +60,7 @@ impl Inventory {
         for footprint in project.board.footprints() {
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
-                let reference = project.components.get(&footprint.component).map(|component| component.reference()).unwrap_or("Retained on board");
+                let reference = footprint.reference_on(project).unwrap_or("Retained on board");
                 inventory.insert(Definition::Footprint(definition.clone()), reference)?;
             }
         }

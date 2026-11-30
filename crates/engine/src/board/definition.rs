@@ -473,7 +473,7 @@ impl FootprintDefinition {
     pub(crate) fn validate(&self) -> Result<(), String> {
         self.validate_mode(false)
     }
-    /// A draft can temporarily have neither pads nor mechanical holes.
+    /// A draft can temporarily have no pads, mechanical holes or artwork.
     pub(crate) fn validate_draft(&self) -> Result<(), String> {
         self.validate_mode(true)
     }
@@ -504,7 +504,10 @@ impl FootprintDefinition {
             || !text(&self.source.kind, 64)
             || !text(&self.source.reference, 2048)
             || !text(&self.source.locator, 1024)
-            || (!draft && self.pads.is_empty() && self.non_plated_holes.is_empty())
+            || (!draft
+                && self.pads.is_empty()
+                && self.non_plated_holes.is_empty()
+                && (self.format != CURRENT_FORMAT || (self.artwork.is_empty() && self.silkscreen.is_empty())))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
