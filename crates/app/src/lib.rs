@@ -1990,7 +1990,10 @@ impl PcbApp {
         }
         match (self.views.active.schematic.tool.clone(), click) {
             (None, Click::ProbeNet(endpoint)) => {
-                self.message = self.views.set_net_probe(source.view(), &self.session, endpoint.map(net_highlight::Source::Schematic)).err();
+                self.message = self
+                    .views
+                    .set_net_probe(source.view(), &self.session, endpoint.map(net_highlight::Source::Schematic), self.preferences.selection_follow)
+                    .err();
             }
             (None, Click::InspectPin(pin, modifiers)) => self.inspect_pin(pin, modifiers),
             (None, Click::SelectWithInspection(items)) => {
@@ -2347,6 +2350,23 @@ impl PcbApp {
             return;
         }
         if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
+            return;
+        }
+        // An idle Escape dismisses the shared probe before touching local edit selection.
+        let idle = match self.views.active.workspace {
+            Workspace::Schematic => self.views.active.schematic.tool.is_none(),
+            Workspace::Board => !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending(),
+        };
+        if idle
+            && !self.home
+            && !assistant_keys
+            && !self.views.active.auxiliary()
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.net_probe_current(&self.session)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.views.clear_net_probe();
+            self.repaint_editors(ctx);
             return;
         }
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));

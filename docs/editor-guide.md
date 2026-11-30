@@ -1075,12 +1075,14 @@ To trace a whole net across schematic and PCB panes, press **Backtick** over a
 schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
 click the net name to highlight it. The schematic highlights its wires, labels and
 pins, while visible pads and routed copper on the PCB brighten in their layer colors.
-Selection, zoom and pan stay independent in each pane.
+With **Follow selection** enabled, the receiving pane brings an off-screen
+net into view in the chosen direction. Zoom, keyboard focus and edit selection
+stay with their panes. **Highlight only** leaves both cameras in place.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is
-pending **Update PCB**. Press **Backtick** over empty canvas to clear the probe. An
-edit, Undo or Redo also clears it so a probe always belongs to the current revision.
+pending **Update PCB**. Press **Escape** in an idle pane or **Backtick** over
+empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe always belongs to the current revision.
 Starting a route temporarily emphasizes its contact's net or copper island. The net
 probe returns when the route draft ends.
 

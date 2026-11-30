@@ -4881,10 +4881,65 @@ fn net_highlight_cross_probes_both_ways_and_matches_live_mcp() {
     h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(board.0, json!({"kind":"clear"}))).unwrap();
     assert!(inspect(&h, schematic.0)["highlighted_net"].is_null());
     assert!(inspect(&h, board.0)["highlighted_net"].is_null());
+    h.state_mut().preferences.selection_follow = crate::preferences::SelectionFollow::Both;
+    let away = Point { x_nm: 300_000_000, y_nm: 300_000_000 };
+    for (source, peer, target) in
+        [(schematic, board, json!({"kind":"wire","wire":wire.id()})), (board, schematic, json!({"kind":"copper","id":track}))]
+    {
+        h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":source.0})).unwrap();
+        h.state_mut().views.view_mut(peer).unwrap().camera.request_center(away);
+        h.run_steps(3);
+        let receiving = inspect(&h, peer.0);
+        let sending = inspect(&h, source.0);
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(source.0, target.clone())).unwrap();
+        h.run_steps(3);
+        let followed = inspect(&h, peer.0);
+        assert_ne!(followed["center"], receiving["center"]);
+        assert_eq!(followed["zoom_percent"], receiving["zoom_percent"]);
+        assert_eq!(inspect(&h, source.0)["center"], sending["center"]);
+        assert_eq!(inspect(&h, source.0)["focused"], true);
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(source.0, target)).unwrap();
+        h.run_steps(3);
+        assert_eq!(inspect(&h, peer.0)["center"], followed["center"], "a visible net does not pan again");
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(inspect(&h, schematic.0)["highlighted_net"].is_null());
+    assert!(inspect(&h, board.0)["highlighted_net"].is_null());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().files.dirty(&h.state().session), dirty);
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+
+    let main_sheet = before.sheet_target();
+    h.state_mut().run("sheet.create", &json!({"name":"Empty peer","expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.project().unwrap();
+    let empty = project.sheets().find(|sheet| sheet.name == "Empty peer").unwrap().target;
+    let current_revision = h.state().session.revision();
+    h.state_mut().run_window_command(&ctx, "view.open_sheet", &json!({"view":schematic.0,"sheet":empty.id()})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":board.0})).unwrap();
+    h.run_steps(3);
+    let visible_sheet = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        app.views.hosts[&crate::editor_layout::HostId::ROOT].layout.visible_views().iter().find_map(|&id| {
+            let view = app.views.view(id)?;
+            if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = view.target() { Some(sheet) } else { None }
+        })
+    };
+    assert_eq!(visible_sheet(&h), Some(empty));
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.highlight_net",
+            &json!({"view":board.0,
+        "target":{"kind":"copper","id":track},"expected_revision":current_revision,"history_root_revision":opening}),
+        )
+        .unwrap();
+    h.run_steps(4);
+    assert_eq!(visible_sheet(&h), Some(main_sheet));
+    assert_eq!(inspect(&h, board.0)["focused"], true);
+    assert_eq!(h.state().session.revision(), current_revision);
 }
 
 /// A board probe keeps the accepted copper visible while the removed schematic

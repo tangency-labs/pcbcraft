@@ -1152,7 +1152,7 @@ mod live {
         WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
-            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action preserves selection, camera and history.",
+            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
@@ -2048,7 +2048,7 @@ mod live {
                     }
                     let view = self.views.view(id).ok_or("The source pane is unavailable.")?;
                     let target = crate::net_highlight::Request::parse(&params["target"])?.resolve(view, &self.session)?;
-                    self.views.set_net_probe(id, &self.session, target)?;
+                    self.views.set_net_probe(id, &self.session, target, self.preferences.selection_follow)?;
                 }
                 ("view.select_inspection", Some((view, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())

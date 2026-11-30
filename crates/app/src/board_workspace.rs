@@ -771,7 +771,8 @@ impl PcbApp {
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
-            self.message = self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board)).err();
+            self.message =
+                self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
             self.repaint_editors(ui.ctx());
         }
         if (pick.properties.is_some()

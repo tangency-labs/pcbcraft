@@ -266,8 +266,8 @@ target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
 `{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
 source view, display name, and counterpart state for panes showing the net.
-The command uses the same probe handler as the canvas and preserves selection, focus,
-camera, revision and history.
+The command uses the same probe handler and **Follow selection** preference as
+the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.

@@ -1,10 +1,16 @@
 //! A read-only net probe shared by the schematic, PCB and live view commands.
 
-use crate::{ViewId, editor_view::DocumentTarget, editor_workspace::EditorViews};
+use crate::{
+    EditorView, ViewId, ViewInput,
+    board_appearance::{Appearance, FootprintColors},
+    editor_view::DocumentTarget,
+    editor_workspace::EditorViews,
+    preferences::SelectionFollow,
+};
 use pcbcraft_engine::{
-    Session,
-    board::view::{BoardTarget, NetCounterpart},
-    schematic::WireEndpoint,
+    Project, Session,
+    board::view::{BoardTarget, BoardView, NetCounterpart},
+    schematic::{Point, WireEndpoint},
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -59,11 +65,11 @@ impl Probe {
 impl EditorViews {
     /// Resolve a net or clear the existing probe. Only the addressed source's view state changes.
     /// A failed or stale action preserves the current probe.
-    pub(super) fn set_net_probe(&mut self, id: ViewId, session: &Session, source: Option<Source>) -> Result<(), String> {
+    pub(super) fn set_net_probe(&mut self, id: ViewId, session: &Session, source: Option<Source>, policy: SelectionFollow) -> Result<(), String> {
         let view = self.view(id).filter(|view| self.owner(id).is_some() && !view.auxiliary()).ok_or("The source pane is unavailable.")?;
         let target = view.target().filter(|target| target.available(session)).ok_or("The source document is unavailable.")?;
         let Some(source) = source else {
-            self.net_probe = None;
+            self.clear_net_probe();
             return Ok(());
         };
         let project = session.project().ok_or("Open a project first.")?;
@@ -118,6 +124,7 @@ impl EditorViews {
             board_membership: membership,
             counterpart,
         });
+        self.schedule_net_follow(id, session, policy);
         Ok(())
     }
 
@@ -146,6 +153,35 @@ impl EditorViews {
             DocumentTarget::BoardWorkspace(_) => None,
         }
     }
+}
+
+/// Enumerate the real wire spans and point-like endpoints on the addressed sheet.
+pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet<WireEndpoint>) -> impl Iterator<Item = [Point; 2]> + 'a {
+    let wires = project.wires().iter().filter(|wire| members.contains(&wire.endpoints()[0])).flat_map(|wire| {
+        let points = project.wire_path(wire);
+        (1..points.len()).map(move |i| [points[i - 1], points[i]])
+    });
+    wires.chain(members.iter().filter_map(|&end| project.endpoint_position(end).map(|at| [at; 2])))
+}
+
+/// Follow visible board pads, tracks and vias using the same membership and layer visibility
+/// as the canvas. An unresolved copper calculation still permits visible pad anchors.
+pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: usize, source: ViewInput, appearance: &Appearance) {
+    let connectivity = view.board.copper_connectivity(board, Some(source), false).ok();
+    let belongs = |id| connectivity.as_ref().is_some_and(|data| data.copper_membership(id) == Some(member));
+    let colors = FootprintColors::new(appearance, board, view.board.active_layer.as_deref(), &view.board.hidden_layers);
+    let pads = board
+        .footprints()
+        .flat_map(|footprint| footprint.pads)
+        .filter(|pad| pad.net_membership == Some(member))
+        .filter_map(|pad| crate::board_canvas::visible_pad_land(&pad, &colors).map(|(land, _)| [land.center; 2]));
+    let tracks = board
+        .tracks()
+        .iter()
+        .filter(|track| belongs(&track.id) && !view.board.hidden_layers.contains(&track.layer.to_string()))
+        .map(|track| [track.start, track.end]);
+    let vias = board.vias().iter().filter(|via| belongs(&via.id)).map(|via| [via.at; 2]);
+    view.camera.reveal_net_segments(pads.chain(tracks).chain(vias));
 }
 
 /// Address a probe by objects from project inspection. Indices are scoped to the source
