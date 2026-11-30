@@ -13,7 +13,8 @@ tracks are not affected.
    Both drawings frame the same part of the sheet, with the redrawn wires
    highlighted. A junction is drawn as a dot; wires that only cross have none.
    When the drawings have to zoom far out to fit the changed wires, a net label
-   is drawn as a small diamond; point at it to read its name.
+   is drawn as a small diamond. Point at it to read its name; the names are also
+   listed below the drawings.
 4. Choose **Clean Up** to apply, or **Cancel** to leave the sheet as it is.
 
 Applying is one undo step and keeps the wires selected. When cleanup finds no
@@ -60,8 +61,9 @@ detours through one grid channel, up to eight grid steps beyond the box around i
 current route.
 
 A candidate is refused when it enters the box of a symbol and its pin leads, a
-sheet symbol or a named-net label, passes over another pin or label anchor, touches
-another wire's end or corner, or runs along another wire. A label or power terminal
+sheet symbol or a named-net label, runs along the outline of a symbol body or sheet
+symbol, passes over another pin or label anchor, touches another wire's end or
+corner, or runs along another wire. A label's hidden name is not an obstacle. A label or power terminal
 connects every wire leg through its anchor, so a candidate must also run through
 exactly the anchors the wire already runs through. A box that already holds
 one of the wire's own ends is ignored for that wire.

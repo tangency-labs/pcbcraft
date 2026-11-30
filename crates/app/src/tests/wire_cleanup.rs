@@ -4,13 +4,18 @@
 use super::*;
 use pcbcraft_engine::{DRAW_WIRE, selection::Selection};
 
-/// One free wire through the given bends, selected.
+/// One free wire from the origin through the given bends to ten grid steps right, selected.
 fn wire_harness(bends: &[(i64, i64)]) -> Harness<'static, PcbApp> {
+    wire_harness_to(10, bends)
+}
+
+/// One free wire from the origin through the given bends to `end` grid steps right, selected.
+fn wire_harness_to(end: i64, bends: &[(i64, i64)]) -> Harness<'static, PcbApp> {
     let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
     let bends: Vec<_> = bends.iter().map(|(x, y)| p(*x, *y)).collect();
     let mut app = PcbApp::default();
     app.run("project.new", &json!({"name":"Cleanup"}));
-    app.run(DRAW_WIRE, &json!({"from":p(0, 0),"to":p(10, 0),"bends":bends,"auto_heal":false,"expected_revision":app.session.revision()}));
+    app.run(DRAW_WIRE, &json!({"from":p(0, 0),"to":p(end, 0),"bends":bends,"auto_heal":false,"expected_revision":app.session.revision()}));
     let wire = app.session.project().unwrap().wires()[0].id();
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
@@ -84,4 +89,27 @@ fn cleanup_review_cancels_and_reports_nothing_to_improve() {
     open(&mut h);
     h.get_by_label("Cleanup found no better route for the selected wires.");
     assert!(h.get_by_label("Clean Up").accesskit_node().is_disabled());
+}
+
+/// A review that has to zoom out for a long route names the net labels it draws as diamonds
+/// in a legend, so the names do not depend on pointing at a marker; a short route needs none.
+#[test]
+fn cleanup_review_lists_the_net_labels_it_marks() {
+    let mut h = wire_harness_to(60, &[(4, 0), (4, 2), (6, 2), (6, 0)]);
+    for (name, style, x, y) in [("VBUS", "global", 30, 4), ("SIG", "local", 45, -2)] {
+        let revision = h.state().session.revision();
+        let params = json!({"name":name,"style":style,"x_nm":x * 1_270_000_i64,"y_nm":y * 1_270_000_i64,"expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::net_labels::ADD, &params);
+    }
+    let wire = h.state().session.project().unwrap().wires()[0].id();
+    h.state_mut().select(Selection::one_wire(wire));
+    h.run();
+    open(&mut h);
+    h.get_by_label("Diamonds mark net labels: SIG, VBUS.");
+
+    let mut h = wire_harness(&[(4, 0), (4, 2), (6, 2), (6, 0)]);
+    open(&mut h);
+    h.get_by_label("Bends: 4 → 0");
+    assert!(h.query_by_label_contains("Diamonds mark net labels").is_none());
+    assert_eq!(crate::wire_cleanup::marker_legend(&["A"; 10]), "Diamonds mark net labels: A, A, A, A, A, A, A, A and 2 more.");
 }

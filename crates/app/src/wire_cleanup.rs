@@ -53,6 +53,18 @@ pub(super) fn selects_only_wires(items: &Selection) -> bool {
     !items.wires.is_empty() && items.len() == items.wires.len()
 }
 
+/// Name the net labels drawn as diamonds, for readers who cannot point at one: the first
+/// few names, then how many more.
+pub(super) fn marker_legend(names: &[&str]) -> String {
+    /// Names listed before the rest is only counted.
+    const LISTED: usize = 8;
+    let listed = names.iter().take(LISTED).copied().collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(LISTED) {
+        0 => format!("Diamonds mark net labels: {listed}."),
+        more => format!("Diamonds mark net labels: {listed} and {more} more."),
+    }
+}
+
 /// "1 wire", "3 wires": counts in the summary line.
 fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -141,6 +153,7 @@ impl PcbApp {
                     let routes = |after: bool| -> Vec<Vec<Point>> {
                         review.cleanup.wires.iter().map(|wire| if after { wire.after.clone() } else { wire.before.clone() }).collect()
                     };
+                    let mut marked = Vec::new();
                     ui.columns(2, |columns| {
                         for (column, (caption, drawing, routes)) in
                             columns.iter_mut().zip([("Before", &review.before, routes(false)), ("After", &review.after, routes(true))])
@@ -152,6 +165,8 @@ impl PcbApp {
                             match drawing {
                                 Some(drawing) => {
                                     drawing.paint_focused(column.painter(), rect, paper, &focus, &routes);
+                                    // Labels never move, so both drawings mark the same ones.
+                                    marked = drawing.marked_net_labels(rect, &focus);
                                     // A label drawn as a marker is named on hover.
                                     if let Some(name) = response.hover_pos().and_then(|pointer| drawing.net_label_near(rect, &focus, pointer)) {
                                         response.on_hover_text_at_pointer(format!("Net label {name}"));
@@ -163,6 +178,9 @@ impl PcbApp {
                             }
                         }
                     });
+                    if !marked.is_empty() {
+                        ui.label(marker_legend(&marked));
+                    }
                 }
             }
             if !current {

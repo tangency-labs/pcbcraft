@@ -158,19 +158,34 @@ impl Thumbnail {
     pub(crate) fn net_label_near(&self, rect: Rect, focus: &[Point], pointer: Pos2) -> Option<&str> {
         /// Screen points around a marker that still count as pointing at it.
         const REACH: f32 = 8.0;
-        if self.is_empty() || !rect.is_positive() {
-            return None;
-        }
-        let (step, screen) = fit(rect, self.focus_frame(focus));
-        if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
-            return None;
-        }
-        self.net_labels
-            .iter()
-            .map(|(label, _)| (screen(grid_pos(label.at)).distance(pointer), label.name.as_str()))
+        self.markers(rect, focus)
+            .into_iter()
+            .map(|(at, name)| (at.distance(pointer), name))
             .filter(|(distance, _)| *distance <= REACH)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, name)| name)
+    }
+
+    /// The names of the net labels shown as markers inside a drawing painted by
+    /// [`Self::paint_focused`] with the same `rect` and `focus`, sorted and without repeats.
+    /// Empty while names are large enough to be drawn.
+    pub(crate) fn marked_net_labels(&self, rect: Rect, focus: &[Point]) -> Vec<&str> {
+        let names: std::collections::BTreeSet<&str> =
+            self.markers(rect, focus).into_iter().filter(|(at, _)| rect.contains(*at)).map(|(_, name)| name).collect();
+        names.into_iter().collect()
+    }
+
+    /// Where each net label's marker is painted for this `rect` and `focus`, with its name.
+    /// Empty when the drawing is, or while names are large enough to be drawn.
+    fn markers(&self, rect: Rect, focus: &[Point]) -> Vec<(Pos2, &str)> {
+        if self.is_empty() || !rect.is_positive() {
+            return Vec::new();
+        }
+        let (step, screen) = fit(rect, self.focus_frame(focus));
+        if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
+            return Vec::new();
+        }
+        self.net_labels.iter().map(|(label, _)| (screen(grid_pos(label.at)), label.name.as_str())).collect()
     }
 
     /// The box around the focus points with some surroundings, or the whole drawing without
@@ -403,8 +418,11 @@ mod tests {
         assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(8, 0))) + vec2(3., 3.)), Some("SIG"));
         assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(40, 0)))), Some("VBUS"));
         assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(24, 0)))), None);
+        assert_eq!(preview.marked_net_labels(rect, &focus), ["SIG", "VBUS"]);
         // With room for the names there are no markers to point at.
-        assert_eq!(preview.net_label_near(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.)), &[p(6, 0), p(10, 0)], Pos2::ZERO), None);
+        let roomy = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        assert_eq!(preview.net_label_near(roomy, &[p(6, 0), p(10, 0)], Pos2::ZERO), None);
+        assert!(preview.marked_net_labels(roomy, &[p(6, 0), p(10, 0)]).is_empty());
     }
 
     /// Home previews use saved visibility and optional field content rather than reconstructing
