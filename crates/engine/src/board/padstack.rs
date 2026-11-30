@@ -164,7 +164,11 @@ impl PadStack {
                         CopperSelector::Opposite => binding == CopperBinding::AllCopper,
                         CopperSelector::Inner { index } => binding == CopperBinding::AllCopper && (1..=62).contains(&index),
                     }
-                    && !(binding == CopperBinding::ComponentSide && entry.feature == LayerFeature::Omitted)
+                    && !(binding == CopperBinding::ComponentSide
+                        && entry.feature == LayerFeature::Omitted
+                        && ![self.mounting_mask, self.opposite_mask, self.mounting_paste, self.opposite_paste]
+                            .into_iter()
+                            .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
                     && entry.feature.valid(center, drill)
             })
             && [self.mounting_mask, self.opposite_mask, self.mounting_paste, self.opposite_paste]

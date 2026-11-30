@@ -1373,8 +1373,7 @@ fn paint_unit_template(
 }
 
 /// The colour of the surface under `point` on the sheet: the paper inside the sheet's page,
-/// the canvas around it or on a sheet without paper. Background-filled drawing uses it so a
-/// filled body matches what it sits on.
+/// the canvas around it or on a sheet without paper.
 pub(crate) fn surface_at(project: &Project, point: Point, paper: pcbcraft_chrome::paper::Appearance) -> egui::Color32 {
     let on_paper = project.page().is_some_and(|page| {
         let [min, max] = page.corners();
@@ -1555,7 +1554,11 @@ fn paint_symbol(
         let (x, y) = turn(x, y, turns, mirrored);
         pos2(center.x + x * step, center.y + y * step)
     };
-    for shape in &graphics {
+    let is_background =
+        |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
+    // Body fills sit behind the symbol's ink even when the source lists them later.
+    let fill = background.lerp_to_gamma(Tokens::get().text, 0.18);
+    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
         match shape {
             Shape::Graphic(graphic) => {
                 if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
@@ -1569,10 +1572,10 @@ fn paint_symbol(
                         |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
                         step / GRID,
                         color,
-                        background,
+                        fill,
                     );
                 } else {
-                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, background);
+                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill);
                 }
             }
             Shape::Line(from, to) => {

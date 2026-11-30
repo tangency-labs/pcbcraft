@@ -335,7 +335,7 @@ impl RectPad {
     }
 
     /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
-    pub(super) fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         let land = self.land();
         if let Some(stack) = &self.pad_stack
             && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
