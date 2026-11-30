@@ -424,8 +424,8 @@ fn catalog_drag_background_follows_paper_before_drop() {
             h.run();
             assert!(
                 h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                    if path.closed && path.fill == expected && egui::Rect::from_points(&path.points).contains(screen))),
-                "catalog preview should match its surface before drop: dark={dark}, point={point:?}"
+                    if path.closed && path.fill == expected.lerp_to_gamma(t.text, 0.18) && egui::Rect::from_points(&path.points).contains(screen))),
+                "catalog preview fill should follow its surface before drop: dark={dark}, point={point:?}"
             );
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         }

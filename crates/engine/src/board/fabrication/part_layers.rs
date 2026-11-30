@@ -24,7 +24,7 @@ const KEY_PIN_FLASH_NM: i64 = 360_000;
 
 impl BoardView<'_> {
     /// Render Gerber X3 assembly layers from this snapshot, top first, omitting placements
-    /// whose current part instance is marked do not populate. Historical placements with
+    /// that are board-only or whose part instance is marked do not populate. Historical placements with
     /// no current part retain their accepted reference; the baseline has no population flag.
     /// Requires a resolved origin, a copper stack, and unique references across both sides,
     /// including omitted placements. Empty sides have no file. Rotation is omitted until the
@@ -40,6 +40,9 @@ impl BoardView<'_> {
         let mut references = BTreeMap::new();
         let known_smd = basic_components("resistor-0402");
         for placement in project.board.footprints() {
+            if placement.schematic_owner().is_none() {
+                continue;
+            }
             let part = project.components.get(&placement.component);
             let historical = project.board.baseline.as_ref().and_then(|board| board.components.get(&placement.component));
             let (reference, value) = if let Some(part) = part {

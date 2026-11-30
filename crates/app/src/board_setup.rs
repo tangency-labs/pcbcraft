@@ -251,9 +251,9 @@ impl PcbApp {
             _ => None,
         }
     }
-    /// Placement follows the owning view, independently of whichever window currently has focus.
+    /// Place board forms in the owning view's window independently of current focus.
     pub(super) fn rule_dialog_host(&self) -> Option<crate::editor_layout::HostId> {
-        self.rule_dialog_source().and_then(|source| self.views.owner(source.view()))
+        self.rule_dialog_source().and_then(|source| self.views.owner(source.view())).or_else(|| self.output_setup_host())
     }
     /// Open an addressed board's disposable draft, or stage the first board from its project
     /// workspace. Neither path edits the session until Apply; a missing real target is refused.

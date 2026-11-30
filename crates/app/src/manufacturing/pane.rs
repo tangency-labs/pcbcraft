@@ -41,6 +41,9 @@ impl PcbApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
                         ui.label(format!("PCBcraft {} · SHA-256 verified", opened.package.generator_version));
+                        if opened.package.selected_outputs {
+                            ui.label("Selected outputs");
+                        }
                         ui.label("Source revision unavailable");
                         if reading {
                             ui.label("Opening fabrication ZIP…");
@@ -51,7 +54,11 @@ impl PcbApp {
                         ui.separator();
                         ui.label(RichText::new("Preflight").strong());
                         if opened.package.findings.is_empty() {
-                            ui.label("Required files present. No open outline ends detected.");
+                            ui.label(if opened.package.selected_outputs {
+                                "Included files passed preflight."
+                            } else {
+                                "Required files present. No open outline ends detected."
+                            });
                         }
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
@@ -163,7 +170,17 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
             p.rect_filled(Rect::from_center_size(screen(*center), vec2(*w as f32, *h as f32) * scale), 0, color);
         }
         Mark::Polygon(vertices) => {
-            p.add(Shape::convex_polygon(vertices.iter().copied().map(screen).collect(), color, Stroke::NONE));
+            // An unfeathered mesh, as the board canvas draws pours: regions arrive split into
+            // adjacent convex pieces, and feathered edges would show seams between them and
+            // spikes at the sharp corners of thin pieces.
+            let mut mesh = egui::Mesh::default();
+            for &vertex in vertices.iter() {
+                mesh.colored_vertex(screen(vertex), color);
+            }
+            for index in 2..mesh.vertices.len() as u32 {
+                mesh.add_triangle(0, index - 1, index);
+            }
+            p.add(Shape::mesh(mesh));
         }
     }
 }

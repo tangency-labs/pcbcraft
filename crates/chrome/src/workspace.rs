@@ -1140,12 +1140,14 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let selected = options.iter().find(|(option, _, _)| option == value);
     let selected_name = selected.map_or("Layer", |(_, name, _)| *name);
     let mut response = solidcraft_ui_kit::bounded_dropdown_menu(ui, label, "", ui.available_width(), |ui| {
+        describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
-            let response = ui.selectable_value(value, *option, text);
+            let response = ui.selectable_value(value, *option, text).on_hover_text(*name);
             layer_choice_patch(ui, response.rect, *color);
         }
     });
+    crate::shell::keep_dropdown_above(ui, &response);
     let t = Tokens::get();
     let text_rect = response.rect.shrink2(ui.spacing().button_padding);
     let mut text = layer_choice_label(ui, selected_name);

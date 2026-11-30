@@ -51,6 +51,7 @@ pub struct Address {
 pub struct Prepared {
     captured: Arc<Item>,
     published: Arc<Item>,
+    base: Option<u32>,
     manifest: String,
     latest: u32,
     documents: Documents,
@@ -59,8 +60,11 @@ pub struct Prepared {
 }
 impl Prepared {
     /// Exact source definition before publication, for explicitly reviewed dependent-part updates.
+    /// An edited draft already carries its next content revision, so the published revision it was
+    /// opened from names what dependent parts reference; drafts without a recorded base keep their own.
     pub fn previous(&self) -> crate::library::parts::Reference {
-        crate::library::parts::Reference { library: self.captured.library.clone(), id: self.captured.id.clone(), revision: self.captured.revision }
+        let revision = self.base.unwrap_or(self.captured.revision);
+        crate::library::parts::Reference { library: self.captured.library.clone(), id: self.captured.id.clone(), revision }
     }
 
     /// Documents contain only one portable native record, never an editor file or absolute path.
@@ -159,7 +163,7 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
     } else {
         None
     };
-    Ok(Prepared { captured: item, published: Arc::new(published), manifest: manifest.into(), latest, documents, copy: false, symbol })
+    Ok(Prepared { captured: item, published: Arc::new(published), base, manifest: manifest.into(), latest, documents, copy: false, symbol })
 }
 
 /// Prepare Save As from the current draft under a fresh item identity. Its editor is rebound

@@ -382,6 +382,7 @@ pub(super) fn paint(
     moved: Option<(SymbolPlacement, Point)>,
     selected: &std::collections::BTreeSet<String>,
     highlighted: &std::collections::BTreeSet<String>,
+    net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
@@ -404,7 +405,7 @@ pub(super) fn paint(
         };
         let override_ = appearances.get(&wire.id());
         let is_selected = selected.contains(&wire.id());
-        let is_highlighted = highlighted.contains(&wire.id());
+        let is_highlighted = highlighted.contains(&wire.id()) || net.is_some_and(|net| net.contains(&wire.endpoints()[0]));
         let color = if is_selected {
             tokens.accent
         } else if is_highlighted {

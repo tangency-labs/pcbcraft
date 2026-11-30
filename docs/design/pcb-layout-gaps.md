@@ -126,7 +126,7 @@ This is #57.
 (#231/#232) draws and edits single-layer, net-addressed outlines and derives their
 conductive material. Automatic and explicit **Pour copper**, thermal connections,
 priority, island filtering, connectivity/ratsnest and zone DRC share that result.
-Fabrication output remains #233; advanced policy remains #304.
+Fabrication output writes the fill as Gerber regions (#233); advanced policy remains #304.
 
 **Behavior.**
 - Drawing a zone works like a Board Outline rectangle or polygon on a copper
@@ -219,7 +219,7 @@ ribbon's planned entries and the editor guide have a stated destination.
   inspection. Footprint lock authoring and locks for zones and board graphics
   are not available yet.
 - **Assembly outputs (rest of #59):** placement (centroid) files and a bill of materials,
-  added as more files in **Manufacture › Fabrication › Outputs** from the board's footprints and
+  added as more files in **Manufacture › Fabrication › Output Setup** from the board's footprints and
   sides.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.

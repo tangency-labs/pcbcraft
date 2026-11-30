@@ -33,7 +33,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme};
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
-    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign},
+    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
     selection::Selection,
 };
 
@@ -55,6 +55,11 @@ pub(crate) enum Tool {
         orient_to_pin: bool,
         /// Pointer-to-anchor offset for a held drag; keyboard pickup finishes on a click.
         drag: Option<Vec2>,
+    },
+    /// A new free text note follows the pointer until a click places it.
+    Text {
+        text: pcbcraft_engine::sheet_text::Text,
+        revision: u64,
     },
     SheetGesture {
         drag: Box<crate::hierarchy::Drag>,
@@ -117,6 +122,7 @@ impl Tool {
             Self::NoConnect { revision, .. }
             | Self::Field { revision, .. }
             | Self::NetLabel { revision, .. }
+            | Self::Text { revision, .. }
             | Self::SheetGesture { revision, .. }
             | Self::Hierarchy { revision, .. }
             | Self::PlaceSymbol { revision, .. }
@@ -148,6 +154,10 @@ pub(crate) enum Click {
     NetLabelDrag(pcbcraft_engine::net_labels::Label, Vec2),
     NetLabelCancel,
     NetLabelRotate(u16),
+    TextCommit(pcbcraft_engine::sheet_text::Text),
+    TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
+    TextCancel,
+    TextRotate,
     GrabSheetGesture(Box<crate::hierarchy::Drag>),
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
@@ -186,6 +196,7 @@ pub(crate) enum Click {
     WireEdit(WireAction, wires::LegTarget),
     /// Join at Crossing from the menu of two selected wires, with the target it was opened on.
     JoinWires(wires::JoinTarget),
+    ProbeNet(Option<WireEndpoint>),
     /// A native symbol template dragged from the catalog was released at this snapped point.
     Drop(PartDrag, Point),
 }
@@ -319,6 +330,7 @@ pub(crate) fn show(
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
     highlighted: &Selection,
+    net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
@@ -445,6 +457,11 @@ pub(crate) fn show(
     } else {
         None
     };
+    let text_pointer = if matches!(&tool, Some(Tool::Text { .. })) {
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
+    } else {
+        None
+    };
     let net_label_preview = if let (Some(Tool::NetLabel { label, .. }), Some(pose)) = (&tool, label_placement)
         && label.id != 0
     {
@@ -473,7 +490,7 @@ pub(crate) fn show(
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, &appearances, display.appearance);
+    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -521,9 +538,20 @@ pub(crate) fn show(
 
     fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
     crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
+    if let Some(net) = net {
+        for &end in net {
+            if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
+                && let Some(at) = project.endpoint_position(end)
+                && rect.contains(screen(at))
+            {
+                painter.circle_stroke(screen(at), 4.0, Stroke::new(1.5, tokens.schematic_highlight));
+            }
+        }
+    }
     overlap_index.paint(ui, response.id, project, camera, rect);
     crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
-    crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, editing);
+    crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, net, editing);
+    crate::sheet_text::paint(ui, rect, camera, project, tool.as_ref(), text_pointer, selected);
     crate::hierarchy::paint(&painter, rect, camera, project, tool.as_ref(), response.hover_pos().filter(|_| filters.sheets), selected_hierarchy);
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag
@@ -531,6 +559,18 @@ pub(crate) fn show(
         && let Some(wire) = selected.single_wire()
     {
         wires::paint_handles(&painter, rect, project, camera, wire, display.appearance);
+    }
+
+    if input_enabled
+        && tool.is_none()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && let Some(pointer) = response.hover_pos()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backtick))
+    {
+        let endpoint = wires::leg_at(project, camera, rect, pointer, revision)
+            .and_then(|leg| project.wires().iter().find(|wire| wire.id() == leg.wire))
+            .map(|wire| wire.endpoints()[0]);
+        return Some(Click::ProbeNet(endpoint));
     }
 
     // A placement commits on press. Own the rest of that press/release even if one-shot
@@ -623,6 +663,10 @@ pub(crate) fn show(
 
     if let Some(click) =
         crate::net_labels::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+    {
+        return click;
+    }
+    if let Some(click) = crate::sheet_text::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
     {
         return click;
     }
@@ -1171,6 +1215,7 @@ pub(crate) fn show(
         Tool::NoConnect { .. }
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
+        | Tool::Text { .. }
         | Tool::SheetGesture { .. }
         | Tool::Hierarchy { .. }
         | Tool::Move { .. }
@@ -1352,8 +1397,7 @@ fn paint_unit_template(
 }
 
 /// The colour of the surface under `point` on the sheet: the paper inside the sheet's page,
-/// the canvas around it or on a sheet without paper. Background-filled drawing uses it so a
-/// filled body matches what it sits on.
+/// the canvas around it or on a sheet without paper.
 pub(crate) fn surface_at(project: &Project, point: Point, paper: pcbcraft_chrome::paper::Appearance) -> egui::Color32 {
     let on_paper = project.page().is_some_and(|page| {
         let [min, max] = page.corners();
@@ -1534,7 +1578,11 @@ fn paint_symbol(
         let (x, y) = turn(x, y, turns, mirrored);
         pos2(center.x + x * step, center.y + y * step)
     };
-    for shape in &graphics {
+    let is_background =
+        |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
+    // Body fills sit behind the symbol's ink even when the source lists them later.
+    let fill = background.lerp_to_gamma(Tokens::get().text, 0.18);
+    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
         match shape {
             Shape::Graphic(graphic) => {
                 if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
@@ -1548,10 +1596,10 @@ fn paint_symbol(
                         |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
                         step / GRID,
                         color,
-                        background,
+                        fill,
                     );
                 } else {
-                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, background);
+                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill);
                 }
             }
             Shape::Line(from, to) => {

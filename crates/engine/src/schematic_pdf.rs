@@ -106,7 +106,17 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         draw_symbol(sheet, &mut page, symbol)?;
     }
     draw_labels(sheet, &mut page, nav)?;
+    draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
+}
+
+/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
+    for text in sheet.texts() {
+        let (degrees, align) = text.drawn();
+        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+    }
+    Ok(())
 }
 
 struct Drawing {

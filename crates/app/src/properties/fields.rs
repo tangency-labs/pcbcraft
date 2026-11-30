@@ -188,7 +188,7 @@ impl Edit {
             let id = match fields::new_id() {
                 Ok(id) => id,
                 Err(error) => {
-                    self.error = Some(error);
+                    self.refuse(error);
                     return false;
                 }
             };

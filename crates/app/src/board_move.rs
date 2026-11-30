@@ -231,6 +231,7 @@ impl PcbApp {
             &mut state,
             None,
             &Default::default(),
+            None,
             view.filters,
             &self.board_appearance,
             true,

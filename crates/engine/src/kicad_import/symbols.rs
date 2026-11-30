@@ -46,6 +46,8 @@ const DEFAULT_STROKE_NM: i64 = 152_400;
 const MAX_STROKE_NM: i64 = 2_000_000;
 /// How many straight pieces a Bézier curve is drawn with.
 const CURVE_STEPS: usize = 16;
+/// Filled circular segments are stored as closed native outlines.
+const FILLED_ARC_STEPS: usize = 32;
 /// The longest pin name, in bytes, an alternate body style's pins are compared with.
 const MAX_COMPARED_NAME: usize = 512;
 /// The most bytes one native library file holds.
@@ -400,6 +402,7 @@ fn appearance(pin: &Pin, at: (i64, i64), symbol: &LibSymbol, reach: &Reach, repo
 fn cost(graphic: &Graphic) -> usize {
     match &graphic.shape {
         Shape::Rectangle { .. } | Shape::Circle { .. } => 2,
+        Shape::Arc { .. } if graphic.fill != Fill::None => FILLED_ARC_STEPS + 2,
         Shape::Arc { .. } => 3,
         Shape::Polyline(points) => points.len().max(1),
         Shape::Bezier(_) => CURVE_STEPS + 1,
@@ -473,6 +476,17 @@ fn drawing(graphic: &Graphic, out: &mut Vec<Value>, reach: &Reach, report: &mut 
                 Some((center, radius, start_degrees, sweep_degrees))
                     if within(&[(center.0 - radius, center.1 - radius), (center.0 + radius, center.1 + radius)]) =>
                 {
+                    if fill != "none" {
+                        let mut points: Vec<_> = (0..=FILLED_ARC_STEPS)
+                            .map(|i| {
+                                let fraction = i as f64 / FILLED_ARC_STEPS as f64;
+                                let angle = (start_degrees as f64 + sweep_degrees as f64 * fraction).to_radians();
+                                (center.0 + (radius as f64 * angle.cos()).round() as i64, center.1 + (radius as f64 * angle.sin()).round() as i64)
+                            })
+                            .collect();
+                        points.push(points[0]);
+                        return polyline(points, fill, &entry, out, reach, report);
+                    }
                     let geometry = json!({"type": "arc", "center": point(center), "radius_nm": radius, "start_degrees": start_degrees, "sweep_degrees": sweep_degrees});
                     out.push(entry(geometry, "none"));
                 }

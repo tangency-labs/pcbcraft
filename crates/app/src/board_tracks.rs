@@ -711,12 +711,14 @@ fn route_target(
     starting: bool,
 ) -> (Point, Option<RouteContact>) {
     let layer = Uuid::try_parse(layer).ok();
-    let on_layer = |layers: &Option<CopperLayers>| matches!((layer, layers), (Some(layer), Some(CopperLayers::Resolved { layers, .. })) if layers.contains(&layer));
-    let pads = view.footprints().flat_map(|footprint| footprint.pads).filter(|pad| on_layer(&pad.copper_layers)).filter_map(|pad| {
-        let land = pad.copper?.map(|corner| camera.screen(corner, rect));
-        let over = egui::Rect::from_points(&land).contains(pointer);
-        let distance = camera.screen(pad.center, rect).distance(pointer);
-        (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, pad.center, RouteContact::Pad(pad.net)))
+    let free = camera.unsnapped(pointer, rect);
+    let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
+        let land = pad.copper_land_on(layer?)?;
+        let corners = land.corners.map(|corner| camera.screen(corner, rect));
+        let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+        let center = if pad.through_hole { pad.center } else { land.center };
+        let distance = camera.screen(center, rect).distance(pointer);
+        (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, center, RouteContact::Pad(pad.net)))
     });
     let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
     let ends = tracks
@@ -730,7 +732,6 @@ fn route_target(
     if let Some((_, point, contact)) = pads.chain(ends).min_by(|a, b| a.0.total_cmp(&b.0)) {
         return (point, Some(contact));
     }
-    let free = camera.unsnapped(pointer, rect);
     if starting && let Some(track) = tracks.rev().find(|track| hit(pointer, camera, rect, track)) {
         let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
         let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
@@ -1733,6 +1734,38 @@ mod tests {
         assert!(!keep(Uuid::from_u128(4097), true), "an ID can belong to the other kind");
         assert!((1..=16).contains(&probes.get()));
         assert_eq!(permissions.get(), 0);
+    }
+
+    #[test]
+    fn route_pick_rejects_empty_corners_of_rotated_pad_bounds() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for (command, mut params) in [
+            (pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})),
+            (pcbcraft_engine::PLACE_FOOTPRINT, json!({"symbol":"symbol-2","definition":"header-1x02-254","pin_1_pad":1,"x_nm":0,"y_nm":0})),
+            (pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})),
+            (pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-3","x_nm":0,"y_nm":0,"rotation":45})),
+        ] {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        }
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { panic!("expected physical layers") };
+        let layer = layers[0];
+        let land = pad.copper_land_on(layer).unwrap();
+        let mut camera = Camera::default();
+        camera.set_zoom(4.);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let corners = land.corners.map(|corner| camera.screen(corner, rect));
+        let bounds = Rect::from_points(&corners);
+        let edge = bounds.right_top() - egui::vec2(1., -1.);
+        assert!(edge.distance(camera.screen(land.center, rect)) > SNAP_PX);
+        assert!(!land.contains_point(camera.unsnapped(edge, rect)));
+        assert!(route_target(edge, &camera, rect, view, &layer.to_string(), false, false).1.is_none());
+        let center = camera.screen(land.center, rect);
+        assert!(matches!(route_target(center, &camera, rect, view, &layer.to_string(), false, false).1, Some(RouteContact::Pad(_))));
     }
 
     /// The target stays latched in the release band and changes only beyond it or on a new layer.
