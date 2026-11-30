@@ -460,6 +460,27 @@ pub struct SlotOpening {
     dimmed: bool,
 }
 
+/// Paint a polyline as a round aperture of diameter `width` sweeps it, as Gerber plots it.
+///
+/// Each adjacent pair is drawn as its own segment at exactly `width`, and a disc of half that
+/// width fills each vertex once. A multi-point egui stroke would miter its joins, leaving a
+/// corner outside the swept stroke. A closed path also joins its last vertex to the first.
+fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
+    let stroke = Stroke::new(width, color);
+    for pair in points.windows(2) {
+        p.line_segment([pair[0], pair[1]], stroke);
+    }
+    if closed
+        && points.len() > 2
+        && let (Some(last), Some(first)) = (points.last(), points.first())
+    {
+        p.line_segment([*last, *first], stroke);
+    }
+    for point in points {
+        p.circle_filled(*point, width / 2., color);
+    }
+}
+
 /// Paint a deferred slot opening and its pad label exactly as its own footprint pass would have.
 pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
     land_opening(p, &context_painter(p, opening.dimmed), &opening.pad, opening.corners, opening.color);
@@ -495,15 +516,15 @@ pub fn footprint_in_bounds(
         };
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
         let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        let stroke = Stroke::new(graphic.stroke_width.unwrap_or(width), color);
-        context.add(if graphic.closed {
-            egui::Shape::closed_line(graphic.points.clone(), stroke)
-        } else {
-            egui::Shape::line(graphic.points.clone(), stroke)
-        });
-        if let Some(width) = graphic.stroke_width {
-            for point in &graphic.points {
-                context.circle_filled(*point, width / 2., color);
+        match graphic.stroke_width {
+            Some(width) => physical_stroke(&context, &graphic.points, graphic.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if graphic.closed {
+                    egui::Shape::closed_line(graphic.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(graphic.points.clone(), stroke)
+                });
             }
         }
     }
@@ -813,6 +834,9 @@ fn outlined_copper_label(text: egui::epaint::TextShape, halo: Color32) -> egui::
 
 #[cfg(test)]
 mod net_label_tests;
+
+#[cfg(test)]
+mod stroke_tests;
 
 #[cfg(test)]
 mod slot_tests {
