@@ -209,6 +209,42 @@ fn publish_copy_rebinds_history_only_after_confirmation() {
     assert_eq!(session.snapshot().library, "destination");
     assert_eq!(session.snapshot().id, prepared.item().id);
     assert!(session.snapshot().objects.contains_key(&3));
+    // Published revisions have their own counter (#618): the copy's next revision follows r1,
+    // however many content revisions the draft history has allocated.
     let next = prepare(session.snapshot(), &manifest, 1, Some(1), false).unwrap();
-    assert!(next.item().revision > session.snapshot().allocation.revision);
+    assert_eq!(next.item().revision, 2);
+}
+
+/// New items publish as `r1` under a name-derived file, later revisions reuse that stem, a second
+/// item with the same name gets a suffix, and older `item-<id>` files keep their stem (#618).
+#[test]
+fn publication_uses_readable_file_names_and_its_own_revision_counter() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        session.execute(0, Action::Delete { objects: vec![3] }).unwrap();
+        let mut item = (*session.snapshot()).clone();
+        item.name = name.into();
+        assert!(item.revision > 1, "draft edits have consumed content revisions");
+        item
+    };
+    let path = |prepared: &publishing::Prepared| prepared.documents().keys().next().unwrap().clone();
+    let first = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap();
+    assert_eq!(first.item().revision, 1, "the first publication is r1 after draft edits");
+    assert_eq!(path(&first), "symbols/atmega8-r1.json");
+
+    let mut documents = first.documents().clone();
+    documents.insert("library.json".into(), manifest.clone());
+    let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+    assert_eq!((next.item().revision, path(&next)), (2, "symbols/atmega8-r2.json".into()));
+    let other = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap().in_library(&library);
+    assert_eq!(path(&other), "symbols/atmega8-2-r1.json");
+
+    let legacy = format!("symbols/{}-r1.json", first.item().id);
+    let text = documents.remove("symbols/atmega8-r1.json").unwrap();
+    documents.insert(legacy, text);
+    let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+    assert_eq!(path(&next), format!("symbols/{}-r2.json", first.item().id), "existing items keep their stem");
 }

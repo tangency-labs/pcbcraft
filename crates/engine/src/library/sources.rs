@@ -1186,7 +1186,7 @@ impl Session {
                     params["allow_older"] == true,
                     params["copy"] == true,
                 )
-                .map(|p| p.inspect())
+                .map(|p| p.in_library(&destination).inspect())
                 .map_err(fail)
             }
             PREPARE_PUBLICATION => {
@@ -1208,7 +1208,7 @@ impl Session {
                         Arc::new(item),
                         documents.get("library.json").ok_or_else(|| fail("Missing library manifest".into()))?,
                     )
-                    .map(|prepared| prepared.inspect())
+                    .map(|prepared| prepared.in_library(&destination).inspect())
                     .map_err(fail);
                 }
                 crate::authoring::publishing::prepare(
@@ -1218,7 +1218,7 @@ impl Session {
                     params["base_revision"].as_u64().map(|n| n as u32),
                     params["allow_older"] == true,
                 )
-                .map(|prepared| prepared.inspect())
+                .map(|prepared| prepared.in_library(&destination).inspect())
                 .map_err(fail)
             }
             LOAD => {
