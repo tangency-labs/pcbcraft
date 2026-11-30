@@ -1252,17 +1252,24 @@ impl Document {
             .iter()
             .filter(|(_, p)| !is_courtyard(p) && filled(p))
             .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
-        // Lettering anchored on one of these Solid fills is drawn in the canvas colour (#732).
-        let graphics: Vec<&pcbcraft_engine::library_graphics::Graphic> = item
+        let is_moving = |id: &u64| replaced.contains(id);
+        // What the canvas shows: objects replaced by the move/resize/outline preview are hidden.
+        let shown: Vec<&Primitive> = item
             .objects
-            .values()
+            .iter()
+            .filter(|(id, _)| (path_preview != Some(**id) && !is_moving(id)) || preview.is_empty())
+            .map(|(_, p)| p)
+            .chain(preview.iter())
+            .collect();
+        // Lettering anchored on one of these Solid fills is drawn in the canvas colour (#732).
+        let graphics: Vec<&pcbcraft_engine::library_graphics::Graphic> = shown
+            .iter()
             .filter_map(|p| match p {
                 Primitive::Graphic { graphic } => Some(graphic),
                 _ => None,
             })
             .collect();
         let graphics = graphics.as_slice();
-        let is_moving = |id: &u64| replaced.contains(id);
         // A resize preview replaces exactly one object, so it is painted in that object's place
         // and keeps the fill ordering; only its handles go to the foreground below.
         let resized_in_place = resizing.filter(|_| preview.len() == 1);
@@ -1278,7 +1285,6 @@ impl Document {
                 }
             }
         }
-        paint_lettering_on_solids(&painter, &item, &self.camera, area, graphics);
         if self.show_courtyard {
             for (id, p) in item.objects.iter().filter(|(_, p)| is_courtyard(p)) {
                 if !is_moving(id) || preview.is_empty() {
@@ -1294,6 +1300,7 @@ impl Document {
                 board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
             }
         }
+        paint_lettering_on_solids(&painter, &shown, &self.camera, area, graphics);
         if let Some(snap) = path_alignment {
             (PathCanvas { camera: &self.camera, rect: area }).paint_guides(&painter, snap);
         }
@@ -1427,12 +1434,13 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
-/// Paint all lettering of `item` again in the canvas colour, clipped to each Solid rectangle
-/// among `graphics`, so exactly the glyphs or parts of glyphs on the fill stay readable (#732).
-/// The ink copy painted before stays visible outside the rectangles.
+/// Paint the lettering of the `shown` primitives (committed objects not hidden by a move, plus
+/// the move/placement preview) again in the canvas colour, clipped to each Solid rectangle among
+/// `graphics`, so exactly the glyphs or parts of glyphs on the fill stay readable (#732). The ink
+/// copy painted before stays visible outside the rectangles.
 fn paint_lettering_on_solids(
     painter: &egui::Painter,
-    item: &Item,
+    shown: &[&Primitive],
     camera: &crate::canvas_camera::Camera,
     area: Rect,
     graphics: &[&pcbcraft_engine::library_graphics::Graphic],
@@ -1443,7 +1451,7 @@ fn paint_lettering_on_solids(
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for (min, max) in pcbcraft_engine::library_graphics::solid_rectangles(graphics.iter().copied()) {
         let clipped = painter.with_clip_rect(Rect::from_two_pos(at(min), at(max)).intersect(painter.clip_rect()));
-        for primitive in item.objects.values() {
+        for primitive in shown {
             match primitive {
                 Primitive::Graphic { graphic } if matches!(graphic.geometry, Geometry::Text { .. }) => {
                     crate::definition_graphics::paint(&clipped, graphic, at, scale, t.canvas, t.symbol_body);
@@ -1757,6 +1765,57 @@ mod tests {
         assert_eq!(lettering_ink(&text(10_160_000), &[&solid]), t.canvas_ink);
         assert_eq!(lettering_ink(&text(0), &[&body]), t.canvas_ink);
         assert_eq!(lettering_ink(&solid, &[&solid]), t.canvas_ink, "the fill itself keeps the ink");
+    }
+
+    /// The canvas-coloured lettering copy is clipped to the shown Solid rectangle, and leaves no
+    /// ghost once that rectangle is hidden by a move preview (#732).
+    #[test]
+    fn lettering_on_solid_rectangles_follows_the_shown_primitives() {
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let square = Primitive::Graphic {
+            graphic: Graphic {
+                geometry: Geometry::Rectangle { min: Point { x_nm: -2_540_000, y_nm: -2_540_000 }, max: Point { x_nm: 2_540_000, y_nm: 2_540_000 } },
+                stroke_nm: 100_000,
+                fill: Fill::Solid,
+            },
+        };
+        let lettering = Primitive::Graphic {
+            graphic: Graphic {
+                geometry: Geometry::Text {
+                    at: Point { x_nm: 0, y_nm: 0 },
+                    text: "IN".into(),
+                    height_nm: 1_270_000,
+                    rotation: 0,
+                    align: TextAlign::Middle,
+                },
+                stroke_nm: 120_000,
+                fill: Fill::None,
+            },
+        };
+        let legacy = Primitive::Text { at: Point { x_nm: 0, y_nm: 0 }, text: "OUT".into(), align: TextAlign::Middle };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let clips = |shown: &[&Primitive]| {
+            let graphics: Vec<_> = shown
+                .iter()
+                .filter_map(|p| match p {
+                    Primitive::Graphic { graphic } => Some(graphic),
+                    _ => None,
+                })
+                .collect();
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                paint_lettering_on_solids(ui.painter(), shown, &camera, area, &graphics);
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().map(|shape| shape.clip_rect).collect::<Vec<_>>()
+        };
+        let at = |x_nm, y_nm| camera.screen(Point { x_nm, y_nm }, area);
+        let fill = Rect::from_two_pos(at(-2_540_000, -2_540_000), at(2_540_000, 2_540_000));
+        let shown = clips(&[&square, &lettering, &legacy]);
+        assert!(shown.len() >= 2, "both lettering kinds are repainted");
+        assert!(shown.iter().all(|clip| *clip == fill), "{shown:?} not clipped to {fill:?}");
+        assert!(clips(&[&lettering, &legacy]).is_empty(), "a moved-away rectangle leaves no ghost");
     }
 
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
