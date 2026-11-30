@@ -110,7 +110,7 @@ impl<'b> Listing<'b> {
             self.listed.push(Listed { finding: build(), bytes, sequence });
             return Ok(());
         }
-        if self.listed.peek().is_none_or(|last| last.key() < key) {
+        if self.listed.peek().is_none_or(|last| last.key() <= key) {
             self.displace(Listed { finding: build(), bytes, sequence });
             return Ok(());
         }

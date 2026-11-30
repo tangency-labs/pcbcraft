@@ -19,6 +19,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli import-kicad SCHEMATIC DESTINATION
                         Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
+       pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
+                        Also import embedded footprints from the matching .kicad_pcb file.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -41,7 +43,10 @@ fn main() -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
-        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), Path::new(destination)),
+        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
+        [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+        }
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -79,7 +84,7 @@ fn main() -> ExitCode {
 /// Import a KiCad schematic file through the shared engine command and write the result as a
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
-fn import_kicad(source: &Path, destination: &Path) -> Result<(), String> {
+fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
     use std::io::Read;
     let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
     let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
@@ -95,7 +100,14 @@ fn import_kicad(source: &Path, destination: &Path) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-    let imported = pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())?;
+    let mut imported = pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())?;
+    if let Some(board) = board {
+        use pcbcraft_engine::kicad_import::board::{MAX_TEXT_BYTES, import};
+        let mut text = String::new();
+        let file = std::fs::File::open(board).map_err(|error| format!("{}: {error}", board.display()))?;
+        file.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(|error| format!("{}: {error}", board.display()))?;
+        imported = import(imported, &text).map_err(|error| format!("{}: {error}", board.display()))?;
+    }
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {

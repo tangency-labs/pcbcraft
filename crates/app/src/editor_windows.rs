@@ -479,6 +479,9 @@ impl PcbApp {
             self.views.bind(source.view());
         }
         match &self.dialog {
+            Dialog::BoardProperties(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NativePart(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -486,6 +489,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::NetLabel(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Text(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::Footprint(edit) => {
@@ -635,7 +641,8 @@ impl PcbApp {
     }
 
     /// Close just the addressed native window and discard its unfinished arrangement form while
-    /// another survives. The final window uses the shared unsaved-changes controller; neither
+    /// another survives. An open report moves to the surviving main window.
+    /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn close_editor_host(&mut self, host: HostId, ctx: &Context) {
@@ -652,6 +659,11 @@ impl PcbApp {
             self.bind_editor_host(next);
         }
         self.views.close_host(host);
+        if let Dialog::Report(draft) = &mut self.dialog
+            && draft.host == host
+        {
+            draft.host = self.views.main;
+        }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
             self.dialog = Dialog::None;
         }

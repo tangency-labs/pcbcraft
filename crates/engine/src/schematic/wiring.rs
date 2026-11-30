@@ -374,13 +374,15 @@ impl Connectivity {
         self.names.get(index).map_or(&[], Vec::as_slice)
     }
     /// Iterate transient members for read-only presentation without a second graph traversal.
-    pub(crate) fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
-        self.nets[index]
-            .iter()
+    pub fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
+        self.nets
+            .get(index)
+            .into_iter()
+            .flatten()
             .copied()
             .map(WireEndpoint::Terminal)
-            .chain(self.interfaces[index].iter().copied())
-            .chain(self.junctions[index].iter().copied().map(WireEndpoint::Junction))
+            .chain(self.interfaces.get(index).into_iter().flatten().copied())
+            .chain(self.junctions.get(index).into_iter().flatten().copied().map(WireEndpoint::Junction))
     }
     /// Find a group from any endpoint, including label-only and free-wire groups.
     pub fn net_index_for_endpoint(&self, endpoint: WireEndpoint) -> Option<usize> {

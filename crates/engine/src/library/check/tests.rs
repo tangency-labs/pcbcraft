@@ -518,6 +518,62 @@ fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<d
     Ok(())
 }
 
+/// Footprint formats 8 (`opposite_copper`) and 9 (`pad_stack`) are accepted when their
+/// authored pad-stack fields match the declared format, and refused when mismatched.
+#[test]
+fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut v8: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v8["format"] = json!(PADSTACK_FORMAT);
+    let pad = v8["pads"][0].as_object_mut().ok_or("expected pad 0 object")?;
+    pad.remove("corner_radius_nm");
+    pad.insert("shape".into(), json!("circle"));
+    pad.insert("width_nm".into(), json!(1_600_000));
+    pad.insert("height_nm".into(), json!(1_600_000));
+    pad.insert("copper".into(), json!("all_copper"));
+    pad.insert("drill_nm".into(), json!(800_000));
+    pad.insert("opposite_copper".into(), json!({"shape":"circle","width_nm":1_800_000,"height_nm":1_800_000,"rotation":0,"corner_radius_nm":0}));
+    let v8_docs = edited(&fixture, |_| v8.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v8_docs}))?["findings"], json!([]));
+
+    let mut v8_wrong = v8.clone();
+    v8_wrong["format"] = json!(CURRENT_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v8_wrong.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
+    );
+    let mut v8_missing = v8.clone();
+    v8_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("opposite_copper");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v8_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: PADSTACK_FORMAT.into() })
+    );
+
+    let mut v9: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let v9_docs = edited(&fixture, |_| v9.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v9_docs}))?["findings"], json!([]));
+
+    let mut v9_wrong = v9.clone();
+    v9_wrong["format"] = json!(PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9_wrong.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: PADSTACK_FORMAT.into() })
+    );
+    let mut v9_missing = v9;
+    v9_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+    Ok(())
+}
+
 /// The checker rejects invalid exact identities even when every pad is valid and distinct.
 #[test]
 fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {

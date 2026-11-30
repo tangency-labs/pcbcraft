@@ -1,5 +1,6 @@
 //! Library definitions are document workspaces, separate from project instances and history.
 mod canvas;
+pub(crate) use canvas::grid_ink;
 pub(super) mod courtyard;
 pub(super) mod editing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -500,7 +501,7 @@ impl Document {
             let mut action = None;
             ui.horizontal(|ui| {
                 let label = ui.label("Unit");
-                egui::ComboBox::from_id_salt("symbol_unit")
+                let unit = egui::ComboBox::from_id_salt("symbol_unit")
                     .selected_text(&item.unit)
                     .show_ui(ui, |ui| {
                         for unit in std::iter::once(&item.unit).chain(item.other_units.keys()) {
@@ -509,8 +510,9 @@ impl Document {
                             }
                         }
                     })
-                    .response
-                    .labelled_by(label.id);
+                    .response;
+                pcbcraft_chrome::shell::keep_dropdown_above(ui, &unit);
+                unit.labelled_by(label.id);
                 if pcbcraft_chrome::controls::enabled_button(ui, item.other_units.len() < 31, "Add unit")
                     .on_hover_text("Add schematic unit")
                     .clicked()
@@ -642,7 +644,15 @@ impl Document {
         }
     }
     /// Compose cards and canvas from shared chrome while retaining a document-local camera.
-    fn show(&mut self, ui: &mut Ui, navigation: Navigation, active: bool, panel: &mut pcbcraft_chrome::workspace::panels::Panel) -> bool {
+    /// `grid` is the opacity and style the canvas paints its grid with.
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        navigation: Navigation,
+        grid: (u8, pcbcraft_chrome::grid::Style),
+        active: bool,
+        panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+    ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
             authoring::Region::Browser => self.browser(ui),
@@ -650,7 +660,7 @@ impl Document {
                 self.properties(ui, false);
                 expanded = pcbcraft_chrome::controls::button(ui, "More properties…").clicked();
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, active),
+            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
         });
         expanded || std::mem::take(&mut self.details_requested)
     }
@@ -711,8 +721,8 @@ impl PcbApp {
         let id = self.library_editors.open(item, false)?;
         self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here)
     }
-    /// Draw authoring chrome for the focused definition; its body shares the host's mixed
-    /// pane layout while project services and modal ownership remain with the main host.
+    /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
+    /// Show a modal here when this window owns it.
     pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) {
         let ctx = ui.ctx().clone();
         self.sync_library_focus();
@@ -926,7 +936,8 @@ impl PcbApp {
             let area = self.library_editors.active.and_then(|id| self.library_editors.documents.get(&id)).and_then(|doc| doc.camera.schematic_rect());
             self.host_assistant(&ctx, area, enabled && !self.library_editors.busy(), self.library_editors.active.is_some());
         }
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !matches!(self.dialog, Dialog::None) {

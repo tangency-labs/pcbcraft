@@ -1973,3 +1973,22 @@ consulted, and none of those files is included here.
 The divider fixture in `crates/kicad/tests/fixtures/` is original, written by hand for
 PCBCraft. Its KiCad 10 variants were saved and exported by KiCad 10.0.8, run as a black box,
 and contributed in the review of #503; the README there gives their provenance.
+
+The embedded board-footprint reader reuses the existing tokenizer. Its record
+mapping and hand-written tests were developed from the published
+[KiCad Board File Format](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/)
+and [common footprint and pad syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/),
+and checked against the project owner’s saved KiCad 10 board. The board is kept
+private. No KiCad implementation or implementation-derived fixtures were used.
+
+The per-layer pad example in the board reader tests was independently authored.
+Its opposite-side copper fields were checked by resaving an original specimen
+with the KiCad 10.0.8 CLI and inspecting the resulting board file.
+
+The native footprint conversion was checked against the project owner's private
+board and KiCad's IPC-2581 export. The conversion regressions use an original
+board specimen and the existing original divider schematic.
+
+The board-only placement conversion uses the published [footprint attributes](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/)
+to identify footprints kept outside the schematic. The mounting hole, fiducial
+and logo used in the regression are original PCBcraft fixtures.

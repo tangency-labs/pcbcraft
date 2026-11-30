@@ -105,6 +105,11 @@ fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
 }
 
+/// Shared bounded multiline text input with an accessible label; the caller owns validation.
+pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
+    kit::text_area(ui, label, id, value, rows, limit)
+}
+
 /// Render an enabled or disabled command action without changing its command ownership.
 pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) -> Response {
     ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
@@ -231,7 +236,11 @@ impl Choice {
     pub fn show_ui<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
         let width = self.width.unwrap_or(ui.spacing().combo_width).min(ui.available_width().max(0.0));
         let mut inner = None;
-        let draw = |ui: &mut Ui| kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+        let draw = |ui: &mut Ui| {
+            let response = kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+            crate::shell::keep_dropdown_above(ui, &response);
+            response
+        };
         let response = if let Some(label) = &self.label {
             ui.horizontal(|ui| {
                 let label = ui.label(label);
