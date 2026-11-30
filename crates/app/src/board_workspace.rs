@@ -789,15 +789,7 @@ impl PcbApp {
                 self.message = Some(error);
             }
             if let Some(target) = pick.properties {
-                use crate::board_canvas::PropertiesTarget;
-                match target {
-                    PropertiesTarget::Footprint(id) => self.select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
-                        footprints: [id].into_iter().collect(),
-                        ..Default::default()
-                    }),
-                    PropertiesTarget::Pad(pad) => self.inspect_pad(pad, egui::Modifiers::NONE),
-                }
-                self.views.active.board.properties_collapsed = false;
+                self.open_board_properties(target);
                 self.repaint_editors(ui.ctx());
             }
             if let Some((pad, modifiers)) = pick.inspection {

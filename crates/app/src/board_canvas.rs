@@ -1326,6 +1326,21 @@ fn move_reference(
     (true, None)
 }
 
+/// Project a footprint form draft through the same geometry transform as a canvas move.
+pub(super) fn preview_footprint(footprint: &mut FootprintView<'_>, source: ViewInput, position: Point, rotation: u16, bottom: bool) {
+    let draft = Draft {
+        source,
+        footprint: footprint.id.clone(),
+        position,
+        rotation,
+        bottom,
+        origin: footprint.position,
+        anchor: footprint.position,
+        drag: false,
+    };
+    preview(footprint, &draft);
+}
+
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
 fn preview(footprint: &mut FootprintView<'_>, draft: &Draft) {
     let transform = |point| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft);

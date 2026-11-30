@@ -108,13 +108,15 @@ make an airwire visible. **V** inserts a through via during routing.
 ### Customize a placed pad
 
 Double-click a footprint or choose **Footprint Properties…** from its context
-menu to open Properties. Enable **Pads** in Selection Filters to target pads.
-Double-click a pad or choose **Pad Properties…** from its context menu.
+menu to open the Footprint Properties dialog. Enable **Pads** in Selection
+Filters to target pads, then double-click a pad or choose **Pad Properties…**
+from its context menu. Each dialog shows a live 2D preview of your draft.
 In **Pad Properties**, choose the copper layer or mask or paste opening you
 want to change. A copper layer inherits the shared land unless you give it
 custom geometry or omit the land. On a plated through-hole pad the drill
 remains the same across the stack. Choose **Apply** to change this placement's
-pad or **Reset to footprint** to return to its pinned footprint defaults.
+pad. **Reset to footprint** stages its pinned footprint defaults. **Cancel**
+discards the draft.
 Use Pad Properties in the Footprint Editor to change defaults for reusable
 footprints.
 

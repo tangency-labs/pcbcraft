@@ -79,7 +79,7 @@ impl OffsetLand {
     }
 
     /// Project the feature with the same footprint transform as the pad and the drill.
-    pub(super) fn place(self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub fn place(self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         Some(self.geometry.place(self.center(pad)?, transform))
     }
 }
