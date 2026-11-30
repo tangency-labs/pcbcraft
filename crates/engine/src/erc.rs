@@ -138,11 +138,15 @@ pub fn run(project: &Project, revision: u64) -> Report {
 }
 
 impl Session {
-    /// The latest report of this opening and its status against the current project, if any.
-    /// Opening a project discards the previous opening's report; edits keep it, as stale.
+    /// The latest report of this project and its status against the current revision, if any.
+    /// Opening, creating, importing or undoing into another project hides any other project's
+    /// report as not run; edits to the same project keep its last run as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let report = self.erc.clone()?;
         let project = self.project()?;
+        if report.project != project.id() {
+            return None;
+        }
         let status = report.status(project.id(), self.revision());
         Some((report, status))
     }

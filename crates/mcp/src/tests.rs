@@ -459,6 +459,29 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
 
+/// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
+/// discards the previous project's ERC report so `schematic.erc_report` returns `not_run`.
+#[test]
+fn mcp_project_replacement_discards_previous_erc_report() {
+    use pcbcraft_engine::{erc, kicad_import};
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = Session::default();
+    let exec = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
+    };
+
+    exec(&mut s, "project.new", json!({"name":"First"}));
+    assert_eq!(exec(&mut s, erc::RUN, json!({}))["status"], "current");
+
+    exec(&mut s, "project.new", json!({"name":"Second"}));
+    assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+
+    assert_eq!(exec(&mut s, erc::RUN, json!({}))["status"], "current");
+
+    exec(&mut s, kicad_import::IMPORT, json!({"name":"Imported","text":MINIMAL_KICAD_SCH}));
+    assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]

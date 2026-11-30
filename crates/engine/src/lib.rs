@@ -4479,6 +4479,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.erc = None;
         Ok(imported.report)
     }
 
@@ -4769,6 +4770,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.erc = None;
             }
             "project.rename" => {
                 let name = name_param(params)?;
