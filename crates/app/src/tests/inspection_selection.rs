@@ -811,3 +811,54 @@ fn pad_properties_previews_width_before_updating_the_placement() {
     assert_eq!(width(&h), width_nm);
     assert_eq!(h.state().session.revision(), before.revision + 1);
 }
+
+/// The disposable pose and committed flip agree on where an SMD mounting override appears.
+#[test]
+fn pad_stack_flip_preview_matches_committed_mounting_side() {
+    use pcbcraft_engine::{
+        board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+        schematic::Point,
+    };
+
+    let mut h = super::board_tracks::routable();
+    let (footprint, position, layer, mut properties) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let layer = board.setup().unwrap().copper_stack().next().unwrap().layer;
+        (footprint.id.clone(), footprint.position, layer, board.pad_properties(&footprint.id, "1").unwrap().effective.clone())
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry: properties.land(), offset: Point { x_nm: 60_000, y_nm: 30_000 } } },
+        }],
+        ..PadStack::default()
+    }));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
+        &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let previewed = {
+        let app = h.state();
+        let board = app.session.project().unwrap().boards().next().unwrap();
+        let source = app.views.active.input(&app.session).unwrap();
+        let mut preview = board.footprint(&footprint).unwrap();
+        crate::board_canvas::preview_footprint(&mut preview, source, board.setup(), position, 0, true);
+        assert!(preview.pads[0].copper_land_on(layer).is_none());
+        preview.pads[0].clone()
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":footprint,"x_nm":position.x_nm,"y_nm":position.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.setup().unwrap().copper_stack().last().unwrap().layer;
+    let placed = board.footprint(&footprint).unwrap();
+    assert!(previewed.copper_land_on(layer).is_some());
+    assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
+}

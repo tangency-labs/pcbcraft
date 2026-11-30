@@ -398,3 +398,63 @@ fn surface_pad_mask_and_paste_export_independently_and_follow_flips() {
         assert!(!file("-PTH.drl").lines().any(|line| line.starts_with('X')));
     }
 }
+
+/// A width-only override on an unconfigured board survives a native round trip.
+#[test]
+fn pad_stack_reopen_allows_uniform_override_without_stackup() {
+    use crate::board::track::tests::view;
+    use crate::persistence::{decode_packed, encode_packed};
+    use serde_json::json;
+
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    session
+        .apply(crate::PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = view(&session);
+    assert!(board.setup().is_none());
+    let footprint = board.footprints().next().unwrap().id;
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.width_nm += 30_000;
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+    let encoded = encode_packed(session.snapshot().unwrap()).unwrap();
+    let project = decode_packed(&encoded).unwrap().project;
+    let reopened = project.board_view(project.board_target().unwrap()).unwrap();
+    assert!(reopened.setup().is_none());
+    assert_eq!(reopened.pad_properties(&footprint, "1").unwrap().effective, &properties);
+
+    properties.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    assert!(
+        session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+            .is_err()
+    );
+    assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), encoded);
+}
+
+/// Bounds include effective copper even when every physical layer replaces or omits its default.
+#[test]
+fn pad_stack_bounds_exclude_a_fully_shadowed_land() {
+    use crate::board::track::tests::view;
+    use serde_json::json;
+
+    let mut session = placed_padstack(FRONT_LAND, OPPOSITE_LAND);
+    let board = view(&session);
+    let footprint = board.footprints().next().unwrap().id;
+    let mut properties = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    let stack = properties.pad_stack.as_mut().unwrap();
+    stack.copper.extend(
+        [CopperSelector::Mounting, CopperSelector::Inner { index: 1 }, CopperSelector::Inner { index: 2 }]
+            .map(|layer| CopperOverride { layer, feature: LayerFeature::Omitted }),
+    );
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+    let pad = view(&session).footprint(&footprint).unwrap().pads.remove(0);
+    assert_eq!(pad.copper_lands().map(|land| land.size_nm).collect::<Vec<_>>(), [(OPPOSITE_LAND.width_nm, OPPOSITE_LAND.height_nm)]);
+}

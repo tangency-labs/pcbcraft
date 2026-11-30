@@ -118,11 +118,11 @@ impl PcbApp {
                         if roomy {
                             ui.columns(2, |columns| {
                                 columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, *pose);
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
                             });
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
-                            footprint_preview(ui, footprint.clone(), edit.source, *pose);
+                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
                         }
                     }
                     Fields::Pad { original, default, pad, overridden } => {
@@ -291,13 +291,31 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     }
 }
 
+/// Bound a finished hole, including the full radius around an off-center drill or slot cap.
+fn hole_bounds(center: Point, diameter: i64) -> [Point; 2] {
+    let radius = (diameter + 1) / 2;
+    [-radius, radius].map(|offset| Point { x_nm: center.x_nm + offset, y_nm: center.y_nm + offset })
+}
+
 /// Paint the footprint's draft transform using projected lands and technical graphics.
-fn footprint_preview(ui: &mut Ui, mut footprint: FootprintView<'_>, source: ViewInput, pose: Pose) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, pose.position, pose.rotation, pose.bottom);
+fn footprint_preview(
+    ui: &mut Ui,
+    mut footprint: FootprintView<'_>,
+    source: ViewInput,
+    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    pose: Pose,
+) {
+    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()
-        .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
+        .flat_map(|pad| {
+            let drill = hole_bounds(pad.center, pad.drill_nm.unwrap_or(0));
+            let slot =
+                pad.plated_slot.into_iter().flat_map(|slot| slot.cap_centres().into_iter().flat_map(move |cap| hole_bounds(cap, slot.width_nm())));
+            pad.copper_lands().flat_map(|land| land.corners).chain(drill).chain(slot)
+        })
+        .chain(footprint.non_plated_holes.iter().flat_map(|hole| hole_bounds(hole.center, hole.diameter_nm)))
         .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
     let preview = Preview::new(ui, pose.position, points, 1);
     let tokens = Tokens::get();

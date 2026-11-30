@@ -10,6 +10,11 @@ use pcbcraft_engine::{
     schematic::{ElectricalType, Point, TextAlign},
 };
 
+/// Resolve local copper while keeping the separately drawn drill centered on the pad anchor.
+fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::PadLand> {
+    pad.mounting_land()?.place(pad.center, &|point| point)
+}
+
 mod paths;
 use paths::DefinitionPath;
 
@@ -176,7 +181,7 @@ fn points(primitive: &Primitive) -> Vec<Point> {
             Point { x_nm: center.x_nm + radius_nm, y_nm: center.y_nm + radius_nm },
         ],
         Primitive::Polyline { points } => points.clone(),
-        Primitive::Pad { pad } => rectangle(pad.center, pad.width_nm, pad.height_nm, pad.rotation),
+        Primitive::Pad { pad } => mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec()),
         Primitive::NonPlatedHole { hole } => rectangle(hole.center, hole.diameter_nm, hole.diameter_nm, 0),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation),
         Primitive::Silkscreen { path } => path.points.clone(),
@@ -1392,40 +1397,41 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             painter.add(egui::Shape::line(points.iter().map(|p| at(*p)).collect(), stroke));
         }
         Primitive::NonPlatedHole { hole } => board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2., selected),
-        Primitive::Pad { pad } => board::footprint(
-            painter,
-            &[board::PadDrawing {
-                color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
-                number: pad.number.clone(),
-                center: at(pad.center),
-                copper: Some(if pad.plated_slot.is_some() {
-                    pad.local_corners().map(at)
-                } else {
-                    corners(pad.center, pad.width_nm, pad.height_nm, pad.rotation)
-                }),
-                contour: match pad.shape {
-                    PadShape::Rectangle => board::PadContour::Rectangle,
-                    PadShape::Circle => board::PadContour::Circle,
-                    PadShape::Oval => board::PadContour::Oval,
-                    PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: pad.corner_radius_nm as f32 * scale },
-                },
-                drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
-                plated_slot: pad
-                    .plated_slot
-                    .and_then(|slot| slot.resolve(pad.center, 0, false))
-                    .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
-                through_hole: pad.copper == CopperBinding::AllCopper,
-                net: None,
-            }],
-            &[],
-            "",
-            at(pad.center),
-            board::copper_color(Some(true)),
-            selected,
-            false,
-            false,
-            egui::Vec2::ZERO,
-        ),
+        Primitive::Pad { pad } => {
+            let land = mounting_land(pad);
+            board::footprint(
+                painter,
+                &[board::PadDrawing {
+                    color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
+                    number: pad.number.clone(),
+                    center: at(pad.center),
+                    copper: land.map(|land| land.corners.map(at)),
+                    contour: match land.map_or(pad.shape, |land| land.shape) {
+                        PadShape::Rectangle => board::PadContour::Rectangle,
+                        PadShape::Circle => board::PadContour::Circle,
+                        PadShape::Oval => board::PadContour::Oval,
+                        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
+                            radius: land.map_or(pad.corner_radius_nm, |land| land.corner_radius_nm) as f32 * scale,
+                        },
+                    },
+                    drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
+                    plated_slot: pad
+                        .plated_slot
+                        .and_then(|slot| slot.resolve(pad.center, 0, false))
+                        .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
+                    through_hole: pad.copper == CopperBinding::AllCopper,
+                    net: None,
+                }],
+                &[],
+                "",
+                at(pad.center),
+                board::copper_color(Some(true)),
+                selected,
+                false,
+                false,
+                egui::Vec2::ZERO,
+            );
+        }
         Primitive::Outline { graphic } => board::footprint(
             painter,
             &[],
@@ -1524,7 +1530,15 @@ fn hit(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect,
         }
         Primitive::Circle { center, radius_nm } => (pointer.distance(at(*center)) - *radius_nm as f32 * scale).abs() <= authoring::PICK_PADDING,
         Primitive::Polyline { points } => points.windows(2).any(|pair| near(at(pair[0]), at(pair[1]))),
-        Primitive::Pad { pad } => rectangle(pad.center, pad.width_nm, pad.height_nm, pad.rotation, true),
+        Primitive::Pad { pad } => {
+            let drill = pad.drill_nm.unwrap_or(0) as f32 * scale / 2.;
+            let near_drill = pointer.distance(at(pad.center)) <= drill.max(authoring::PICK_PADDING);
+            let on_land = pad.mounting_land().and_then(|land| {
+                let center = land.place(pad.center, &|point| point)?.center;
+                Some(rectangle(center, land.geometry.width_nm, land.geometry.height_nm, land.geometry.rotation, true))
+            });
+            near_drill || on_land.unwrap_or(false)
+        }
         Primitive::NonPlatedHole { hole } => pointer.distance(at(hole.center)) <= (hole.diameter_nm as f32 * scale / 2.).max(authoring::PICK_PADDING),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation, false),
         Primitive::Silkscreen { path } => {

@@ -744,7 +744,7 @@ pub(super) fn show(
         let reference = state.reference_drag.as_ref().or(out.reference_edit.as_ref()).filter(|draft| draft.footprint == footprint.id);
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
-            preview(footprint.to_mut(), draft);
+            preview(footprint.to_mut(), draft, project.setup());
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -1327,7 +1327,14 @@ fn move_reference(
 }
 
 /// Project a footprint form draft through the same geometry transform as a canvas move.
-pub(super) fn preview_footprint(footprint: &mut FootprintView<'_>, source: ViewInput, position: Point, rotation: u16, bottom: bool) {
+pub(super) fn preview_footprint(
+    footprint: &mut FootprintView<'_>,
+    source: ViewInput,
+    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    position: Point,
+    rotation: u16,
+    bottom: bool,
+) {
     let draft = Draft {
         source,
         footprint: footprint.id.clone(),
@@ -1338,27 +1345,39 @@ pub(super) fn preview_footprint(footprint: &mut FootprintView<'_>, source: ViewI
         anchor: footprint.position,
         drag: false,
     };
-    preview(footprint, &draft);
+    preview(footprint, &draft, setup);
 }
 
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
-fn preview(footprint: &mut FootprintView<'_>, draft: &Draft) {
+fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbcraft_engine::board::setup::BoardSetup>) {
+    use pcbcraft_engine::board::definition::CopperBinding;
+    let flip = draft.bottom != footprint.bottom;
+    let mounting = flip.then(|| CopperLayers::resolve(setup, CopperBinding::ComponentSide, draft.bottom));
     let transform = |point| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft);
     for pad in &mut footprint.pads {
         pad.center = transform(pad.center);
         pad.copper = pad.copper.map(|points| points.map(transform));
         if let Some(stack) = &mut pad.stack {
-            let flip = draft.bottom != footprint.bottom;
             let remap = |layer| {
-                if flip
-                    && let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers
-                    && let Some(index) = layers.iter().position(|&candidate| candidate == layer)
-                {
-                    return layers[layers.len() - 1 - index];
+                if !flip {
+                    return layer;
                 }
-                layer
+                match (&pad.copper_layers, &mounting) {
+                    (Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }), Some(CopperLayers::Resolved { layers, .. })) => {
+                        layers.first().copied().unwrap_or(layer)
+                    }
+                    (Some(CopperLayers::Resolved { layers, .. }), _) => {
+                        layers.iter().position(|&candidate| candidate == layer).map_or(layer, |index| layers[layers.len() - 1 - index])
+                    }
+                    _ => layer,
+                }
             };
             stack.transform(transform, remap, flip);
+        }
+        if let Some(mounting) = &mounting
+            && matches!(pad.copper_layers, Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }))
+        {
+            pad.copper_layers = Some(mounting.clone());
         }
         pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
     }

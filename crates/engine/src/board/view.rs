@@ -59,7 +59,7 @@ impl CopperLayers {
     /// Resolve library copper binding in physical stack order. Mounting-side lands use the
     /// front copper of a top-side placement and the back copper of a bottom-side one;
     /// all-copper lands span the stack.
-    pub(crate) fn resolve(setup: Option<&super::setup::BoardSetup>, binding: super::definition::CopperBinding, bottom: bool) -> Self {
+    pub fn resolve(setup: Option<&super::setup::BoardSetup>, binding: super::definition::CopperBinding, bottom: bool) -> Self {
         use super::{
             definition::CopperBinding,
             setup::{Side, Stratum},
@@ -189,7 +189,11 @@ impl PadView {
 
     /// Distinct copper geometries for extent calculations spanning all layers.
     pub fn copper_lands(&self) -> impl Iterator<Item = PadLand> + use<'_> {
-        self.default_copper_land().into_iter().chain(self.copper_overrides().iter().filter_map(|(_, land)| *land))
+        let inherits = match &self.copper_layers {
+            Some(CopperLayers::Resolved { layers, .. }) => layers.len() > self.copper_overrides().len(),
+            _ => true,
+        };
+        self.default_copper_land().filter(|_| inherits).into_iter().chain(self.copper_overrides().iter().filter_map(|(_, land)| *land))
     }
 
     /// Resolved replacements and explicit omissions, independent of the shared copper land.
@@ -690,6 +694,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
         })
         .collect();
+    let pads = || definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad));
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
             if artwork.graphic.closed()
@@ -700,7 +705,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             }
             if artwork.purpose == super::definition::GraphicPurpose::Silkscreen {
                 let style = super::silkscreen::Settings { stroke_width_nm: artwork.graphic.stroke_nm, ..style };
-                result.extend(super::silkscreen::clipped(vec![points], &definition.pads, style).into_iter().map(|path| GraphicView {
+                result.extend(super::silkscreen::clipped(vec![points], pads(), style).into_iter().map(|path| GraphicView {
                     purpose: artwork.purpose,
                     side,
                     points: path.into_iter().map(|p| footprint.point(p)).collect(),
@@ -736,7 +741,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             points
         })
         .collect();
-    result.extend(super::silkscreen::clipped(paths, &definition.pads, style).into_iter().map(|path| GraphicView {
+    result.extend(super::silkscreen::clipped(paths, pads(), style).into_iter().map(|path| GraphicView {
         purpose: super::definition::GraphicPurpose::Silkscreen,
         side,
         points: path.into_iter().map(|point| footprint.point(point)).collect(),
@@ -757,7 +762,13 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, footprint.reference_text.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
-        .reference_paths_with(reference, style, offset, footprint.reference_text.as_ref())
+        .reference_paths_with(
+            reference,
+            style,
+            offset,
+            footprint.reference_text.as_ref(),
+            definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+        )
         .into_iter()
         .map(|path| GraphicView {
             purpose: super::definition::GraphicPurpose::Silkscreen,

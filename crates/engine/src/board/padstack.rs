@@ -66,7 +66,7 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    fn center(self, pad: Point) -> Option<Point> {
+    pub(super) fn center(self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
@@ -135,6 +135,23 @@ pub struct PadStack {
 }
 
 impl PadStack {
+    /// Transform the authored orientations and offset vectors around the pad's own center.
+    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
+        for feature in self.copper.iter_mut().map(|entry| &mut entry.feature).chain(
+            [&mut self.mounting_mask, &mut self.opposite_mask, &mut self.mounting_paste, &mut self.opposite_paste]
+                .into_iter()
+                .filter_map(Option::as_mut),
+        ) {
+            if let LayerFeature::Shape { land } = feature {
+                land.offset = vector.point(land.offset)?;
+                land.geometry.rotation = transform.angle(land.geometry.rotation as i16);
+            }
+        }
+        Ok(self)
+    }
+
     /// Check that each selector is unique and supported for this pad construction.
     pub(super) fn valid(&self, center: Point, binding: CopperBinding, drill: Option<i64>, slotted: bool) -> bool {
         let mut seen = std::collections::BTreeSet::new();
@@ -333,6 +350,12 @@ pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
     let order = board.setup.as_ref().map(copper_order);
     for footprint in board.footprints() {
         let definition = board.definition_for(footprint);
+        if order.is_none()
+            && (definition.is_some_and(|definition| definition.has_padstacks())
+                || footprint.pad_overrides.values().any(|pad| pad.pad_stack.is_some() || pad.opposite_copper.is_some()))
+        {
+            return Err("layer-specific pads require a configured copper stackup".into());
+        }
         for (number, pad) in &footprint.pad_overrides {
             let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
             if !default.is_some_and(|default| {

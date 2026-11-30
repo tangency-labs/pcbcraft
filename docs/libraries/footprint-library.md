@@ -112,8 +112,10 @@ The [footprint format specification](footprint-schema.md) defines field ownershi
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/7`, which supports
-all of the pad and hole types below and an optional assembly orientation statement. A native footprint document has `library`, `id`, positive `revision`, `name`,
+New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
+`pcbcraft-footprint/8` for legacy opposite-face lands, and
+`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
+document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
 Identity is the library/item/revision tuple, independently of the file's location.
@@ -213,8 +215,7 @@ sized and oriented to fit the land. Connected pads also show snapshot-local Net 
 lines fit; these labels are derived presentation and never persist net identity. With multiple
 sheets, the annotation includes its owning sheet name and is independent of the
 active schematic view.
-Side flipping, mask/paste apertures, arbitrary shapes and general
-library source registration remain future work.
+Arbitrary pad shapes and general library source registration remain future work.
 
 The marker-only `generic-through-hole-2` compatibility definition is unchanged.
 It does not acquire physical copper or drill geometry from its name. Existing

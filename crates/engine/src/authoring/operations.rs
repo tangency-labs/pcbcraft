@@ -64,6 +64,11 @@ impl Primitive {
                     center: t.point(pad.center)?,
                     rotation: t.angle(pad.rotation as i16),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
+                    opposite_copper: pad.opposite_copper.map(|mut land| {
+                        land.rotation = t.angle(land.rotation as i16);
+                        land
+                    }),
+                    pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,
                     ..pad.clone()
                 },
             },

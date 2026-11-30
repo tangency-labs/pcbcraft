@@ -1426,6 +1426,67 @@ fn bounded_text(mut text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Rotate and reflect offset vectors without translating them or tying their angle to the base land.
+    #[test]
+    fn pad_stack_features_follow_authoring_transform() {
+        use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        use crate::library_graphics::Transform;
+
+        let mut pad = footprint::basic_components("header-1x02-254").unwrap().pads[0].clone();
+        let feature = LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
+                offset: Point { x_nm: 90_000, y_nm: -40_000 },
+            },
+        };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }],
+            mounting_mask: Some(feature),
+            opposite_mask: Some(LayerFeature::Omitted),
+            mounting_paste: Some(feature),
+            opposite_paste: Some(feature),
+        }));
+        let transform = Transform {
+            pivot: Point { x_nm: -120_000, y_nm: 80_000 },
+            offset: Point { x_nm: 20_000, y_nm: -15_000 },
+            quarter_turns: 1,
+            mirror_x: true,
+            mirror_y: false,
+        };
+        let center = transform.point(pad.center).unwrap();
+        let Primitive::Pad { pad } = (Primitive::Pad { pad }).transformed(transform).unwrap() else { panic!("expected pad") };
+        assert_eq!(pad.center, center);
+        let stack = pad.pad_stack.unwrap();
+        assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
+        for feature in [Some(stack.copper[0].feature), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
+            let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
+            assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
+            assert_eq!(land.geometry.rotation, 245);
+        }
+    }
+
+    /// Migrate legacy-only pads in a mixed draft, but reject both representations on one pad.
+    #[test]
+    fn pad_stack_export_rejects_conflicting_geometry() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad: legacy } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        legacy.opposite_copper = Some(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() });
+        let Primitive::Pad { pad: current } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
+        current.pad_stack = Some(Box::new(stack.clone()));
+        let exported = draft.native().unwrap();
+        assert_eq!(exported["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(exported["pads"][0]["pad_stack"]["copper"][0]["layer"]["side"], "opposite");
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+
+        let Primitive::Pad { pad: conflicting } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        conflicting.pad_stack = Some(Box::new(stack));
+        assert!(draft.native().is_err());
+    }
+
     /// Stable IDs and source preservation survive geometry edits, undo, redo and reopening.
     #[test]
     fn footprint_authoring_preserves_source_and_history() {

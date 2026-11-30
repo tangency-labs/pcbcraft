@@ -305,10 +305,25 @@ impl RectPad {
         }
     }
 
+    /// Resolve the authored local land on the mounting face, including deliberate omissions.
+    pub fn mounting_land(&self) -> Option<super::padstack::OffsetLand> {
+        use super::padstack::{CopperSelector, LayerFeature, OffsetLand};
+        match self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Mounting)) {
+            Some(entry) => match entry.feature {
+                LayerFeature::Shape { land } => Some(land),
+                LayerFeature::Omitted => None,
+            },
+            None => Some(OffsetLand { geometry: self.land(), offset: Point { x_nm: 0, y_nm: 0 } }),
+        }
+    }
+
     /// Carry a saved opposite-face land into the general per-layer editor model.
     pub fn adopt_legacy_stack(&mut self) {
         use super::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
-        if let Some(geometry) = self.opposite_copper.take() {
+        // Keep an invalid mixed representation intact so native validation can reject it.
+        if self.pad_stack.is_none()
+            && let Some(geometry) = self.opposite_copper.take()
+        {
             self.pad_stack = Some(Box::new(PadStack {
                 copper: vec![CopperOverride {
                     layer: CopperSelector::Opposite,
@@ -359,17 +374,18 @@ impl FootprintDefinition {
     /// Resolve generated reference strokes in local coordinates for editing and fabrication.
     /// Apply both the library default and the placement displacement before clipping to copper.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
-        self.reference_paths_with(text, style, offset, None)
+        self.reference_paths_with(text, style, offset, None, self.pads.iter())
     }
 
     /// Apply local print overrides at the reference anchor before footprint mirroring and rotation.
     /// Visibility affects only generated ink; component identity and the physical pads remain separate.
-    pub(crate) fn reference_paths_with(
+    pub(crate) fn reference_paths_with<'a>(
         &self,
         text: &str,
         style: super::silkscreen::Settings,
         offset: Point,
         appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
         let appearance = super::reference::Resolved::new(Some(self), text, style, appearance);
         if !appearance.visible {
@@ -385,7 +401,14 @@ impl FootprintDefinition {
         if !super::valid_reference_offset(default) {
             return Vec::new();
         }
-        let top_pad = self.pads.iter().map(|p| p.center.y_nm - p.width_nm.max(p.height_nm) / 2).min().unwrap_or(0);
+        let top_pad = pads
+            .clone()
+            .filter_map(|pad| {
+                let land = pad.mounting_land()?;
+                Some(land.center(pad.center)?.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2)
+            })
+            .min()
+            .unwrap_or(0);
         let top_line = self.silkscreen.iter().flat_map(|path| &path.points).map(|p| p.y_nm - outline_stroke_nm / 2).min().unwrap_or(top_pad);
         let lettering = if appearance.font == "pcbcraft-technical-1" { super::silkscreen::lettering } else { super::silkscreen::legacy_lettering };
         let mut paths = lettering(&appearance.text, 0, style);
@@ -401,7 +424,7 @@ impl FootprintDefinition {
             point.x_nm = x + default.x_nm + offset.x_nm;
             point.y_nm = local_y + default.y_nm + y + offset.y_nm;
         }
-        super::silkscreen::clipped(paths, &self.pads, style)
+        super::silkscreen::clipped(paths, pads, style)
     }
 
     /// Return the exact identity used by placements and pinned project copies.

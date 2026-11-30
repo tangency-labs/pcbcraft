@@ -97,6 +97,7 @@ impl Draft {
             if kind != before {
                 self.value["pad"]["copper"] = json!(if kind == "smd" { "component_side" } else { "all_copper" });
                 let pad = &mut self.value["pad"];
+                reconcile_pad_type(pad, &kind);
                 let smaller_side = pad["width_nm"].as_i64().unwrap_or(600_000).min(pad["height_nm"].as_i64().unwrap_or(600_000));
                 pad["drill_nm"] = if kind == "through_hole" { json!(smaller_side / 2) } else { Value::Null };
                 if kind == "plated_slot" {
@@ -607,5 +608,57 @@ mod slot_form_tests {
         draft.numbers.insert(".pad.plated_slot.rotation_mdeg".into(), ("0".into(), "360".into()));
         let error = draft.action().unwrap_err();
         assert_eq!(error, "Slot Rotation (°) must be at least 0° and less than 360°.");
+    }
+}
+
+/// Remove copper data incompatible with a staged pad type while retaining valid process openings.
+fn reconcile_pad_type(pad: &mut Value, kind: &str) {
+    use pcbcraft_engine::board::padstack::{CopperSelector, LayerFeature, PadStack};
+    if kind == "through_hole" {
+        return;
+    }
+    if let Some(pad) = pad.as_object_mut() {
+        pad.remove("opposite_copper");
+        if let Some(value) = pad.get_mut("pad_stack")
+            && let Ok(mut stack) = serde_json::from_value::<PadStack>(value.clone())
+        {
+            stack.copper.retain(|entry| kind == "smd" && entry.layer == CopperSelector::Mounting && entry.feature != LayerFeature::Omitted);
+            if stack == PadStack::default() {
+                pad.remove("pad_stack");
+            } else {
+                *value = json!(stack);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pad_type_tests {
+    use super::*;
+
+    /// Keep editable process apertures while removing only copper the new pad type cannot use.
+    #[test]
+    fn pad_stack_type_change_reconciles_incompatible_copper() {
+        let pad = json!({
+            "opposite_copper":{"shape":"circle"},
+            "pad_stack":{
+                "copper":[
+                    {"layer":{"side":"mounting"},"feature":{"kind":"shape","land":{
+                        "offset":{"x_nm":0,"y_nm":0},
+                        "geometry":{"width_nm":900000,"height_nm":900000,"rotation":0,"shape":"circle"}
+                    }}},
+                    {"layer":{"side":"inner","index":1},"feature":{"kind":"omitted"}}
+                ],
+                "mounting_mask":{"kind":"omitted"}
+            }
+        });
+        for (kind, copper_count) in [("smd", 1), ("plated_slot", 0), ("through_hole", 2)] {
+            let mut draft = pad.clone();
+            reconcile_pad_type(&mut draft, kind);
+            let stack = &draft["pad_stack"];
+            assert_eq!(stack["copper"].as_array().map_or(0, Vec::len), copper_count);
+            assert_eq!(stack["mounting_mask"]["kind"], "omitted");
+            assert_eq!(draft.get("opposite_copper").is_some(), kind == "through_hole");
+        }
     }
 }
