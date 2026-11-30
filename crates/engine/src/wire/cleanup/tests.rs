@@ -142,12 +142,12 @@ fn invalid_cleanups_change_nothing() {
 #[test]
 fn label_boxes_follow_style_and_rotation() {
     let label = |style, rotation| Label { id: 1, name: "ABCDE".into(), style, at: p(10, 10), rotation, text: None };
-    let flag = label_box(&label(Style::Global, 0));
+    let flag = label_box(&label(Style::Global, 0)).unwrap();
     assert_eq!((flag.low.x_nm, flag.high.x_nm), (p(10, 0).x_nm, p(10, 0).x_nm + GRID_NM * 44 / 10));
     assert!(flag.blocks(p(12, 8), p(12, 12)) && !flag.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(10, 8), p(10, 12)));
-    let turned = label_box(&label(Style::Global, 90));
+    let turned = label_box(&label(Style::Global, 90)).unwrap();
     assert!(turned.blocks(p(8, 8), p(12, 8)) && !turned.blocks(p(8, 12), p(12, 12)));
-    let name = label_box(&label(Style::Local, 180));
+    let name = label_box(&label(Style::Local, 180)).unwrap();
     assert!(name.blocks(p(8, 10), p(8, 12)) && !name.blocks(p(11, 10), p(11, 12)) && !name.blocks(p(0, 10), p(20, 10)));
 }
 
@@ -164,13 +164,13 @@ fn an_authored_name_widens_its_label_box_around_the_text_anchor() {
         rotation: 0,
         text: height_nm.map(|height_nm| crate::schematic::fields::Layout { height_nm, ..Default::default() }),
     };
-    let flag = label_box(&label(Style::Global, None));
-    assert_eq!(label_box(&label(Style::Global, Some(GRID_NM / 2))), flag);
-    let large = label_box(&label(Style::Global, Some(GRID_NM * 3)));
+    let flag = label_box(&label(Style::Global, None)).unwrap();
+    assert_eq!(label_box(&label(Style::Global, Some(GRID_NM / 2))).unwrap(), flag);
+    let large = label_box(&label(Style::Global, Some(GRID_NM * 3))).unwrap();
     assert!(large.high.x_nm > flag.high.x_nm && large.blocks(p(8, 11), p(20, 11)));
     assert!(large.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(9, 8), p(9, 12)));
     // A local name with authored text is centred too, where the default one reads away.
-    let (plain, centred) = (label_box(&label(Style::Local, None)), label_box(&label(Style::Local, Some(GRID_NM * 2))));
+    let (plain, centred) = (label_box(&label(Style::Local, None)).unwrap(), label_box(&label(Style::Local, Some(GRID_NM * 2))).unwrap());
     assert!(centred.blocks(p(8, 7), p(8, 11)) && !plain.blocks(p(8, 7), p(8, 11)) && plain.blocks(p(12, 7), p(12, 11)));
 }
 
@@ -195,4 +195,41 @@ fn a_crossing_on_a_named_anchor_is_a_connection() {
     let preview = s.execute(PREVIEW, &json!({"items":wires(&[&flat])})).unwrap();
     assert_eq!(preview["wire_cleanup"]["before"]["crossings"], 0);
     assert_eq!(preview["wire_cleanup"]["after"]["crossings"], 0);
+}
+
+/// A hidden name is not drawn, so it blocks nothing: a local label has no box and a global
+/// one keeps only its flag.
+#[test]
+fn a_hidden_name_is_no_obstacle() {
+    let label = |style| Label {
+        id: 1,
+        name: "ABCDE".into(),
+        style,
+        at: p(10, 10),
+        rotation: 0,
+        text: Some(crate::schematic::fields::Layout { visible: false, height_nm: GRID_NM * 3, ..Default::default() }),
+    };
+    assert_eq!(label_box(&label(Style::Local)), None);
+    assert_eq!(label_box(&label(Style::Global)), label_box(&Label { text: None, ..label(Style::Global) }));
+}
+
+/// A wire through a sheet symbol is rerouted clear of its outline: the nearest channel lies
+/// on the symbol's top border, where the route would be drawn over the border line.
+#[test]
+fn routes_do_not_run_along_a_sheet_symbol_outline() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    let through = draw(&mut s, p(-3, 51), &[], p(30, 51));
+    run(&mut s, crate::hierarchy::CREATE_CHILD, json!({"name":"Child","x_nm":0,"y_nm":p(0, 50).y_nm}));
+    let project = s.project().unwrap().for_sheet(parent).unwrap();
+    let block = &project.sheet_symbols()[0];
+    assert_eq!((block.at, project.sheet_symbol_size(block).x_nm < 30 * GRID_NM), (p(0, 50), true));
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&through]),"sheet":parent.id()}));
+    let project = s.project().unwrap().for_sheet(parent).unwrap();
+    let wire = project.wires().iter().find(|wire| wire.id() == through).unwrap();
+    assert_eq!(project.wire_path(wire), [p(-3, 51), p(-3, 49), p(30, 49), p(30, 51)]);
+
+    let outline = Obstacle::new(p(0, 0), p(8, 6)).outlined();
+    assert!(outline.blocks(p(-2, 0), p(10, 0)) && outline.blocks(p(8, 2), p(8, 4)) && !Obstacle::new(p(0, 0), p(8, 6)).blocks(p(-2, 0), p(10, 0)));
+    assert!(!outline.blocks(p(4, -3), p(4, 0)) && !outline.blocks(p(-2, -1), p(10, -1)) && !outline.blocks(p(8, 0), p(12, 0)));
 }

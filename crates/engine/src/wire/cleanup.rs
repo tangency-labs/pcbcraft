@@ -77,17 +77,29 @@ pub struct Cleanup {
 struct Obstacle {
     low: Point,
     high: Point,
+    /// The edges are drawn lines: a route may still meet one, but not run along it.
+    outlined: bool,
 }
 
 impl Obstacle {
     /// Build from any two opposite corners.
     fn new(a: Point, b: Point) -> Self {
-        Self { low: Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, high: Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) } }
+        Self {
+            low: Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) },
+            high: Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) },
+            outlined: false,
+        }
     }
 
-    /// The smallest box holding both.
+    /// The same box with drawn edges, which a route may not run along.
+    fn outlined(self) -> Self {
+        Self { outlined: true, ..self }
+    }
+
+    /// The smallest box holding both, outlined like `self`.
     fn union(self, other: Self) -> Self {
         Self {
+            outlined: self.outlined,
             low: Point { x_nm: self.low.x_nm.min(other.low.x_nm), y_nm: self.low.y_nm.min(other.low.y_nm) },
             high: Point { x_nm: self.high.x_nm.max(other.high.x_nm), y_nm: self.high.y_nm.max(other.high.y_nm) },
         }
@@ -98,14 +110,16 @@ impl Obstacle {
         self.low.x_nm < at.x_nm && at.x_nm < self.high.x_nm && self.low.y_nm < at.y_nm && at.y_nm < self.high.y_nm
     }
 
-    /// Whether an orthogonal leg passes through the inside of the box.
+    /// Whether an orthogonal leg passes through the inside of the box or, for an outlined
+    /// box, runs along one of its edges. A leg that only meets an edge at a point is clear.
     fn blocks(&self, a: Point, b: Point) -> bool {
         let (low, high) =
             (Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) });
+        let within = |low: i64, at: i64, high: i64| if self.outlined { low <= at && at <= high } else { low < at && at < high };
         if a.y_nm == b.y_nm {
-            self.low.y_nm < a.y_nm && a.y_nm < self.high.y_nm && low.x_nm < self.high.x_nm && high.x_nm > self.low.x_nm
+            within(self.low.y_nm, a.y_nm, self.high.y_nm) && low.x_nm < self.high.x_nm && high.x_nm > self.low.x_nm
         } else {
-            self.low.x_nm < a.x_nm && a.x_nm < self.high.x_nm && low.y_nm < self.high.y_nm && high.y_nm > self.low.y_nm
+            within(self.low.x_nm, a.x_nm, self.high.x_nm) && low.y_nm < self.high.y_nm && high.y_nm > self.low.y_nm
         }
     }
 }
@@ -114,8 +128,9 @@ impl Obstacle {
 /// authored text a local name sits one grid above its anchor and reads horizontally away
 /// from it; a global flag extends from its anchor along the label's rotation. An authored
 /// name is placed on its own alignment and rotation instead, so it can reach back past the
-/// anchor; a global flag keeps its default outline and the box also covers such a name.
-fn label_box(label: &Label) -> Obstacle {
+/// anchor; a global flag keeps its default outline and the box also covers such a name. A
+/// hidden name is not drawn: a local label then has no box, a global one only its flag.
+fn label_box(label: &Label) -> Option<Obstacle> {
     // shortcut: the name width is estimated at 0.6 of the text height per character and an
     // authored text offset is ignored; use real metrics once the engine owns text layout.
     let wide = |height: i64, prefix: usize| (label.name.chars().count() + prefix) as i64 * height * 6 / 10;
@@ -129,7 +144,7 @@ fn label_box(label: &Label) -> Obstacle {
     // Middle alignment centres an authored name on its text anchor; any other alignment is
     // taken to reach its full width either way. It reads along its own rotation.
     let authored = |(x, y): (i64, i64)| {
-        label.text.as_ref().map(|text| {
+        label.text.as_ref().filter(|text| text.visible).map(|text| {
             let width = wide(text.height_nm, if text.show_name { "Net name: ".len() } else { 0 });
             let reach = if text.align == TextAlign::Middle { width / 2 } else { width };
             let (across, along) = if text.rotation % 180 == 0 { (reach, text.height_nm / 2) } else { (text.height_nm / 2, reach) };
@@ -137,17 +152,19 @@ fn label_box(label: &Label) -> Obstacle {
         })
     };
     let width = wide(GRID_NM, 0);
+    let hidden = label.text.as_ref().is_some_and(|text| !text.visible);
     match label.style {
+        Style::Local if hidden => None,
         Style::Local => {
             let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-            authored((x, y)).unwrap_or_else(|| {
+            Some(authored((x, y)).unwrap_or_else(|| {
                 let reach = if label.rotation == 180 { -width } else { width };
                 Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
-            })
+            }))
         }
         Style::Global => {
             let flag = Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10)));
-            authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name))
+            Some(authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name)))
         }
     }
 }
@@ -234,17 +251,20 @@ struct Scene {
 
 impl Scene {
     /// Collect symbols, sheet symbols, named-net labels and connectable points once. A
-    /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box.
+    /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box and a
+    /// route may turn on a pin's end. The body extent and a sheet symbol are drawn outlines,
+    /// which a route may not run along.
     fn new(project: &Project) -> Self {
-        let symbols = project.symbols.iter().filter_map(|symbol| {
+        let symbols = project.symbols.iter().flat_map(|symbol| {
             let body = crate::schematic_pdf::body_extent(symbol, &symbol.unit_definition().drawing);
-            symbol_box(body.into_iter().flatten().chain(symbol.pins()))
+            let reach = symbol_box(body.into_iter().flatten().chain(symbol.pins()));
+            reach.into_iter().chain(body.map(|[low, high]| Obstacle::new(low, high).outlined()))
         });
         let sheets = project.subsheets.iter().map(|block| {
             let size = project.sheet_symbol_size(block);
-            Obstacle::new(block.at, Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) })
+            Obstacle::new(block.at, Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) }).outlined()
         });
-        let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().map(label_box)).collect();
+        let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().filter_map(label_box)).collect();
         let anchors: Vec<Point> = project.net_labels.iter().map(|label| label.at).chain(project.power_terminals().map(|(_, _, at)| at)).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
