@@ -214,8 +214,15 @@ impl<'a> Copper<'a> {
     }
 }
 
+/// Return whether two revisions of the same track occupy identical copper geometry and layer.
+fn same_track_geometry(a: &Track, b: &Track) -> bool {
+    a.layer == b.layer && a.width_nm == b.width_nm && a.start == b.start && a.end == b.end
+}
+
 /// Diff two track tables by `Track::id` in linear time without allocating contours or maps when
 /// both tables are in canonical ascending ID order, with an exact HashMap fallback otherwise.
+/// Deleted tracks and tracks whose copper geometry or layer changed both emit their `before`
+/// index as vanished copper so an island they detached from is still marked physically changed.
 fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, bool) {
     let mut changed = vec![false; after.len()];
     let mut vanished = Vec::new();
@@ -229,6 +236,9 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
                     if before[bi] != after[ai] {
                         changed[ai] = true;
                         any_changed = true;
+                        if !same_track_geometry(&before[bi], &after[ai]) {
+                            vanished.push(bi);
+                        }
                     }
                     bi += 1;
                     ai += 1;
@@ -259,6 +269,9 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
                     if before[bi] != *track {
                         changed[ai] = true;
                         any_changed = true;
+                        if !same_track_geometry(&before[bi], track) {
+                            vanished.push(bi);
+                        }
                     }
                 }
                 None => {
@@ -322,7 +335,7 @@ pub(super) fn check_with(
 
     let mut vanished = Vec::new();
     for node in &before.land_nodes {
-        if !after.land_index.contains_key(&node.key) {
+        if after.land_index.get(&node.key).is_none_or(|&ai| land_changed[ai]) {
             vanished.push(Vanished { is_land: true, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
         }
     }
@@ -335,7 +348,10 @@ pub(super) fn check_with(
         });
     }
     for node in &before.via_nodes {
-        if !after.via_index.contains_key(&node.via.id) {
+        if after.via_index.get(&node.via.id).is_none_or(|&ai| {
+            let after_node = &after.via_nodes[ai];
+            node.layers != after_node.layers || node.via.at != after_node.via.at || node.via.diameter_nm != after_node.via.diameter_nm
+        }) {
             vanished.push(Vanished { is_land: false, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
         }
     }

@@ -633,45 +633,60 @@ fn a_net_locality_copper_commit_has_zero_island_builds_and_refusal_is_atomic() {
     assert_eq!(bytes(&s), saved_after_nudge);
     assert_eq!(observer.0.lock().unwrap().len(), obs_before);
 
-    // 5. Worker-side affected_short refusal on MOVE_TRACKS and DELETE_TRACKS is atomic.
-    let mut shorted = bridged_split_with(Bridge::Pads, |s, at| {
-        let layer = copper_layers(s)[0];
-        route(s, layer, &[at, Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 }]).unwrap();
-    });
-    let violations = shorts(&shorted, 0);
-    assert_eq!(violations.len(), 1);
-    let named: Vec<_> = violations[0].items.iter().filter_map(|item| item.split_once(':')).collect();
-    let index = view(&shorted).footprints().position(|f| f.id == named[0].0).unwrap();
-    let reference = pick(&mut shorted, index, "fp.origin", None);
-    add(&mut shorted, "aligned", origin(), reference);
-    let track_id = view(&shorted).tracks()[0].id;
-    let sboard = view(&shorted).target.board;
-    let ssaved = bytes(&shorted);
-    let srev = shorted.revision();
-    let sptr = shorted.snapshot().unwrap();
-    let sobs: Arc<Observe> = Arc::default();
-    shorted.observe_edits(Some(sobs.clone()));
+    // 5. Worker-side affected_short refusal on MOVE_TRACKS (detaching from a shorted relation
+    // island, clear of native short checks) and DELETE_TRACKS is atomic; without a relation,
+    // the same MOVE_TRACKS succeeds.
+    for related in [true, false] {
+        let mut shorted = bridged_split_with(Bridge::Pads, |s, at| {
+            let layer = copper_layers(s)[0];
+            route(s, layer, &[at, Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 }]).unwrap();
+        });
+        let violations = shorts(&shorted, 0);
+        assert_eq!(violations.len(), 1);
+        if related {
+            let named: Vec<_> = violations[0].items.iter().filter_map(|item| item.split_once(':')).collect();
+            let index = view(&shorted).footprints().position(|f| f.id == named[0].0).unwrap();
+            let reference = pick(&mut shorted, index, "fp.origin", None);
+            add(&mut shorted, "aligned", origin(), reference);
+        }
+        let track_id = view(&shorted).tracks()[0].id;
+        let sboard = view(&shorted).target.board;
+        let ssaved = bytes(&shorted);
+        let srev = shorted.revision();
+        let sptr = shorted.snapshot().unwrap();
+        let sobs: Arc<Observe> = Arc::default();
+        shorted.observe_edits(Some(sobs.clone()));
 
-    let mut move_job = shorted
-        .prepare_copper_edit(crate::MOVE_TRACKS, &json!({"board":sboard,"tracks":[track_id],"dx_nm":0,"dy_nm":100_000,"expected_revision":srev}))
-        .unwrap();
-    while !move_job.step(16) {}
-    let err = move_job.take_result().err().unwrap();
-    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
-    assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
-    assert_eq!(shorted.revision(), srev);
-    assert_eq!(bytes(&shorted), ssaved);
-    assert!(sobs.0.lock().unwrap().is_empty());
+        let mut move_job = shorted
+            .prepare_copper_edit(
+                crate::MOVE_TRACKS,
+                &json!({"board":sboard,"tracks":[track_id],"dx_nm":50_000_000,"dy_nm":50_000_000,"expected_revision":srev}),
+            )
+            .unwrap();
+        while !move_job.step(16) {}
+        if related {
+            let err = move_job.take_result().err().unwrap();
+            assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+            assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
+            assert_eq!(shorted.revision(), srev);
+            assert_eq!(bytes(&shorted), ssaved);
+            assert!(sobs.0.lock().unwrap().is_empty());
 
-    let mut del_job =
-        shorted.prepare_copper_edit(crate::DELETE_TRACKS, &json!({"board":sboard,"tracks":[track_id],"expected_revision":srev})).unwrap();
-    while !del_job.step(16) {}
-    let err = del_job.take_result().err().unwrap();
-    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
-    assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
-    assert_eq!(shorted.revision(), srev);
-    assert_eq!(bytes(&shorted), ssaved);
-    assert!(sobs.0.lock().unwrap().is_empty());
+            let mut del_job =
+                shorted.prepare_copper_edit(crate::DELETE_TRACKS, &json!({"board":sboard,"tracks":[track_id],"expected_revision":srev})).unwrap();
+            while !del_job.step(16) {}
+            let err = del_job.take_result().err().unwrap();
+            assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+            assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
+            assert_eq!(shorted.revision(), srev);
+            assert_eq!(bytes(&shorted), ssaved);
+            assert!(sobs.0.lock().unwrap().is_empty());
+        } else {
+            let prepared = move_job.take_result().unwrap().unwrap();
+            assert_eq!(shorted.commit_copper_edit(prepared).unwrap(), srev + 1);
+            assert_eq!(sobs.0.lock().unwrap().len(), 1);
+        }
+    }
 }
 
 /// Cold scale timing for one ordinary track move with and without a relation present.
