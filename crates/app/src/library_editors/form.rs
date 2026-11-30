@@ -2,6 +2,9 @@
 use super::*;
 use pcbcraft_chrome::units::{self, Unit};
 
+/// Shown below the reference offset fields when the default pad clearance trims the reference.
+pub(super) const REFERENCE_CLIPPED: &str = "Default pad clearance clips part of this reference";
+
 #[derive(Debug)]
 pub(super) struct Draft {
     pub(super) revision: u64,
@@ -35,7 +38,10 @@ impl Draft {
         self.value != self.original || self.numbers.values().any(|(old, new)| old != new)
     }
     /// Use human-readable fields rather than exposing serialization keys or a JSON text editor.
-    pub(super) fn show(&mut self, ui: &mut Ui, expanded: bool) {
+    /// `reference_clipped` reports that the default pad clearance trims the committed generated
+    /// reference; a warning then sits below the reference offset fields while the reference is
+    /// enabled (#613).
+    pub(super) fn show(&mut self, ui: &mut Ui, expanded: bool, reference_clipped: bool) {
         if self.value["type"] == "pin" && self.value.get("appearance").is_none() && pcbcraft_chrome::controls::button(ui, "Add pin lead").clicked() {
             self.value["appearance"] = serde_json::to_value(pcbcraft_engine::schematic::PinAppearance::default()).unwrap_or(Value::Null);
         }
@@ -64,6 +70,9 @@ impl Draft {
             }
             if enabled {
                 fields(ui, &mut reference["offset"], &mut self.numbers, ".footprint_reference.offset", expanded, &[]);
+                if reference_clipped {
+                    pcbcraft_chrome::controls::warning(ui, "library:reference-clearance", REFERENCE_CLIPPED);
+                }
             } else {
                 self.numbers.remove(".footprint_reference.offset.x_nm");
                 self.numbers.remove(".footprint_reference.offset.y_nm");
@@ -681,7 +690,7 @@ mod pad_type_tests {
         draft.numbers.insert(".pad.width_nm".into(), ("1".into(), "2.4 mm".into()));
         draft.numbers.insert(".pad.height_nm".into(), ("1".into(), "1.8 mm".into()));
         draft.numbers.insert(".pad.rotation".into(), ("0".into(), "invalid angle".into()));
-        let mut h = Harness::builder().with_size(egui::vec2(900., 700.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true), draft);
+        let mut h = Harness::builder().with_size(egui::vec2(900., 700.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true, false), draft);
         h.get_by_role_and_label(egui::Role::ComboBox, "Copper land").click();
         h.run();
         h.get_by_label("Custom").click();

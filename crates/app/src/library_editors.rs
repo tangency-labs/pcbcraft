@@ -42,12 +42,15 @@ pub(super) struct Editors {
     pending_document: Option<u64>,
     open_target: Option<crate::ViewId>,
 }
+/// Generated reference strokes in footprint coordinates, shared between frames.
+type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
 #[derive(Debug)]
 struct Document {
     session: Session,
     publish_source: Option<String>,
-    /// The library reference preview is derived once per authoring revision.
-    reference_preview: Option<(u64, std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>)>,
+    /// The library reference preview is derived once per authoring revision: the unclipped
+    /// strokes and whether the default pad clearance trims them (#613).
+    reference_preview: Option<(u64, ReferencePaths, bool)>,
     bound_view: Option<crate::ViewId>,
     presentations: BTreeMap<crate::ViewId, views::Presentation>,
     selected: Option<u64>,
@@ -550,12 +553,13 @@ impl Document {
             }
         }
         let snapshot = self.session.snapshot();
+        let reference_clipped = self.selected.is_none() && self.reference_preview(&snapshot).is_some_and(|(_, trimmed)| trimmed);
         let draft = self.draft.get_or_insert_with(|| form::Draft::new(&snapshot, self.selected, self.session.revision()));
         properties::identity(ui, &form::title(draft), &snapshot.name);
         if let Some(error) = &self.error {
             ui.label(shell::error(error));
         }
-        draft.show(ui, expanded);
+        draft.show(ui, expanded, reference_clipped);
         let dirty = draft.dirty();
         if expanded
             && self.selected.is_none()

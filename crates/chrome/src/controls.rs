@@ -257,6 +257,12 @@ impl Choice {
     }
 }
 
+/// One-line form warning with the toolkit's shared warning glyph and colour, so the icon and
+/// the words carry the message together. `key` names the line for scenario tests.
+pub fn warning(ui: &mut Ui, key: &str, label: &str) -> Response {
+    kit::check_status_line(ui, key, label, kit::CheckStatus::Warning)
+}
+
 /// Determinate operation progress using the pinned toolkit's accessible meter and tokens.
 pub fn progress(ui: &mut Ui, key: &str, fraction: f32) -> Response {
     kit::progress(ui, key, fraction)

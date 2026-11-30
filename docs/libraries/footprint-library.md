@@ -259,7 +259,11 @@ older pinned definitions without changing their saved data.
 The optional `reference_offset` adds a local X/Y displacement to the automatic
 anchor. In the Footprint Editor, select **Definition**, enable **Generate
 silkscreen reference**, and set the offsets in Properties. The canvas previews
-the template as `REF`. A board placement can add its own offset, and its
+the template as `REF`, unclipped and in the normal silkscreen colour, so it is
+easy to position. When the default pad clearance would trim part of a stroke,
+**Default pad clearance clips part of this reference** appears below the offset
+fields until the reference moves out of the clearance. Generated output still
+clips the strokes. A board placement can add its own offset, and its
 component still supplies the printed reference text.
 
 Selecting reference lettering opens **Silkscreen text** in PCB Properties. The
