@@ -269,3 +269,46 @@ fn builtin_switches_are_independent_reversible_and_keep_pinned_projects() {
     assert!(session.libraries().latest_symbol("basic-components", "resistor").is_some());
     assert!(session.libraries().latest_symbol("power", "gnd").is_none());
 }
+
+/// A canonical 3D model record for the `local-demo` source used by these tests.
+fn model(library: &str, hash_digit: char) -> String {
+    json!({"format":"pcbcraft-model/1","library":library,"id":"sot-23","revision":1,"name":"SOT-23 body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"unknown",
+        "geometry":{"kind":"step","sha256":hash_digit.to_string().repeat(64),"size_bytes":2048}})
+    .to_string()
+}
+
+/// `models/*.json` loads as its own item kind; a wrong library is a per-file problem, the
+/// geometry folder is not a document path, and conflicting content under one identity is quarantined.
+#[test]
+fn model_records_load_as_their_own_kind_and_conflicts_are_quarantined() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut files = documents();
+    files.insert("models/sot-23.r1.json".into(), model("local-demo", 'a'));
+    files.insert("models/other.r1.json".into(), model("someone-else", 'b'));
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    let found = session.execute(SEARCH, &json!({"query":"sot-23","kind":"model"})).unwrap();
+    let found = found.as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["key"]["kind"], "model");
+    assert_eq!(found[0]["format"], "pcbcraft-model/1");
+    let key = Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: 1 };
+    let record = session.libraries().item(&key).unwrap().model().unwrap();
+    assert_eq!(record.redistribution, crate::library::parts::Redistribution::Unknown);
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    let personal = listed.as_array().unwrap().iter().find(|source| source["source"] == "personal").unwrap();
+    assert_eq!(personal["models"], 1);
+    assert!(personal["problems"].as_array().unwrap().iter().any(|problem| problem.as_str().unwrap().starts_with("models/other.r1.json")));
+    let uses = session.execute(WHERE_USED, &json!({"library":"local-demo","kind":"model","definition":"sot-23","definition_revision":1})).unwrap();
+    assert_eq!(uses["instances"], json!([]), "{uses}");
+
+    let mut other = documents();
+    other.insert("models/sot-23.r1.json".into(), model("local-demo", 'c'));
+    session.execute(LOAD, &json!({"source":"second","documents":other})).unwrap();
+    assert!(session.libraries().conflicting(&key));
+
+    assert!(is_document_path("models/sot-23.r1.json"));
+    assert!(!is_document_path("models/assets/aaaa.step"));
+    assert!(!is_document_path("models/assets"));
+}

@@ -35,7 +35,9 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/` and `manufacturer-parts/` directories. On desktop its
+`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`models/assets/` folder beside the [model records](../design/3d-model-records.md)
+holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.

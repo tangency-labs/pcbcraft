@@ -4,7 +4,7 @@ mod export;
 pub mod inventory;
 mod updates;
 pub mod where_used;
-use super::parts::{Category, ManufacturerPart, PartDefinition, Reference};
+use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
 pub use deletion::ItemRemoval;
@@ -182,7 +182,7 @@ pub(crate) const COMMANDS: [Command; 15] = [
             },
             Param {
                 name: "kind",
-                summary: "symbol, footprint, category, part or manufacturer_part; omit for all",
+                summary: "symbol, footprint, category, part, manufacturer_part or model; omit for all",
                 required: false,
                 kind: ParamKind::LibraryKind,
             },
@@ -345,6 +345,7 @@ pub enum Kind {
     Category,
     Part,
     ManufacturerPart,
+    Model,
 }
 
 /// An exact native item revision, independent of source registration and file location.
@@ -363,6 +364,7 @@ enum Definition {
     Category(Arc<Category>),
     Part(Arc<PartDefinition>),
     ManufacturerPart(Arc<ManufacturerPart>),
+    Model(Arc<ModelRecord>),
 }
 
 /// A validated catalog item with portable provenance and its source-relative diagnostic path.
@@ -414,6 +416,13 @@ impl Item {
     pub fn manufacturer_part(&self) -> Option<Arc<ManufacturerPart>> {
         match &self.definition {
             Definition::ManufacturerPart(record) => Some(record.clone()),
+            _ => None,
+        }
+    }
+    /// A 3D model record; its geometry bytes are neither loaded nor verified by the catalog.
+    pub fn model(&self) -> Option<Arc<ModelRecord>> {
+        match &self.definition {
+            Definition::Model(record) => Some(record.clone()),
             _ => None,
         }
     }
@@ -554,6 +563,14 @@ impl NativeSource {
             let key = Key { library: record.library.clone(), kind: Kind::ManufacturerPart, id: record.id.clone(), revision: record.revision };
             let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
             (Definition::ManufacturerPart(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
+        } else if file.starts_with("models/") {
+            let record = Arc::new(ModelRecord::read(text)?);
+            if record.library != self.library {
+                return Err("Model library does not match library.json".into());
+            }
+            let key = Key { library: record.library.clone(), kind: Kind::Model, id: record.id.clone(), revision: record.revision };
+            let canonical = serde_json::to_value(record.as_ref()).map_err(|error| error.to_string())?;
+            (Definition::Model(record.clone()), key, record.name.clone(), record.license.clone(), canonical)
         } else {
             let category = Arc::new(Category::read(text)?);
             if category.library != self.library {
@@ -613,7 +630,7 @@ pub fn is_document_path(path: &str) -> bool {
         return true;
     }
     let Some((directory, name)) = path.split_once('/') else { return false };
-    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts")
+    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts" | "models")
         && name.ends_with(".json")
         && name.len() <= 128
         && !name.starts_with('.')
@@ -1075,7 +1092,7 @@ impl Catalog {
             }
             json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
                 "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
-                "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),
+                "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
                 "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})
         }));
         json!(sources)

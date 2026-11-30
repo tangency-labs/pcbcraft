@@ -1284,7 +1284,7 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category => 0,
+        Kind::Category | Kind::Model => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1295,6 +1295,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Part => "Generic part",
         Kind::ManufacturerPart => "Orderable part",
         Kind::Category => "Category",
+        Kind::Model => "3D model",
     }
 }
 /// Toggle an independent branch without coupling Browser and list expansion state.
