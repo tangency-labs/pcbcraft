@@ -163,6 +163,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
 }
 
+/// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
 #[test]
 fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandError> {
     let mut s = Session::default();
