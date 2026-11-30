@@ -922,3 +922,66 @@ fn omitted_assertion_history_checks_content_across_registrations() {
     catalog.remove("first").unwrap();
     assert_eq!(catalog.lifecycle_assertion(&draft.address).unwrap().as_ref(), &changed);
 }
+
+/// An unrecognized top-level `library/<doc>.json` document (such as an advisory document written
+/// by a newer build) is refused by split decode and packed decode, naming its path.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_in_split_and_packed_decode() {
+    use crate::persistence::{Documents as ProjectDocuments, decode_packed, encode_packed_documents};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Read, Write};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let (session, _, _, _) = placed();
+    let base = encode_documents(session.snapshot().unwrap()).unwrap();
+    let unknown_path = "library/future-advisory.json";
+    let unknown_bytes = br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#.to_vec();
+    let expected = "library/future-advisory.json: unexpected project path";
+
+    // Split decode refuses the unrecognized top-level library document and names its path.
+    let mut split = base.clone();
+    split.insert(unknown_path.into(), unknown_bytes.clone());
+    assert_eq!(decode_documents(&split).unwrap_err(), expected);
+
+    let zip_entries = |entries: &ProjectDocuments, prefix: &str| {
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut out);
+            let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (path, bytes) in entries {
+                writer.start_file(format!("{prefix}{path}"), options).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        out.into_inner()
+    };
+
+    // Build a manifested archive matching what a newer build saves: `manifest.json` lists
+    // `library/future-advisory.json` with its exact byte length and SHA-256 digest.
+    let packed_base = encode_packed_documents(base).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(&packed_base)).unwrap();
+    let mut manifest_text = String::new();
+    archive.by_name("manifest.json").unwrap().read_to_string(&mut manifest_text).unwrap();
+    let mut manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&unknown_bytes));
+    let parts = manifest["parts"].as_array_mut().unwrap();
+    parts.push(json!({"path": unknown_path, "size_bytes": unknown_bytes.len(), "sha256": digest}));
+    parts.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+
+    let mut manifested = split.clone();
+    manifested.insert("manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+
+    // Manifested and manifest-less packed archives both refuse the document and name its path,
+    // whether stored at the archive root or under a single wrapper directory.
+    for prefix in ["", "bundle/"] {
+        assert_eq!(decode_packed(&zip_entries(&manifested, prefix)).err().as_deref(), Some(expected), "manifested prefix={prefix:?}");
+        assert_eq!(decode_packed(&zip_entries(&split, prefix)).err().as_deref(), Some(expected), "manifest-less prefix={prefix:?}");
+    }
+
+    // A manifested archive that omits the extra document from `manifest.json` is also refused
+    // while naming its path.
+    let mut unlisted = split;
+    unlisted.insert("manifest.json".into(), manifest_text.into_bytes());
+    assert_eq!(decode_packed(&zip_entries(&unlisted, "")).err().as_deref(), Some("library/future-advisory.json: unlisted manifest part"));
+}

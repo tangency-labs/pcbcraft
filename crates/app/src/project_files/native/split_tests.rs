@@ -1525,3 +1525,22 @@ fn ordinary_edit_save_keeps_the_current_header_and_unrelated_bytes() {
     assert_eq!(after[&board_path], initial[&board_path]);
     assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap().components().next().unwrap().value(), "10k");
 }
+
+/// Desktop folder loading refuses an unrecognized top-level `library/<doc>.json` document,
+/// naming its path whether opened by folder or by `project.json` entry point.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("future-advisory");
+    let s = session();
+    let initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+    let expected = "library/future-advisory.json: unexpected project file";
+    assert_eq!(folder::load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+}
