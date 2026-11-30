@@ -1238,20 +1238,40 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
             assert!(cold_probe.named_graph.get().is_some());
             assert_eq!(probe_docs, expected);
 
-            let cold_cancel = make_cold();
-            let mut cancelled = DocumentsEncoder::new(cold_cancel.clone());
-            while cancelled.registry_validation_stage() != Some("build_graph") {
-                assert!(cancelled.step(1).unwrap().is_none());
+            let cold_pre_cancel = make_cold();
+            let mut pre_cancelled = DocumentsEncoder::new(cold_pre_cancel.clone());
+            while pre_cancelled.registry_validation_stage() != Some("scan_records") {
+                assert!(pre_cancelled.step(1).unwrap().is_none());
             }
-            assert!(cancelled.step(1).unwrap().is_none());
-            drop(cancelled);
-            let mut resumed = DocumentsEncoder::new(make_cold());
-            let resumed_docs = loop {
-                if let Some(docs) = resumed.step(256).unwrap() {
+            assert!(pre_cancelled.step(1).unwrap().is_none());
+            drop(pre_cancelled);
+            assert!(cold_pre_cancel.named_graph.get().is_none(), "dropping before build_graph must leave the cold connectivity cache unpopulated");
+            let mut resumed_pre = DocumentsEncoder::new(cold_pre_cancel.clone());
+            let resumed_pre_docs = loop {
+                if let Some(docs) = resumed_pre.step(256).unwrap() {
                     break docs;
                 }
             };
-            assert_eq!(resumed_docs, expected);
+            assert!(cold_pre_cancel.named_graph.get().is_some());
+            assert_eq!(resumed_pre_docs, expected);
+
+            let cold_mid_cancel = make_cold();
+            let mut mid_cancelled = DocumentsEncoder::new(cold_mid_cancel.clone());
+            while mid_cancelled.registry_validation_stage() != Some("build_graph") {
+                assert!(mid_cancelled.step(1).unwrap().is_none());
+            }
+            assert!(cold_mid_cancel.named_graph.get().is_none(), "entering build_graph must not warm named_graph before GraphBuilder phase 0 runs");
+            assert!(mid_cancelled.step(1).unwrap().is_none());
+            assert_eq!(mid_cancelled.registry_validation_stage(), Some("build_graph"));
+            drop(mid_cancelled);
+            assert!(cold_mid_cancel.named_graph.get().is_some(), "GraphBuilder phase 0 initializes named_graph through OnceLock::get_or_init");
+            let mut resumed_mid = DocumentsEncoder::new(cold_mid_cancel.clone());
+            let resumed_mid_docs = loop {
+                if let Some(docs) = resumed_mid.step(256).unwrap() {
+                    break docs;
+                }
+            };
+            assert_eq!(resumed_mid_docs, expected);
         }
 
         let cold = make_cold();
