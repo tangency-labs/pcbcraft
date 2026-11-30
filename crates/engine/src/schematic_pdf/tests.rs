@@ -805,7 +805,7 @@ fn bus_labels_export_their_stub_and_width_slash() {
     let (session, target) = fixture();
     let bytes = export(session.project().unwrap(), target).unwrap();
     let heavy = format!("{:.5} w\n", (3 * STROKE_NM) as f64 * PT_PER_NM);
-    assert!(!objects(&bytes)[3].contains(&heavy), "ordinary labels draw no bus stub");
+    assert!(!self::objects(&bytes)[3].contains(&heavy), "ordinary labels draw no bus stub");
 }
 
 /// Free sheet text is drawn on its own page at its saved anchor, height and quarter turn, and

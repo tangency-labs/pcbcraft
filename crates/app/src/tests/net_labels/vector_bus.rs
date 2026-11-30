@@ -215,7 +215,9 @@ fn bus_label_inspector_and_rules_omit_single_net_actions() {
     click(&mut h, "Net rules…");
     assert!(matches!(h.state().dialog, Dialog::Rules(_)));
     assert!(h.state().message.is_none());
-    assert!(h.query_by_label("Assigned classes").is_some());
+    assert!(h.query_by_label("No supported net selected").is_none());
+    assert!(h.query_by_label("ASSIGNED CLASSES").is_some());
+    assert!(h.query_by_label("No class definitions").is_some());
 }
 
 /// Selecting multiple bus labels never surfaces bogus net controls or endpoint errors, and
@@ -280,5 +282,7 @@ fn properties_and_rules_ignore_bus_labels_in_multi_selection() {
     assert!(h.state().message.is_none());
     assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
     assert!(h.query_by_label("Selection includes geometry without a supported current net.").is_none());
-    assert!(h.query_by_label("Assigned classes").is_some());
+    assert!(h.query_by_label("No supported net selected").is_none());
+    assert!(h.query_by_label("ASSIGNED CLASSES").is_some());
+    assert!(h.query_by_label("No class definitions").is_some());
 }
