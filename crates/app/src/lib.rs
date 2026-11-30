@@ -7,6 +7,7 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
+mod annotation_review;
 mod app_workspace;
 mod arrangements;
 #[cfg(not(target_arch = "wasm32"))]
@@ -276,6 +277,8 @@ enum Dialog {
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// Reviews the engine's annotation proposal and applies only that reviewed token.
+    Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
     #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
@@ -2646,6 +2649,7 @@ impl PcbApp {
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),

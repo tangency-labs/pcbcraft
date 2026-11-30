@@ -168,7 +168,7 @@ const ANALYZE: &[Group] = &[
         tools: &[
             tool(Action::Erc, "ERC", Icon::Erc, "Electrical rule checking is not available yet.", ""),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", ""),
-            tool(Action::Annotate, "Annotate", Icon::Annotate, "Automatic annotation is not available yet.", ""),
+            tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", ""),
         ],
         extras: &[tool(Action::NoConnectCheck, "No-connect check", Icon::Erc, "Inspect unused pins, wire ends and marker conflicts", "")],
     },
@@ -240,6 +240,7 @@ impl Action {
                 | Self::Heal
                 | Self::AutoHeal
                 | Self::Sync
+                | Self::Annotate
                 | Self::Copy
                 | Self::Cut
                 | Self::Paste
@@ -388,6 +389,7 @@ impl PcbApp {
             Action::Updates => self.open_library_updates(ctx),
             Action::Rules => self.begin_rules(),
             Action::Sync => self.message = self.begin_board_update(self.views.active.id()).err(),
+            Action::Annotate => self.message = self.begin_annotation(self.views.active.id()).err(),
             Action::OpenLibraryItem => self.message = self.open_library_picker(ctx).err(),
             Action::ResumeLibraryEditors => self.resume_library_workspace(ctx),
             Action::EditDefinitionCopy => {
