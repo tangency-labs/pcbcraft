@@ -305,6 +305,7 @@ impl EditorViews {
     }
 
     /// Open another view in its own native host without moving or focusing existing views.
+    /// The new host shows that view alone; [`Self::open_window_like`] copies a whole layout.
     pub(super) fn open_window(&mut self, source: ViewId) -> Option<HostId> {
         self.owner(source)?;
         let host = HostId(self.next_host);
@@ -314,6 +315,56 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost::new(id));
         self.suspend();
         Some(host)
+    }
+
+    /// Open a native host laid out like the window holding `source`: the same visible and cached
+    /// documents, divider positions, parked panes and remembered collapsed split. The copy of a
+    /// visible `source` takes focus; addressing a cached document focuses the copy of the source
+    /// window's focused pane. Every pane is a fresh view forked as [`Self::open_window`] forks
+    /// one, with its own document, workspace and cameras, so later navigation in either window
+    /// leaves the other unchanged. The source window keeps every view and its focus; the startup
+    /// spare is a seeding slot, not a parked pane, and is not copied. An unknown view, a layout
+    /// reference that cannot be copied or an exhausted view or host ID changes nothing.
+    pub(super) fn open_window_like(&mut self, source: ViewId) -> Option<HostId> {
+        let owner = self.owner(source)?;
+        let host = self.hosts.get(&owner)?;
+        // Members in stable screen order, so each copy takes its source's index in the saved tree.
+        let mut ids = host.layout.views();
+        for id in host.parked.iter().copied().filter(|id| Some(*id) != self.spare).chain(host.collapsed.iter().flat_map(Layout::views)) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let indices: BTreeMap<ViewId, usize> = ids.iter().copied().enumerate().map(|(index, id)| (id, index)).collect();
+        let layout = host.layout.saved_state(&indices)?;
+        let collapsed = match host.collapsed.as_ref() {
+            None => None,
+            Some(tree) => Some(tree.saved_state(&indices)?),
+        };
+        let parked = host.parked.iter().filter_map(|id| indices.get(id).copied()).collect::<Vec<_>>();
+        let focused = if host.layout.visible_views().contains(&source) { source } else { host.focused };
+        let focused = *indices.get(&focused)?;
+        let new = HostId(self.next_host);
+        let next_host = self.next_host.checked_add(1)?;
+        self.next_view.checked_add(ids.len() as u64)?;
+        let copies = ids.iter().map(|id| self.duplicate(*id, false)).collect::<Option<Vec<_>>>()?;
+        let first = *copies.first()?;
+        let parked = parked.iter().map(|index| copies.get(*index).copied()).collect::<Option<Vec<_>>>()?;
+        // Build the whole host before touching the counters or the host map.
+        let host = ViewHost {
+            layout: Layout::from_state(&layout, &copies)?,
+            focused: *copies.get(focused)?,
+            parked,
+            collapsed: match collapsed.as_ref() {
+                None => None,
+                Some(tree) => Some(Layout::from_state(tree, &copies)?),
+            },
+            ..ViewHost::new(first)
+        };
+        self.next_host = next_host;
+        self.hosts.insert(new, host);
+        self.suspend();
+        Some(new)
     }
 
     /// Remove a placement and collapse only its branch. The caller retains or removes the view.

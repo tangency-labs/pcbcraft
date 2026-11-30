@@ -927,7 +927,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open another view of the same sheet in a new editor window.",
+            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1937,7 +1937,7 @@ mod live {
                     let action = match id {
                         "view.open_beside" => split_side(params).map_or(ViewAction::OpenBeside, ViewAction::OpenAt),
                         "view.close" => ViewAction::Close,
-                        "view.open_window" => ViewAction::OpenWindow,
+                        "view.open_window" => ViewAction::NewWindow,
                         "view.detach" => ViewAction::Detach,
                         _ => ViewAction::Dock,
                     };

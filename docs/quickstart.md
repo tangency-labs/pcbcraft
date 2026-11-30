@@ -292,7 +292,8 @@ replace the other's startup choice.
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Settings**
 can also pan other views to reveal a selection. On desktop, **View → New window**
-opens another view without moving the existing panes; repeat it for another
+opens another editor window laid out like this one, with the same panes and cameras as
+independent views; repeat it for another
 window, and use Split inside either window. **Detach** moves the active pane,
 while **Dock** in a detached window adds its active pane to the main window.
 Right-click a sheet tab to open beside it or close that pane. Closing a detached
