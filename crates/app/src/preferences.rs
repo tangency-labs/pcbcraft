@@ -104,6 +104,14 @@ pub enum PaperBackground {
     Uniform,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPlacement {
+    #[default]
+    WindowEdges,
+    FocusedPane,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -144,6 +152,12 @@ pub struct Preferences {
     /// it when the app starts and keep their own spacing afterward, independently of the
     /// schematic preference. It is presentation only and never saved in the project.
     pub board_grid_nm: i64,
+    /// Whether schematic views snap to their grid, last chosen in any schematic view. Like
+    /// [`Self::schematic_grid_nm`] it seeds every schematic view at startup, after which each
+    /// view keeps its own setting. Off places at the pointer's exact position.
+    pub schematic_grid_snap: bool,
+    /// Whether PCB views snap to their grid, remembered separately from the schematic choice.
+    pub board_grid_snap: bool,
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
@@ -157,6 +171,7 @@ pub struct Preferences {
     /// the window edge and each other. Cards placed over the canvas always float, and each view
     /// retains its own dock side and floating positions.
     pub panel_style: PanelStyle,
+    pub panel_placement: PanelPlacement,
     /// Minutes between recovery snapshots of unsaved work, one of
     /// [`INTERVAL_MINUTES`]. They go to the recovery recorder, not the ordinary project save.
     /// 0, the default, attaches no recorder and records nothing; a long synchronous GUI edit
@@ -188,10 +203,13 @@ impl Default for Preferences {
             board_grid_style: grid::Style::Off,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
+            schematic_grid_snap: true,
+            board_grid_snap: true,
             auto_heal_wires: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
+            panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
             save_to_project_minutes: 0,
         }
@@ -214,6 +232,14 @@ impl Preferences {
     pub(crate) fn grid_opacity(self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
         if visible { self.grid_opacity_percent } else { 0 }
+    }
+
+    /// Grid opacity and style for the symbol and footprint editors: dots at the shared Grid
+    /// opacity, so 0% hides them as it hides the other grids. The schematic and PCB grid
+    /// switches stay with their workspaces; the PCB grid starts hidden, which would otherwise
+    /// leave the footprint editor without a visible grid. Painting only; snapping is unaffected.
+    pub(crate) fn definition_grid(self) -> (u8, grid::Style) {
+        (self.grid_opacity_percent, grid::Style::Dots)
     }
 
     /// Resolve paper/canvas colours and effective grid visibility for a schematic view.
@@ -541,6 +567,7 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.board_grid_style = defaults.board_grid_style;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
+            preferences.panel_placement = defaults.panel_placement;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
@@ -672,6 +699,13 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Floating separates the ribbon and panels into cards. Compact joins them to the window edge and each other. Cards over the canvas stay floating.",
         );
+        settings::row_with_keywords(ui, "Panel placement", &["split", "pane", "window", "edges", "3d"], |ui| {
+            settings::segmented(
+                ui,
+                &mut preferences.panel_placement,
+                &[(PanelPlacement::WindowEdges, "Window edges"), (PanelPlacement::FocusedPane, "Focused pane")],
+            );
+        });
     });
     settings::section(ui, "Canvas", |ui| {
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
@@ -768,7 +802,7 @@ fn views(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(
         ui,
         "Views",
-        "Following reveals selections without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
+        "Following brings selections and highlighted nets into view without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
     );
     settings::section(ui, "Selection", |ui| {
         settings::row_with_keywords(ui, "Follow selection", &["split", "pan", "highlight", "primary", "secondary"], |ui| {
@@ -873,10 +907,13 @@ mod tests {
             board_grid_style: grid::Style::Dots,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
+            schematic_grid_snap: false,
+            board_grid_snap: false,
             auto_heal_wires: false,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 1,
         };
@@ -884,6 +921,7 @@ mod tests {
             let preferences = Preferences { board_grid_style: style, ..preferences };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
+        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -891,6 +929,18 @@ mod tests {
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").schematic_paper_background, PaperBackground::Uniform);
         let hidden = Preferences { grid_opacity_percent: 0, ..Preferences::default() };
         assert_eq!(Preferences::parse(&hidden.to_text()), hidden);
+    }
+
+    /// The symbol and footprint editors show their grid by default even though the PCB grid
+    /// starts hidden, follow the shared Grid opacity, and are hidden by 0% like the others (#616).
+    #[test]
+    fn definition_editor_grid_follows_the_shared_opacity() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.board_grid_style, grid::Style::Off);
+        assert_eq!(defaults.definition_grid(), (grid::OPACITY_DEFAULT, grid::Style::Dots));
+        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults };
+        assert_eq!(faded.definition_grid(), (35, grid::Style::Dots));
+        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults }.definition_grid().0, 0);
     }
 
     /// Theme defaults stay dynamic until explicitly overridden, and custom values remain
@@ -952,6 +1002,10 @@ mod tests {
         assert_eq!(Preferences::default().board_grid_nm, 254_000, "the PCB grid defaults to 10 mil");
         assert_eq!(Preferences::parse("{\"schematic_grid_nm\":635000}").schematic_grid_nm, 635_000);
         assert_eq!(Preferences::parse("{\"board_grid_nm\":254000}").board_grid_nm, 254_000);
+        // Settings saved before snapping could be turned off snap in both workspaces.
+        assert!(older.schematic_grid_snap && older.board_grid_snap);
+        let unsnapped = Preferences::parse("{\"board_grid_snap\":false}");
+        assert!(unsnapped.schematic_grid_snap && !unsnapped.board_grid_snap);
         // An out-of-range spacing resets only itself; a value of the wrong type is unreadable,
         // so everything falls back.
         for bad in ["0", "-1270000", "999999999999"] {
@@ -1021,10 +1075,13 @@ mod tests {
             board_grid_style: grid::Style::Lines,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,
+            schematic_grid_snap: true,
+            board_grid_snap: true,
             auto_heal_wires: false,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 10,
         };

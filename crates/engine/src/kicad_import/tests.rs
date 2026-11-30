@@ -3,6 +3,46 @@ use crate::persistence::{decode_documents, encode_documents};
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
+#[test]
+fn imported_filled_arc_keeps_its_solid_segment() {
+    use crate::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Shape,
+    };
+    let source = file(&place("T:Tri", "Q1", 20., 20., 0, "")).replace(
+        "(rectangle (start -1.27 -1.27) (end 1.27 1.27))",
+        "(arc (start -1 0) (mid 0 1) (end 1 0) (stroke (width 0.2)) (fill (type outline)))",
+    );
+    let imported = import(&source, "Filled segment").unwrap();
+    assert!(imported.project.symbols()[0].unit_definition().graphics().iter().any(|shape| matches!(
+        shape, Shape::Graphic(Graphic { geometry: Geometry::Polyline { closed: true, points }, fill: Fill::Solid, .. })
+        if points.len() > 3
+    )));
+}
+
+#[test]
+fn imported_local_label_keeps_text_above_its_wire_at_either_end() {
+    let source = file(
+        r#"(wire (pts (xy 20 30) (xy 40 30)))
+           (label "Signal" (at 20 30 0) (effects (font (size 1.27 1.27)) (justify left bottom)))
+           (label "Signal" (at 40 30 180) (effects (font (size 1.27 1.27)) (justify right bottom)))"#,
+    );
+    let imported = import(&source, "Label direction").unwrap();
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let [left, right] = reopened.net_labels() else { panic!("expected both labels") };
+    let left_text = left.text.as_ref().unwrap();
+    let right_text = right.text.as_ref().unwrap();
+    assert_eq!((left.at, left.rotation, left_text.align), (crate::schematic::Point { x_nm: 20_000_000, y_nm: 30_000_000 }, 0, TextAlign::Start));
+    assert_eq!((right.at, right.rotation, right_text.align), (crate::schematic::Point { x_nm: 40_000_000, y_nm: 30_000_000 }, 180, TextAlign::End));
+    let left_offset = left_text.offset.unwrap();
+    let right_offset = right_text.offset.unwrap();
+    assert_eq!(left_offset.x_nm, right_offset.x_nm);
+    assert_eq!(left_offset.y_nm, -right_offset.y_nm);
+    assert!(left_offset.x_nm > 0 && left_offset.y_nm < 0);
+    assert_eq!((left_text.rotation, right_text.rotation), (0, 0));
+}
+
 /// The nets of a project as sorted groups of `reference.pin`, unconnected pins left out.
 fn nets(project: &Project) -> BTreeSet<BTreeSet<String>> {
     let connectivity = project.connectivity();
@@ -279,12 +319,70 @@ fn symbols_the_native_format_cant_hold_are_refused_by_name() {
         Err(CommandError::InvalidParams(message)) => message,
         other => panic!("expected a refusal, got {other:?}"),
     };
-    let far = message(symbol(r#"(pin passive line (at 100.001 0 180) (length 2.54) (number "1"))"#));
-    assert!(far.contains("`L:Wide`") && far.contains("100 mm"), "{far}");
+    let far = message(symbol(r#"(pin passive line (at 500.001 0 180) (length 2.54) (number "1"))"#));
+    assert!(far.contains("`L:Wide`") && far.contains("500 mm"), "{far}");
     let hidden = message(symbol(r#"(pin power_in line (at 0 0 0) (length 2.54) hide (name "VCC") (number "1"))"#));
     assert!(hidden.contains("hidden power pin"), "{hidden}");
     let long_number = message(symbol(r#"(pin passive line (at 0 0 0) (length 2.54) (number "123456789"))"#));
     assert!(long_number.contains("1 to 8"), "{long_number}");
+}
+
+/// A symbol with a pin beyond 100 mm keeps its pins, leads and body in format 8 through native
+/// reopen and the symbol editor. One whose pins fit 100 mm converts as it did before format 8:
+/// its older format, with the drawing beyond 100 mm left out and reported.
+#[test]
+fn symbols_with_pins_beyond_100_mm_use_the_wide_format_and_survive_native_reopen() {
+    let text = r#"(kicad_sch (version 20231120) (paper "A1")
+      (lib_symbols
+        (symbol "L:Tall" (property "Reference" "U")
+          (symbol "Tall_0_1" (rectangle (start -5.08 116.84) (end 5.08 -114.3)))
+          (symbol "Tall_1_1"
+            (pin passive line (at -7.62 116.84 0) (length 2.54) (number "1"))
+            (pin passive line (at -7.62 -114.3 0) (length 2.54) (number "2"))))
+        (symbol "L:Short" (property "Reference" "U")
+          (symbol "Short_0_1" (rectangle (start -5.08 116.84) (end 5.08 -114.3)))
+          (symbol "Short_1_1"
+            (pin passive line (at -7.62 2.54 0) (length 2.54) (number "1"))
+            (pin passive line (at -7.62 -2.54 0) (length 2.54) (number "2")))))
+      (symbol (lib_id "L:Tall") (at 100 200 0) (unit 1) (property "Reference" "U1") (property "Value" "v"))
+      (symbol (lib_id "L:Short") (at 300 200 0) (unit 1) (property "Reference" "U2") (property "Value" "v"))
+      (wire (pts (xy 92.38 83.16) (xy 80 83.16)))
+      (wire (pts (xy 80 83.16) (xy 80 314.3)))
+      (wire (pts (xy 80 314.3) (xy 92.38 314.3))))"#;
+    let imported = import(text, "Tall symbol").unwrap();
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert_eq!(notes, [("symbol drawings that are empty or beyond 100 mm left out", 1)], "only the short symbol's body is out of its reach");
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(nets(&reopened), BTreeSet::from([net(&["U1.1", "U1.2"])]));
+
+    let tall = reopened.symbols().iter().find(|s| reopened.reference(s) == "U1").unwrap();
+    assert_eq!(tall.definition.format(), crate::library::SYMBOL_FORMAT_V8);
+    let positions: Vec<_> = tall.pins().into_iter().map(|point| (point.x_nm, point.y_nm)).collect();
+    assert_eq!(positions, [(92_380_000, 83_160_000), (92_380_000, 314_300_000)]);
+    assert!(tall.unit_definition().pins().iter().all(|pin| pin.appearance.is_some()), "both leads are within the wide reach");
+    assert_eq!(tall.unit_definition().drawing.len(), 1, "the body taller than 200 mm is kept");
+    let native = crate::authoring::Item::from_symbol(&tall.definition).unwrap().native().unwrap();
+    assert_eq!(native["format"], crate::library::SYMBOL_FORMAT_V8);
+    let editor = crate::authoring::Session::new(crate::authoring::Item::edit_symbol(&tall.definition).unwrap(), false).unwrap();
+    assert_eq!(editor.snapshot().native().unwrap()["units"], native["units"], "the symbol editor opens the wide geometry unchanged");
+    assert_eq!(crate::library::read_saved_copy(native).unwrap().default_unit().pins(), tall.unit_definition().pins());
+
+    let short = reopened.symbols().iter().find(|s| reopened.reference(s) == "U2").unwrap();
+    assert_eq!(short.definition.format(), crate::library::SYMBOL_FORMAT_V4);
+    assert!(short.unit_definition().drawing.is_empty());
+
+    // Near the sheet edge the far pin decides, exactly as for the narrower exact formats.
+    let tall_id = tall.id();
+    let mut session = crate::Session::default();
+    session.open_snapshot(reopened);
+    let revision = session.revision();
+    let error = session
+        .apply(crate::MOVE_SYMBOL, &json!({"symbol":tall_id,"x_nm":0,"y_nm":crate::MAX_CENTER_NM - 100_000_000,"expected_revision":revision}))
+        .unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(message) if message.contains("pin outside the schematic bounds")));
+    assert_eq!(session.revision(), revision);
 }
 
 #[test]
@@ -366,14 +464,14 @@ fn pin_labels_keep_source_scale_rotation_and_inset() {
     let (at, _, rotation, align) = text("V-");
     assert_eq!((at.y_nm, rotation, align), (1_143_000, 270, TextAlign::Start));
     let (at, height, rotation, align) = text("1");
-    assert!(at.x_nm > 0);
+    assert!(at.x_nm < 0);
     assert_eq!((height, rotation, align), (800_000, 270, TextAlign::Middle));
 
     let beside = import(&source.replace("(offset 0.127)", "(offset 0)"), "Pin text").unwrap();
     let graphics = beside.project.symbols()[0].unit_definition().graphics();
     assert!(graphics.iter().any(|shape| matches!(shape,
         Shape::Graphic(graphic) if matches!(&graphic.geometry,
-            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm < 0 && at.y_nm == -2_540_000))));
+            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm > 0 && at.y_nm == -2_540_000))));
 
     let default = import(&source.replace("(pin_names (offset 0.127))", ""), "Pin text").unwrap();
     let unit = default.project.symbols()[0].unit_definition();

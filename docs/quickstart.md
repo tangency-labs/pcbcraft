@@ -965,15 +965,13 @@ Ctrl+Shift+X (macOS: Command+Shift+X) starts the standalone via tool. On native
 non-Latin layouts, it uses physical X when the logical character has no key
 mapping; Windows Shift+Delete remains Cut.
 
-With a configured board, at least one closed Board Outline loop and a resolvable
-placement origin, **Manufacture → Fabrication → Outputs** generates one ZIP without
-editing the design. The Gerber profile uses only the closed outline loops. The embedded
-`manifest.json` lists Gerber and drill member byte sizes and SHA-256. If the board has
-circular non-plated holes, the ZIP includes `-NPTH.drl` separately from the plated
-`-PTH.drl` file.
-Desktop can replace the same ZIP on re-export; cancellation, a busy output worker or
-destination errors can prevent a successful save. In the browser, Outputs requests
-one download; check that your browser saved it.
+In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture →
+Fabrication**. Choose what to include and select **Generate ZIP**. You can save
+the settings as a project recipe for later use. The same form is available
+under **Manufacturing → Review → Package**. Gerber profile output uses closed
+Board Outline loops, and the embedded manifest records the byte size and SHA-256
+of every included file. Desktop asks where to save the ZIP, and the browser
+requests one download.
 
 For pads exported on a layer, round pads retain C flashes.
 R/O flashes require individually quarter-turn library and placement rotations and a
@@ -1044,6 +1042,7 @@ for checking, worker failures and current output limits.
 **Layout → Board → Remove pours** (Ctrl+B, or Command+B on macOS) removes the
 copper while retaining zone outlines and settings; affected airwires return.
 **Pour copper** (B) restores the fill and resumes automatic refill after edits.
-Fabrication export is unavailable on boards with copper zones. Each zone belongs
+Fabrication export writes the poured copper into the copper Gerber files and is
+refused while copper is not poured for the current board. Each zone belongs
 to a chosen net and copper layer. Full-board zone generation from a layer's
 assigned default net is planned in #263.

@@ -82,6 +82,7 @@ impl Fragment {
         root.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         root.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         root.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
+        root.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         root.subsheets = Arc::new(blocks);
         root.labels = Arc::new(labels);
         let symbols: BTreeSet<_> = root.symbols.iter().map(|s| s.ordinal).collect();
@@ -136,7 +137,12 @@ impl Fragment {
         }
         if p.board_target().is_some()
             || self.has_hierarchy() != extended
-            || p.symbols().is_empty() && p.wires().is_empty() && p.net_labels().is_empty() && p.labels.is_empty() && p.subsheets.is_empty()
+            || p.symbols().is_empty()
+                && p.wires().is_empty()
+                && p.net_labels().is_empty()
+                && p.labels.is_empty()
+                && p.subsheets.is_empty()
+                && p.texts().is_empty()
             || self.cut_sheets && p.subsheets.is_empty()
         {
             return Err(invalid("clipboard must contain a nonempty schematic fragment of the declared version"));
@@ -258,6 +264,7 @@ impl Fragment {
                 symbols: projection.symbols().iter().map(|s| s.id()).collect(),
                 wires: projection.wires().iter().map(|w| w.id()).collect(),
                 net_labels: projection.net_labels().iter().map(|l| l.object_id()).collect(),
+                texts: projection.texts().iter().map(|t| t.object_id()).collect(),
                 ..Default::default()
             };
             if items.is_empty() {
@@ -399,6 +406,7 @@ impl Session {
         let sheet = &mut Arc::make_mut(&mut next.sheets)[root];
         Arc::make_mut(&mut sheet.symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut sheet.net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
+        Arc::make_mut(&mut sheet.texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut sheet.labels).retain(|l| !label_ids.contains(&l.id));
         let block_ids: BTreeSet<_> = blocks.iter().map(|b| b.id).collect();
         Arc::make_mut(&mut sheet.subsheets).retain(|b| !block_ids.contains(&b.id));

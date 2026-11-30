@@ -144,7 +144,7 @@ impl Project {
 
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
-    pub(crate) fn borrowed_electrical_connectivity(&self) -> &Connectivity {
+    pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
         self.named_graph.get_or_init(|| self.build_named_graph())
     }
 
