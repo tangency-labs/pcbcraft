@@ -4,6 +4,7 @@ use super::{Corner, Definition, Kind, Point, Reference, Relation, Side, State, W
 use crate::board::{
     Board, Footprint,
     definition::{CopperBinding, GraphicPurpose, GraphicRect, PadShape, RectPad},
+    padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
     view::{CopperLayers, rectangle_points},
 };
 use crate::{Project, schematic::PinNumber};
@@ -65,9 +66,48 @@ pub(super) fn footprint(board: &Board, id: u64) -> Option<&Footprint> {
     footprints.binary_search_by_key(&id, |fp| fp.id).ok().map(|i| &footprints[i])
 }
 
-/// Resolve the exact pad record from the currently pinned immutable native definition.
-fn pad<'a>(board: &'a Board, fp: &Footprint, number: &str) -> Option<&'a RectPad> {
-    board.definition_for(fp)?.pads.iter().find(|p| p.number == number)
+/// Resolve the effective pad record for this placement: a board-local override when present,
+/// otherwise the currently pinned immutable native definition's pad.
+fn pad<'a>(board: &'a Board, fp: &'a Footprint, number: &str) -> Option<&'a RectPad> {
+    let default = board.definition_for(fp)?.pads.iter().find(|p| p.number == number)?;
+    Some(fp.pad_overrides.get(number).unwrap_or(default))
+}
+
+/// Resolve the sole unambiguous physical copper land for layer-unqualified pad features.
+/// Mask/paste-only stacks keep the base land; per-layer copper stacks with differing present
+/// lands or omitted copper offer no single corner/edge feature.
+fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGeometry)> {
+    let base = p.land();
+    if p.opposite_copper.is_some_and(|opposite| opposite != base) {
+        return None;
+    }
+    let Some(stack) = p.pad_stack.as_deref().filter(|stack| !stack.copper.is_empty()) else {
+        return Some((p.center, base));
+    };
+    let default = OffsetLand { geometry: base, offset: Point { x_nm: 0, y_nm: 0 } };
+    let land = match p.copper {
+        CopperBinding::ComponentSide => p.mounting_land()?,
+        CopperBinding::AllCopper => {
+            let CopperLayers::Resolved { layers, .. } = CopperLayers::resolve(board.setup.as_ref(), p.copper, fp.bottom) else {
+                return None;
+            };
+            let mut unique: Option<OffsetLand> = None;
+            for &layer in &layers {
+                let feature = stack.copper.iter().find(|entry| entry.layer.resolve(&layers, fp.bottom) == Some(layer)).map(|entry| entry.feature);
+                let layer_land = match feature {
+                    Some(LayerFeature::Omitted) => continue,
+                    Some(LayerFeature::Shape { land }) => land,
+                    None => default,
+                };
+                if unique.is_some_and(|prev| prev != layer_land) {
+                    return None;
+                }
+                unique = Some(layer_land);
+            }
+            unique?
+        }
+    };
+    Some((land.center(p.center)?, land.geometry))
 }
 
 /// A courtyard edge needs a sole graphic rectangle, no courtyard artwork, and exact quarter turns.
@@ -108,29 +148,29 @@ pub(super) fn resolve(resolver: &Resolver<'_>, reference: &Reference) -> Option<
     if !key.matches(fp) {
         return None;
     }
-    let corners = |p: &RectPad| rectangle_points(fp, p.center, p.width_nm, p.height_nm, p.rotation);
+    let corners = |center: Point, land: LandGeometry| rectangle_points(fp, center, land.width_nm, land.height_nm, land.rotation);
     match reference {
         Reference::Origin { .. } => Some(Witness::Point { at: Point { x_nm: fp.x_nm, y_nm: fp.y_nm } }),
         Reference::PadCenter { pad, .. } => Some(Witness::Point { at: fp.pad_position(PinNumber::new(pad)?, board)? }),
         Reference::PadCorner { pad: number, corner, .. } => {
-            let p = pad(board, fp, number)?;
+            let (center, land) = pad_land(board, fp, pad(board, fp, number)?)?;
             let index = match corner {
                 Corner::Ll => 3,
                 Corner::Lr => 2,
                 Corner::Ur => 1,
                 Corner::Ul => 0,
             };
-            (p.shape == PadShape::Rectangle).then(|| Witness::Point { at: corners(p)[index] })
+            (land.shape == PadShape::Rectangle).then(|| Witness::Point { at: corners(center, land)[index] })
         }
         Reference::PadEdge { pad: number, side, .. } => {
-            let p = pad(board, fp, number)?;
+            let (center, land) = pad_land(board, fp, pad(board, fp, number)?)?;
             if !fp.rotation.is_multiple_of(90)
-                || !p.rotation.is_multiple_of(90)
-                || !matches!(p.shape, PadShape::Rectangle | PadShape::RoundedRectangle)
+                || !land.rotation.is_multiple_of(90)
+                || !matches!(land.shape, PadShape::Rectangle | PadShape::RoundedRectangle)
             {
                 return None;
             }
-            segment(corners(p), *side, p.corner_radius_nm)
+            segment(corners(center, land), *side, land.corner_radius_nm)
         }
         Reference::CourtyardEdge { rect, side, .. } => {
             let (index, graphic) = courtyard(board, fp)?;
@@ -277,6 +317,23 @@ pub(super) fn same_address_pad_binding_change(previous: &Project, final_resolver
     (old != new).then(|| PadBindingChange { old: own(old), new: own(new) })
 }
 
+/// Normalize legacy opposite-face and per-layer padstack fields so equivalent copper/aperture
+/// definitions compare equal regardless of copper override ordering or legacy encoding.
+fn normalized_pad_stack(pad: &RectPad) -> Option<PadStack> {
+    if let Some(stack) = pad.pad_stack.as_deref() {
+        let mut normalized = stack.clone();
+        normalized.copper.sort_by_key(|entry| entry.layer);
+        return Some(normalized);
+    }
+    pad.opposite_copper.map(|geometry| PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Opposite,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+        }],
+        ..PadStack::default()
+    })
+}
+
 /// Compare physical land semantics across definition revisions, independently of
 /// position and rotation. The caller separately checks terminal binding.
 fn same_land(previous: &Project, candidate: &Project, a: &Footprint, b: &Footprint, number: &str) -> bool {
@@ -285,8 +342,9 @@ fn same_land(previous: &Project, candidate: &Project, a: &Footprint, b: &Footpri
     match (old, new) {
         (Some(p), Some(q)) => {
             let layers = |project: &Project, copper: CopperBinding, bottom| CopperLayers::resolve(project.board.setup.as_ref(), copper, bottom);
-            (p.shape, p.width_nm, p.height_nm, p.corner_radius_nm, p.copper, p.drill_nm)
-                == (q.shape, q.width_nm, q.height_nm, q.corner_radius_nm, q.copper, q.drill_nm)
+            (p.shape, p.width_nm, p.height_nm, p.corner_radius_nm, p.copper, p.drill_nm, p.plated_slot)
+                == (q.shape, q.width_nm, q.height_nm, q.corner_radius_nm, q.copper, q.drill_nm, q.plated_slot)
+                && normalized_pad_stack(p) == normalized_pad_stack(q)
                 && layers(previous, p.copper, a.bottom) == layers(candidate, q.copper, b.bottom)
         }
         (None, None) => a.library.is_none() && b.library.is_none(),

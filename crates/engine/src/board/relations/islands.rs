@@ -17,6 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
     Land(String, String),

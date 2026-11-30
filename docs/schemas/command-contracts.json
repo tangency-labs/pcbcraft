@@ -10348,6 +10348,48 @@
                   "params"
                 ],
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "const": "pcb.set_pad_properties"
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "board": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9_+\\-]{1,8}$",
+                        "type": "string"
+                      },
+                      "properties": {
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad",
+                      "properties"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "command",
+                  "params"
+                ],
+                "type": "object"
               }
             ]
           },
