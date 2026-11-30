@@ -355,7 +355,7 @@ impl Camera {
             let direction = b - a;
             if uncovered.contains(a)
                 || uncovered.contains(b)
-                || (a != b && {
+                || (a != b && uncovered.intersects(Rect::from_two_pos(a, b)) && {
                     let unit = direction.normalized();
                     uncovered.intersects_ray(a, unit) && uncovered.intersects_ray(b, -unit)
                 })
@@ -866,6 +866,26 @@ mod tests {
         camera.reveal_bounds(outside);
         assert_eq!(camera.offset, before);
         assert_eq!(camera.zoom, 2.0);
+    }
+
+    /// Finite spans crossing the viewport stay in place. Axis-parallel spans wholly
+    /// outside it must still be revealed even if their infinite lines span the same axes.
+    #[test]
+    fn net_reveal_distinguishes_crossing_and_offscreen_parallel_segments() {
+        for (crossing, outside) in [
+            ([pos2(-200., 0.), pos2(200., 0.)], [pos2(-200., 200.), pos2(200., 200.)]),
+            ([pos2(0., -200.), pos2(0., 200.)], [pos2(200., -200.), pos2(200., 200.)]),
+        ] {
+            let mut camera = Camera { uncovered: Some(Rect::from_min_max(pos2(-100., -100.), pos2(100., 100.))), ..Camera::default() };
+            let crossing = crossing.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let outside = outside.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let (offset, zoom) = (camera.offset, camera.zoom);
+            camera.reveal_net_segments([crossing]);
+            assert_eq!(camera.offset, offset);
+            camera.reveal_net_segments([outside]);
+            assert_ne!(camera.offset, offset);
+            assert_eq!(camera.zoom, zoom);
+        }
     }
 
     /// A second report reveal replaces the first even before the canvas geometry settles.

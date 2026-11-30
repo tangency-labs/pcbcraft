@@ -504,3 +504,61 @@ fn net_counterparts_keep_identically_named_board_groups_distinct() {
     assert_eq!(merged.board_to_schematic(0), PendingUpdate);
     assert_eq!(merged.board_to_schematic(1), PendingUpdate);
 }
+
+/// A new unnamed stub with multiple desired lands will be captured by Update PCB.
+/// An unnamed stub on a single land has no board counterpart.
+#[test]
+fn net_counterparts_report_only_capturable_unnamed_singletons_pending() {
+    use crate::{
+        board::view::NetCounterpart::{PendingUpdate, Unavailable},
+        schematic::GRID_NM,
+    };
+    let mut session = initialized();
+    let mut footprint: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    let mut extra = footprint["pads"][0].clone();
+    extra["number"] = json!("3");
+    extra["center"] = json!({"x_nm":0,"y_nm":3_000_000});
+    footprint["pads"].as_array_mut().unwrap().push(extra);
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":"three-pad","documents":{
+                "library.json":include_str!("../../../../../examples/native-parts/library.json"),
+                "footprints/three.json":footprint.to_string()
+            }}),
+        )
+        .unwrap();
+    let component = session.project().unwrap().symbols()[0].component_id();
+    session
+        .apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"parts-demo",
+        "definition":"resistor-0603","definition_revision":1,"mapping":{"1":["1","3"],"2":"2"},
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let symbol = &session.project().unwrap().symbols()[0];
+    let terminals = symbol.terminals();
+    for (terminal, at) in terminals.iter().zip(symbol.pins()) {
+        session
+            .apply(
+                crate::DRAW_WIRE,
+                &json!({"from":terminal.inspect(),
+            "to":{"x_nm":at.x_nm,"y_nm":at.y_nm+2*GRID_NM},"bends":[],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.project().unwrap();
+    let graph = project.borrowed_electrical_connectivity();
+    let probe = project.boards().next().unwrap().net_counterparts();
+    for (&terminal, expected) in terminals.iter().zip([PendingUpdate, Unavailable]) {
+        let index = graph.net_index_for(terminal).unwrap();
+        assert!(graph.net_names(index).is_empty());
+        assert_eq!(probe.schematic_to_board(index), expected);
+    }
+    let proposed = Baseline::proposed(project, &Baseline::current_choices(project), capture_source(project).unwrap()).unwrap();
+    assert_eq!(proposed.nets.len(), 1);
+    assert_eq!(proposed.nets[0].terminals[0].terminal, "1");
+    assert_eq!(proposed.nets[0].accepted_origin(), Some(NetOrigin::Schematic));
+}

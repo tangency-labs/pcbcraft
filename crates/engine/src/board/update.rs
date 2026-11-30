@@ -236,6 +236,12 @@ fn primary_quantity_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Value::deserialize(deserializer).map(Some)
 }
 
+/// Board updates retain groups with multiple physical terminals or a singleton which
+/// has an authored net name or multiple mapped lands.
+pub(crate) fn includes_schematic_net(terminal_count: usize, named: bool, multiple_lands: impl FnOnce() -> bool) -> bool {
+    terminal_count >= 2 || (terminal_count == 1 && (named || multiple_lands()))
+}
+
 /// The accepted origin of a board net, distinct from its name or current schematic match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,10 +358,14 @@ impl Baseline {
             let mut terminals: Vec<_> = terminals.iter().filter_map(|pin| terminal_keys.get(pin).cloned()).collect();
             terminals.sort();
             terminals.dedup();
-            let multiple_lands = terminals.iter().any(|terminal| {
-                desired.get(&terminal.component).and_then(|package| package.mapping.get(&terminal.terminal)).is_some_and(|pads| pads.pads().len() > 1)
-            });
-            if terminals.len() >= 2 || (!terminals.is_empty() && (!graph.net_names(index).is_empty() || multiple_lands)) {
+            if includes_schematic_net(terminals.len(), !graph.net_names(index).is_empty(), || {
+                terminals.first().is_some_and(|terminal| {
+                    desired
+                        .get(&terminal.component)
+                        .and_then(|package| package.mapping.get(&terminal.terminal))
+                        .is_some_and(|pads| pads.pads().len() > 1)
+                })
+            }) {
                 let names = graph.net_names(index).to_vec();
                 let origin = (terminals.len() == 1 && names.is_empty()).then_some(NetOrigin::Schematic);
                 nets.push(NetState { terminals, names, display_name: Some(graph.net_name(index)), origin });

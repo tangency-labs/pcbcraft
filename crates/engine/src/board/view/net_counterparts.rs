@@ -3,7 +3,7 @@
 use super::BoardView;
 use crate::{
     Project,
-    board::update::{NetOrigin, TerminalKey},
+    board::update::{NetOrigin, TerminalKey, includes_schematic_net},
     schematic::wiring::Connectivity,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,7 +86,9 @@ impl BoardView<'_> {
                         results.board[accepted] = NetCounterpart::PendingUpdate;
                     }
                 }
-            } else if terminals.len() >= 2 || !terminals.is_empty() && !graph.net_names(index).is_empty() {
+            } else if includes_schematic_net(terminals.len(), !graph.net_names(index).is_empty(), || {
+                terminals.first().is_some_and(|terminal| has_multiple_desired_lands(project, terminal))
+            }) {
                 results.schematic[index] = NetCounterpart::PendingUpdate;
             }
         }
@@ -97,6 +99,18 @@ impl BoardView<'_> {
         }
         results
     }
+}
+
+/// Use the same package priority as the update preview. Explicit assignments win over
+/// the placed package. Legacy footprints without a map can only have one land per pin.
+fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool {
+    let board = &project.board;
+    let mapping = if let Some(assignment) = board.assignments.get(&terminal.component) {
+        Some(&assignment.mapping)
+    } else {
+        board.by_component.get(&terminal.component).and_then(|&index| board.footprints().get(index)).and_then(|footprint| footprint.mapping.as_ref())
+    };
+    mapping.and_then(|mapping| mapping.get(&terminal.terminal)).is_some_and(|pads| pads.pads().len() > 1)
 }
 
 /// Strip schematic-only components and deduplicate shared unit appearances using the same
