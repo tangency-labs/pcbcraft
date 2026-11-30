@@ -729,3 +729,95 @@ fn a_net_locality_scale_65k_copper_edit_bench() {
         assert!(commit_ms < 50.0, "editor-thread commit took {commit_ms:.3} ms on {TRACKS} tracks ({mode})");
     }
 }
+
+/// Metadata-only copper edits (`pcb.set_copper_locked` on tracks or vias, and `pcb.set_test_point`
+/// on vias or pads) must commit on a pre-existing shorted relation island without marking physical
+/// or electrical changes, while physical move/delete of the same track or via still refuses with
+/// `affected_short`.
+#[test]
+fn a_net_locality_metadata_only_copper_edits_commit_in_shorted_relation_island() {
+    use crate::board::test_points::Sides;
+
+    let mut s = bridged_split_with(Bridge::Pads, |s, at| {
+        let layer = copper_layers(s)[0];
+        let end = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
+        route(s, layer, &[at, end]).unwrap();
+        run(s, crate::ADD_VIA, json!({"at": end})).unwrap();
+    });
+    let track_id = view(&s).tracks()[0].id;
+    let via_id = view(&s).vias()[0].id;
+    let violations = shorts(&s, 0);
+    assert_eq!(violations.len(), 1);
+    let named: Vec<(String, String)> =
+        violations[0].items.iter().filter_map(|item| item.split_once(':').map(|(fp, pad)| (fp.into(), pad.into()))).collect();
+    assert_eq!(named.len(), 2);
+    let copper = view(&s).copper().unwrap();
+    let island = copper.pads[&(named[0].0.clone(), named[0].1.clone())];
+    assert_eq!(copper.tracks[&track_id], island);
+    assert_eq!(copper.vias[&via_id], island);
+
+    let fp_index = view(&s).footprints().position(|f| f.id == named[0].0).unwrap();
+    let reference = pick(&mut s, fp_index, "fp.origin", None);
+    add(&mut s, "aligned", origin(), reference);
+    let board = view(&s).target.board;
+
+    // 1. Track lock and unlock commit via the fast path with zero island builds or markings.
+    for locked in [true, false] {
+        let rev = s.revision();
+        let (res, ops) = trace_final_pads(|| run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"tracks":[track_id],"locked":locked})));
+        res.unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert_eq!(view(&s).tracks()[0].locked, locked);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
+    }
+
+    // 2. Via lock and unlock commit via the fast path with zero island builds or markings.
+    for locked in [true, false] {
+        let rev = s.revision();
+        let (res, ops) = trace_final_pads(|| run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"vias":[via_id],"locked":locked})));
+        res.unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert_eq!(view(&s).vias()[0].locked, locked);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
+    }
+
+    // 3. Via test-point set and clear commit via the fast path with zero island builds or markings.
+    for (sides, expected) in [(json!("top"), Some(Sides::Top)), (json!(null), None)] {
+        let rev = s.revision();
+        let (res, ops) = trace_final_pads(|| {
+            run(&mut s, crate::SET_TEST_POINT, json!({"board":board,"target":{"kind":"via","via":via_id},"purpose":"assembly","sides":sides}))
+        });
+        res.unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert_eq!(view(&s).vias()[0].test_points.assembly, expected);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
+    }
+
+    // 4. Pad test-point set and clear on the shorted footprint also commit without marking.
+    for sides in [json!("top"), json!(null)] {
+        let rev = s.revision();
+        let (res, ops) = trace_final_pads(|| {
+            run(
+                &mut s,
+                crate::SET_TEST_POINT,
+                json!({"board":board,"target":{"kind":"pad","footprint":named[0].0,"pad":named[0].1},"purpose":"fabrication","sides":sides}),
+            )
+        });
+        res.unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
+    }
+
+    // 5. Physical move and delete on the same track and via still refuse atomically with affected_short.
+    for (cmd, params) in [
+        (crate::MOVE_TRACKS, json!({"board":board,"tracks":[track_id],"dx_nm":50_000_000,"dy_nm":50_000_000})),
+        (crate::DELETE_TRACKS, json!({"board":board,"tracks":[track_id]})),
+        (crate::MOVE_TRACKS, json!({"board":board,"vias":[via_id],"dx_nm":50_000_000,"dy_nm":50_000_000})),
+        (crate::DELETE_TRACKS, json!({"board":board,"vias":[via_id]})),
+    ] {
+        let (err, ops) = trace(|| unchanged(&mut s, |s| run(s, cmd, params.clone())));
+        assert_eq!(err.details()["reason"], "affected_short", "{cmd}: {err:?}");
+        assert!(ops.iter().any(|op| matches!(op, Op::Marked { physical: true, .. })), "{cmd}: {ops:?}");
+    }
+    assert_eq!(shorts(&s, 0)[0].items, violations[0].items);
+}
