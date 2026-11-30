@@ -53,13 +53,19 @@ fn stem_of(file: &str) -> &str {
 /// When the destination already holds a revision of the same record, its stem is reused so all
 /// revisions sort together (the highest existing revision decides if stems differ). Otherwise the
 /// stem comes from `name`; when another record in the same directory already uses that stem,
-/// `-2`, `-3`, … is appended. Without a destination the plain name stem is used.
+/// `-2`, `-3`, … is appended. Without a destination the plain name stem is used. A reused stem
+/// too long for the 128-character document-name limit falls back to the name stem.
 pub fn path(destination: Option<&NativeSource>, kind: Kind, id: &str, name: &str, revision: u32) -> String {
     let directory = directory(kind);
     let items = destination.map(NativeSource::items).unwrap_or_default();
     let in_directory = || items.iter().filter(|item| item.file.split_once('/').is_some_and(|(dir, _)| dir == directory));
-    let stem = match in_directory().filter(|item| item.key.kind == kind && item.key.id == id).max_by_key(|item| item.key.revision) {
-        Some(existing) => stem_of(&existing.file).to_owned(),
+    let existing = in_directory()
+        .filter(|item| item.key.kind == kind && item.key.id == id)
+        .max_by_key(|item| item.key.revision)
+        .map(|item| stem_of(&item.file))
+        .filter(|stem| format!("{stem}-r{revision}.json").len() <= 128);
+    let stem = match existing {
+        Some(existing) => existing.to_owned(),
         None => {
             let taken: std::collections::BTreeSet<String> = in_directory().map(|item| stem_of(&item.file).to_ascii_lowercase()).collect();
             let base = slug(name);
