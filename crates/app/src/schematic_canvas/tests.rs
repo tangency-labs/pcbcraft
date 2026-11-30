@@ -39,10 +39,65 @@ fn symbol_body_fill_is_painted_behind_earlier_strokes() {
         })
         .collect();
     let [body, ink] = paths.as_slice() else { panic!("expected symbol body and ink") };
-    let expected_fill = egui::Color32::BLACK.lerp_to_gamma(Tokens::get().text, 0.18);
-    assert_ne!(expected_fill, egui::Color32::BLACK);
-    assert_eq!(body.fill, expected_fill);
+    // Background fill uses the shared symbol-body colour, not the surface under the symbol (#732).
+    assert_eq!(body.fill, Tokens::get().symbol_body);
+    assert_ne!(body.fill, egui::Color32::BLACK);
     assert!(!ink.closed);
+}
+
+/// Lettering anchored on a Solid fill is drawn in the surface colour, so a pin name over a
+/// Solid body stays readable; lettering beside the fill keeps the ink (#732).
+#[test]
+fn lettering_on_a_solid_fill_uses_the_surface_colour() {
+    use pcbcraft_engine::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::TextAlign,
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-2_540_000, -2_540_000), max: point(2_540_000, 2_540_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let (ink, surface) = (egui::Color32::WHITE, egui::Color32::from_rgb(10, 20, 30));
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    paint_symbol(
+        &ctx.layer_painter(egui::LayerId::background()),
+        vec![solid, text(0), text(10_160_000)],
+        pos2(200., 200.),
+        20.,
+        0,
+        false,
+        Stroke::new(1., ink),
+        surface,
+    );
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    // Open stroked paths are the lettering; split them by which side of the fill they lie on.
+    let fill_right = 200. + 2.54 / 2.54 * 20. * 2.;
+    let (mut inside, mut outside) = (Vec::new(), Vec::new());
+    for shape in &output.shapes {
+        if let egui::Shape::Path(path) = &shape.shape
+            && !path.closed
+        {
+            let color = match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => color,
+                _ => continue,
+            };
+            if path.points.iter().all(|p| p.x < fill_right) { inside.push(color) } else { outside.push(color) }
+        }
+    }
+    assert!(!inside.is_empty() && !outside.is_empty(), "lettering inside and beside the fill");
+    assert!(inside.iter().all(|c| *c == surface), "lettering on the Solid fill: {inside:?}");
+    assert!(outside.iter().all(|c| *c == ink), "lettering beside the fill: {outside:?}");
 }
 
 /// The rendered LED labels stay outside its strokes at every quarter turn and at

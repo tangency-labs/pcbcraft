@@ -68,6 +68,25 @@ impl Page {
         });
     }
 
+    /// Switch the stroke colour used by the stroked lettering glyphs between paper white
+    /// (`true`, for lettering on a Solid fill) and the black ink. Callers switch back to black
+    /// right after the lettering, so later paths keep the black ink.
+    pub(super) fn stroke_white(&mut self, white: bool) {
+        self.ink.push_str(if white {
+            "1 G
+"
+        } else {
+            "0 G
+"
+        });
+    }
+
+    /// The page's content stream so far, for tests that check emitted operators.
+    #[cfg(test)]
+    pub(super) fn ink(&self) -> &str {
+        &self.ink
+    }
+
     /// Measure a single line with the same advances used in the emitted font.
     pub(super) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;

@@ -1567,8 +1567,9 @@ fn body(definition: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored
 }
 
 /// Draw the symbol's library strokes around its center, with one grid step of `step` points,
-/// turned with the symbol. `background` is the colour of the surface under the symbol, which
-/// background-filled library graphics take: see [`surface_at`].
+/// turned with the symbol. Background-filled library graphics take the shared symbol-body
+/// colour. `background` is the colour of the surface under the symbol (see [`surface_at`]);
+/// lettering anchored on one of the symbol's Solid fills is drawn in it, so it stays readable.
 /// Part instance fields are drawn separately so their layout never changes the body or pins.
 #[allow(clippy::too_many_arguments)]
 fn paint_symbol(
@@ -1590,11 +1591,20 @@ fn paint_symbol(
     let is_background =
         |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
     // Body fills sit behind the symbol's ink even when the source lists them later.
-    let fill = background.lerp_to_gamma(Tokens::get().text, 0.18);
+    let fill = Tokens::get().symbol_body;
+    // Lettering anchored on a Solid fill is drawn in the surface colour so it stays readable (#732).
+    let solids: Vec<&pcbcraft_engine::library_graphics::Graphic> = graphics
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Graphic(graphic) => Some(graphic),
+            _ => None,
+        })
+        .collect();
+    let lettering = |at: Point| if pcbcraft_engine::library_graphics::on_solid_fill(solids.iter().copied(), at) { background } else { color };
     for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
         match shape {
             Shape::Graphic(graphic) => {
-                if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
+                if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry {
                     if step < theme::SCHEMATIC_MIN_GRID_SPACING {
                         continue;
                     }
@@ -1604,7 +1614,7 @@ fn paint_symbol(
                         &text,
                         |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
                         step / GRID,
-                        color,
+                        lettering(*at),
                         fill,
                     );
                 } else {
@@ -1625,7 +1635,7 @@ fn paint_symbol(
             }
             Shape::Text(at, text, align) => {
                 if let Some(font) = drawing_text_font(step) {
-                    pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font, color);
+                    pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font, lettering(*at));
                 }
             }
         }

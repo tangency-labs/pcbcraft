@@ -402,8 +402,13 @@ impl Document {
                             Fill::Background => "Background fill",
                         })
                         .show_ui(ui, |ui| {
-                            for (value, label) in [(Fill::None, "Unfilled"), (Fill::Solid, "Solid fill"), (Fill::Background, "Background fill")] {
-                                ui.selectable_value(&mut self.drawing_fill, value, label);
+                            // Name the intended use of each fill, Background above all for symbol bodies (#732).
+                            for (value, label, tip) in [
+                                (Fill::None, "Unfilled", "Outline only"),
+                                (Fill::Solid, "Solid fill", "Filled with the drawing ink, for small marks such as arrows and dots"),
+                                (Fill::Background, "Background fill", "Filled with the symbol body colour; use this for symbol bodies"),
+                            ] {
+                                ui.selectable_value(&mut self.drawing_fill, value, label).on_hover_text(tip);
                             }
                         })
                         .response
@@ -1247,15 +1252,25 @@ impl Document {
             .iter()
             .filter(|(_, p)| !is_courtyard(p) && filled(p))
             .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
+        // Lettering anchored on one of these Solid fills is drawn in the canvas colour (#732).
+        let graphics: Vec<&pcbcraft_engine::library_graphics::Graphic> = item
+            .objects
+            .values()
+            .filter_map(|p| match p {
+                Primitive::Graphic { graphic } => Some(graphic),
+                _ => None,
+            })
+            .collect();
+        let graphics = graphics.as_slice();
         let is_moving = |id: &u64| replaced.contains(id);
         // A resize preview replaces exactly one object, so it is painted in that object's place
         // and keeps the fill ordering; only its handles go to the foreground below.
         let resized_in_place = resizing.filter(|_| preview.len() == 1);
         for (id, p) in objects {
             if resized_in_place == Some(*id) {
-                paint(&painter, &preview[0], &self.camera, area, true);
+                paint(&painter, &preview[0], &self.camera, area, true, graphics);
             } else if (path_preview != Some(*id) && !is_moving(id)) || preview.is_empty() {
-                paint(&painter, p, &self.camera, area, self.selection.contains(id));
+                paint(&painter, p, &self.camera, area, self.selection.contains(id), graphics);
                 if self.selected == Some(*id)
                     && let Some(path) = DefinitionPath::of(p)
                 {
@@ -1266,12 +1281,12 @@ impl Document {
         if self.show_courtyard {
             for (id, p) in item.objects.iter().filter(|(_, p)| is_courtyard(p)) {
                 if !is_moving(id) || preview.is_empty() {
-                    paint(&painter, p, &self.camera, area, self.selection.contains(id));
+                    paint(&painter, p, &self.camera, area, self.selection.contains(id), graphics);
                 }
             }
         }
         for p in preview.iter().filter(|_| resized_in_place.is_none()) {
-            paint(&painter, p, &self.camera, area, true);
+            paint(&painter, p, &self.camera, area, true, graphics);
             if path_preview.is_some()
                 && let Some(path) = DefinitionPath::of(p)
             {
@@ -1411,8 +1426,31 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
+/// Symbol ink for `graphic`, or the canvas colour for lettering anchored on one of the drawing's
+/// Solid fills, so pin names and numbers over a Solid body stay readable (#732).
+fn lettering_ink(graphic: &pcbcraft_engine::library_graphics::Graphic, graphics: &[&pcbcraft_engine::library_graphics::Graphic]) -> egui::Color32 {
+    let t = Tokens::get();
+    match &graphic.geometry {
+        pcbcraft_engine::library_graphics::Geometry::Text { at, .. }
+            if pcbcraft_engine::library_graphics::on_solid_fill(graphics.iter().copied(), *at) =>
+        {
+            t.canvas
+        }
+        _ => t.canvas_ink,
+    }
+}
+
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
-fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect, selected: bool) {
+/// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
+/// the drawing's Solid fills (`graphics`) is drawn in the canvas colour so it stays readable.
+fn paint(
+    painter: &egui::Painter,
+    primitive: &Primitive,
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    selected: bool,
+    graphics: &[&pcbcraft_engine::library_graphics::Graphic],
+) {
     let t = Tokens::get();
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1425,7 +1463,9 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
         })
     };
     match primitive {
-        Primitive::Graphic { graphic } => crate::definition_graphics::paint(painter, graphic, at, scale, t.canvas_ink, t.canvas),
+        Primitive::Graphic { graphic } => {
+            crate::definition_graphics::paint(painter, graphic, at, scale, lettering_ink(graphic, graphics), t.symbol_body)
+        }
         Primitive::Artwork { artwork } => {
             let ink = match artwork.purpose {
                 GraphicPurpose::Silkscreen => t.board_ink,
@@ -1436,7 +1476,7 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
-                crate::definition_graphics::paint(painter, &graphic, at, scale, t.canvas_ink, t.canvas);
+                crate::definition_graphics::paint(painter, &graphic, at, scale, lettering_ink(&graphic, graphics), t.symbol_body);
             }
             if selected {
                 painter.circle_stroke(at(*point), authoring::PIN_RADIUS, authoring::selection_stroke());
@@ -1472,7 +1512,7 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
                 },
                 text,
                 egui::FontId::proportional(t.font_body),
-                t.canvas_ink,
+                if pcbcraft_engine::library_graphics::on_solid_fill(graphics.iter().copied(), *point) { t.canvas } else { t.canvas_ink },
             );
         }
         Primitive::Polyline { points } => {
@@ -1646,6 +1686,29 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Lettering anchored on a Solid fill uses the canvas colour; beside it, or on a
+    /// Background fill, it keeps the symbol ink (#732).
+    #[test]
+    fn lettering_on_a_solid_fill_uses_the_canvas_colour() {
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let t = Tokens::get();
+        let rect = |fill| Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -2_540_000, y_nm: -2_540_000 }, max: Point { x_nm: 2_540_000, y_nm: 2_540_000 } },
+            stroke_nm: 100_000,
+            fill,
+        };
+        let text = |x_nm| Graphic {
+            geometry: Geometry::Text { at: Point { x_nm, y_nm: 0 }, text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        };
+        let (solid, body) = (rect(Fill::Solid), rect(Fill::Background));
+        assert_eq!(lettering_ink(&text(0), &[&solid]), t.canvas);
+        assert_eq!(lettering_ink(&text(10_160_000), &[&solid]), t.canvas_ink);
+        assert_eq!(lettering_ink(&text(0), &[&body]), t.canvas_ink);
+        assert_eq!(lettering_ink(&solid, &[&solid]), t.canvas_ink, "the fill itself keeps the ink");
+    }
+
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
     #[test]
     fn pad_stack_bounds_include_drill_without_mounting_copper() {

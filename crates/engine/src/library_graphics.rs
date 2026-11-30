@@ -255,11 +255,55 @@ impl Graphic {
     }
 }
 
+/// Whether `point` lies inside one of the closed Solid fills among `graphics`, in the same
+/// local coordinates. Renderers draw lettering anchored there in the surface colour instead of
+/// the ink, so pin names and numbers stay readable on a Solid fill (#732). Open paths, text and
+/// other fills never count; a point exactly on an outline may fall either way.
+pub fn on_solid_fill<'a>(graphics: impl IntoIterator<Item = &'a Graphic>, point: Point) -> bool {
+    graphics
+        .into_iter()
+        .filter(|graphic| graphic.fill == Fill::Solid && graphic.closed())
+        .flat_map(Graphic::paths)
+        .any(|polygon| contains(&polygon, point))
+}
+
+/// Even-odd point-in-polygon test; a repeated closing vertex is harmless.
+fn contains(polygon: &[Point], point: Point) -> bool {
+    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+    let mut inside = false;
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
+    }
+    /// Only closed Solid fills count, for rectangles, circles and closed polylines alike.
+    #[test]
+    fn on_solid_fill_finds_points_inside_closed_solid_fills_only() {
+        let fill = |geometry, fill| Graphic { geometry, stroke_nm: 100_000, fill };
+        let rect = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Solid);
+        assert!(on_solid_fill([&rect], p(500, 500)));
+        assert!(!on_solid_fill([&rect], p(1_500, 500)));
+        let circle = fill(Geometry::Circle { center: p(0, 0), radius_nm: 1_000 }, Fill::Solid);
+        assert!(on_solid_fill([&circle], p(100, -200)));
+        assert!(!on_solid_fill([&circle], p(900, 900)));
+        let triangle = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: true }, Fill::Solid);
+        assert!(on_solid_fill([&triangle], p(200, 200)));
+        assert!(!on_solid_fill([&triangle], p(800, 800)));
+        for other in [Fill::None, Fill::Background] {
+            assert!(!on_solid_fill([&fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, other)], p(500, 500)));
+        }
+        let open = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: false }, Fill::Solid);
+        assert!(!on_solid_fill([&open], p(200, 200)));
     }
     /// Extreme/unfilled/concave geometry is rejected before renderer-specific tessellation.
     #[test]

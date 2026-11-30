@@ -825,3 +825,81 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
 }
+
+/// Lettering anchored on one of a symbol's Solid fills prints in paper white, and lettering
+/// beside the fill stays black, so pin names on a Solid body stay readable (#732).
+#[test]
+fn lettering_on_a_solid_fill_prints_white() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = &sheet.symbols()[0];
+    let mut page = Drawing::new(sheet.page().unwrap());
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-2_540_000, -2_540_000), max: point(2_540_000, 2_540_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let shapes = [solid, text(0), text(10_160_000)];
+    let graphics: Vec<&Graphic> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Graphic(graphic) => Some(graphic),
+            _ => None,
+        })
+        .collect();
+    let mut bounds = [0; 2];
+    for shape in &shapes {
+        draw_shape(&mut page, symbol, shape, &graphics, &mut bounds).unwrap();
+    }
+    let ink = page.pdf.ink();
+    assert_eq!(
+        ink.matches(
+            "1 G
+"
+        )
+        .count(),
+        1,
+        "{ink}"
+    );
+    assert_eq!(
+        ink.matches(
+            "BT
+"
+        )
+        .count(),
+        2,
+        "{ink}"
+    );
+    let white = ink
+        .split(
+            "1 G
+",
+        )
+        .nth(1)
+        .unwrap()
+        .split(
+            "0 G
+",
+        )
+        .next()
+        .unwrap();
+    assert_eq!(
+        white
+            .matches(
+                "BT
+"
+            )
+            .count(),
+        1,
+        "only the lettering on the fill is white: {ink}"
+    );
+}

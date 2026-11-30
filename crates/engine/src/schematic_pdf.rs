@@ -154,6 +154,19 @@ impl Drawing {
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
     }
 
+    /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
+    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        if knockout {
+            self.pdf.stroke_white(true);
+        }
+        let result = self.text(at, height, degrees, align, text);
+        if knockout {
+            self.pdf.stroke_white(false);
+        }
+        result
+    }
+
     /// Render a vector circle with the same bounded polyline projection as authored graphics.
     fn circle(&mut self, center: Point, radius_nm: i64, fill: Fill) {
         let graphic = Graphic { geometry: Geometry::Circle { center, radius_nm }, stroke_nm: STROKE_NM, fill };
@@ -203,8 +216,16 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
 fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
-    for shape in sheet.symbol_graphics(symbol) {
-        draw_shape(page, symbol, &shape, &mut bounds)?;
+    let shapes = sheet.symbol_graphics(symbol);
+    let graphics: Vec<&Graphic> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Graphic(graphic) => Some(graphic),
+            _ => None,
+        })
+        .collect();
+    for shape in &shapes {
+        draw_shape(page, symbol, shape, &graphics, &mut bounds)?;
     }
     let Some(part) = sheet.component(symbol) else { return Ok(()) };
     let reference = symbol.display_reference(part.reference());
@@ -278,7 +299,10 @@ pub(crate) fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point
 }
 
 /// Reuse physical graphics polylines, but keep all lettering as PDF text rather than outlining it.
-fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+/// Lettering anchored on one of the symbol's Solid fills (`graphics`) is printed white, so pin
+/// names and numbers stay readable on the fill.
+fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, graphics: &[&Graphic], bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+    let on_solid = |at: Point| crate::library_graphics::on_solid_fill(graphics.iter().copied(), at);
     let mut path = |local: &[Point], width_nm, closed, fill| {
         let path = local.iter().map(|&p| posed(symbol, p)).inspect(|p| {
             bounds[0] = bounds[0].min(p.y_nm);
@@ -302,13 +326,13 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bound
                 (0, true) | (2, false) => reverse_align(*align),
                 _ => *align,
             };
-            page.text(posed(symbol, *at), LABEL_NM, 0, align, text)?;
+            page.knockout_text(on_solid(*at), posed(symbol, *at), LABEL_NM, 0, align, text)?;
         }
         Shape::Graphic(graphic) => {
             if let Geometry::Text { at, text, height_nm, rotation, align } = &graphic.geometry {
                 let local = if symbol.is_mirrored() { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
                 let (degrees, align) = upright(local - 90 * i32::from(symbol.turns()), *align);
-                page.text(posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
+                page.knockout_text(on_solid(*at), posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
             } else {
                 for line in graphic.paths() {
                     path(&line, graphic.stroke_nm, graphic.closed(), graphic.fill);
