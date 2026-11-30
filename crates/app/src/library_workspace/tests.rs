@@ -134,6 +134,110 @@ fn adoption_review_is_refused_during_a_folder_operation() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// A remembered writable folder that no longer loads (here it was moved away) cannot be
+/// deleted, while Relocate and Remove stay available to find it again or forget it (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
+    /// Copy the example library so the test can move it away.
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    /// Run frames until the folder worker has reported.
+    fn settle(h: &mut Harness<'static, PcbApp>) {
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run();
+        }
+        h.run();
+    }
+    let mut h = fixture(1800.);
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("library");
+    copy(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &folder);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("remembered".into(), folder.to_str().unwrap().into(), &ctx, generation).unwrap();
+    settle(&mut h);
+    let writable = |h: &Harness<'static, PcbApp>| h.state().library_sources.registered.iter().any(|r| r.source == "remembered" && r.writable);
+    assert!(writable(&h));
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("remembered".into());
+    h.run();
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
+    std::fs::rename(&folder, root.path().join("moved")).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(writable(&h), "the saved registration still says writable");
+    let reason = "Delete library: This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+}
+
+/// A disabled Sources tool names why, after its own name, in its tooltip and accessible
+/// name (#728): a folder
+/// that did not load can only be removed, a library loaded without a folder has nothing to
+/// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
+/// no folder actions. Hovering the disabled Delete library shows the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_source_actions_name_their_reason() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "empty-folder");
+    let failed = "Delete library: This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(failed).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    h.get_by_label(failed).hover();
+    h.run();
+    assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label("Delete library: Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Relocate: Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(h.get_by_label("Delete library: This library folder is read-only").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Built-in libraries are read-only")).accesskit_node().is_disabled());
+    }
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Wait for the current library operation to finish")).accesskit_node().is_disabled());
+    }
+}
+
 /// The review is keyboard operable: Space selects, Tab moves to Preview and Apply, Enter acts.
 #[test]
 fn adoption_review_is_keyboard_operable() {
