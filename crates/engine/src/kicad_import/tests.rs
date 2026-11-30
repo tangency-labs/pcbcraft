@@ -4,6 +4,23 @@ use crate::persistence::{decode_documents, encode_documents};
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
 #[test]
+fn imported_filled_arc_keeps_its_solid_segment() {
+    use crate::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Shape,
+    };
+    let source = file(&place("T:Tri", "Q1", 20., 20., 0, "")).replace(
+        "(rectangle (start -1.27 -1.27) (end 1.27 1.27))",
+        "(arc (start -1 0) (mid 0 1) (end 1 0) (stroke (width 0.2)) (fill (type outline)))",
+    );
+    let imported = import(&source, "Filled segment").unwrap();
+    assert!(imported.project.symbols()[0].unit_definition().graphics().iter().any(|shape| matches!(
+        shape, Shape::Graphic(Graphic { geometry: Geometry::Polyline { closed: true, points }, fill: Fill::Solid, .. })
+        if points.len() > 3
+    )));
+}
+
+#[test]
 fn imported_local_label_keeps_text_above_its_wire_at_either_end() {
     let source = file(
         r#"(wire (pts (xy 20 30) (xy 40 30)))

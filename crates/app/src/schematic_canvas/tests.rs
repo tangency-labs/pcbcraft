@@ -28,7 +28,8 @@ fn symbol_body_fill_is_painted_behind_earlier_strokes() {
         Stroke::new(1., egui::Color32::WHITE),
         egui::Color32::BLACK,
     );
-    let output = ctx.end_pass();
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
     let paths: Vec<_> = output
         .shapes
         .iter()
@@ -38,7 +39,9 @@ fn symbol_body_fill_is_painted_behind_earlier_strokes() {
         })
         .collect();
     let [body, ink] = paths.as_slice() else { panic!("expected symbol body and ink") };
-    assert_eq!(body.fill, egui::Color32::BLACK);
+    let expected_fill = egui::Color32::BLACK.lerp_to_gamma(Tokens::get().text, 0.18);
+    assert_ne!(expected_fill, egui::Color32::BLACK);
+    assert_eq!(body.fill, expected_fill);
     assert!(!ink.closed);
 }
 
