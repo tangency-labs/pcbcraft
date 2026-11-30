@@ -8,7 +8,7 @@ use pcbcraft_engine::{
         definition::{CopperBinding, GraphicPurpose},
         fill::subtract_display_openings,
         setup::{LayerPurpose, Side},
-        view::{BoardView, CopperLayers, FootprintView, PadView},
+        view::{BoardView, CopperLayers, PadLand, PadView},
     },
     schematic::Point,
 };
@@ -65,11 +65,9 @@ pub(super) fn visit(
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
             let mut openings = drill_openings.clone();
             for footprint in &footprints {
-                for pad in footprint.pads.iter().filter(|pad| outer_pad(pad, footprint, side, copper_layer)) {
-                    if let Some(contour) = pad.copper_contour() {
-                        let (core, radius) = contour.rounded_core();
-                        openings.push(Regions::rounded_core(&core.map(board1_xy), radius)?);
-                    }
+                for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
+                    let (core, radius) = land.contour().rounded_core();
+                    openings.push(Regions::rounded_core(&core.map(board1_xy), radius)?);
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
@@ -150,13 +148,16 @@ fn visit_mask_over_copper(
     Ok(())
 }
 
-/// Use actual copper membership so a surface-mount opening follows its mounting side.
-fn outer_pad(pad: &PadView, footprint: &FootprintView<'_>, side: Side, layer: Option<uuid::Uuid>) -> bool {
+/// Use the effective land on configured boards and the mounting side on legacy boards.
+fn outer_pad_land(pad: &PadView, bottom: bool, side: Side, layer: Option<uuid::Uuid>) -> Option<PadLand> {
+    if let Some(opening) = pad.aperture_override(side, false) {
+        return opening;
+    }
     match pad.copper_layers.as_ref() {
-        Some(CopperLayers::Resolved { layers, .. }) => layer.is_some_and(|id| layers.contains(&id)),
-        Some(CopperLayers::Unconfigured { binding: CopperBinding::AllCopper }) => true,
-        Some(CopperLayers::Unconfigured { binding: CopperBinding::ComponentSide }) => footprint.bottom == (side == Side::Back),
-        _ => false,
+        Some(CopperLayers::Resolved { .. }) => pad.copper_land_on(layer?),
+        Some(CopperLayers::Unconfigured { binding: CopperBinding::AllCopper }) => pad.default_copper_land(),
+        Some(CopperLayers::Unconfigured { binding: CopperBinding::ComponentSide }) if bottom == (side == Side::Back) => pad.default_copper_land(),
+        _ => None,
     }
 }
 
@@ -232,6 +233,28 @@ fn visit_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_openings_keep_unconfigured_lands_when_given_a_layer_id() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &serde_json::json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_FOOTPRINT,
+                &serde_json::json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+                "x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        assert!(matches!(pad.copper_layers, Some(CopperLayers::Unconfigured { .. })));
+        let layer = Some(uuid::Uuid::from_u128(1));
+        assert_eq!(outer_pad_land(pad, false, Side::Front, layer), pad.default_copper_land());
+        assert!(outer_pad_land(pad, false, Side::Back, layer).is_none());
+        assert_eq!(outer_pad_land(pad, true, Side::Back, layer), pad.default_copper_land());
+    }
 
     /// Clipping ink locally must still remove drills and the portion outside the outline.
     #[test]

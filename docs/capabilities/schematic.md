@@ -34,6 +34,10 @@
 - Local/global net labels with automatic orientation away from snapped pins and upright default
   global text, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
+  quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
+  copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
+  filter. See [text notes](../schematic/sheet-text.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
@@ -117,10 +121,12 @@
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
   sheet or project scope, lock-aware gap filling for placeholders, duplicate diagnostics, stale-token refusal and
   one-step undo.
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
+  sheet, listing proposed designators and duplicates and applying them as one undo step.
 
 ### Remaining scope
 
-- Duplicate repair, full renumbering and a graphical review control remain in
+- Duplicate repair and full renumbering remain in
   [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split

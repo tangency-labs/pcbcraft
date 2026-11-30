@@ -7,6 +7,7 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
+mod annotation_review;
 mod app_workspace;
 mod arrangements;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +26,7 @@ mod board_nudge;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
+mod board_properties;
 mod board_reference;
 mod board_rules;
 mod board_setup;
@@ -61,6 +63,8 @@ mod net_class_editor;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+mod output_setup;
+mod pad_properties;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -82,6 +86,7 @@ mod selection_filters;
 mod sheet_editing;
 mod sheet_parameters;
 mod sheet_split;
+mod sheet_text;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
 mod unsaved;
@@ -140,6 +145,7 @@ const ADD_POWER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::
 const ADD_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::A);
 const ADD_SHEET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
 const ADD_HIERARCHICAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::H);
+const ADD_TEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::T);
 const POUR_COPPER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::B);
 const REMOVE_POURS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const PLACE_VIA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X);
@@ -268,10 +274,13 @@ enum Dialog {
     Hierarchy(hierarchy::Edit),
     SplitSheet(Box<sheet_split::Edit>),
     NetLabel(Box<net_labels::Edit>),
+    Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// Reviews the engine's annotation proposal and applies only that reviewed token.
+    Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
     #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
@@ -282,6 +291,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
+    OutputSetup(Box<output_setup::Draft>),
+    BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -602,6 +613,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+            && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
+        {
+            let address = pad.pad.inspect();
+            (address["footprint"] == params["footprint"]
+                && address["pad"] == params["pad"]
+                && (params["board"].is_null() || address["board"] == params["board"]))
+                .then_some((self.views.active.id(), *source))
+        } else {
+            None
+        };
         let result = if let Some(state) = nudge {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
         } else {
@@ -616,6 +638,11 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+        if self.message.is_none()
+            && let Some((view, pad)) = selected_pad
+        {
+            let _ = self.select_inspection(view, vec![pad], "replace");
+        }
     }
 
     /// Start a symbol preview at the current project revision.
@@ -1011,7 +1038,7 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
-        if self.views.active.schematic.selection.len() > 1 {
+        if self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_text().is_some() {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
@@ -1674,6 +1701,7 @@ impl PcbApp {
                             dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
                         }
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
+                        Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
@@ -2003,6 +2031,13 @@ impl PcbApp {
                     Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
+            (Some(Tool::Text { .. }), Click::TextCommit(text)) => self.commit_text(source, text),
+            (Some(Tool::Text { .. }), Click::TextCancel) => self.views.active.schematic.tool = None,
+            (Some(Tool::Text { mut text, revision }), Click::TextRotate) => {
+                text.rotation = (text.rotation + 90) % 360;
+                self.views.active.schematic.tool = Some(Tool::Text { text, revision });
+            }
+            (None, Click::TextAction(text, action)) => self.text_action(source, text, action),
             (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((kind, id));
@@ -2217,6 +2252,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|wire| wire.id()).collect(),
             net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(),
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
+            texts: project.texts().iter().map(|text| text.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
@@ -2425,11 +2461,16 @@ impl PcbApp {
             if pressed(&ADD_HIERARCHICAL_LABEL) {
                 self.begin_hierarchy(hierarchy::Kind::Label);
             }
+            if pressed(&ADD_TEXT) {
+                self.begin_text();
+                return;
+            }
             if pressed(&ADD_SHEET) {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
             }
             self.consume_inspection_edit_keys(ctx);
-            let selected_net_label = self.views.active.schematic.selection.single_net_label().is_some();
+            let selected_net_label =
+                self.views.active.schematic.selection.single_net_label().is_some() || self.views.active.schematic.selection.single_text().is_some();
             let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
             let hierarchy_hovered = self.views.active.schematic.selection.len() <= 1
                 && ctx.input(|i| [Key::E, Key::Delete, Key::Backspace, Key::R, Key::M, Key::X, Key::Y].into_iter().any(|key| i.key_pressed(key)))
@@ -2439,6 +2480,7 @@ impl PcbApp {
                         || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
                             hierarchy::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                                 || net_labels::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
+                                || sheet_text::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                         })
                 });
             // Ctrl temporarily bypasses the wire grid without disabling tool controls.
@@ -2476,7 +2518,7 @@ impl PcbApp {
             if self.views.active.schematic.tool.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
                 self.views.active.schematic.datasheet_requested = true;
             }
-            if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. }))
+            if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. } | Tool::Text { .. }))
                 && (!hierarchy_hovered
                     || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
                 && pressed(&ROTATE)
@@ -2626,17 +2668,21 @@ impl PcbApp {
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
+            Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
+            Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
             Dialog::OpenLocation => {
                 let mut selected = None;
@@ -3094,6 +3140,10 @@ impl PcbApp {
         let dialog_host = self
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
+            .or_else(|| match &self.dialog {
+                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                _ => None,
+            })
             .or_else(|| self.copper_pour_host())
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
@@ -3153,6 +3203,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("Schematic", "Place global label", key(&ADD_GLOBAL_LABEL)));
     list.push(("Schematic", "Place power/ground", key(&ADD_POWER)));
     list.push(("Schematic", "Place hierarchical label", key(&ADD_HIERARCHICAL_LABEL)));
+    list.push(("Schematic", "Place text", key(&ADD_TEXT)));
     list.push(("Schematic", "Draw wire", key(&ADD_WIRE)));
     list.push(("Schematic", "Mark pin or wire end no connect", "Q".to_owned()));
     list.push(("Schematic", "Disconnect and move symbol", "M".to_owned()));

@@ -311,12 +311,14 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            self.output_setup_tool(),
         ];
         match workspace::ribbon_group(ui, "Board", &tools) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
+            Some(4) => self.begin_output_setup(),
             _ => {}
         }
     }
@@ -565,18 +567,8 @@ impl PcbApp {
         }
     }
 
-    /// Generate existing fabrication outputs from the focused physical board.
+    /// Expose setup and package review from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
-        let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
-        let outputs = [RibbonTool {
-            icon: ToolIcon::Outputs,
-            label: "Outputs",
-            description: "Generate fabrication outputs",
-            shortcut: "",
-            enabled: enabled && !self.fabrication_exports.busy(),
-            active: self.fabrication_exports.busy(),
-            menu_check: None,
-        }];
         let review = RibbonTool {
             icon: ToolIcon::Factory,
             label: "Manufacturing",
@@ -586,8 +578,8 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        match workspace::ribbon_group(ui, "Fabrication", &[outputs[0], review]) {
-            Some(0) => self.export_fabrication(ui.ctx()),
+        match workspace::ribbon_group(ui, "Fabrication", &[self.output_setup_tool(), review]) {
+            Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
             _ => {}
         }
@@ -647,25 +639,6 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
-    }
-
-    /// Capture the focused board's complete ZIP on the editor loop. The native worker saves it
-    /// at the chosen path; the browser path requests one download.
-    /// Missing setup or outline and a busy export slot are reported without editing the project.
-    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.views.active.board.target else { return };
-        self.file_notice = None;
-        let result = self
-            .session
-            .export_fabrication_archive(&serde_json::json!({"board": target.board}))
-            .map_err(|error| error.to_string())
-            .and_then(|archive| {
-                let name = pcbcraft_engine::board::fabrication::archive_name(self.session.project().map_or("board", |project| project.name.as_str()));
-                let source = crate::board_outputs::Source { board: target, opening: self.session.history_root_revision() };
-                let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
-            });
-        self.message = result.err();
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
@@ -793,7 +766,8 @@ impl PcbApp {
                 })
             })
             .inner;
-        if (pick.inspection.is_some()
+        if (pick.properties.is_some()
+            || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
             || pick.items.is_some()
@@ -805,13 +779,18 @@ impl PcbApp {
             || pick.drawing_edit.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
-            && (enabled || owner_enabled && (pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+            && (enabled
+                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(target) = pick.properties {
+                self.open_board_properties(target);
+                self.repaint_editors(ui.ctx());
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);

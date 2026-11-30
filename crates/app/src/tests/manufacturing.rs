@@ -43,7 +43,9 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let revision = h.state().session.revision();
     let board = h.state().views.active.id();
     click_tab(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    click(&mut h, "Generate ZIP");
     let archive = &h.state().fabrication_exports.captured.as_ref().unwrap().1;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("build.zip");
@@ -68,6 +70,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     }
     let state = inspect(h.state());
     assert_eq!(state["package"]["filename"], "build.zip", "{state:#}");
+    assert_eq!(state["package"]["selected_outputs"], true);
     assert!(
         state["package"]["layers"].as_array().unwrap().iter().any(|layer| {
             layer["role"] == "plated_drill"
@@ -114,4 +117,68 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &before));
     assert!(h.state().views.view(board).unwrap().input(&h.state().session).is_some());
+}
+
+/// Layout captures a draft without publishing. Manufacturing can save that board's recipe and
+/// reopen it, then export a deliberately partial package without a second document edit.
+#[test]
+fn output_setup_is_shared_and_generates_only_the_saved_selection() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({
+                "copper_layers":2, "resolve_existing_footprints":true, "expected_revision":revision
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click(&mut h, "Configure fabrication outputs");
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().fabrication_exports.captured.is_none());
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    click(&mut h, "Configure fabrication outputs");
+    // Skip the only output requiring a closed board outline on this fixture.
+    click(&mut h, "Clear layers");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
+    click(&mut h, "Select all");
+    click(&mut h, "Board Outline");
+    click(&mut h, "Excellon drill files");
+    let output_name = h.get_by_role_and_label(egui::Role::TextInput, "Output name");
+    output_name.click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Output name").type_text("Proto Rev 2-fabrication.ZIP");
+    h.run();
+    assert!(h.query_by_label("proto-rev-2-fabrication.zip").is_some());
+    click(&mut h, "Save recipe");
+    let saved = h.state().session.project().unwrap().output_recipes();
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].content.drill);
+    assert_eq!(saved[0].content.file_stem, "proto-rev-2");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    let saved_revision = h.state().session.revision();
+    click(&mut h, "Cancel");
+    click(&mut h, "Configure fabrication outputs");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Generate ZIP");
+    let (name, archive) = h.state().fabrication_exports.captured.as_ref().unwrap();
+    assert_eq!(name, "proto-rev-2-fabrication.zip");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(package.layers.len(), 8);
+    assert!(package.findings.is_empty());
+    assert_eq!(h.state().session.revision(), saved_revision);
+    assert!(matches!(h.state().dialog, Dialog::None));
 }

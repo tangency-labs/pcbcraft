@@ -100,11 +100,29 @@ impl ReferenceDrag {
     }
 }
 
+/// The exact board object whose contextual Properties card should open.
+#[derive(Clone, Debug)]
+pub(super) enum PropertiesTarget {
+    Footprint(String),
+    Pad(pcbcraft_engine::board::Pad),
+}
+
+impl PropertiesTarget {
+    /// Name the command for the object targeted by the context click.
+    fn menu_label(&self) -> &'static str {
+        match self {
+            Self::Footprint(_) => "Footprint Properties…",
+            Self::Pad(_) => "Pad Properties…",
+        }
+    }
+}
+
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
+    pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     /// A validated outline command from the canvas's own open context menu.
@@ -249,8 +267,26 @@ pub(super) fn show(
     let hovered = response.hover_pos().and_then(hit);
     let modifiers = ui.input(|i| i.modifiers);
     let extend_selection = modifiers.shift || modifiers.ctrl || modifiers.command;
-    let pads_at = |pointer| crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, &state.hidden_layers);
+    let pads_at =
+        |pointer| crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, (&state.hidden_layers, &colors));
     let pad_at = |pointer| pads_at(pointer).next();
+    let properties_at = |pointer| {
+        if let Some(pad) = filters.pads.then(|| pad_at(pointer)).flatten() {
+            let address = pad.inspect();
+            if address["footprint"]
+                .as_str()
+                .zip(address["pad"].as_str())
+                .is_some_and(|(footprint, number)| project.pad_properties(footprint, number).is_some())
+            {
+                return Some(PropertiesTarget::Pad(pad));
+            }
+        }
+        hit(pointer).map(|footprint| PropertiesTarget::Footprint(footprint.id.clone()))
+    };
+    let double_click = enabled && idle && !extend_selection && response.double_clicked_by(PointerButton::Primary);
+    let context_click = response.secondary_clicked() && idle && state.context_menu_allowed;
+    let properties_hit = (double_click || context_click).then(|| response.interact_pointer_pos().and_then(properties_at)).flatten();
+    let enabled = enabled && !(double_click && properties_hit.is_some());
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
     let pad_hover = over_pad.filter(|_| filters.pads);
@@ -429,9 +465,17 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    let properties = if response.secondary_clicked() {
+        state.properties_menu = source.zip(properties_hit);
+        None
+    } else {
+        properties_hit
+    };
+    let enabled = enabled && properties.is_none();
     let inspection_pick = (enabled && idle && response.clicked_by(PointerButton::Primary)).then_some(pad_hover).flatten();
     let enabled = enabled && inspection_pick.is_none();
     let mut out = Interaction {
+        properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
         error: source.zip(route.error),
@@ -619,9 +663,9 @@ pub(super) fn show(
         }
     };
     if requested && let Some(connectivity) = &connectivity {
-        state.highlight_net = response
-            .hover_pos()
-            .and_then(|pointer| net_under(pointer, camera, rect, project, &state.hidden_layers, state.active_layer.as_deref(), &connectivity.nets));
+        state.highlight_net = response.hover_pos().and_then(|pointer| {
+            net_under(pointer, camera, rect, project, (&state.hidden_layers, &colors), state.active_layer.as_deref(), &connectivity.nets)
+        });
     }
     if route.consumed {
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
@@ -700,7 +744,7 @@ pub(super) fn show(
         let reference = state.reference_drag.as_ref().or(out.reference_edit.as_ref()).filter(|draft| draft.footprint == footprint.id);
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
-            preview(footprint.to_mut(), draft);
+            preview(footprint.to_mut(), draft, project.setup());
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -872,6 +916,15 @@ pub(super) fn show(
                     return;
                 }
             }
+            if let Some((owner, target)) = &state.properties_menu
+                && *owner == source
+            {
+                if MenuItem::new(target.menu_label()).show(ui) {
+                    out.properties = Some(target.clone());
+                    return;
+                }
+                pcbcraft_chrome::menu::separator(ui);
+            }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
             out.clipboard = [
@@ -992,6 +1045,9 @@ fn place_group(
             for pad in &mut footprint.pads {
                 pad.center = transform(pad.center);
                 pad.copper = pad.copper.map(|p| p.map(transform));
+                if let Some(stack) = &mut pad.stack {
+                    stack.transform(transform, |layer| layer, false);
+                }
                 pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
             }
             for graphic in &mut footprint.graphics {
@@ -1079,15 +1135,14 @@ fn net_under(
     camera: &Camera,
     rect: egui::Rect,
     view: BoardView<'_>,
-    hidden: &BTreeSet<String>,
+    (hidden, colors): (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
     nets: &BTreeMap<uuid::Uuid, String>,
 ) -> Option<String> {
     let at = camera.unsnapped(pointer, rect);
     view.footprints()
         .flat_map(|footprint| footprint.pads)
-        .filter(|pad| pad_visible(pad, view, hidden))
-        .find(|pad| pad.net.is_some() && pad.contains_point(at))
+        .find(|pad| pad.net.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
         .and_then(|pad| pad.net)
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, view, hidden, crate::board_tracks::Kinds::ALL, active)
@@ -1271,12 +1326,59 @@ fn move_reference(
     (true, None)
 }
 
+/// Project a footprint form draft through the same geometry transform as a canvas move.
+pub(super) fn preview_footprint(
+    footprint: &mut FootprintView<'_>,
+    source: ViewInput,
+    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    position: Point,
+    rotation: u16,
+    bottom: bool,
+) {
+    let draft = Draft {
+        source,
+        footprint: footprint.id.clone(),
+        position,
+        rotation,
+        bottom,
+        origin: footprint.position,
+        anchor: footprint.position,
+        drag: false,
+    };
+    preview(footprint, &draft, setup);
+}
+
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
-fn preview(footprint: &mut FootprintView<'_>, draft: &Draft) {
+fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbcraft_engine::board::setup::BoardSetup>) {
+    use pcbcraft_engine::board::definition::CopperBinding;
+    let flip = draft.bottom != footprint.bottom;
+    let mounting = flip.then(|| CopperLayers::resolve(setup, CopperBinding::ComponentSide, draft.bottom));
     let transform = |point| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft);
     for pad in &mut footprint.pads {
         pad.center = transform(pad.center);
         pad.copper = pad.copper.map(|points| points.map(transform));
+        if let Some(stack) = &mut pad.stack {
+            let remap = |layer| {
+                if !flip {
+                    return layer;
+                }
+                match (&pad.copper_layers, &mounting) {
+                    (Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }), Some(CopperLayers::Resolved { layers, .. })) => {
+                        layers.first().copied().unwrap_or(layer)
+                    }
+                    (Some(CopperLayers::Resolved { layers, .. }), _) => {
+                        layers.iter().position(|&candidate| candidate == layer).map_or(layer, |index| layers[layers.len() - 1 - index])
+                    }
+                    _ => layer,
+                }
+            };
+            stack.transform(transform, remap, flip);
+        }
+        if let Some(mounting) = &mounting
+            && matches!(pad.copper_layers, Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }))
+        {
+            pad.copper_layers = Some(mounting.clone());
+        }
         pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
     }
     for hole in &mut footprint.non_plated_holes {
@@ -1378,6 +1480,16 @@ fn paint_openings(painter: &egui::Painter, openings: Vec<Opening>) {
     }
 }
 
+/// Use the same visible copper layer for drawing and pad picking.
+pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Option<(pcbcraft_engine::board::view::PadLand, egui::Color32)> {
+    let (layer, color) = colors.copper(pad.copper_layers.as_ref()?)?;
+    let land = match layer {
+        Some(layer) => pad.copper_land_on(layer),
+        None => pad.default_copper_land(),
+    }?;
+    Some((land, color))
+}
+
 /// Project physical geometry without deriving dimensions or copper membership from UI state.
 /// Engine memberships drive pad color/visibility; technical graphics retain their layer-role visibility.
 fn drawing(
@@ -1391,19 +1503,26 @@ fn drawing(
         .pads
         .iter()
         .filter_map(|pad| {
-            let color = pad.copper_layers.as_ref().and_then(|membership| colors.copper(membership));
-            if (pad.copper.is_some() && color.is_none()) || (pad.copper.is_none() && !legacy_visible) {
+            let resolved = visible_pad_land(pad, colors);
+            if pad.copper.is_some() && resolved.is_none() {
+                let opening_visible = pad.through_hole && pad.copper_layers.as_ref().is_some_and(|membership| colors.copper(membership).is_some());
+                if !opening_visible {
+                    return None;
+                }
+            } else if pad.copper.is_none() && !legacy_visible {
                 return None;
             }
+            let shape = resolved.map_or(pad.shape, |(land, _)| land.shape);
+            let corner_radius = resolved.map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
             Some(board::PadDrawing {
                 number: pad.number.clone(),
                 center: camera.screen(pad.center, rect),
-                copper: pad.copper.map(|points| points.map(|p| camera.screen(p, rect))),
-                color,
-                contour: match pad.shape {
+                copper: resolved.map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
+                color: resolved.map(|(_, color)| color),
+                contour: match shape {
                     pcbcraft_engine::board::definition::PadShape::Rectangle => board::PadContour::Rectangle,
                     pcbcraft_engine::board::definition::PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                        radius: (camera.screen(Point { x_nm: pad.center.x_nm + pad.corner_radius_nm, y_nm: pad.center.y_nm }, rect)
+                        radius: (camera.screen(Point { x_nm: pad.center.x_nm + corner_radius, y_nm: pad.center.y_nm }, rect)
                             - camera.screen(pad.center, rect))
                         .length(),
                     },

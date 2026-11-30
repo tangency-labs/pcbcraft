@@ -101,3 +101,32 @@ fn technical_reference_retains_the_q_tail_above_sot23() {
         dx.abs() > 150_000 && dy.abs() > 100_000 && dx.signum() == dy.signum()
     }));
 }
+
+/// The offset mounting land replaces the shared envelope used to clip ink.
+#[test]
+fn pad_stack_clips_silkscreen_at_the_offset_mounting_land() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack};
+    let style = Settings::default();
+    let mut pad = super::super::definition::basic_components("resistor-0402").unwrap().pads[0].clone();
+    pad.center = Point { x_nm: 0, y_nm: 0 };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 2_000_000, rotation: 0, ..pad.land() },
+                    offset: Point { x_nm: 1_200_000, y_nm: 0 },
+                },
+            },
+        }],
+        ..PadStack::default()
+    }));
+    let line = vec![vec![Point { x_nm: -3_000_000, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }]];
+    assert_eq!(
+        clipped(line, &[pad], style),
+        vec![
+            vec![Point { x_nm: -3_000_000, y_nm: 0 }, Point { x_nm: -125_000, y_nm: 0 }],
+            vec![Point { x_nm: 2_525_000, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }],
+        ]
+    );
+}

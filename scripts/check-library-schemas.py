@@ -36,6 +36,8 @@ FORMATS = {
     "pcbcraft-footprint/5": "urn:pcbcraft:schema:footprint:5",
     "pcbcraft-footprint/6": "urn:pcbcraft:schema:footprint:6",
     "pcbcraft-footprint/7": "urn:pcbcraft:schema:footprint:7",
+    "pcbcraft-footprint/8": "urn:pcbcraft:schema:footprint:8",
+    "pcbcraft-footprint/9": "urn:pcbcraft:schema:footprint:9",
     "pcbcraft-category/1": "urn:pcbcraft:schema:category:1",
     "pcbcraft-part/1": "urn:pcbcraft:schema:part:1",
     "pcbcraft-part/2": "urn:pcbcraft:schema:part:2",

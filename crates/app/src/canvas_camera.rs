@@ -702,8 +702,9 @@ impl Camera {
         }
     }
 
-    /// Center the sheet's paper together with symbol and wire bounds, including free routes and a
-    /// margin for labels, in the part of the canvas left uncovered by all visible floating cards.
+    /// Center the sheet's paper together with symbol, wire and text-note bounds, including free
+    /// routes and a margin for labels, in the part of the canvas left uncovered by all visible
+    /// floating cards.
     /// Drawing that lies off the paper stays in view too.
     fn fit(&mut self, project: &Project, rect: Rect) {
         *self =
@@ -731,6 +732,10 @@ impl Camera {
             }),
         ) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
+        }
+        for [min, max] in project.texts().iter().map(crate::sheet_text::extent) {
+            let lettering = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
+            bounds = bounds.union(lettering.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
         self.fit_bounds(bounds, rect, 1.0);
     }
@@ -785,7 +790,11 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
     footprint
         .pads
         .into_iter()
-        .flat_map(|pad| std::iter::once(pad.center).chain(pad.copper.into_iter().flatten()))
+        .flat_map(|pad| {
+            let default = pad.default_copper_land();
+            let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.corners))
+        })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))
@@ -1092,5 +1101,22 @@ mod tests {
         let before = camera.screen(target, canvas);
         assert!(!camera.set_uncovered(canvas, settled));
         assert_eq!(camera.screen(target, canvas), before);
+    }
+
+    /// Fit brings a free text note that lies beyond the paper fully into view, lettering included.
+    #[test]
+    fn fit_includes_a_text_note_beyond_the_paper() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &serde_json::json!({"name": "Notes"})).unwrap();
+        let [_, max] = session.project().unwrap().page().unwrap().corners();
+        let x_nm = max.x_nm + 20 * pcbcraft_engine::schematic::GRID_NM;
+        let note = serde_json::json!({"text":"Beyond the paper","x_nm":x_nm,"y_nm":max.y_nm,"expected_revision":session.revision()});
+        session.execute(pcbcraft_engine::sheet_text::ADD, &note).unwrap();
+        let mut camera = Camera::default();
+        camera.fit(&session.snapshot().unwrap(), rect);
+        for corner in crate::sheet_text::extent(&session.project().unwrap().texts()[0]) {
+            assert!(rect.contains(camera.screen(corner, rect)), "{corner:?} stays outside {rect:?} after Fit");
+        }
     }
 }

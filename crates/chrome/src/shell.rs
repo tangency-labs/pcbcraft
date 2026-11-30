@@ -287,6 +287,35 @@ fn modal_width<T>(
     closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
 }
 
+/// Actions for a form whose secondary save and primary action have independent availability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FormAction {
+    None,
+    Cancel,
+    Save,
+    Primary,
+}
+
+/// Use the shared dialog footer. Escape stays with the modal so it can dismiss a dropdown first.
+pub fn form_actions(ui: &mut Ui, primary: &str, can_run: bool, save: &str, can_save: bool) -> FormAction {
+    use solidcraft_ui_kit::{self as kit, Action, Footer};
+    if ui.ctx().memory(|memory| memory.focused().is_none()) {
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    match kit::footer(
+        ui,
+        primary,
+        "Cancel",
+        can_run,
+        Footer { apply: Some(save), nothing_to_apply: !can_save, confirm: true, secondary_left: true, ..Default::default() },
+    ) {
+        Action::Ok => FormAction::Primary,
+        Action::Apply => FormAction::Save,
+        Action::Cancel if !ui.input(|input| input.key_pressed(egui::Key::Escape)) => FormAction::Cancel,
+        _ => FormAction::None,
+    }
+}
+
 /// A save prompt returns a choice without owning the application's save or close lifecycle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SaveDecision {

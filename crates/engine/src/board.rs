@@ -38,6 +38,7 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod padstack;
 mod pair_index;
 pub mod ratsnest;
 pub mod reference;
@@ -128,6 +129,9 @@ pub(crate) struct Footprint {
     /// Authored marks keyed by physical pad number, persisted only by the board document.
     #[serde(skip)]
     pub(crate) test_points: BTreeMap<String, test_points::Flags>,
+    /// Board-local pad properties keyed by stable physical pad number.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pad_overrides: BTreeMap<String, definition::RectPad>,
 }
 
 /// Maximum displacement of a footprint reference along either local axis, in nanometers.
@@ -169,6 +173,7 @@ impl Footprint {
             reference_offset: None,
             reference_text: None,
             test_points: BTreeMap::new(),
+            pad_overrides: BTreeMap::new(),
         }
     }
     /// Validate placement vocabulary, bounded origin and whole-degree orientation; the board
@@ -256,10 +261,10 @@ impl Footprint {
         &'a self,
         definition: Option<&'a definition::FootprintDefinition>,
     ) -> impl Iterator<Item = (PinNumber, Point, Option<&'a definition::RectPad>)> + 'a {
-        let physical = definition
-            .into_iter()
-            .flat_map(|definition| &definition.pads)
-            .filter_map(|pad| Some((PinNumber::new(&pad.number)?, self.point(pad.center), Some(pad))));
+        let physical = definition.into_iter().flat_map(|definition| &definition.pads).filter_map(|pad| {
+            let effective = self.pad_overrides.get(&pad.number).unwrap_or(pad);
+            Some((PinNumber::new(&pad.number)?, self.point(pad.center), Some(effective)))
+        });
         let legacy = [("1", -HALF_PAD_PITCH_NM), ("2", HALF_PAD_PITCH_NM)]
             .into_iter()
             .filter(move |_| self.library.is_none())
@@ -271,9 +276,7 @@ impl Footprint {
     /// then rotate. Quarter turns are exact; other whole-degree rotations round local offsets to
     /// the nearest nanometer without accumulation.
     pub(crate) fn point(&self, local: Point) -> Point {
-        let local_x = if self.bottom { -local.x_nm } else { local.x_nm };
-        let (x, y) = rotate(local_x, local.y_nm, self.rotation);
-        Point { x_nm: self.x_nm + x, y_nm: self.y_nm + y }
+        placed_point(Point { x_nm: self.x_nm, y_nm: self.y_nm }, self.rotation, self.bottom, local)
     }
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
@@ -315,7 +318,20 @@ impl Footprint {
                     record["unconnected"] = json!(true);
                 }
                 if let Some(physical) = physical {
-                    record["copper_layers"]=json!(view::CopperLayers::resolve(project.board.setup.as_ref(),physical.copper,self.bottom));
+                    let layers = view::CopperLayers::resolve(project.board.setup.as_ref(), physical.copper, self.bottom);
+                    if let Some((layer, land)) = view::opposite_land(self, physical, &layers) {
+                        record["opposite_copper"] = json!({"layer":layer,"land":land});
+                    }
+                    if physical.pad_stack.is_some()
+                        && let Some(stack) = view::resolve_pad_stack(self, physical, &layers)
+                    {
+                        record["copper_overrides"] = json!(stack.copper);
+                    }
+                    if physical.pad_stack.is_some() || self.pad_overrides.contains_key(pad.as_str()) {
+                        record["properties"] = json!(physical);
+                        record["board_override"] = json!(self.pad_overrides.contains_key(pad.as_str()));
+                    }
+                    record["copper_layers"] = json!(layers);
                     if let Some(slot) = physical.plated_slot
                         && let Some(resolved) = slot.resolve(point, self.rotation, self.bottom)
                     {
@@ -377,11 +393,19 @@ pub fn rotate(x: i64, y: i64, degrees: u16) -> (i64, i64) {
     ((x as f64 * angle.cos() + y as f64 * angle.sin()).round() as i64, (y as f64 * angle.cos() - x as f64 * angle.sin()).round() as i64)
 }
 
+/// Project a local footprint point, rounding once after the rotation.
+fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Point {
+    let local_x = if bottom { -local.x_nm } else { local.x_nm };
+    let (x, y) = rotate(local_x, local.y_nm, rotation);
+    Point { x_nm: origin.x_nm + x, y_nm: origin.y_nm + y }
+}
+
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) ownership: identity::Ownership,
+    pub(crate) pad_override_format: bool,
     pub(crate) baseline: Option<Arc<update::Baseline>>,
     pub(crate) assignments: BTreeMap<u64, assignment::Assignment>,
     pub(crate) outline: Option<outline::Outline>,
@@ -430,6 +454,14 @@ impl Board {
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
     }
+    /// Whether the board contains placed pads with different copper lands by layer.
+    pub(super) fn has_padstacks(&self) -> bool {
+        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
+            || self.definitions.values().any(|definition| definition.has_padstacks()))
+            && self.footprints.iter().any(|footprint| {
+                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
+            })
+    }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
         if footprint.library.is_none() {
@@ -466,6 +498,9 @@ impl Board {
         if !old.test_points.is_empty() && old.key() != Some(definition.key()) {
             return Err("Clear this footprint's pad test-point marks before applying a different revision.".into());
         }
+        if !old.pad_overrides.is_empty() && old.key() != Some(definition.key()) {
+            return Err("Reset this footprint's board-local pad overrides before applying a different package revision.".into());
+        }
         if self.definitions.get(&definition.key()).is_some_and(|pinned| pinned != &definition) {
             return Err("Footprint content conflicts with the project's pinned revision.".into());
         }
@@ -489,8 +524,16 @@ impl Board {
         self.assignments.insert(id, assignment);
         Ok(())
     }
-    /// Append a placement after identity, mapping shape and definition resolution succeed.
+    /// Append a placement after setup, identity, mapping shape and definition checks.
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
+        if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
+            return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        self.append_saved(footprint)
+    }
+
+    /// Assemble a saved placement before the decoder installs the board stackup.
+    pub(crate) fn append_saved(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.by_component.contains_key(&footprint.component) {
             return Err("component already has a footprint");
         }

@@ -161,18 +161,21 @@ impl FootprintColors {
     }
 
     /// Preserve component-side fallback and membership order; active visible copper wins.
-    pub(super) fn copper(&self, membership: &CopperLayers) -> Option<egui::Color32> {
+    pub(super) fn copper(&self, membership: &CopperLayers) -> Option<(Option<Uuid>, egui::Color32)> {
         match membership {
-            CopperLayers::Unconfigured { binding } => Some(match binding {
-                pcbcraft_engine::board::definition::CopperBinding::ComponentSide => self.component,
-                pcbcraft_engine::board::definition::CopperBinding::AllCopper => self.through,
-            }),
+            CopperLayers::Unconfigured { binding } => Some((
+                None,
+                match binding {
+                    pcbcraft_engine::board::definition::CopperBinding::ComponentSide => self.component,
+                    pcbcraft_engine::board::definition::CopperBinding::AllCopper => self.through,
+                },
+            )),
             CopperLayers::Resolved { layers, .. } => self
                 .active
                 .filter(|id| layers.contains(id))
-                .and_then(|id| self.copper.get(&id))
-                .or_else(|| layers.iter().find_map(|id| self.copper.get(id)))
-                .copied(),
+                .and_then(|id| self.copper.get_key_value(&id))
+                .or_else(|| layers.iter().find_map(|id| self.copper.get_key_value(id)))
+                .map(|(id, color)| (Some(*id), *color)),
         }
     }
 
@@ -744,7 +747,10 @@ mod tests {
                         for active in std::iter::once(None).chain(layers.iter().map(|l| Some(l.id.to_string()))) {
                             let resolved = FootprintColors::new(appearance, board, active.as_deref(), &hidden);
                             for membership in &memberships {
-                                assert_eq!(resolved.copper(membership), appearance.copper(board, membership, active.as_deref(), &hidden));
+                                assert_eq!(
+                                    resolved.copper(membership).map(|(_, color)| color),
+                                    appearance.copper(board, membership, active.as_deref(), &hidden)
+                                );
                             }
                             for purpose in [LayerPurpose::Silkscreen, LayerPurpose::Fabrication, LayerPurpose::Courtyard] {
                                 for side in [Side::Front, Side::Back] {

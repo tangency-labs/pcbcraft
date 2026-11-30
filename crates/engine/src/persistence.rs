@@ -355,6 +355,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 reference_offset: None,
                 reference_text: None,
                 test_points: BTreeMap::new(),
+                pad_overrides: BTreeMap::new(),
             })
             .collect(),
     });
@@ -1072,7 +1073,7 @@ fn validate_with_hierarchy(
                     Some(_) => {}
                 }
             }
-            layout.append(footprint).map_err(str::to_owned)?;
+            layout.append_saved(footprint).map_err(str::to_owned)?;
         }
     }
 
@@ -1094,6 +1095,7 @@ fn validate_with_hierarchy(
             no_connect_ends: Arc::default(),
             page: None,
             parameters: Arc::default(),
+            texts: Arc::default(),
         }]),
         sheet_index: 0,
         name,

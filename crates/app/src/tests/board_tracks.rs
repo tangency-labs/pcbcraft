@@ -1094,6 +1094,33 @@ fn overlap_cycle_selects_tracks_across_visible_layers() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// An explicit missing land on the active copper plane leaves a physical drill in the canvas.
+#[test]
+fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
+    use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES};
+    let mut h = routable_with("header-1x02-254");
+    let (footprint, point, number, mut properties) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        (footprint.id.clone(), pad.center, pad.number.clone(), board.pad_properties(&footprint.id, &pad.number).unwrap().effective.clone())
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":number,"properties":properties,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let center = at(&h, point);
+    let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
+}
+
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
 #[test]
 fn overlap_cycle_selects_via_inside_footprint_envelope() {
@@ -2036,8 +2063,11 @@ fn mixed_via_sizes_are_read_only_in_properties() {
 fn outputs_export_one_archive_of_fabrication_files() {
     let mut h = routable();
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
-    assert!(h.state().message.as_deref().is_some_and(|m| m.contains("closed Board Outline")), "{:?}", h.state().message);
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
+    assert!(h.query_by_label_contains("closed Board Outline").is_some());
+    assert!(h.state().fabrication_exports.captured.is_none());
+    click(&mut h, "Cancel");
     let outline = layer_named(&h, "Board Outline");
     let revision = h.state().session.revision();
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
@@ -2048,14 +2078,17 @@ fn outputs_export_one_archive_of_fabrication_files() {
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     assert_eq!(h.state().message, None);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "exporting edits nothing");
     let (name, archive) = h.state().fabrication_exports.captured.clone().expect("an archive was handed to the save worker");
     assert!(name.ends_with("-fabrication.zip"), "{name}");
-    let outputs = h.state().session.export_fabrication(&json!({})).unwrap();
-    assert!(outputs.iter().any(|o| o.name.ends_with("-Top.gbr")) && outputs.iter().any(|o| o.name.ends_with("-PTH.drl")));
-    assert_eq!(archive.bytes(), pcbcraft_engine::board::fabrication::zip(&outputs).unwrap(), "the saved archive is the engine's deterministic one");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert!(package.findings.is_empty());
+    assert!(package.layers.iter().any(|layer| layer.name.ends_with("-Top.gbr")));
+    assert!(package.layers.iter().any(|layer| layer.name.ends_with("-PTH.drl")));
     assert!(h.state().fabrication_exports.busy());
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
@@ -2063,7 +2096,8 @@ fn outputs_export_one_archive_of_fabrication_files() {
     let writes_notice = "Saved fabrication ZIP";
     assert!(h.query_by_label(writes_notice).is_some(), "the board status bar shows file results");
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     assert!(h.state().fabrication_exports.busy());
     assert!(h.state().file_notice.is_none(), "a new attempt clears the previous success notice");
     assert!(h.query_by_label(writes_notice).is_none());
@@ -2074,14 +2108,16 @@ fn outputs_export_one_archive_of_fabrication_files() {
     assert!(h.query_by_label(writes_notice).is_none());
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "cancelling edits nothing");
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     h.state_mut().fabrication_exports.complete_captured(Err("Archive published, but syncing its directory failed".into())).unwrap();
     h.run();
     assert!(h.state().message.as_deref().unwrap().contains("syncing its directory failed"));
     assert!(h.state().file_notice.is_none());
     assert!(h.query_by_label(writes_notice).is_none());
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::DownloadRequested)).unwrap();
     h.run();
     assert_eq!(h.state().file_notice.as_deref(), Some("Requested fabrication ZIP download; check your browser"));

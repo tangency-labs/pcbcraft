@@ -13,7 +13,7 @@ pub(crate) struct BoxDrag {
     pub button: PointerButton,
 }
 
-/// Pick enabled named-anchor ink, symbol bodies or the closest wire in that order.
+/// Pick enabled named-anchor ink, note lettering, symbol bodies or the closest wire in that order.
 /// Disabled types are ignored before applying precedence.
 pub(super) fn at(
     ui: &egui::Ui,
@@ -32,6 +32,10 @@ pub(super) fn at(
         .find(|label| filters.allows_net_label(label.style) && crate::net_labels::bounds(ui, camera, canvas, label).contains(point))
     {
         Selection::one_net_label(label.id)
+    } else if let Some(text) =
+        project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point))
+    {
+        Selection::one_text(text.id)
     } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
         Selection::one_symbol(symbol.id())
     } else if let Some(wire) = filters.wires.then(|| super::wires::at(project, camera, canvas, point)).flatten() {
@@ -70,6 +74,12 @@ pub(super) fn boxed(
         let bounds = crate::net_labels::bounds(ui, camera, canvas, label);
         if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
             hits.net_labels.insert(label.object_id());
+        }
+    }
+    for text in project.texts().iter().filter(|_| filters.text) {
+        let bounds = crate::sheet_text::bounds(ui.ctx(), camera, canvas, text);
+        if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
+            hits.texts.insert(text.object_id());
         }
     }
     for wire in project.wires().iter().filter(|_| filters.wires) {

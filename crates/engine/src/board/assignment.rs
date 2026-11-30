@@ -85,6 +85,7 @@ impl Assignment {
             reference_offset: None,
             reference_text: None,
             test_points: Default::default(),
+            pad_overrides: Default::default(),
         }
     }
 
@@ -478,7 +479,7 @@ impl Session {
                 let points = footprint
                     .pads
                     .iter()
-                    .flat_map(|pad| pad.copper.into_iter().flatten().chain(std::iter::once(pad.center)))
+                    .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
                     .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
                 for point in points {
                     extent[0] = extent[0].max(point.x_nm.abs());

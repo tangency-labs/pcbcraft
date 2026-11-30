@@ -77,18 +77,17 @@ pub(super) fn pads_at(
     camera: &crate::canvas_camera::Camera,
     rect: Rect,
     pointer: egui::Pos2,
-    hidden: &std::collections::BTreeSet<String>,
+    (hidden, colors): (&std::collections::BTreeSet<String>, &crate::board_appearance::FootprintColors),
 ) -> impl Iterator<Item = Pad> {
     let point = camera.unsnapped(pointer, rect);
     footprints.iter().zip(bounds).rev().filter(move |(_, bounds)| bounds.expand(2.).contains(pointer)).flat_map(move |(footprint, _)| {
         footprint.pads.iter().rev().filter_map(move |pad| {
-            if (pad.contains_point(point) || (pad.copper.is_none() && camera.screen(pad.center, rect).distance(pointer) <= 6.))
-                && crate::board_canvas::pad_visible(pad, board, hidden)
-            {
-                Pad::parse(&footprint.id, &pad.number).map(|pad| pad.on_board(board.target.board))
+            let hit = if pad.copper.is_some() {
+                crate::board_canvas::visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(point))
             } else {
-                None
-            }
+                crate::board_canvas::pad_visible(pad, board, hidden) && camera.screen(pad.center, rect).distance(pointer) <= 6.
+            };
+            if hit { Pad::parse(&footprint.id, &pad.number).map(|pad| pad.on_board(board.target.board)) } else { None }
         })
     })
 }

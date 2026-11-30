@@ -70,7 +70,7 @@ impl Draft {
             }
         }
         if pad {
-            hidden.push("copper");
+            hidden.extend(["copper", "pad_stack", "opposite_copper"]);
             if self.value["pad"]["shape"] != "rounded_rectangle" {
                 hidden.push("corner_radius_nm");
             }
@@ -97,6 +97,7 @@ impl Draft {
             if kind != before {
                 self.value["pad"]["copper"] = json!(if kind == "smd" { "component_side" } else { "all_copper" });
                 let pad = &mut self.value["pad"];
+                reconcile_pad_type(pad, &kind);
                 let smaller_side = pad["width_nm"].as_i64().unwrap_or(600_000).min(pad["height_nm"].as_i64().unwrap_or(600_000));
                 pad["drill_nm"] = if kind == "through_hole" { json!(smaller_side / 2) } else { Value::Null };
                 if kind == "plated_slot" {
@@ -119,7 +120,49 @@ impl Draft {
             });
             self.numbers.remove(".pad.corner_radius_nm");
         }
+        if pad && let Some(mut authored) = self.pad_for_stack() {
+            let before = (authored.pad_stack.clone(), authored.opposite_copper);
+            crate::pad_properties::stack_fields(ui, ui.make_persistent_id(("pad-stack", self.object)), &mut authored, Unit::Mm, None);
+            if (&before.0, before.1) != (&authored.pad_stack, authored.opposite_copper)
+                && let Some(fields) = self.value["pad"].as_object_mut()
+            {
+                for (key, value) in [("pad_stack", json!(authored.pad_stack)), ("opposite_copper", json!(authored.opposite_copper))] {
+                    if value.is_null() {
+                        fields.remove(key);
+                    } else {
+                        fields.insert(key.into(), value);
+                    }
+                }
+            }
+        }
     }
+
+    /// Use parsed dimensions to initialize a land without consuming the user's buffered text.
+    /// Invalid fields keep their last value in this view and are reported by Apply.
+    fn pad_for_stack(&self) -> Option<pcbcraft_engine::board::definition::RectPad> {
+        use pcbcraft_engine::board::{
+            MAX_REFERENCE_OFFSET_NM,
+            definition::{PadShape, RectPad},
+        };
+        let mut pad = self.value["pad"].clone();
+        for (field, range) in [
+            ("width_nm", 1..=MAX_REFERENCE_OFFSET_NM),
+            ("height_nm", 1..=MAX_REFERENCE_OFFSET_NM),
+            ("rotation", 0..=359),
+            ("corner_radius_nm", 0..=MAX_REFERENCE_OFFSET_NM),
+        ] {
+            let mut value = pad[field].clone();
+            if resolve(&mut value, &self.numbers, &format!(".pad.{field}")).is_ok() && value.as_i64().is_some_and(|number| range.contains(&number)) {
+                pad[field] = value;
+            }
+        }
+        let mut authored: RectPad = serde_json::from_value(pad).ok()?;
+        if authored.shape == PadShape::Circle {
+            authored.height_nm = authored.width_nm;
+        }
+        Some(authored)
+    }
+
     /// Parse all typed lengths once at Apply; native schema validation then checks the transaction.
     pub(super) fn action(&self) -> Result<Action, String> {
         let mut value = self.value.clone();
@@ -600,5 +643,81 @@ mod slot_form_tests {
         draft.numbers.insert(".pad.plated_slot.rotation_mdeg".into(), ("0".into(), "360".into()));
         let error = draft.action().unwrap_err();
         assert_eq!(error, "Slot Rotation (°) must be at least 0° and less than 360°.");
+    }
+}
+
+/// Remove copper data incompatible with a staged pad type while retaining valid process openings.
+fn reconcile_pad_type(pad: &mut Value, kind: &str) {
+    use pcbcraft_engine::board::padstack::{CopperSelector, LayerFeature, PadStack};
+    if kind == "through_hole" {
+        return;
+    }
+    if let Some(pad) = pad.as_object_mut() {
+        pad.remove("opposite_copper");
+        if let Some(value) = pad.get_mut("pad_stack")
+            && let Ok(mut stack) = serde_json::from_value::<PadStack>(value.clone())
+        {
+            stack.copper.retain(|entry| kind == "smd" && entry.layer == CopperSelector::Mounting && entry.feature != LayerFeature::Omitted);
+            if stack == PadStack::default() {
+                pad.remove("pad_stack");
+            } else {
+                *value = json!(stack);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pad_type_tests {
+    use super::*;
+
+    /// Custom copper copies the typed dimensions and leaves invalid text for Apply to report.
+    #[test]
+    fn pad_stack_custom_uses_buffered_dimensions() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::{authoring::Primitive, board::padstack::LayerFeature};
+        let item = Item::new(Kind::Footprint).unwrap();
+        let mut draft = Draft::new(&item, Some(1), 0);
+        draft.numbers.insert(".pad.width_nm".into(), ("1".into(), "2.4 mm".into()));
+        draft.numbers.insert(".pad.height_nm".into(), ("1".into(), "1.8 mm".into()));
+        draft.numbers.insert(".pad.rotation".into(), ("0".into(), "invalid angle".into()));
+        let mut h = Harness::builder().with_size(egui::vec2(900., 700.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true), draft);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Copper land").click();
+        h.run();
+        h.get_by_label("Custom").click();
+        h.run();
+        let draft = h.state_mut();
+        assert!(draft.action().unwrap_err().contains("whole number"));
+        draft.numbers.remove(".pad.rotation");
+        let Action::Replace { primitive: Primitive::Pad { pad }, .. } = draft.action().unwrap() else { panic!("expected updated pad") };
+        let LayerFeature::Shape { land } = pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
+        assert_eq!((pad.width_nm, pad.height_nm), (2_400_000, 1_800_000));
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
+    }
+
+    /// Keep editable process apertures while removing only copper the new pad type cannot use.
+    #[test]
+    fn pad_stack_type_change_reconciles_incompatible_copper() {
+        let pad = json!({
+            "opposite_copper":{"shape":"circle"},
+            "pad_stack":{
+                "copper":[
+                    {"layer":{"side":"mounting"},"feature":{"kind":"shape","land":{
+                        "offset":{"x_nm":0,"y_nm":0},
+                        "geometry":{"width_nm":900000,"height_nm":900000,"rotation":0,"shape":"circle"}
+                    }}},
+                    {"layer":{"side":"inner","index":1},"feature":{"kind":"omitted"}}
+                ],
+                "mounting_mask":{"kind":"omitted"}
+            }
+        });
+        for (kind, copper_count) in [("smd", 1), ("plated_slot", 0), ("through_hole", 2)] {
+            let mut draft = pad.clone();
+            reconcile_pad_type(&mut draft, kind);
+            let stack = &draft["pad_stack"];
+            assert_eq!(stack["copper"].as_array().map_or(0, Vec::len), copper_count);
+            assert_eq!(stack["mounting_mask"]["kind"], "omitted");
+            assert_eq!(draft.get("opposite_copper").is_some(), kind == "through_hole");
+        }
     }
 }

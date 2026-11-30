@@ -42,7 +42,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with a results card and canvas markers, board summary when nothing is selected | Analyze, Properties |
-| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Outputs |
+| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
 | View | Mirrored bottom view, layer visibility and colors | View › Navigate › Flip view, Layers |
 
 When items overlap, hover over them and press **Shift+Space** to cycle through
@@ -105,6 +105,21 @@ make an airwire visible. **V** inserts a through via during routing.
 
 [![Route preview on the LED flasher highlights the top-layer net and shows the repair from R1's pad toward the existing track.](book/images/route-preview.png)](book/images/route-preview.png)
 
+### Customize a placed pad
+
+Double-click a footprint or choose **Footprint Properties…** from its context
+menu to open the Footprint Properties dialog. Enable **Pads** in Selection
+Filters to target pads, then double-click a pad or choose **Pad Properties…**
+from its context menu. Each dialog shows a live 2D preview of your draft.
+In **Pad Properties**, choose the copper layer or mask or paste opening you
+want to change. A copper layer inherits the shared land unless you give it
+custom geometry or omit the land. On a plated through-hole pad the drill
+remains the same across the stack. Choose **Apply** to change this placement's
+pad. **Reset to footprint** stages its pinned footprint defaults. **Cancel**
+discards the draft.
+Use Pad Properties in the Footprint Editor to change defaults for reusable
+footprints.
+
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
@@ -116,12 +131,11 @@ connection in this example.
 
 ### Export and review fabrication files
 
-After checking the board, choose **Manufacture → Outputs** to save the Gerber
-and drill ZIP. Open the **Manufacturing** workspace and choose **Open ZIP** to
-inspect the package you saved. Toggle layers separately to review copper,
+After checking the board, open **Manufacture → Fabrication → Output Setup**.
+Choose which Gerber layers and drill files to include, then select **Generate ZIP**
+and save the package. Open the **Manufacturing** workspace and choose **Open ZIP**
+to inspect the package you saved. Toggle layers separately to review copper,
 silkscreen, the board outline and drill hits.
-
-[![Manufacture ribbon in PCB Layout with the Outputs button for saving the fabrication ZIP.](book/images/manufacture-ribbon.png)](book/images/manufacture-ribbon.png)
 
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
