@@ -5508,12 +5508,34 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
+    }
+
+    /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
+    /// contacts from a budgeted `CopperEditJob` into relation island checking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_change_from_snapshot_with_contacts(
+        source: Option<&Arc<Project>>,
+        revision: u64,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
+        contacts: Option<board::relations::islands::Contacts<'_>>,
+    ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
         let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, relation_stage, project, reconcile)?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
-            refuse(&Self::finalize_relations(previous, &mut project, (revision + 1).max(highest), &RelationInput::default())?)?;
+            refuse(&Self::finalize_relations_with_contacts(
+                previous,
+                &mut project,
+                (revision + 1).max(highest),
+                &RelationInput::default(),
+                contacts,
+            )?)?;
         }
         Self::check_snapshot_size(source, &project, outer)?;
         Ok((project, highest))
@@ -5547,10 +5569,20 @@ impl Session {
         revision: u64,
         input: &board::relations::RelationInput,
     ) -> Result<board::relations::Disclosure, CommandError> {
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None)
+    }
+
+    fn finalize_relations_with_contacts(
+        previous: Option<&Project>,
+        project: &mut Project,
+        revision: u64,
+        input: &board::relations::RelationInput,
+        contacts: Option<board::relations::islands::Contacts<'_>>,
+    ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if had_relations || project.board.relations.is_some() || !input.choices.is_empty() || input.review {
-            relations::verify_final(previous, project, revision, input)?
+            relations::verify_final_with_contacts(previous, project, revision, input, contacts)?
         } else {
             relations::Disclosure::default()
         };

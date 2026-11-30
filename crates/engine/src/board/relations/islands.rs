@@ -11,7 +11,10 @@ use crate::{
     },
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,39 +24,60 @@ pub(crate) enum Key {
     Via(Uuid),
 }
 
+/// Precomputed final copper contacts (including direct pad-to-pad contacts) from a budgeted
+/// copper-edit job, reused so relation finalization never rebuilds the full-board island index.
+pub(crate) struct Contacts<'a> {
+    pub(crate) lands: &'a [track::Land],
+    pub(crate) groups: &'a [Vec<usize>],
+}
+
 #[derive(PartialEq, Eq)]
 enum Binding {
-    Track,
     Land { pin: Option<(u64, String)>, assigned: bool },
     Via { state: &'static str, target: Option<crate::nets::NetAddress> },
 }
 
-struct Node<'a> {
-    key: Key,
+struct LandNode {
+    key: (String, String, usize),
     contour: Contour,
     layers: Vec<Uuid>,
-    track: Option<&'a Track>,
-    via: Option<&'a Via>,
     binding: Binding,
     net: Option<usize>,
 }
 
-impl Node<'_> {
-    /// Compare only modeled physical geometry and native copper records, not inferred net IDs.
-    fn same_copper(&self, after: &Self) -> bool {
-        self.layers == after.layers
-            && self.track == after.track
-            && self.via == after.via
-            && (self.track.is_some() || self.via.is_some() || same_land_contour(&self.contour, &after.contour))
-    }
+struct ViaNode<'a> {
+    via: &'a Via,
+    contour: Contour,
+    layers: Vec<Uuid>,
+    binding: Binding,
+    net: Option<usize>,
+}
 
+enum VanishedLayers {
+    Single(Uuid),
+    Many(Vec<Uuid>),
+}
+
+impl VanishedLayers {
+    fn shares(&self, other: &[Uuid]) -> bool {
+        match self {
+            Self::Single(layer) => other.contains(layer),
+            Self::Many(layers) => layers.iter().any(|layer| other.contains(layer)),
+        }
+    }
+}
+
+struct Vanished {
+    is_land: bool,
+    contour: Contour,
+    layers: VanishedLayers,
+}
+
+impl Vanished {
     /// Test original direct contact with native layer occupancy and contour policy.
-    fn touches(&self, other: &Self) -> bool {
-        self.layers.iter().any(|layer| other.layers.contains(layer))
-            && match (&self.key, &other.key) {
-                (Key::Land(..), Key::Land(..)) => self.contour.overlaps(&other.contour),
-                _ => self.contour.touches(&other.contour),
-            }
+    fn touches(&self, other_is_land: bool, other_contour: &Contour, other_layers: &[Uuid]) -> bool {
+        self.layers.shares(other_layers)
+            && if self.is_land && other_is_land { self.contour.overlaps(other_contour) } else { self.contour.touches(other_contour) }
     }
 }
 
@@ -76,84 +100,108 @@ fn canonical_layers(mut layers: Vec<Uuid>) -> Vec<Uuid> {
 }
 
 struct Copper<'a> {
-    lands: Vec<track::Land>,
+    lands: Cow<'a, [track::Land]>,
     tracks: &'a [Track],
     vias: &'a [Via],
-    nodes: Vec<Node<'a>>,
-    index: BTreeMap<Key, usize>,
+    land_nodes: Vec<LandNode>,
+    via_nodes: Vec<ViaNode<'a>>,
+    land_index: HashMap<(String, String, usize), usize>,
+    via_index: HashMap<Uuid, usize>,
     memberships: board::via_nets::Memberships,
 }
 
 impl<'a> Copper<'a> {
-    /// Project stable native node keys and snapshot-local intrinsic membership only once.
-    fn read(project: &'a Project) -> Option<Self> {
+    /// Project stable native land/via node keys and snapshot-local intrinsic membership once.
+    /// Tracks stay borrowed directly from the board slice so 65k-track boards allocate neither
+    /// per-track contours nor per-track layer vectors unless a track vanishes or sits in a
+    /// relevant unmarked island alongside vanished copper.
+    fn read(project: &'a Project, precomputed_lands: Option<&'a [track::Land]>) -> Option<Self> {
         let view = project.board_view(project.board_target()?)?;
-        let lands = track::lands(view);
+        let lands = match precomputed_lands {
+            Some(lands) => Cow::Borrowed(lands),
+            None => Cow::Owned(track::lands(view)),
+        };
         let (tracks, vias) = (view.tracks(), view.vias());
         let memberships = project.board_intent_memberships();
-        let net = board::via_nets::node_membership(project, &lands, tracks.len(), vias, &memberships);
-        let layers = canonical_layers(
-            project
-                .board
-                .setup
-                .iter()
-                .flat_map(|s| s.layers())
-                .filter(|layer| layer.purpose == board::setup::LayerPurpose::Copper)
-                .map(|layer| layer.id)
-                .collect(),
-        );
-        let mut nodes = Vec::with_capacity(net.len());
-        for land in &lands {
+        // Tracks carry no intrinsic membership; pass 0 for tracks so we only allocate for lands + vias.
+        let net = board::via_nets::node_membership(project, &lands, 0, vias, &memberships);
+        let layers = (!vias.is_empty()).then(|| {
+            canonical_layers(
+                project
+                    .board
+                    .setup
+                    .iter()
+                    .flat_map(|s| s.layers())
+                    .filter(|layer| layer.purpose == board::setup::LayerPurpose::Copper)
+                    .map(|layer| layer.id)
+                    .collect(),
+            )
+        });
+        let mut land_nodes = Vec::with_capacity(lands.len());
+        let mut land_index = HashMap::with_capacity(lands.len());
+        for (i, land) in lands.iter().enumerate() {
             let pin =
                 board::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| project.board.component_pin_for(pad)).map(|(id, p)| (id, p.to_owned()));
-            let membership = net[nodes.len()];
-            nodes.push(Node {
-                key: Key::Land(land.key.0.clone(), land.key.1.clone()),
+            let membership = net[i];
+            let key = (land.key.0.clone(), land.key.1.clone(), land.group);
+            land_index.insert(key.clone(), i);
+            land_nodes.push(LandNode {
+                key,
                 contour: land.contour(),
                 layers: canonical_layers(land.layers.clone()),
-                track: None,
-                via: None,
                 net: membership,
                 binding: Binding::Land { pin, assigned: membership.is_some() },
             });
         }
-        for track in tracks {
-            nodes.push(Node {
-                key: Key::Track(track.id),
-                contour: Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.),
-                layers: vec![track.layer],
-                track: Some(track),
-                via: None,
-                net: None,
-                binding: Binding::Track,
-            });
-        }
-        for via in vias {
+        let mut via_nodes = Vec::with_capacity(vias.len());
+        let mut via_index = HashMap::with_capacity(vias.len());
+        for (i, via) in vias.iter().enumerate() {
             let state = via.net_assignment.map_or("automatic", |a| project.via_net_state(a));
-            let membership = net[nodes.len()];
-            nodes.push(Node {
-                key: Key::Via(via.id),
+            let membership = net[lands.len() + i];
+            via_index.insert(via.id, i);
+            via_nodes.push(ViaNode {
+                via,
                 contour: Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.),
-                layers: layers.clone(),
-                track: None,
-                via: Some(via),
+                layers: layers.clone().unwrap_or_default(),
                 net: membership,
                 binding: Binding::Via { state, target: (state == "active").then_some(via.net_assignment).flatten() },
             });
         }
-        let index = nodes.iter().enumerate().map(|(i, node)| (node.key.clone(), i)).collect();
-        Some(Self { lands, tracks, vias, nodes, index, memberships })
+        Some(Self { lands, tracks, vias, land_nodes, via_nodes, land_index, via_index, memberships })
     }
 
-    /// Compare the partition on the same local nodes, not net names, ordinal changes or remote peers.
+    fn node_net(&self, index: usize) -> Option<usize> {
+        if index < self.lands.len() {
+            self.land_nodes[index].net
+        } else if index < self.lands.len() + self.tracks.len() {
+            None
+        } else {
+            self.via_nodes[index - self.lands.len() - self.tracks.len()].net
+        }
+    }
+
+    /// Compare the partition on the same local land/via nodes, not net names, ordinal changes or
+    /// remote peers. Tracks have fixed binding and no intrinsic net; new tracks are already marked
+    /// physically changed before this check runs.
     fn electrical_changed(&self, before: &Self, group: &[usize]) -> bool {
+        let n_lands = self.lands.len();
+        let n_tracks = self.tracks.len();
         let mut old_to_new = BTreeMap::new();
         let mut new_to_old = BTreeMap::new();
         group.iter().any(|&i| {
-            let after = &self.nodes[i];
-            let Some(old) = before.index.get(&after.key).map(|&j| &before.nodes[j]) else { return true };
-            old.binding != after.binding
-                || match (old.net, after.net) {
+            let (old_binding, old_net, after_binding, after_net) = if i < n_lands {
+                let after = &self.land_nodes[i];
+                let Some(old) = before.land_index.get(&after.key).map(|&j| &before.land_nodes[j]) else { return true };
+                (&old.binding, old.net, &after.binding, after.net)
+            } else if i < n_lands + n_tracks {
+                return false;
+            } else {
+                let after = &self.via_nodes[i - n_lands - n_tracks];
+                let Some(old) = before.via_index.get(&after.via.id).map(|&j| &before.via_nodes[j]) else { return true };
+                (&old.binding, old.net, &after.binding, after.net)
+            };
+            old_binding != after_binding
+                || match (old_net, after_net) {
                     (None, None) => false,
                     (Some(a), Some(b)) => old_to_new.insert(a, b).is_some_and(|v| v != b) || new_to_old.insert(b, a).is_some_and(|v| v != a),
                     _ => true,
@@ -162,63 +210,240 @@ impl<'a> Copper<'a> {
     }
 }
 
+/// Diff two track tables by `Track::id` in linear time without allocating contours or maps when
+/// both tables are in canonical ascending ID order, with an exact HashMap fallback otherwise.
+fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, bool) {
+    let mut changed = vec![false; after.len()];
+    let mut vanished = Vec::new();
+    let mut any_changed = false;
+    let sorted = |tracks: &[Track]| tracks.windows(2).all(|pair| pair[0].id < pair[1].id);
+    if sorted(before) && sorted(after) {
+        let (mut bi, mut ai) = (0, 0);
+        while bi < before.len() && ai < after.len() {
+            match before[bi].id.cmp(&after[ai].id) {
+                std::cmp::Ordering::Equal => {
+                    if before[bi] != after[ai] {
+                        changed[ai] = true;
+                        any_changed = true;
+                    }
+                    bi += 1;
+                    ai += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    vanished.push(bi);
+                    bi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    changed[ai] = true;
+                    any_changed = true;
+                    ai += 1;
+                }
+            }
+        }
+        vanished.extend(bi..before.len());
+        for flag in &mut changed[ai..] {
+            *flag = true;
+            any_changed = true;
+        }
+    } else {
+        let before_index: HashMap<Uuid, usize> = before.iter().enumerate().map(|(i, track)| (track.id, i)).collect();
+        let mut seen = vec![false; before.len()];
+        for (ai, track) in after.iter().enumerate() {
+            match before_index.get(&track.id) {
+                Some(&bi) => {
+                    seen[bi] = true;
+                    if before[bi] != *track {
+                        changed[ai] = true;
+                        any_changed = true;
+                    }
+                }
+                None => {
+                    changed[ai] = true;
+                    any_changed = true;
+                }
+            }
+        }
+        for (bi, present) in seen.into_iter().enumerate() {
+            if !present {
+                vanished.push(bi);
+            }
+        }
+    }
+    (changed, vanished, any_changed)
+}
+
 /// Refuse a short only on a final changed island containing the land of a relation-named body.
-/// This is independent of native edit checks, uses native contacts, and never attaches copper.
-pub(super) fn check(previous: &Project, candidate: &Project, bodies: &BTreeSet<String>) -> Result<(), CommandError> {
+/// Reuses precomputed final contacts (including direct pad contacts) from a budgeted
+/// `CopperEditJob` when supplied so neither the worker nor commit rebuilds full-board islands.
+pub(super) fn check_with(
+    previous: &Project,
+    candidate: &Project,
+    bodies: &BTreeSet<String>,
+    precomputed: Option<Contacts<'_>>,
+) -> Result<(), CommandError> {
     if bodies.is_empty() {
         return Ok(());
     }
-    let Some(after) = Copper::read(candidate) else { return Ok(()) };
+    let Some(after) = Copper::read(candidate, precomputed.as_ref().map(|c| c.lands)) else { return Ok(()) };
     if !after.lands.iter().any(|land| bodies.contains(&land.key.0)) {
         return Ok(());
     }
-    let Some(before) = Copper::read(previous) else { return Ok(()) };
-    let origins: Vec<_> = after.nodes.iter().map(|node| before.index.get(&node.key).map(|&i| &before.nodes[i])).collect();
-    let changed: Vec<_> = after.nodes.iter().zip(&origins).map(|(node, old)| old.is_none_or(|old| !old.same_copper(node))).collect();
-    let vanished: Vec<_> = before.nodes.iter().filter(|node| !after.index.contains_key(&node.key)).collect();
+    let Some(before) = Copper::read(previous, None) else { return Ok(()) };
+
+    let land_origins: Vec<Option<usize>> = after.land_nodes.iter().map(|node| before.land_index.get(&node.key).copied()).collect();
+    let land_changed: Vec<bool> = after
+        .land_nodes
+        .iter()
+        .zip(&land_origins)
+        .map(|(node, old)| {
+            old.is_none_or(|i| {
+                let old = &before.land_nodes[i];
+                old.layers != node.layers || !same_land_contour(&old.contour, &node.contour)
+            })
+        })
+        .collect();
+    let (track_changed, vanished_tracks, any_track_changed) = diff_tracks(before.tracks, after.tracks);
+    let via_origins: Vec<Option<usize>> = after.via_nodes.iter().map(|node| before.via_index.get(&node.via.id).copied()).collect();
+    let via_changed: Vec<bool> = after
+        .via_nodes
+        .iter()
+        .zip(&via_origins)
+        .map(|(node, old)| {
+            old.is_none_or(|i| {
+                let old = &before.via_nodes[i];
+                old.layers != node.layers || old.via != node.via
+            })
+        })
+        .collect();
+
+    let mut vanished = Vec::new();
+    for node in &before.land_nodes {
+        if !after.land_index.contains_key(&node.key) {
+            vanished.push(Vanished { is_land: true, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
+        }
+    }
+    for bi in vanished_tracks {
+        let track = &before.tracks[bi];
+        vanished.push(Vanished {
+            is_land: false,
+            contour: Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.),
+            layers: VanishedLayers::Single(track.layer),
+        });
+    }
+    for node in &before.via_nodes {
+        if !after.via_index.contains_key(&node.via.id) {
+            vanished.push(Vanished { is_land: false, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
+        }
+    }
+
     // Identical bindings AND identical per-node net ordinals are sufficient to prove
     // unchanged local partitions. Unequal ordinals still take the island-local bijection.
     if vanished.is_empty()
-        && !changed.iter().any(|&changed| changed)
-        && after.nodes.iter().zip(&origins).all(|(node, old)| old.is_some_and(|old| node.binding == old.binding && node.net == old.net))
+        && !any_track_changed
+        && !land_changed.iter().any(|&c| c)
+        && !via_changed.iter().any(|&c| c)
+        && after
+            .land_nodes
+            .iter()
+            .zip(&land_origins)
+            .all(|(node, old)| old.is_some_and(|i| node.binding == before.land_nodes[i].binding && node.net == before.land_nodes[i].net))
+        && after
+            .via_nodes
+            .iter()
+            .zip(&via_origins)
+            .all(|(node, old)| old.is_some_and(|i| node.binding == before.via_nodes[i].binding && node.net == before.via_nodes[i].net))
     {
         return Ok(());
     }
+
     let missing = (!vanished.is_empty()).then(|| PairIndex::new(vanished.iter().map(|node| &node.contour)));
     let mut search = Search::default();
     #[cfg(test)]
     let (mut queries, mut candidates) = (0, 0);
-    let contacts = track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, true);
-    #[cfg(test)]
-    super::probes::hit(super::probes::Op::FinalPadWork {
-        pads: after.lands.len(),
-        units: contacts.walk_work.units,
-        candidates: contacts.walk_work.candidates,
-        contacts: contacts.walk_work.contacts,
-    });
-    let groups = contacts.finish(&after.lands, after.tracks, after.vias).1;
-    for group in &groups {
-        if !group.iter().any(|&i| matches!(&after.nodes[i].key, Key::Land(fp, _) if bodies.contains(fp))) {
+
+    let owned_groups;
+    let groups: &[Vec<usize>] = if let Some(contacts) = precomputed {
+        contacts.groups
+    } else {
+        let contacts = track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, true);
+        #[cfg(test)]
+        super::probes::hit(super::probes::Op::FinalPadWork {
+            pads: after.lands.len(),
+            units: contacts.walk_work.units,
+            candidates: contacts.walk_work.candidates,
+            contacts: contacts.walk_work.contacts,
+        });
+        owned_groups = contacts.finish_members();
+        &owned_groups
+    };
+
+    let n_lands = after.lands.len();
+    let n_tracks = after.tracks.len();
+    for group in groups {
+        if !group.iter().any(|&i| i < n_lands && bodies.contains(&after.lands[i].key.0)) {
             continue;
         }
         // Only unchanged surviving nodes of relevant, otherwise unmarked groups need an
         // original contact query. The vanished-only index prunes remote copper before exact contact.
-        let physical = group.iter().any(|&i| changed[i])
+        let any_changed = group.iter().any(|&i| {
+            if i < n_lands {
+                land_changed[i]
+            } else if i < n_lands + n_tracks {
+                track_changed[i - n_lands]
+            } else {
+                via_changed[i - n_lands - n_tracks]
+            }
+        });
+        let physical = any_changed
             || missing.as_ref().is_some_and(|index| {
                 group.iter().any(|&i| {
-                    origins[i].is_some_and(|old| {
+                    if i < n_lands {
+                        land_origins[i].is_some_and(|bi| {
+                            let old = &before.land_nodes[bi];
+                            #[cfg(test)]
+                            {
+                                queries += 1;
+                            }
+                            index.any_overlapping(&old.contour, &mut search, |j| {
+                                #[cfg(test)]
+                                {
+                                    candidates += 1;
+                                }
+                                vanished[j].touches(true, &old.contour, &old.layers)
+                            })
+                        })
+                    } else if i < n_lands + n_tracks {
+                        // Since `any_changed` is false, surviving track `t` is identical to `before`.
+                        let track = &after.tracks[i - n_lands];
+                        let contour = Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
+                        let layer = [track.layer];
                         #[cfg(test)]
                         {
                             queries += 1;
                         }
-                        index.any_overlapping(&old.contour, &mut search, |j| {
+                        index.any_overlapping(&contour, &mut search, |j| {
                             #[cfg(test)]
                             {
                                 candidates += 1;
                             }
-                            vanished[j].touches(old)
+                            vanished[j].touches(false, &contour, &layer)
                         })
-                    })
+                    } else {
+                        via_origins[i - n_lands - n_tracks].is_some_and(|bi| {
+                            let old = &before.via_nodes[bi];
+                            #[cfg(test)]
+                            {
+                                queries += 1;
+                            }
+                            index.any_overlapping(&old.contour, &mut search, |j| {
+                                #[cfg(test)]
+                                {
+                                    candidates += 1;
+                                }
+                                vanished[j].touches(false, &old.contour, &old.layers)
+                            })
+                        })
+                    }
                 })
             });
         let electrical = !physical && after.electrical_changed(&before, group);
@@ -226,8 +451,24 @@ pub(super) fn check(previous: &Project, candidate: &Project, bodies: &BTreeSet<S
             continue;
         }
         #[cfg(test)]
-        super::probes::hit(super::probes::Op::Marked { nodes: group.iter().map(|&i| after.nodes[i].key.clone()).collect(), physical, electrical });
-        if let Some((a, b)) = track::intrinsic_short(group, &after.lands, &after.memberships, |i| after.nodes[i].net) {
+        {
+            let mut nodes = Vec::with_capacity(group.len());
+            for &i in group {
+                let key = if i < n_lands {
+                    let land = &after.lands[i];
+                    Key::Land(land.key.0.clone(), land.key.1.clone())
+                } else if i < n_lands + n_tracks {
+                    Key::Track(after.tracks[i - n_lands].id)
+                } else {
+                    Key::Via(after.vias[i - n_lands - n_tracks].id)
+                };
+                if !matches!(key, Key::Land(..)) || !nodes.contains(&key) {
+                    nodes.push(key);
+                }
+            }
+            super::probes::hit(super::probes::Op::Marked { nodes, physical, electrical });
+        }
+        if let Some((a, b)) = track::intrinsic_short(group, &after.lands, &after.memberships, |i| after.node_net(i)) {
             #[cfg(test)]
             if missing.is_some() {
                 super::probes::hit(super::probes::Op::VanishedCandidates { removed: vanished.len(), queries, candidates });

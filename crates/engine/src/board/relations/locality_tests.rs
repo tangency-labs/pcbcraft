@@ -309,6 +309,8 @@ fn add_pad_columns(s: &mut Session, count: i64) {
             rotation: 0,
             shape: PadShape::Circle,
             copper: CopperBinding::ComponentSide,
+            opposite_copper: None,
+            pad_stack: None,
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
@@ -517,5 +519,193 @@ fn a_net_locality_native_eco_changed_land_short_and_clean_control() {
         }
         assert_eq!(s.project().unwrap().board.tracks, before.board.tracks);
         assert_eq!(s.project().unwrap().board.vias, before.board.vias);
+    }
+}
+
+/// Insert `count` deterministic, disjoint off-board tracks in canonical ascending ID order so
+/// copper-edit preparation and relation checking run on large track tables without unrelated shorts.
+fn seed_disjoint_tracks(s: &mut Session, count: usize) -> uuid::Uuid {
+    let layer = copper_layers(s)[0];
+    let mut project = s.project().unwrap().clone();
+    let tracks = &mut Arc::make_mut(&mut project.board).tracks;
+    tracks.reserve(count);
+    for i in 0..count {
+        let row = (i / 256) as i64;
+        let col = (i % 256) as i64;
+        let x0 = 30_000_000 + col * 1_000_000;
+        let y = 30_000_000 + row * 1_000_000;
+        tracks.push(crate::board::track::Track {
+            id: uuid::Uuid::from_u128(0x1000_0000_0000_0000_0000_0000_0000_0001 + i as u128),
+            locked: false,
+            layer,
+            width_nm: 200_000,
+            start: Point { x_nm: x0, y_nm: y },
+            end: Point { x_nm: x0 + 500_000, y_nm: y },
+        });
+    }
+    tracks.sort_by_key(|track| track.id);
+    let target = tracks[0].id;
+    s.open_snapshot(Arc::new(project));
+    target
+}
+
+/// Ordinary copper edits (`pcb.move_tracks`, `pcb.add_tracks`, `pcb.delete_tracks`) must finalize
+/// relation island checks on the budgeted worker job rather than rebuilding full-board islands on
+/// `commit_copper_edit`. Cancellation, stale commits, and `affected_short` refusals stay atomic.
+#[test]
+fn a_net_locality_copper_commit_has_zero_island_builds_and_refusal_is_atomic() {
+    let mut s = routed_fixture();
+    let fp1 = fp(&s, 1);
+    let reference = pick(&mut s, fp1, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), reference);
+    let target = seed_disjoint_tracks(&mut s, 512);
+    let board = view(&s).target.board;
+    let layer = copper_layers(&s)[0];
+    let observer: Arc<Observe> = Arc::default();
+    s.observe_edits(Some(observer.clone()));
+
+    // 1. Budgeted step + drop cancellation leaves all session state untouched.
+    let saved = bytes(&s);
+    let before_rev = s.revision();
+    let before_ptr = s.snapshot().unwrap();
+    let move_params = json!({"board":board,"tracks":[target],"dx_nm":100_000,"dy_nm":0,"expected_revision":before_rev});
+    {
+        let mut canceled = s.prepare_copper_edit(crate::MOVE_TRACKS, &move_params).unwrap();
+        assert!(!canceled.step(16), "small budget must yield before completing a 512-track job");
+    }
+    assert!(Arc::ptr_eq(&before_ptr, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), before_rev);
+    assert_eq!(bytes(&s), saved);
+    assert!(observer.0.lock().unwrap().is_empty());
+
+    // 2. MOVE_TRACKS: budgeted worker finishes finalization; commit_copper_edit only publishes.
+    let mut job = s.prepare_copper_edit(crate::MOVE_TRACKS, &move_params).unwrap();
+    let mut steps = 0usize;
+    while !job.step(64) {
+        steps += 1;
+    }
+    assert!(steps > 1, "worker preparation should execute across multiple bounded steps");
+    let prepared = job.take_result().unwrap().unwrap();
+    let (commit_result, ops) = trace_final_pads(|| s.commit_copper_edit(prepared));
+    assert_eq!(commit_result.unwrap(), before_rev + 1);
+    assert!(!ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "commit must not rebuild islands: {ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::Prepare(_) | Op::VerifyReferences | Op::Marked { .. })), "{ops:?}");
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::Publish(super::RelationStage::Outer))).count(), 1, "{ops:?}");
+    assert_eq!(observer.0.lock().unwrap().len(), 1);
+
+    // 3. ADD_TRACKS: commit_copper_edit also performs zero island builds or relation verification.
+    let add_params = json!({
+        "board": board,
+        "layer": layer,
+        "width_nm": 200_000,
+        "points": [{"x_nm": 20_000_000, "y_nm": 20_000_000}, {"x_nm": 20_500_000, "y_nm": 20_000_000}],
+        "expected_revision": s.revision(),
+    });
+    let mut job = s.prepare_copper_edit(crate::ADD_TRACKS, &add_params).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let (commit_result, ops) = trace_final_pads(|| s.commit_copper_edit(prepared));
+    assert_eq!(commit_result.unwrap(), before_rev + 2);
+    assert!(!ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "commit must not rebuild islands: {ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::Prepare(_) | Op::VerifyReferences | Op::Marked { .. })), "{ops:?}");
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::Publish(super::RelationStage::Outer))).count(), 1, "{ops:?}");
+
+    // 4. Stale prepared edit is refused atomically without mutating state or notifying observer.
+    let stale_params = json!({"board":board,"tracks":[target],"dx_nm":100_000,"dy_nm":0,"expected_revision":s.revision()});
+    let mut stale_job = s.prepare_copper_edit(crate::MOVE_TRACKS, &stale_params).unwrap();
+    while !stale_job.step(usize::MAX) {}
+    let stale_prepared = stale_job.take_result().unwrap().unwrap();
+    let nudge_params = json!({"board":board,"tracks":[target],"dx_nm":50_000,"dy_nm":0,"expected_revision":s.revision()});
+    run(&mut s, crate::MOVE_TRACKS, nudge_params).unwrap();
+    let saved_after_nudge = bytes(&s);
+    let rev_after_nudge = s.revision();
+    let ptr_after_nudge = s.snapshot().unwrap();
+    let obs_before = observer.0.lock().unwrap().len();
+    let err = s.commit_copper_edit(stale_prepared).unwrap_err();
+    assert!(err.to_string().contains("stale"), "{err}");
+    assert!(Arc::ptr_eq(&ptr_after_nudge, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), rev_after_nudge);
+    assert_eq!(bytes(&s), saved_after_nudge);
+    assert_eq!(observer.0.lock().unwrap().len(), obs_before);
+
+    // 5. Worker-side affected_short refusal on MOVE_TRACKS and DELETE_TRACKS is atomic.
+    let mut shorted = bridged_split_with(Bridge::Pads, |s, at| {
+        let layer = copper_layers(s)[0];
+        route(s, layer, &[at, Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 }]).unwrap();
+    });
+    let violations = shorts(&shorted, 0);
+    assert_eq!(violations.len(), 1);
+    let named: Vec<_> = violations[0].items.iter().filter_map(|item| item.split_once(':')).collect();
+    let index = view(&shorted).footprints().position(|f| f.id == named[0].0).unwrap();
+    let reference = pick(&mut shorted, index, "fp.origin", None);
+    add(&mut shorted, "aligned", origin(), reference);
+    let track_id = view(&shorted).tracks()[0].id;
+    let sboard = view(&shorted).target.board;
+    let ssaved = bytes(&shorted);
+    let srev = shorted.revision();
+    let sptr = shorted.snapshot().unwrap();
+    let sobs: Arc<Observe> = Arc::default();
+    shorted.observe_edits(Some(sobs.clone()));
+
+    let mut move_job = shorted
+        .prepare_copper_edit(crate::MOVE_TRACKS, &json!({"board":sboard,"tracks":[track_id],"dx_nm":0,"dy_nm":100_000,"expected_revision":srev}))
+        .unwrap();
+    while !move_job.step(16) {}
+    let err = move_job.take_result().err().unwrap();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+    assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
+    assert_eq!(shorted.revision(), srev);
+    assert_eq!(bytes(&shorted), ssaved);
+    assert!(sobs.0.lock().unwrap().is_empty());
+
+    let mut del_job =
+        shorted.prepare_copper_edit(crate::DELETE_TRACKS, &json!({"board":sboard,"tracks":[track_id],"expected_revision":srev})).unwrap();
+    while !del_job.step(16) {}
+    let err = del_job.take_result().err().unwrap();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+    assert!(Arc::ptr_eq(&sptr, &shorted.snapshot().unwrap()));
+    assert_eq!(shorted.revision(), srev);
+    assert_eq!(bytes(&shorted), ssaved);
+    assert!(sobs.0.lock().unwrap().is_empty());
+}
+
+/// Cold scale timing for one ordinary track move with and without a relation present.
+/// Runs 65,536 tracks in release builds (for scale benchmarking) and 512 tracks in debug builds.
+#[test]
+fn a_net_locality_scale_65k_copper_edit_bench() {
+    #[cfg(not(debug_assertions))]
+    const TRACKS: usize = 65_536;
+    #[cfg(debug_assertions)]
+    const TRACKS: usize = 512;
+
+    for with_relation in [false, true] {
+        let mut s = routed_fixture();
+        if with_relation {
+            let fp1 = fp(&s, 1);
+            let reference = pick(&mut s, fp1, "fp.origin", None);
+            add(&mut s, "horizontal", origin(), reference);
+        }
+        let target = seed_disjoint_tracks(&mut s, TRACKS);
+        let board = view(&s).target.board;
+        let params = json!({"board":board,"tracks":[target],"dx_nm":100_000,"dy_nm":0,"expected_revision":s.revision()});
+
+        let t0 = std::time::Instant::now();
+        let mut job = s.prepare_copper_edit(crate::MOVE_TRACKS, &params).unwrap();
+        while !job.step(usize::MAX) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let (commit_result, ops) = trace_final_pads(|| s.commit_copper_edit(prepared));
+        let commit_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        commit_result.unwrap();
+
+        assert!(!ops.iter().any(|op| matches!(op, Op::FinalPadWork { .. })), "commit must not rebuild islands: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Prepare(_) | Op::VerifyReferences)), "{ops:?}");
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Publish(super::RelationStage::Outer))).count(), 1, "{ops:?}");
+
+        let mode = if with_relation { "one_relation" } else { "no_relation" };
+        println!("BENCH_65K tracks={TRACKS} mode={mode} prepare_ms={prepare_ms:.3} commit_ms={commit_ms:.3} total_ms={:.3}", prepare_ms + commit_ms);
+        assert!(commit_ms < 50.0, "editor-thread commit took {commit_ms:.3} ms on {TRACKS} tracks ({mode})");
     }
 }

@@ -1643,12 +1643,12 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `155637efdf5a`.
+/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `870c9413477c`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "51714b159d4bb294c988eae5111be279faead57d31d8e389c454bd2c6a4b857f");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "9623edd84f26179db7028bfa771be047ba71e211e0f0c7d9457b7fbdbca3d335");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();

@@ -280,14 +280,14 @@ pub struct CopperPresentation {
 
 /// Resolved pad geometry and net membership used by connectivity, DRC and footprint edits.
 #[derive(Clone)]
-pub(super) struct Land {
+pub(crate) struct Land {
     pub(super) key: (String, String),
     pub(super) corners: [Point; 4],
     pub(super) layers: Vec<Uuid>,
     pub(super) net: Option<String>,
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     /// Physical layer group within one electrical pad.
-    group: usize,
+    pub(super) group: usize,
     pub(super) asymmetric_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
@@ -840,7 +840,7 @@ impl IslandBuilder {
 
     /// Begin direct pad contacts on the existing roots and index after the track/via pass,
     /// starting a separate walk at node zero. The next lookup resets the reusable cursor.
-    fn begin_pad_contacts(&mut self) {
+    pub(super) fn begin_pad_contacts(&mut self) {
         self.node = 0;
         self.nearby = Nearby::Lookup;
         #[cfg(test)]
@@ -930,6 +930,45 @@ impl IslandBuilder {
         self.node = 0;
         while !self.step(usize::MAX) {}
         (0..self.parent.len()).map(|i| find(&mut self.parent, i)).collect()
+    }
+
+    /// Group completed roots without consuming the builder or allocating identity maps.
+    pub(super) fn members(&mut self) -> Vec<Vec<usize>> {
+        let parent = &mut self.parent;
+        let mut roots = BTreeMap::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for node in 0..parent.len() {
+            let root = find(parent, node);
+            let next = roots.len();
+            let island = *roots.entry(root).or_insert(next);
+            if island == members.len() {
+                members.push(Vec::new());
+            }
+            members[island].push(node);
+        }
+        members
+    }
+
+    /// Consume the builder and return canonical island groups without identity maps.
+    pub(super) fn finish_members(mut self) -> Vec<Vec<usize>> {
+        self.members()
+    }
+
+    /// Populate pad/track/via island identity maps from already grouped members.
+    pub(super) fn copper_from_members(lands: &[Land], tracks: &[Track], vias: &[Via], members: &[Vec<usize>]) -> Copper {
+        let mut copper = Copper::default();
+        for (island, nodes) in members.iter().enumerate() {
+            for &node in nodes {
+                if let Some(land) = lands.get(node) {
+                    copper.pads.insert(land.key.clone(), island);
+                } else if let Some(track) = tracks.get(node - lands.len()) {
+                    copper.tracks.insert(track.id, island);
+                } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
+                    copper.vias.insert(via.id, island);
+                }
+            }
+        }
+        copper
     }
 
     /// Canonicalize completed roots to the existing pad/track/via identity maps.

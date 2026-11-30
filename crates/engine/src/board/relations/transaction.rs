@@ -240,11 +240,14 @@ pub(super) fn pick_literal(kind: Kind, measure: Measure) -> Result<(Option<i64>,
 /// Stage losses and exact remaps after native reconciliation. A same-address re-pick
 /// requires changed pad binding and its own disclosed remap. Output geometry stays native;
 /// historical witnesses can only flow to lost display.
-pub(crate) fn verify_final(
+/// Verify final relation references and island shorts, reusing precomputed final copper contacts
+/// from a budgeted copper-edit job when available so relation finalization never rebuilds islands.
+pub(crate) fn verify_final_with_contacts(
     previous: Option<&Project>,
     candidate: &mut Project,
     revision: u64,
     input: &RelationInput,
+    contacts: Option<super::islands::Contacts<'_>>,
 ) -> Result<Disclosure, CommandError> {
     #[cfg(test)]
     super::probes::hit(super::probes::Op::VerifyReferences);
@@ -395,7 +398,7 @@ pub(crate) fn verify_final(
         Arc::make_mut(&mut candidate.board).relations = out.map(Arc::new);
     }
     if let Some(base) = previous {
-        super::islands::check(base, candidate, &bodies)?;
+        super::islands::check_with(base, candidate, &bodies, contacts)?;
     }
     if input.review {
         report.poses = resulting_poses(previous, candidate, input, affected);
