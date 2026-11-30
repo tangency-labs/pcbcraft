@@ -1272,6 +1272,8 @@ mod tests {
                             corner_radius_nm: 0,
                             drill_nm: None,
                             plated_slot: None,
+                            opposite_copper: None,
+                            pad_stack: None,
                         },
                     },
                 },
@@ -2468,6 +2470,8 @@ mod tests {
                         corner_radius_nm: 0,
                         drill_nm: None,
                         plated_slot: None,
+                        opposite_copper: None,
+                        pad_stack: None,
                     },
                 });
             }

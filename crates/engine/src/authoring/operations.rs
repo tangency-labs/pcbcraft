@@ -11,17 +11,20 @@ pub fn next_number(item: &Item, seed: &str) -> Result<String, String> {
     for step in 1..=10_000 {
         let n = first.checked_add(step).ok_or("Electrical number limit reached.")?;
         let candidate = format!("{prefix}{n}");
-        if crate::schematic::PinNumber::new(&candidate).is_some()
-            && !item.objects.values().chain(item.other_units.values().flat_map(|objects| objects.values())).any(|p| match p {
-                Primitive::Pin { number, .. } => number == &candidate,
-                Primitive::Pad { pad } => pad.number == candidate,
-                _ => false,
-            })
-        {
+        if crate::schematic::PinNumber::new(&candidate).is_some() && !number_in_use(item, &candidate) {
             return Ok(candidate);
         }
     }
     Err("No unused electrical number is available for this prefix.".into())
+}
+/// Report whether a pin or pad in any unit, active or inactive, already uses `number`.
+/// Pin numbers name part-wide terminals, so a number taken in one unit is taken in all.
+pub fn number_in_use(item: &Item, number: &str) -> bool {
+    item.objects.values().chain(item.other_units.values().flat_map(|objects| objects.values())).any(|p| match p {
+        Primitive::Pin { number: used, .. } => used == number,
+        Primitive::Pad { pad } => pad.number == number,
+        _ => false,
+    })
 }
 impl Primitive {
     /// Transform all stored parameters while retaining electrical and primitive identities.
@@ -64,6 +67,11 @@ impl Primitive {
                     center: t.point(pad.center)?,
                     rotation: t.angle(pad.rotation as i16),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
+                    opposite_copper: pad.opposite_copper.map(|mut land| {
+                        land.rotation = t.angle(land.rotation as i16);
+                        land
+                    }),
+                    pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,
                     ..pad.clone()
                 },
             },
@@ -230,7 +238,8 @@ pub(super) fn legacy_pin(
     let [(index, orientation, length_nm, end)] = candidates.as_slice() else { return None };
     let mut appearance =
         PinAppearance { orientation: *orientation, length_nm: *length_nm, show_name: false, show_number: false, ..Default::default() };
-    if appearance.validate(pin.offset).is_err() {
+    // Only legacy drawings carry leads as plain strokes, so the legacy reach applies.
+    if appearance.validate(pin.offset, crate::library::MAX_DRAWING_NM).is_err() {
         return None;
     }
     consumed.insert(*index);

@@ -5,13 +5,17 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files: Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
-profile includes the closed loops and omits open outline paths. Boards with copper
-zones or non-plated holes whose diameters round to zero in the drill file are refused
-before any output is returned.
+profile includes the closed loops and omits open outline paths. Copper zones are
+written from the board's current fill as conductor regions in their layer's copper
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
+not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
+the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+holes whose diameters round to zero in the drill file are also refused before any
+output is returned.
 File names are deterministic and unique after portable-name sanitization,
 including case-insensitive collisions with fixed-purpose output names. `apply`
 validates board and file generation, not ZIP construction; `execute` also returns
@@ -20,16 +24,35 @@ Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
 `diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
-match the files' hits. Neither operation writes files
+match the files' hits. `fabrication.outline` describes the board edge the outline
+file draws, in the same output frame: `contours` lists every closed Board Outline
+drawing (cut-outs included; open outline lines are not the edge and are left out)
+as its vertices, `min` and `max` are the lower-left and upper-right corners of
+the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
+and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
+Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
+
+Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
+to generate the same selection as Output Setup. The configuration addresses a
+physical board, supplies the filename stem, lists the Gerber layer UUIDs, and
+chooses whether to include drill files. If supplied, the outer `board` must
+match that address. Use `units: "mm"` and omit `assembly_profile` for bare-board
+fabrication. An optional `origin` overrides the board's placement origin for
+this run. The command refuses unknown or unsupported layer IDs. Selecting
+Board Outline requires a closed loop, and selecting copper uses the board's
+current zone fill. Only requested files are returned, with an empty drill chart
+or a null outline when those outputs were left out.
 
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
-It lists only the generated files, not itself. Clients that used
+It lists the generated files. An explicit configuration also sets
+`selected_outputs: true`, so Manufacturing checks the included files without
+requiring all files in the default set. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
-support byte checks, not source identity, configuration or check freshness. See
+support byte checks. Source identity and design-check freshness are unavailable. See
 [desktop/browser publication limits](../editor-guide.md).
 
 ## Review a fabrication ZIP

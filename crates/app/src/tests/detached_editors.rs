@@ -786,6 +786,51 @@ fn detach_close_and_dock_preserve_views_without_copying_the_project() {
     }
 }
 
+/// Detaching a view into its own window and docking it back keeps its snapping, and the view
+/// left behind keeps its own; neither move touches the project.
+#[test]
+fn detach_and_dock_keep_each_views_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().set_view_snap(ViewId(1), false);
+    h.run();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let snap = |h: &Harness<'_, PcbApp>| [0, 1].map(|id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled());
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 1})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(1)), Some(HostId(1)));
+    assert_eq!(snap(&h), [true, false]);
+    h.state_mut().run_window_command(&ctx, "view.dock", &json!({"view": 1, "beside": 0})).unwrap();
+    h.run();
+    assert!(h.state().views.detached_hosts().is_empty());
+    assert_eq!(snap(&h), [true, false]);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Detaching the only visible pane after collapsing a split brings back the parked pane with
+/// its own snapping, not the detached pane's.
+#[test]
+fn detaching_after_a_collapse_keeps_the_parked_panes_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().views.bind(ViewId(0));
+    h.state_mut().set_view_snap(ViewId(0), false);
+    h.run();
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    let snap = |h: &Harness<'_, PcbApp>, id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled();
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 0})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(0)), Some(HostId(1)));
+    assert_eq!(h.state().views.active.id(), ViewId(1), "the parked pane takes the root's place");
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
+}
+
 /// Child input edits the shared session exactly once; root Delete cannot act on a highlight,
 /// while undo/redo from either window restore the same immutable project snapshots.
 #[test]
@@ -2315,4 +2360,27 @@ fn detached_parts_save_as_focuses_project_dialog_owner() {
     assert!(requested_focus, "Save As is open in the main window without a focus request");
     h.step();
     assert!(!requests_root_focus(h.output()) && !requests_root_focus(&peer.borrow().output), "an open dialog should not keep requesting focus");
+}
+
+/// The reporter belongs to the window whose app-bar button opened it.
+#[test]
+fn the_issue_report_opens_in_the_initiating_detached_window() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    let pos = child_rect(&peer, "Report a bug").center();
+    child_click_at(&mut h, &peer, pos);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Report(_)), "the report button should open a draft");
+    assert!(h.query_by_label("Continue on GitHub").is_none(), "the detached library's report appeared in the main window");
+    child_rect(&peer, "Continue on GitHub");
+    let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("report not open") };
+    assert_eq!(draft.host, HostId(1));
+    draft.description = "Detached window report".into();
+    h.state_mut().close_editor_host(HostId(1), &ctx);
+    h.run();
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("closing the window dropped the report") };
+    assert_eq!(draft.description, "Detached window report");
+    h.get_by_label("Continue on GitHub");
 }

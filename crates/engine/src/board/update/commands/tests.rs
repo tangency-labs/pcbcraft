@@ -29,6 +29,37 @@ fn plan(session: &mut Session) -> Value {
     result["board_update_preview"].clone()
 }
 
+/// KiCad power markers still name their nets but only physical parts need packages.
+#[test]
+fn imported_power_symbols_do_not_need_board_packages() {
+    let text = include_str!("../../../../../kicad/tests/fixtures/divider-kicad10.kicad_sch");
+    let imported = crate::kicad_import::import(text, "Divider").unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(imported.project);
+    edit(&mut session, crate::board::identity::CREATE_BOARD, json!({"name":"Board"}));
+
+    let components = &session.project().unwrap().components;
+    let physical: BTreeSet<_> =
+        components.iter().filter(|(_, part)| !part.reference().starts_with("#PWR")).map(|(&id, part)| (id, part.reference().to_owned())).collect();
+    assert_eq!(physical.iter().map(|(_, name)| name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["R1", "R2", "U1"]));
+    assert_eq!(components.len(), 5);
+    for part in components.values() {
+        let power = part.reference().starts_with("#PWR");
+        assert_eq!(part.metadata.attributes.exclude_from_board, power);
+        assert_eq!(part.metadata.attributes.exclude_from_bom, power);
+    }
+
+    let preview = plan(&mut session);
+    let blockers = preview["changes"]["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 3);
+    for (id, _) in &physical {
+        assert!(blockers.contains(&json!({"component":id,"kind":"missing_package"})));
+    }
+    let gnd = preview["changes"]["added_nets"].as_array().unwrap().iter().find(|net| net["display_name"] == "GND").unwrap();
+    let (r2, _) = physical.iter().find(|(_, name)| name == "R2").unwrap();
+    assert_eq!(gnd["terminals"], json!([{"component":r2,"terminal":"2"}]));
+}
+
 #[test]
 fn an_imported_pinless_component_can_complete_the_first_board_update() {
     let fixture = r#"(kicad_sch (version 20231120)

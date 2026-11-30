@@ -307,4 +307,25 @@ mod installation_tests {
         assert!(deletion_snapshot(&actual).is_err());
         fs::set_permissions(&actual, fs::Permissions::from_mode(0o755)).unwrap();
     }
+
+    /// Delete library on Windows (#630): through a UNC path with no Recycle Bin the folder is
+    /// kept with a clear error; through the local path it goes to the real Recycle Bin. Run on
+    /// demand: `cargo test -p pcbcraft-storage -- --ignored trash_library_recycle`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
+    fn trash_library_recycle_bin_or_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library-recycle-test");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("recycle-test", "Recycle test", "MIT OR Apache-2.0").unwrap();
+        publishing::create(&root, &manifest).unwrap();
+        let before = read_documents(&root).unwrap().0;
+        let local = root.to_str().unwrap();
+        let unc = std::path::PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let reason = trash_library(&unc).unwrap_err();
+        assert!(reason.contains("Recycle Bin"), "{reason}");
+        assert_eq!(read_documents(&root).unwrap().0, before);
+        trash_library(&root).unwrap();
+        assert!(!root.exists());
+    }
 }

@@ -116,6 +116,10 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
+/// Sparse individual pad properties require a reader that understands board overrides.
+pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+/// Board-only placements use a local reference instead of a schematic owner.
+pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -361,6 +365,8 @@ struct SheetDocument {
     page: Option<crate::sheets::page::Record>,
     #[serde(default, deserialize_with = "present")]
     parameters: Option<crate::parameters::Parameters>,
+    #[serde(default, deserialize_with = "present")]
+    texts: Option<Vec<crate::sheet_text::Text>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -858,6 +864,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if explicit_pins != has_pin_positions {
             return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
         }
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -964,6 +974,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         for block in metadata.subsheets.iter() {
             validate_id(&mut hierarchy_ids, block.id)?;
         }
+        let mut texts = sheet.texts.take().unwrap_or_default();
+        texts.sort_by_key(|text| text.id);
+        for text in &texts {
+            validate_id(&mut hierarchy_ids, text.id)?;
+        }
+        metadata.texts = Arc::new(texts);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -995,6 +1011,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
+    metadata.validate_texts()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1086,7 +1103,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let has_island_policy = board.format == CURRENT_BOARD_FORMAT;
+    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
+        return Err("board.json: board-only footprints require board format 61".into());
+    }
+    let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
+    if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+        return Err("board.json: pad overrides require board format 60".into());
+    }
+    let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
@@ -1398,8 +1423,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            Some(value),
+        ) => Some(decode_setup(&value, false)?),
+        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1485,7 +1513,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V7)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1518,7 +1546,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::LAYER_PADSTACK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1626,6 +1654,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 no_connect_ends: Arc::new(ends.into_iter().collect()),
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
+                texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1659,6 +1688,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
@@ -1718,6 +1749,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
     zones.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project_data.board).zones = zones;
+    crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1841,7 +1873,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2362,6 +2394,14 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, &id)?;
                         self.cursor = id;
                     } else {
+                        self.finish_sheet_texts()?;
+                    }
+                }
+                SHEET_TEXTS => {
+                    if let Some(text) = self.project.sheets[self.sheet_cursor].texts.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, text)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
@@ -2577,12 +2617,25 @@ impl DocumentsEncoder {
     /// Records remain incremental, with the ordinary sheet close shared by all formats.
     fn finish_sheet_routes(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].no_connect_ends.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_texts();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"no_connect_ends\": [\n");
         self.cursor = 0;
         self.first = true;
         self.phase = 18;
+        Ok(())
+    }
+
+    /// Append free text notes last, only on sheets that have them, so a sheet without notes
+    /// keeps its exact bytes.
+    fn finish_sheet_texts(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].texts.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_TEXTS;
         Ok(())
     }
 
@@ -2676,6 +2729,7 @@ const BOARD_PAD_TEST_POINTS: u8 = 21;
 const BOARD_VIA_TEST_POINTS: u8 = 22;
 const BOARD_TRACKS: u8 = 23;
 const BOARD_VIAS: u8 = 24;
+const SHEET_TEXTS: u8 = 25;
 const BOARD_TRACKS_START: &[u8] = b"  \"tracks\": [\n";
 const BOARD_VIAS_START: &[u8] = b"  \"vias\": [\n";
 const BOARD_TEST_POINTS_START: &[u8] = b"  \"test_points\": [\n";
@@ -2764,7 +2818,15 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     crate::board::arc::validate(project, &project.board.arcs)?;
     crate::board::teardrop::validate(project)?;
     let board = &project.board;
-    write!(bytes, "{{\n  \"format\": \"{CURRENT_BOARD_FORMAT}\",\n").map_err(|error| error.to_string())?;
+    crate::board::padstack::validate_board(board)?;
+    let format = if board.footprints().iter().any(|footprint| footprint.board_reference.is_some()) {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    };
+    write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
     if let Some(setup) = &board.setup {
         bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
         if !setup.materials().is_empty() {

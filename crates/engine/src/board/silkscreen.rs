@@ -72,6 +72,8 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
         })
         .collect::<Vec<_>>();
     let mut paths = lettering("R1", -2_000_000, settings);
@@ -82,7 +84,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
         Point { x_nm: -1_400_000, y_nm: 800_000 },
         Point { x_nm: -1_400_000, y_nm: -800_000 },
     ]);
-    Ok(Preview { paths: clipped(paths, &pads, settings), pads })
+    Ok(Preview { paths: clipped(paths, pads.iter(), settings), pads })
 }
 
 impl Session {
@@ -179,22 +181,29 @@ pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec
 /// Clip centerline segments outside conservative copper bounds expanded by clearance plus half
 /// the ink width. Rounded/circular and locally rotated lands use enclosing bounds, never less
 /// clearance than requested. Paths are derived; pinned library geometry is never rewritten.
-pub(super) fn clipped(paths: Vec<Vec<Point>>, pads: &[super::definition::RectPad], style: Settings) -> Vec<Vec<Point>> {
+pub(super) fn clipped<'a>(
+    paths: Vec<Vec<Point>>,
+    pads: impl IntoIterator<Item = &'a super::definition::RectPad>,
+    style: Settings,
+) -> Vec<Vec<Point>> {
     let margin = style.pad_clearance_nm as f64 + style.stroke_width_nm as f64 / 2.;
     let boxes: Vec<_> = pads
-        .iter()
-        .map(|pad| {
-            let half_w = pad.width_nm as f64 / 2.;
-            let half_h = pad.height_nm as f64 / 2.;
-            let circular = matches!(pad.shape, super::definition::PadShape::Circle)
-                || (matches!(pad.shape, super::definition::PadShape::Oval) && pad.width_nm == pad.height_nm);
+        .into_iter()
+        .filter_map(|pad| {
+            use super::definition::PadShape;
+            let land = pad.mounting_land()?;
+            let center = land.center(pad.center)?;
+            let geometry = land.geometry;
+            let half_w = geometry.width_nm as f64 / 2.;
+            let half_h = geometry.height_nm as f64 / 2.;
+            let circular = geometry.shape == PadShape::Circle || (geometry.shape == PadShape::Oval && geometry.width_nm == geometry.height_nm);
             let (dx, dy) = if circular {
                 (half_w + margin, half_h + margin)
             } else {
-                let angle = f64::from(pad.rotation).to_radians();
+                let angle = f64::from(geometry.rotation).to_radians();
                 (half_w * angle.cos().abs() + half_h * angle.sin().abs() + margin, half_h * angle.cos().abs() + half_w * angle.sin().abs() + margin)
             };
-            [pad.center.x_nm as f64 - dx, pad.center.y_nm as f64 - dy, pad.center.x_nm as f64 + dx, pad.center.y_nm as f64 + dy]
+            Some([center.x_nm as f64 - dx, center.y_nm as f64 - dy, center.x_nm as f64 + dx, center.y_nm as f64 + dy])
         })
         .collect();
     paths

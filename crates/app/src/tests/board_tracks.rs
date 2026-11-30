@@ -863,6 +863,52 @@ fn ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts() {
     assert_eq!(h.state().views.active.camera.snap_nm(), spacing);
 }
 
+/// With the view's snapping off, plain clicks place free route vertices and a via at the pointer,
+/// held Ctrl changes nothing, and the route still attaches exactly to a nearby pad.
+#[test]
+fn snap_off_routes_free_vertices_and_vias_at_the_pointer() {
+    let mut h = routable();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_snap(id, false);
+    h.run();
+    let pad = airwires(&h)[0].from.position;
+    let rect = h.get_by_label("PCB canvas").rect();
+    let corner_screen = at(&h, Point { x_nm: 3_810_000, y_nm: 2_540_000 }) + egui::vec2(4.0, 3.0);
+    let via_screen = at(&h, Point { x_nm: 5_080_000, y_nm: 3_810_000 }) + egui::vec2(5.0, 4.0);
+    let camera = &h.state().views.active.camera;
+    let (corner, via, spacing) = (camera.unsnapped(corner_screen, rect), camera.unsnapped(via_screen, rect), camera.snap_nm());
+    assert_eq!(camera.snap(corner_screen, rect), corner);
+    assert_ne!(corner.x_nm % spacing, 0);
+    assert_ne!(via.x_nm % spacing, 0);
+    let copper = pcbcraft_chrome::Tokens::get().board_front;
+
+    h.key_press(Key::X);
+    h.run();
+    let near_pad = at(&h, pad) + egui::vec2(3.0, 2.0);
+    click_canvas_at(&mut h, near_pad);
+    h.run_steps(20);
+    for modifiers in [Modifiers::NONE, Modifiers::CTRL, Modifiers::NONE] {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.hover_at(corner_screen);
+        h.run();
+        assert!(preview_ends_at(&h, copper, corner_screen), "{modifiers:?}");
+    }
+    click_canvas_at(&mut h, corner_screen);
+    h.run_steps(20);
+    h.hover_at(via_screen);
+    h.run();
+    h.key_press_modifiers(Modifiers::CTRL, Key::PageDown);
+    h.run();
+    h.key_press_modifiers(Modifiers::CTRL, Key::Enter);
+    h.run();
+
+    assert_eq!(h.state().message, None);
+    let ends: Vec<_> = tracks(&h).iter().flat_map(|track| [track.start, track.end]).collect();
+    assert!(ends.contains(&pad) && ends.contains(&corner) && ends.contains(&via), "{ends:?}");
+    assert_eq!(vias(&h).iter().map(|via| via.at).collect::<Vec<_>>(), [via]);
+    assert_eq!(h.state().views.active.camera.snap_nm(), spacing);
+}
+
 /// Escape and the menu's Cancel drop an unfinished route without editing; Enter finishes an open-ended
 /// route; Backspace removes the last vertex. The width field sets the next route's width.
 #[test]
@@ -1046,6 +1092,33 @@ fn overlap_cycle_selects_tracks_across_visible_layers() {
     h.run();
     assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([back]));
     assert_eq!(h.state().session.revision(), revision);
+}
+
+/// An explicit missing land on the active copper plane leaves a physical drill in the canvas.
+#[test]
+fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
+    use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES};
+    let mut h = routable_with("header-1x02-254");
+    let (footprint, point, number, mut properties) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        (footprint.id.clone(), pad.center, pad.number.clone(), board.pad_properties(&footprint.id, &pad.number).unwrap().effective.clone())
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":number,"properties":properties,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let center = at(&h, point);
+    let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
 }
 
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
@@ -1990,8 +2063,11 @@ fn mixed_via_sizes_are_read_only_in_properties() {
 fn outputs_export_one_archive_of_fabrication_files() {
     let mut h = routable();
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
-    assert!(h.state().message.as_deref().is_some_and(|m| m.contains("closed Board Outline")), "{:?}", h.state().message);
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
+    assert!(h.query_by_label_contains("closed Board Outline").is_some());
+    assert!(h.state().fabrication_exports.captured.is_none());
+    click(&mut h, "Cancel");
     let outline = layer_named(&h, "Board Outline");
     let revision = h.state().session.revision();
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
@@ -2002,14 +2078,17 @@ fn outputs_export_one_archive_of_fabrication_files() {
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     assert_eq!(h.state().message, None);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "exporting edits nothing");
     let (name, archive) = h.state().fabrication_exports.captured.clone().expect("an archive was handed to the save worker");
     assert!(name.ends_with("-fabrication.zip"), "{name}");
-    let outputs = h.state().session.export_fabrication(&json!({})).unwrap();
-    assert!(outputs.iter().any(|o| o.name.ends_with("-Top.gbr")) && outputs.iter().any(|o| o.name.ends_with("-PTH.drl")));
-    assert_eq!(archive.bytes(), pcbcraft_engine::board::fabrication::zip(&outputs).unwrap(), "the saved archive is the engine's deterministic one");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert!(package.findings.is_empty());
+    assert!(package.layers.iter().any(|layer| layer.name.ends_with("-Top.gbr")));
+    assert!(package.layers.iter().any(|layer| layer.name.ends_with("-PTH.drl")));
     assert!(h.state().fabrication_exports.busy());
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
@@ -2017,7 +2096,8 @@ fn outputs_export_one_archive_of_fabrication_files() {
     let writes_notice = "Saved fabrication ZIP";
     assert!(h.query_by_label(writes_notice).is_some(), "the board status bar shows file results");
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     assert!(h.state().fabrication_exports.busy());
     assert!(h.state().file_notice.is_none(), "a new attempt clears the previous success notice");
     assert!(h.query_by_label(writes_notice).is_none());
@@ -2028,14 +2108,16 @@ fn outputs_export_one_archive_of_fabrication_files() {
     assert!(h.query_by_label(writes_notice).is_none());
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "cancelling edits nothing");
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     h.state_mut().fabrication_exports.complete_captured(Err("Archive published, but syncing its directory failed".into())).unwrap();
     h.run();
     assert!(h.state().message.as_deref().unwrap().contains("syncing its directory failed"));
     assert!(h.state().file_notice.is_none());
     assert!(h.query_by_label(writes_notice).is_none());
     click(&mut h, "Manufacture");
-    click(&mut h, "Generate fabrication outputs");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Generate ZIP");
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::DownloadRequested)).unwrap();
     h.run();
     assert_eq!(h.state().file_notice.as_deref(), Some("Requested fabrication ZIP download; check your browser"));
@@ -2446,6 +2528,12 @@ fn page_keys_place_vias_mid_route() {
     assert_eq!(vias(&h).len(), 2);
 }
 
+/// Read the resolved highlight of the focused PCB in this fixture.
+fn highlighted_net<'a>(h: &'a Harness<'_, PcbApp>) -> Option<&'a str> {
+    let app = h.state();
+    app.views.net_probe_for(app.views.active.id(), &app.session).map(|probe| probe.name.as_str())
+}
+
 /// Backtick over a pad highlights its net, over routed copper the net that copper carries, and over
 /// empty space clears the highlight; nothing is edited.
 #[test]
@@ -2468,7 +2556,7 @@ fn backtick_highlights_the_net_under_the_pointer() {
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net.as_deref(), Some(net.as_str()));
+    assert_eq!(highlighted_net(&h), Some(net.as_str()));
     assert!(h.query_by_label_contains(&format!("Net {net} highlighted")).is_some());
     let front = pcbcraft_chrome::Tokens::get().board_front;
     let bright = pcbcraft_chrome::board::copper_emphasis(front, Some(true));
@@ -2480,17 +2568,17 @@ fn backtick_highlights_the_net_under_the_pointer() {
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, None, "clear the pad highlight before testing track picking");
+    assert_eq!(highlighted_net(&h), None, "clear the pad highlight before testing track picking");
     h.hover_at(at(&h, Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: -2_540_000 }));
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net.as_deref(), Some(net.as_str()), "the track carries the net");
+    assert_eq!(highlighted_net(&h), Some(net.as_str()), "the track carries the net");
     h.hover_at(at(&h, Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: 1_270_000 }));
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, None);
+    assert_eq!(highlighted_net(&h), None);
     assert!(track_has_color(&h, other, front));
     assert_eq!(h.state().session.revision(), revision);
 }
@@ -2519,7 +2607,7 @@ fn net_highlight_respects_copper_layer_visibility() {
     h.key_press(Key::Backtick);
     h.run();
     let revision = h.state().session.revision();
-    let highlighted = h.state().views.active.board.highlight_net.clone();
+    let highlighted = highlighted_net(&h).map(str::to_owned);
     assert!(highlighted.is_some());
     let emphasized = |h: &Harness<'_, PcbApp>| {
         let tokens = pcbcraft_chrome::Tokens::get();
@@ -2543,7 +2631,7 @@ fn net_highlight_respects_copper_layer_visibility() {
     h.state_mut().views.active.board.set_layer(&top, false, Some(true));
     h.run();
     assert_eq!(emphasized(&h), (2, 1, 1), "restoring Top restores its pads and track");
-    assert_eq!(h.state().views.active.board.highlight_net, highlighted);
+    assert_eq!(highlighted_net(&h), highlighted.as_deref());
     assert_eq!(h.state().session.revision(), revision);
 }
 
@@ -2596,18 +2684,18 @@ fn net_highlight_does_not_pick_hidden_pads() {
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    let net = h.state().views.active.board.highlight_net.clone();
+    let net = highlighted_net(&h).map(str::to_owned);
     assert!(net.is_some());
     h.state_mut().views.active.board.set_layer(&top, false, Some(false));
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, None);
+    assert_eq!(highlighted_net(&h), None);
     h.state_mut().views.active.board.set_layer(&top, false, Some(true));
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, net);
+    assert_eq!(highlighted_net(&h), net.as_deref());
 }
 
 /// Physical pads on an unconfigured board remain pickable without inventing layer identities.
@@ -2626,19 +2714,22 @@ fn net_highlight_keeps_unconfigured_pads_pickable() {
     h.run();
     h.key_press(Key::Backtick);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, pad.net);
+    assert_eq!(highlighted_net(&h), pad.net.as_deref());
 }
 
-/// A highlighted net that disappears from the board clears instead of staying named.
+/// Any board graph edit invalidates the prior snapshot's membership index.
 #[test]
-fn a_vanished_highlight_net_clears() {
+fn a_stale_highlight_net_clears() {
     let mut h = routable();
-    h.state_mut().views.active.board.highlight_net = Some("NO SUCH NET".into());
-    let app = h.state_mut();
-    app.views.sync(&app.session);
+    let at_board = at(&h, airwires(&h)[0].from.position);
+    h.hover_at(at_board);
     h.run();
-    assert_eq!(h.state().views.active.board.highlight_net, None);
-    assert!(h.query_by_label_contains("Net NO SUCH NET highlighted").is_none());
+    h.key_press(Key::Backtick);
+    h.run();
+    assert!(highlighted_net(&h).is_some());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(highlighted_net(&h), None);
 }
 
 /// Connectivity is shared across unchanged frames and navigation, refreshed after edits and undo,
@@ -4697,4 +4788,187 @@ fn router_settings_visibility_survives_layout_restore() {
     assert!(!restored.board.router_settings_open);
     assert!(!restored.board.router_settings_collapsed);
     assert_eq!(restored.panels[ROUTER].position(), Position::Left);
+}
+
+/// Both canvases paint a shared probe. Live MCP can replace or clear it without moving
+/// the camera, taking focus or changing either local selection or project history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn net_highlight_cross_probes_both_ways_and_matches_live_mcp() {
+    let mut h = routable();
+    let ctx = h.ctx.clone();
+    let board = h.state().views.active.id();
+    let a = airwires(&h)[0].from.position;
+    let b = Point { x_nm: a.x_nm, y_nm: a.y_nm - 2_540_000 };
+    let revision = h.state().session.revision();
+    let layer = layer_named(&h, "Top");
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[a,b],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view":board.0,"split":true})).unwrap();
+    h.run();
+    let schematic = h.state().views.hosts[&crate::editor_layout::HostId::ROOT].layout.visible_views().into_iter().find(|&id| id != board).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":schematic.0,"workspace":"schematic"})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":schematic.0})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.fit", &json!({"view":schematic.0})).unwrap();
+    h.run_steps(12);
+
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let dirty = h.state().files.dirty(&h.state().session);
+    let bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+    let wire = &before.wires()[0];
+    let span = before.wire_path(wire);
+    let segment = span.windows(2).max_by_key(|points| (points[0].x_nm - points[1].x_nm).abs() + (points[0].y_nm - points[1].y_nm).abs()).unwrap();
+    let middle = Point { x_nm: (segment[0].x_nm + segment[1].x_nm) / 2, y_nm: (segment[0].y_nm + segment[1].y_nm) / 2 };
+    let schematic_rect = h.get_by_label(&format!("Schematic canvas {}", schematic.0 + 1)).rect();
+    let board_rect = h.get_by_label(&format!("PCB canvas {}", board.0 + 1)).rect();
+    let wire_at = h.state().views.view(schematic).unwrap().camera.screen(middle, schematic_rect);
+    let inspect = |h: &Harness<'_, PcbApp>, id| {
+        crate::window_commands::inspect_editor(h.state())["views"].as_array().unwrap().iter().find(|view| view["id"] == json!(id)).unwrap().clone()
+    };
+    let state_before = inspect(&h, schematic.0);
+    h.hover_at(wire_at);
+    h.run();
+    h.key_press(Key::Backtick);
+    h.run_steps(3);
+    let from_schematic = inspect(&h, schematic.0)["highlighted_net"].clone();
+    assert_eq!(from_schematic["source_view"], json!(schematic.0));
+    assert_eq!(from_schematic["counterpart"], "matched");
+    assert!(inspect(&h, board.0)["highlighted_net"]["board_membership"].is_number());
+    let tokens = pcbcraft_chrome::Tokens::get();
+    let copper_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_front, Some(true));
+    assert!(h.output().shapes.iter().any(
+        |shape| shape.clip_rect == board_rect && matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == copper_color)
+    ));
+    let command = |view, target| json!({"view":view,"target":target,"expected_revision":revision,"history_root_revision":opening});
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(schematic.0, json!({"kind":"wire","wire":wire.id()}))).unwrap();
+    assert_eq!(inspect(&h, schematic.0)["highlighted_net"], from_schematic);
+    assert_eq!(inspect(&h, schematic.0)["selection"], state_before["selection"]);
+    assert_eq!(inspect(&h, schematic.0)["center"], state_before["center"]);
+    assert_eq!(inspect(&h, schematic.0)["focused"], true);
+
+    let track = before.boards().next().unwrap().tracks()[0].id;
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(board.0, json!({"kind":"copper","id":track}))).unwrap();
+    h.run_steps(3);
+    let from_board = inspect(&h, schematic.0)["highlighted_net"].clone();
+    assert_eq!(from_board["source_view"], json!(board.0));
+    assert_eq!(from_board["name"], from_schematic["name"]);
+    assert_eq!(inspect(&h, schematic.0)["focused"], true);
+    assert!(h.output().shapes.iter().any(|shape| shape.clip_rect == schematic_rect
+        && matches!(&shape.shape, egui::Shape::Circle(circle) if circle.stroke.color == tokens.schematic_highlight)));
+    h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":board.0})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.fit", &json!({"view":board.0})).unwrap();
+    h.run_steps(15);
+    let pad_at = h.state().views.view(board).unwrap().camera.screen(a, h.get_by_label(&format!("PCB canvas {}", board.0 + 1)).rect());
+    h.hover_at(pad_at);
+    h.run();
+    h.key_press(Key::Backtick);
+    h.run_steps(3);
+    assert_eq!(inspect(&h, schematic.0)["highlighted_net"], from_board);
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view":board.0})).unwrap();
+    h.run();
+    assert_ne!(inspect(&h, board.0)["window"], inspect(&h, schematic.0)["window"]);
+    assert_eq!(inspect(&h, schematic.0)["highlighted_net"], from_board);
+    h.state_mut().run_window_command(&ctx, "view.dock", &json!({"view":board.0,"beside":schematic.0})).unwrap();
+    h.run();
+    assert_eq!(inspect(&h, board.0)["window"], inspect(&h, schematic.0)["window"]);
+    assert_eq!(inspect(&h, schematic.0)["highlighted_net"], from_board);
+    let mut stale = command(board.0, json!({"kind":"clear"}));
+    stale["expected_revision"] = json!(revision - 1);
+    assert!(h.state_mut().run_window_command(&ctx, "view.highlight_net", &stale).is_err());
+    assert_eq!(inspect(&h, schematic.0)["highlighted_net"], from_board);
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(board.0, json!({"kind":"clear"}))).unwrap();
+    assert!(inspect(&h, schematic.0)["highlighted_net"].is_null());
+    assert!(inspect(&h, board.0)["highlighted_net"].is_null());
+    h.state_mut().preferences.selection_follow = crate::preferences::SelectionFollow::Both;
+    let away = Point { x_nm: 300_000_000, y_nm: 300_000_000 };
+    for (source, peer, target) in
+        [(schematic, board, json!({"kind":"wire","wire":wire.id()})), (board, schematic, json!({"kind":"copper","id":track}))]
+    {
+        h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":source.0})).unwrap();
+        h.state_mut().views.view_mut(peer).unwrap().camera.request_center(away);
+        h.run_steps(3);
+        let receiving = inspect(&h, peer.0);
+        let sending = inspect(&h, source.0);
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(source.0, target.clone())).unwrap();
+        h.run_steps(3);
+        let followed = inspect(&h, peer.0);
+        assert_ne!(followed["center"], receiving["center"]);
+        assert_eq!(followed["zoom_percent"], receiving["zoom_percent"]);
+        assert_eq!(inspect(&h, source.0)["center"], sending["center"]);
+        assert_eq!(inspect(&h, source.0)["focused"], true);
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(source.0, target)).unwrap();
+        h.run_steps(3);
+        assert_eq!(inspect(&h, peer.0)["center"], followed["center"], "a visible net does not pan again");
+    }
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(inspect(&h, schematic.0)["highlighted_net"].is_null());
+    assert!(inspect(&h, board.0)["highlighted_net"].is_null());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+
+    let main_sheet = before.sheet_target();
+    h.state_mut().run("sheet.create", &json!({"name":"Empty peer","expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.project().unwrap();
+    let empty = project.sheets().find(|sheet| sheet.name == "Empty peer").unwrap().target;
+    let current_revision = h.state().session.revision();
+    h.state_mut().run_window_command(&ctx, "view.open_sheet", &json!({"view":schematic.0,"sheet":empty.id()})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.focus", &json!({"view":board.0})).unwrap();
+    h.run_steps(3);
+    let visible_sheet = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        app.views.hosts[&crate::editor_layout::HostId::ROOT].layout.visible_views().iter().find_map(|&id| {
+            let view = app.views.view(id)?;
+            if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = view.target() { Some(sheet) } else { None }
+        })
+    };
+    assert_eq!(visible_sheet(&h), Some(empty));
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.highlight_net",
+            &json!({"view":board.0,
+        "target":{"kind":"copper","id":track},"expected_revision":current_revision,"history_root_revision":opening}),
+        )
+        .unwrap();
+    h.run_steps(4);
+    assert_eq!(visible_sheet(&h), Some(main_sheet));
+    assert_eq!(inspect(&h, board.0)["focused"], true);
+    assert_eq!(h.state().session.revision(), current_revision);
+}
+
+/// A board probe keeps the accepted copper visible while the removed schematic
+/// connection awaits review. Undo expires it so its membership cannot become stale.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn net_highlight_reports_a_pending_counterpart_on_accepted_copper() {
+    let mut h = routable();
+    let wire = h.state().session.project().unwrap().wires()[0].id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::DELETE_WIRE, &json!({"wire":wire,"expected_revision":revision}));
+    let source = h.state().views.active.id().0;
+    let inspect = |h: &Harness<'_, PcbApp>| {
+        crate::window_commands::inspect_editor(h.state())["views"].as_array().unwrap().iter()
+            .find(|view| view["id"] == json!(source)).unwrap()["highlighted_net"].clone()
+    };
+    let project = h.state().session.project().unwrap();
+    let board = project.boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let pad = footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap();
+    let target = json!({"kind":"pad","footprint":footprint.id,"pad":pad.number});
+    let args = json!({"view":source,"target":target,"expected_revision":h.state().session.revision(),
+        "history_root_revision":h.state().session.history_root_revision()});
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &args).unwrap();
+    h.run();
+    assert_eq!(inspect(&h)["counterpart"], "pending_update");
+    assert!(h.query_by_label_contains("Counterpart pending Update PCB").is_some());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert!(inspect(&h).is_null());
 }

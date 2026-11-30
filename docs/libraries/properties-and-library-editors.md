@@ -160,12 +160,13 @@ electrical numbers in row order. The whole operation is one validated undo step.
 Duplicate and paste have a cancellable placement preview. The internal clipboard
 works between documents of the same kind. Pin/pad repeat placement inherits the
 selected prototype's dimensions, type and orientation while allocating an unused
-number. Selected pin names remain unchanged so users can name related signals.
+number; in a multi-unit symbol that is a number no unit uses yet. Selected pin names
+remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
 Drawing and movement snap to the editor grid; symbol attachment points retain the
 native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm. Set origin moves the entire definition relative to one selected anchor,
+±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.

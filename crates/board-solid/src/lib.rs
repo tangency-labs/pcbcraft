@@ -1,9 +1,12 @@
 //! Compose the PCB document's read-only board view with the solid geometry provider.
-//! No editor, saved representation, component model or interchange format is involved.
+//! No editor or saved representation is involved. [`assembly`] writes the board with
+//! caller-supplied component models as a STEP assembly; it reads no model record.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::collections::BTreeSet;
+
+pub mod assembly;
 
 use pcbcraft_engine::board::{
     setup::LayerPurpose,
@@ -71,18 +74,27 @@ pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::
     Ok((substrate::display_board(&outline, &drills, thickness.nm(), chord_nm)?, thickness))
 }
 
-/// Collect precisely the same board/1 outlines and round openings for both geometry paths.
-fn board_profile(board: BoardView<'_>) -> (Thickness, Vec<OutlinePath>, Vec<RoundDrill>) {
-    let thickness =
-        board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
+/// Return planar board stock for surface artwork in the same frame as the display mesh.
+pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar::Regions> {
+    substrate::planar_outline(&outline_paths(board))
+}
+
+/// Collect the board/1 outline for both the substrate and surface artwork.
+fn outline_paths(board: BoardView<'_>) -> Vec<OutlinePath> {
     let outline_layers: BTreeSet<_> =
         board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
-    let outline: Vec<_> = board
+    board
         .drawings()
         .into_iter()
         .filter(|drawing| outline_layers.contains(&drawing.layer))
         .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
-        .collect();
+        .collect()
+}
+
+/// Collect precisely the same outline and round openings for both substrate geometry paths.
+fn board_profile(board: BoardView<'_>) -> (Thickness, Vec<OutlinePath>, Vec<RoundDrill>) {
+    let thickness =
+        board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         // Circular pad drills only; plated slot openings are not yet subtracted.
@@ -92,7 +104,7 @@ fn board_profile(board: BoardView<'_>) -> (Thickness, Vec<OutlinePath>, Vec<Roun
         pads.chain(holes)
     });
     let drills: Vec<_> = vias.chain(footprints).collect();
-    (thickness, outline, drills)
+    (thickness, outline_paths(board), drills)
 }
 
 /// Convert an editor point to board/1 XY in nanometres. Exchange and display share the
