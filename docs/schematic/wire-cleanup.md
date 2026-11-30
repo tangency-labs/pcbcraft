@@ -12,6 +12,8 @@ tracks are not affected.
 3. Review the bend and crossing counts and the **Before** and **After** drawings.
    Both drawings frame the same part of the sheet, with the redrawn wires
    highlighted. A junction is drawn as a dot; wires that only cross have none.
+   When the drawings have to zoom far out to fit the changed wires, a net label
+   is drawn as a small diamond; point at it to read its name.
 4. Choose **Clean Up** to apply, or **Cancel** to leave the sheet as it is.
 
 Applying is one undo step and keeps the wires selected. When cleanup finds no
@@ -79,7 +81,5 @@ gives the same result in the preview, the command and every client.
   obstacles.
 - The drawings in the review are left out for a sheet too large to draw; the counts
   are still shown.
-- When the review has to zoom far out to fit the changed wires, its drawings leave
-  out named-net labels, like other small text.
 - Crossings that need a symbol to move or a wire to become a label stay; the
   preview's `after.crossings` shows how many remain.

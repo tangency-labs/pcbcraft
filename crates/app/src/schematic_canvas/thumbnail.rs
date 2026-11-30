@@ -133,13 +133,14 @@ impl Thumbnail {
     /// the existing zoom threshold; library strokes, rotations and wire corners use the same data.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn paint(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance) {
-        self.paint_frame(painter, rect, appearance, self.bounds, &[]);
+        self.paint_frame(painter, rect, appearance, self.bounds, &[], false);
     }
 
     /// Fit only the box around `focus` instead of the whole drawing, and stroke the
     /// `emphasized` routes on top in the accent colour. Two previews given the same focus
     /// frame the same region, so their drawings can be compared side by side. Without focus
-    /// points the whole drawing is shown.
+    /// points the whole drawing is shown. A net label whose name is too small to draw keeps a
+    /// marker on its anchor; [`Self::net_label_near`] names it.
     pub(crate) fn paint_focused(
         &self,
         painter: &Painter,
@@ -148,25 +149,57 @@ impl Thumbnail {
         focus: &[Point],
         emphasized: &[Vec<Point>],
     ) {
+        self.paint_frame(painter, rect, appearance, self.focus_frame(focus), emphasized, true);
+    }
+
+    /// The name of the net label whose marker lies under `pointer` in a drawing painted by
+    /// [`Self::paint_focused`] with the same `rect` and `focus`: the nearest one within reach.
+    /// `None` while names are large enough to be drawn, which then need no marker.
+    pub(crate) fn net_label_near(&self, rect: Rect, focus: &[Point], pointer: Pos2) -> Option<&str> {
+        /// Screen points around a marker that still count as pointing at it.
+        const REACH: f32 = 8.0;
+        if self.is_empty() || !rect.is_positive() {
+            return None;
+        }
+        let (step, screen) = fit(rect, self.focus_frame(focus));
+        if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
+            return None;
+        }
+        self.net_labels
+            .iter()
+            .map(|(label, _)| (screen(grid_pos(label.at)).distance(pointer), label.name.as_str()))
+            .filter(|(distance, _)| *distance <= REACH)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, name)| name)
+    }
+
+    /// The box around the focus points with some surroundings, or the whole drawing without
+    /// focus points.
+    fn focus_frame(&self, focus: &[Point]) -> Rect {
         /// Grid steps of surroundings kept around the focus points.
         const CONTEXT: f32 = 3.0;
         let frame = focus.iter().fold(Rect::NOTHING, |frame, point| frame.union(Rect::from_pos(grid_pos(*point))));
-        let frame = if frame.is_finite() { frame.expand(CONTEXT) } else { self.bounds };
-        self.paint_frame(painter, rect, appearance, frame, emphasized);
+        if frame.is_finite() { frame.expand(CONTEXT) } else { self.bounds }
     }
 
     /// Paint the part of the drawing inside `frame`, in grid steps, fitted to `rect`.
     /// Junction dots scale with the drawing. Net labels follow the canvas zoom threshold for
-    /// label text, so a card that fits a whole sheet stays free of unreadable names.
-    fn paint_frame(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance, frame: Rect, emphasized: &[Vec<Point>]) {
+    /// label text, so a card that fits a whole sheet stays free of unreadable names; with
+    /// `markers`, a label below that threshold is drawn as a small diamond on its anchor.
+    fn paint_frame(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        appearance: pcbcraft_chrome::paper::Appearance,
+        frame: Rect,
+        emphasized: &[Vec<Point>],
+        markers: bool,
+    ) {
         if self.is_empty() || !rect.is_positive() {
             return;
         }
         let t = Tokens::get();
-        let target = rect.shrink(t.space_8);
-        let bounds = frame.expand(theme::SCHEMATIC_FIT_MARGIN / theme::SCHEMATIC_GRID_SPACING);
-        let step = (target.width() / bounds.width()).min(target.height() / bounds.height()).min(theme::SCHEMATIC_PREVIEW_MAX_STEP);
-        let screen = |point: Pos2| target.center() + (point - bounds.center()) * step;
+        let (step, screen) = fit(rect, frame);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
         painter.rect_filled(rect, 0, appearance.canvas);
         if let Some((sheet, lines)) = &self.paper {
@@ -239,7 +272,27 @@ impl Thumbnail {
         for at in &self.junctions {
             painter.circle_filled(screen(*at), dot, t.schematic_wire);
         }
+        if markers && step < theme::SCHEMATIC_MIN_GRID_SPACING {
+            for (label, _) in &self.net_labels {
+                let at = screen(grid_pos(label.at));
+                let corners = [vec2(0., -LABEL_MARKER), vec2(LABEL_MARKER, 0.), vec2(0., LABEL_MARKER), vec2(-LABEL_MARKER, 0.)];
+                painter.add(egui::Shape::convex_polygon(corners.iter().map(|corner| at + *corner).collect(), t.text, Stroke::NONE));
+            }
+        }
     }
+}
+
+/// Half the diagonal, in screen points, of the diamond that stands for a net label whose name
+/// is too small to draw.
+const LABEL_MARKER: f32 = 4.0;
+
+/// Fit `frame`, in grid steps, into the card `rect`: the screen points per grid step and the
+/// mapping from a grid position to the screen.
+fn fit(rect: Rect, frame: Rect) -> (f32, impl Fn(Pos2) -> Pos2 + Copy) {
+    let target = rect.shrink(Tokens::get().space_8);
+    let bounds = frame.expand(theme::SCHEMATIC_FIT_MARGIN / theme::SCHEMATIC_GRID_SPACING);
+    let step = (target.width() / bounds.width()).min(target.height() / bounds.height()).min(theme::SCHEMATIC_PREVIEW_MAX_STEP);
+    (step, move |point: Pos2| target.center() + (point - bounds.center()) * step)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -308,6 +361,50 @@ mod tests {
             })
             .collect();
         assert!(text.contains(&"SIG") && text.contains(&"VBUS"), "{text:?}");
+    }
+
+    /// A review that has to fit a long route cannot draw label names, but a local and a global
+    /// label each keep a marker on their anchor, and pointing at a marker names its label.
+    #[test]
+    fn focused_drawing_keeps_label_markers_when_names_are_too_small() {
+        let p = |x: i64, y: i64| Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Review"})).unwrap();
+        session.apply(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(0, 0),"to":p(60, 0),"bends":[],"expected_revision":session.revision()})).unwrap();
+        for (name, style, at) in [("SIG", "local", p(8, 0)), ("VBUS", "global", p(40, 0))] {
+            let params = json!({"name":name,"style":style,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+            session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+        }
+        let preview = Thumbnail::new(session.project().unwrap()).unwrap();
+        let (rect, focus) = (Rect::from_min_size(Pos2::ZERO, vec2(280., 200.)), [p(0, 0), p(60, 0)]);
+        let (step, screen) = fit(rect, preview.focus_frame(&focus));
+        assert!(step < theme::SCHEMATIC_MIN_GRID_SPACING);
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::fonts::install(&ctx);
+        ctx.begin_pass(egui::RawInput::default());
+        preview.paint_focused(&ctx.layer_painter(egui::LayerId::background()), rect, Default::default(), &focus, &[]);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        let markers: Vec<Pos2> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len() == 4 && path.fill == Tokens::get().text => {
+                    Some(path.points[0] + vec2(0., LABEL_MARKER))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers.len(), 2, "{markers:?}");
+        for at in [p(8, 0), p(40, 0)] {
+            assert!(markers.iter().any(|marker| marker.distance(screen(grid_pos(at))) < 0.01), "{markers:?}");
+        }
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if ["SIG", "VBUS"].contains(&t.galley.job.text.as_str()))));
+        assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(8, 0))) + vec2(3., 3.)), Some("SIG"));
+        assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(40, 0)))), Some("VBUS"));
+        assert_eq!(preview.net_label_near(rect, &focus, screen(grid_pos(p(24, 0)))), None);
+        // With room for the names there are no markers to point at.
+        assert_eq!(preview.net_label_near(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.)), &[p(6, 0), p(10, 0)], Pos2::ZERO), None);
     }
 
     /// Home previews use saved visibility and optional field content rather than reconstructing

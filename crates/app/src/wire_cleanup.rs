@@ -150,7 +150,13 @@ impl PcbApp {
                                 column.allocate_exact_size(egui::vec2(column.available_width(), DRAWING_HEIGHT), egui::Sense::hover());
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("{caption} drawing")));
                             match drawing {
-                                Some(drawing) => drawing.paint_focused(column.painter(), rect, paper, &focus, &routes),
+                                Some(drawing) => {
+                                    drawing.paint_focused(column.painter(), rect, paper, &focus, &routes);
+                                    // A label drawn as a marker is named on hover.
+                                    if let Some(name) = response.hover_pos().and_then(|pointer| drawing.net_label_near(rect, &focus, pointer)) {
+                                        response.on_hover_text_at_pointer(format!("Net label {name}"));
+                                    }
+                                }
                                 None => {
                                     column.put(rect, egui::Label::new("This sheet is too large to draw here."));
                                 }
