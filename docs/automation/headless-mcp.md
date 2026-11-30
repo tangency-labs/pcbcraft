@@ -136,6 +136,8 @@ false; the typed board snapshot exposes the same flag. Geometry, size and deleti
 commands refuse the whole edit when they would modify existing locked copper,
 including indirect footprint/segment transforms. No-op operations remain no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
+On a board with relations, locking or unlocking tracks or vias is a metadata-only
+edit and is never refused as `affected_short`.
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on

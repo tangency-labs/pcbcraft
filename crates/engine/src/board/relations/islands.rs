@@ -115,8 +115,8 @@ struct Copper<'a> {
 impl<'a> Copper<'a> {
     /// Project stable native land/via node keys and snapshot-local intrinsic membership once.
     /// Tracks stay borrowed directly from the board slice so 65k-track boards allocate neither
-    /// per-track contours nor per-track layer vectors unless a track vanishes or sits in a
-    /// relevant unmarked island alongside vanished copper.
+    /// per-track contours nor per-track layer vectors unless a track vanishes, changes geometry
+    /// or layer, or sits in a relevant unmarked island alongside vanished copper.
     fn read(project: &'a Project, precomputed_lands: Option<&'a [track::Land]>) -> Option<Self> {
         let view = project.board_view(project.board_target()?)?;
         let lands = match precomputed_lands {
@@ -219,10 +219,17 @@ fn same_track_geometry(a: &Track, b: &Track) -> bool {
     a.layer == b.layer && a.width_nm == b.width_nm && a.start == b.start && a.end == b.end
 }
 
+/// Return whether two revisions of the same via occupy identical copper geometry and layers.
+fn same_via_geometry(a: &ViaNode<'_>, b: &ViaNode<'_>) -> bool {
+    a.layers == b.layers && a.via.at == b.via.at && a.via.diameter_nm == b.via.diameter_nm
+}
+
 /// Diff two track tables by `Track::id` in linear time without allocating contours or maps when
 /// both tables are in canonical ascending ID order, with an exact HashMap fallback otherwise.
-/// Deleted tracks and tracks whose copper geometry or layer changed both emit their `before`
-/// index as vanished copper so an island they detached from is still marked physically changed.
+/// Only additions, deletions, and copper geometry/layer changes mark a track physically changed
+/// (metadata-only edits such as `locked` are ignored); deleted or geometry/layer-changed tracks
+/// also emit their `before` index as vanished copper so an island they detached from is still
+/// marked physically changed.
 fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, bool) {
     let mut changed = vec![false; after.len()];
     let mut vanished = Vec::new();
@@ -233,12 +240,10 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
         while bi < before.len() && ai < after.len() {
             match before[bi].id.cmp(&after[ai].id) {
                 std::cmp::Ordering::Equal => {
-                    if before[bi] != after[ai] {
+                    if !same_track_geometry(&before[bi], &after[ai]) {
                         changed[ai] = true;
                         any_changed = true;
-                        if !same_track_geometry(&before[bi], &after[ai]) {
-                            vanished.push(bi);
-                        }
+                        vanished.push(bi);
                     }
                     bi += 1;
                     ai += 1;
@@ -266,12 +271,10 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
             match before_index.get(&track.id) {
                 Some(&bi) => {
                     seen[bi] = true;
-                    if before[bi] != *track {
+                    if !same_track_geometry(&before[bi], track) {
                         changed[ai] = true;
                         any_changed = true;
-                        if !same_track_geometry(&before[bi], track) {
-                            vanished.push(bi);
-                        }
+                        vanished.push(bi);
                     }
                 }
                 None => {
@@ -321,17 +324,8 @@ pub(super) fn check_with(
         .collect();
     let (track_changed, vanished_tracks, any_track_changed) = diff_tracks(before.tracks, after.tracks);
     let via_origins: Vec<Option<usize>> = after.via_nodes.iter().map(|node| before.via_index.get(&node.via.id).copied()).collect();
-    let via_changed: Vec<bool> = after
-        .via_nodes
-        .iter()
-        .zip(&via_origins)
-        .map(|(node, old)| {
-            old.is_none_or(|i| {
-                let old = &before.via_nodes[i];
-                old.layers != node.layers || old.via != node.via
-            })
-        })
-        .collect();
+    let via_changed: Vec<bool> =
+        after.via_nodes.iter().zip(&via_origins).map(|(node, old)| old.is_none_or(|i| !same_via_geometry(&before.via_nodes[i], node))).collect();
 
     let mut vanished = Vec::new();
     for node in &before.land_nodes {
@@ -348,10 +342,7 @@ pub(super) fn check_with(
         });
     }
     for node in &before.via_nodes {
-        if after.via_index.get(&node.via.id).is_none_or(|&ai| {
-            let after_node = &after.via_nodes[ai];
-            node.layers != after_node.layers || node.via.at != after_node.via.at || node.via.diameter_nm != after_node.via.diameter_nm
-        }) {
+        if after.via_index.get(&node.via.id).is_none_or(|&ai| via_changed[ai]) {
             vanished.push(Vanished { is_land: false, contour: node.contour.clone(), layers: VanishedLayers::Many(node.layers.clone()) });
         }
     }
@@ -433,7 +424,7 @@ pub(super) fn check_with(
                             })
                         })
                     } else if i < n_lands + n_tracks {
-                        // Since `any_changed` is false, surviving track `t` is identical to `before`.
+                        // Since `any_changed` is false, surviving track `t` has the same geometry and layer as in `before`.
                         let track = &after.tracks[i - n_lands];
                         let contour = Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
                         let layer = [track.layer];
