@@ -15,7 +15,7 @@ use pcbcraft_engine::{
     },
     schematic::{Point, rotate},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
@@ -136,6 +136,7 @@ pub(super) struct Interaction {
     pub(super) reference_edit: Option<ReferenceDrag>,
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
+    pub(super) net_probe: Option<Option<usize>>,
 }
 
 /// Keep world-space footprint geometry across camera-only frames. The view input
@@ -189,6 +190,7 @@ pub(super) fn show(
     state: &mut BoardState,
     source: Option<ViewInput>,
     highlighted: &BTreeSet<String>,
+    highlighted_net: Option<usize>,
     filters: crate::selection_filters::Filters,
     appearance: &crate::board_appearance::Appearance,
     owner_enabled: bool,
@@ -646,12 +648,12 @@ pub(super) fn show(
     let p = ui.painter().with_clip_rect(rect);
     board::canvas(&p, rect, camera.screen(Point { x_nm: 0, y_nm: 0 }, rect), camera.snap_step(), opacity, grid_style);
     let ratsnest = state.ratsnest(project, source);
-    let requested = std::mem::take(&mut state.net_highlight_requested);
+    let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
     let palette = appearance.net_palette(project.target, state.net_colors_visible());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
-        || state.highlight_net.is_some()
+        || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
     .then(|| state.copper_connectivity(project, source, palette.is_some()))
     .transpose();
@@ -663,15 +665,16 @@ pub(super) fn show(
         }
     };
     if requested && let Some(connectivity) = &connectivity {
-        state.highlight_net = response.hover_pos().and_then(|pointer| {
-            net_under(pointer, camera, rect, project, (&state.hidden_layers, &colors), state.active_layer.as_deref(), &connectivity.nets)
-        });
+        out.net_probe = Some(response.hover_pos().and_then(|pointer| {
+            net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
+        }));
     }
     if route.consumed {
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
     }
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
-    let focus = connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), state.highlight_net.as_deref()));
+    let focus =
+        connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
     let context = board::context_painter(&p, focus.is_some());
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
@@ -786,11 +789,14 @@ pub(super) fn show(
         }
         let inspected = inspected_pads.get(&footprint.id);
         if inspected.is_some() || focus.is_some() {
+            // Drawing filters hidden pads without reordering the physical pads.
+            let mut physical_pads = footprint.pads.iter();
             for pad in &mut pads {
                 if inspected.is_some_and(|numbers| numbers.contains(&pad.number)) {
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(true)));
                 } else if let Some(focus) = focus {
-                    let emphasized = focus.contains_pad(&footprint.id, &pad.number, pad.net.as_deref());
+                    let membership = physical_pads.find(|physical| physical.number == pad.number).and_then(|physical| physical.net_membership);
+                    let emphasized = focus.contains_pad(&footprint.id, &pad.number, pad.net.as_deref(), membership);
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(emphasized)));
                 }
             }
@@ -1129,24 +1135,27 @@ pub(super) fn pad_visible(pad: &PadView, view: BoardView<'_>, hidden: &BTreeSet<
     }
 }
 
-/// The net under a screen point: a visible pad's net, else the cached net of a track or via there.
+/// Match a visible copper hit to exact accepted membership, independent of its display name.
+#[allow(clippy::too_many_arguments)]
 fn net_under(
     pointer: egui::Pos2,
     camera: &Camera,
     rect: egui::Rect,
     view: BoardView<'_>,
+    footprints: &[FootprintView<'_>],
     (hidden, colors): (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
-    nets: &BTreeMap<uuid::Uuid, String>,
-) -> Option<String> {
+    connectivity: &crate::board_appearance::Connectivity,
+) -> Option<usize> {
     let at = camera.unsnapped(pointer, rect);
-    view.footprints()
-        .flat_map(|footprint| footprint.pads)
-        .find(|pad| pad.net.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
-        .and_then(|pad| pad.net)
+    footprints
+        .iter()
+        .flat_map(|footprint| &footprint.pads)
+        .find(|pad| pad.net_membership.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
+        .and_then(|pad| pad.net_membership)
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, view, hidden, crate::board_tracks::Kinds::ALL, active)
-                .find_map(|id| nets.get(&id).cloned())
+                .find_map(|id| connectivity.copper_membership(&id))
         })
 }
 
@@ -1899,6 +1908,7 @@ mod tests {
                     &mut state,
                     Some(source),
                     &BTreeSet::new(),
+                    None,
                     Default::default(),
                     &appearance,
                     preview,
@@ -1984,6 +1994,7 @@ mod tests {
                     &mut state,
                     Some(source),
                     &BTreeSet::new(),
+                    None,
                     Default::default(),
                     &appearance,
                     preview,

@@ -20,6 +20,7 @@ pub(super) struct Connectivity {
     pub(super) names_pending: bool,
     pub(super) nets: BTreeMap<Uuid, String>,
     pub(super) net_ids: Vec<Option<Uuid>>,
+    pub(super) net_memberships: Vec<Option<usize>>,
 }
 
 impl Connectivity {
@@ -31,6 +32,11 @@ impl Connectivity {
     /// Resolve a selected track or via without relying on a possibly duplicated display name.
     pub(super) fn copper_net(&self, id: &Uuid) -> Option<Uuid> {
         self.island_net(self.copper.tracks.get(id).or_else(|| self.copper.vias.get(id)))
+    }
+
+    /// Read the resolved accepted membership of an unambiguous copper object.
+    pub(super) fn copper_membership(&self, id: &Uuid) -> Option<usize> {
+        self.net_memberships.get(self.copper.island_for(id)?).copied().flatten()
     }
 
     /// Resolve an inspected pad at its exact physical board address.
@@ -68,6 +74,7 @@ pub(super) enum RouteContact {
 #[derive(Clone, Copy)]
 enum FocusTarget<'a> {
     Net(&'a str),
+    Membership(usize),
     Island(usize),
 }
 
@@ -80,7 +87,7 @@ pub(super) struct CopperFocus<'a> {
 
 impl<'a> CopperFocus<'a> {
     /// Prefer the current route's net or island, then fall back to the explicit net highlight.
-    pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<&'a str>) -> Option<Self> {
+    pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
             Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
             Some(RouteContact::Copper(id)) => connectivity
@@ -90,21 +97,23 @@ impl<'a> CopperFocus<'a> {
                 .or_else(|| connectivity.copper.tracks.get(id).or_else(|| connectivity.copper.vias.get(id)).copied().map(FocusTarget::Island)),
             None => None,
         };
-        Some(Self { target: route.or_else(|| net.map(FocusTarget::Net))?, connectivity })
+        Some(Self { target: route.or_else(|| net.map(FocusTarget::Membership))?, connectivity })
     }
 
     /// Whether this track or via belongs to the emphasized net or island.
     pub(super) fn contains_copper(self, id: &Uuid) -> bool {
         match self.target {
             FocusTarget::Net(net) => self.connectivity.nets.get(id).is_some_and(|name| name == net),
+            FocusTarget::Membership(net) => self.connectivity.copper_membership(id) == Some(net),
             FocusTarget::Island(island) => self.connectivity.copper.tracks.get(id).or_else(|| self.connectivity.copper.vias.get(id)) == Some(&island),
         }
     }
 
     /// Whether this pad belongs to the emphasized net or island.
-    pub(super) fn contains_pad(self, footprint: &str, number: &str, net: Option<&str>) -> bool {
+    pub(super) fn contains_pad(self, footprint: &str, number: &str, label: Option<&str>, membership: Option<usize>) -> bool {
         match self.target {
-            FocusTarget::Net(target) => net == Some(target),
+            FocusTarget::Net(target) => label == Some(target),
+            FocusTarget::Membership(net) => membership == Some(net),
             FocusTarget::Island(island) => self.connectivity.copper.pads.get(&(footprint.to_owned(), number.to_owned())) == Some(&island),
         }
     }

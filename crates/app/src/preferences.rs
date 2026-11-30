@@ -802,7 +802,7 @@ fn views(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(
         ui,
         "Views",
-        "Following reveals selections without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
+        "Following brings selections and highlighted nets into view without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
     );
     settings::section(ui, "Selection", |ui| {
         settings::row_with_keywords(ui, "Follow selection", &["split", "pan", "highlight", "primary", "secondary"], |ui| {

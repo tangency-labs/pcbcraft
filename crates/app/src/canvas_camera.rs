@@ -343,6 +343,36 @@ impl Camera {
         }
     }
 
+    /// Bring the nearest probed segment into the usable area if the whole net is off-screen.
+    /// Point-like pads, labels and pins use degenerate segments. Preserve zoom and any view
+    /// already showing part of the net.
+    pub(super) fn reveal_net_segments(&mut self, segments: impl IntoIterator<Item = [Point; 2]>) {
+        let Some(uncovered) = self.uncovered.filter(|rect| rect.is_positive()) else { return };
+        let center = uncovered.center();
+        let mut closest = None;
+        for [from, to] in segments {
+            let [a, b] = [from, to].map(|point| self.screen(point, Rect::ZERO));
+            let direction = b - a;
+            if uncovered.contains(a)
+                || uncovered.contains(b)
+                || (a != b && uncovered.intersects(Rect::from_two_pos(a, b)) && {
+                    let unit = direction.normalized();
+                    uncovered.intersects_ray(a, unit) && uncovered.intersects_ray(b, -unit)
+                })
+            {
+                return;
+            }
+            let point = if a == b { a } else { a + direction * ((center - a).dot(direction) / direction.length_sq()).clamp(0., 1.) };
+            let distance = point.distance_sq(center);
+            if closest.is_none_or(|(_, best)| distance < best) {
+                closest = Some((point, distance));
+            }
+        }
+        if let Some((point, _)) = closest {
+            self.reveal_bounds(Rect::from_pos(point));
+        }
+    }
+
     /// Bring a report anchor into view, even if this canvas has yet to supply its geometry.
     /// If a center is still pending, follow the latest anchor through geometry changes without
     /// nudging an already visible anchor when the geometry stays the same.
@@ -836,6 +866,26 @@ mod tests {
         camera.reveal_bounds(outside);
         assert_eq!(camera.offset, before);
         assert_eq!(camera.zoom, 2.0);
+    }
+
+    /// Finite spans crossing the viewport stay in place. Axis-parallel spans wholly
+    /// outside it must still be revealed even if their infinite lines span the same axes.
+    #[test]
+    fn net_reveal_distinguishes_crossing_and_offscreen_parallel_segments() {
+        for (crossing, outside) in [
+            ([pos2(-200., 0.), pos2(200., 0.)], [pos2(-200., 200.), pos2(200., 200.)]),
+            ([pos2(0., -200.), pos2(0., 200.)], [pos2(200., -200.), pos2(200., 200.)]),
+        ] {
+            let mut camera = Camera { uncovered: Some(Rect::from_min_max(pos2(-100., -100.), pos2(100., 100.))), ..Camera::default() };
+            let crossing = crossing.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let outside = outside.map(|point| camera.unsnapped(point, Rect::ZERO));
+            let (offset, zoom) = (camera.offset, camera.zoom);
+            camera.reveal_net_segments([crossing]);
+            assert_eq!(camera.offset, offset);
+            camera.reveal_net_segments([outside]);
+            assert_ne!(camera.offset, offset);
+            assert_eq!(camera.zoom, zoom);
+        }
     }
 
     /// A second report reveal replaces the first even before the canvas geometry settles.

@@ -1,5 +1,9 @@
 //! Immutable, board-addressed presentation and correspondence over the native model.
 
+mod net_counterparts;
+
+pub use net_counterparts::{NetCounterpart, NetCounterparts};
+
 use super::setup::Side;
 use crate::{Project, schematic::Point, selection::Selection};
 use std::{
@@ -103,6 +107,8 @@ pub struct PadView {
     pub through_hole: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
+    /// Accepted board membership, or whole-project connectivity index on a legacy board.
+    pub net_membership: Option<usize>,
 }
 
 /// The geometry of one copper land in board coordinates, independent of the hole and terminal.
@@ -476,12 +482,16 @@ impl<'a> BoardView<'a> {
                         let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
                         let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
                         let stack = physical.and_then(|pad| resolve_pad_stack(footprint, pad, copper_layers.as_ref()?)).map(Box::new);
-                        let net = pins.get(pad.as_str()).and_then(|&pin| {
-                            if let Some((baseline, index)) = &accepted {
-                                index.get(&(footprint.component, pin)).and_then(|index| baseline.net_name(*index))
+                        let graph = || self.project.borrowed_electrical_connectivity();
+                        let net_membership = pins.get(pad.as_str()).and_then(|&pin| {
+                            if let Some((_, index)) = &accepted {
+                                index.get(&(footprint.component, pin)).copied()
                             } else {
-                                live.as_ref()?.get(pin).and_then(|&terminal| net_label(self.project, terminal))
+                                graph().net_index_for(*live.as_ref()?.get(pin)?)
                             }
+                        });
+                        let net = net_membership.and_then(|index| {
+                            if let Some((baseline, _)) = &accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
                         });
                         PadView {
                             number: pad.as_str().to_owned(),
@@ -499,6 +509,7 @@ impl<'a> BoardView<'a> {
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
                             net,
+                            net_membership,
                         }
                     })
                     .collect(),
@@ -536,22 +547,8 @@ impl<'a> BoardView<'a> {
     /// This read never accepts an update. Missing sources and split/merged groups stay pending.
     pub fn net_names_pending(self) -> bool {
         let Some(baseline) = &self.project.board.baseline else { return false };
-        let graph = self.project.electrical_connectivity();
-        let symbols: std::collections::BTreeMap<_, _> = self.project.all_symbols().map(|s| (s.ordinal, s.component)).collect();
-        let current: Vec<std::collections::BTreeSet<_>> = graph
-            .nets
-            .iter()
-            .map(|pins| {
-                pins.iter()
-                    .filter_map(|pin| {
-                        let component = *symbols.get(&pin.symbol)?;
-                        self.project
-                            .component_is_board_eligible(component)
-                            .then(|| super::update::TerminalKey { component, terminal: pin.number().into() })
-                    })
-                    .collect()
-            })
-            .collect();
+        let graph = self.project.borrowed_electrical_connectivity();
+        let current = net_counterparts::projected_terminals(self.project, graph);
         let mut accepted_groups = std::collections::BTreeSet::new();
         for (index, net) in baseline.nets.iter().enumerate() {
             let expected: std::collections::BTreeSet<_> = net.terminals.iter().cloned().collect();
@@ -654,17 +651,6 @@ impl<'a> BoardView<'a> {
             sheet.symbols.iter().map(move |unit| (target, unit.component, unit))
         })
     }
-}
-
-/// Read the shared project-qualified name through the terminal's owning sheet. Qualification
-/// is applied only for actual collisions and never depends on the requesting board projection.
-fn net_label(project: &Project, terminal: crate::schematic::Terminal) -> Option<String> {
-    let sheet = project.sheets.iter().find(|sheet| sheet.symbols.binary_search_by_key(&terminal.symbol, |symbol| symbol.ordinal).is_ok())?;
-    let projection = project.for_sheet(crate::SheetTarget { project: project.id, sheet: sheet.sheet_id })?;
-    let connectivity = projection.connectivity();
-    let index = connectivity.net_index_for(terminal)?;
-    let name = connectivity.net_name(index);
-    Some(name)
 }
 
 /// Reuse saved technical paths for identical immutable board/component inputs. The short cache

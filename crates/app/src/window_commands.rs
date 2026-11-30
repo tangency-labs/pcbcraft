@@ -194,6 +194,7 @@ mod live {
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
+        NetHighlight,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -286,6 +287,7 @@ mod live {
                 Self::Point => {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
+                Self::NetHighlight => crate::net_highlight::Request::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -340,6 +342,7 @@ mod live {
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
+                Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -374,6 +377,7 @@ mod live {
                 Self::Minutes => "must be 0 (Off), 1, 5 or 10 minutes".to_owned(),
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
+                Self::NetHighlight => "must specify one net source or clear".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -1146,6 +1150,27 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.highlight_net",
+            title: "Highlight Net",
+            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.select",
             title: "Select",
             summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking or box selection does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
@@ -1635,6 +1660,9 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                entry["highlighted_net"] = view.target().and_then(|target| {
+                    app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
+                }).unwrap_or(Value::Null);
                 Some(entry)
             })
             .collect();
@@ -2012,6 +2040,16 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.highlight_net", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Net highlighting requires the current project revision and opening.".into());
+                    }
+                    let view = self.views.view(id).ok_or("The source pane is unavailable.")?;
+                    let target = crate::net_highlight::Request::parse(&params["target"])?.resolve(view, &self.session)?;
+                    self.views.set_net_probe(id, &self.session, target, self.preferences.selection_follow)?;
+                }
                 ("view.select_inspection", Some((view, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())

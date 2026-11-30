@@ -497,6 +497,7 @@ impl PcbApp {
             false,
             block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
             &Default::default(),
+            None,
             &[],
             self.views.active.filters,
             false,
