@@ -232,7 +232,7 @@ impl Tokens {
             canvas: Color32::from_rgb(240, 243, 247),
             canvas_ink: Color32::from_rgb(110, 116, 128),
             canvas_grid: Color32::from_rgb(135, 148, 166),
-            symbol_body: Color32::from_rgb(250, 238, 190),
+            symbol_body: Color32::from_rgb(255, 250, 208),
             schematic_paper: Color32::WHITE,
             schematic_wire: Color32::from_rgb(20, 112, 75),
             schematic_no_connect: Color32::from_rgb(30, 90, 190),
