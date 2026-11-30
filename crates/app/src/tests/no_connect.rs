@@ -1296,7 +1296,7 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
     assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
 
-    let row_label = h.query_by_label_contains(&format!("{long_ref} pin 1")).unwrap().rect();
+    let row_label = h.get_by_label(summary.as_str()).rect();
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
