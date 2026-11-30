@@ -80,7 +80,12 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
             library: library.clone(),
             id,
             revision: 1,
-            name: format!("Imported {}", footprint.reference),
+            name: footprint
+                .library_id
+                .as_deref()
+                .and_then(|name| super::symbols::clip(name.rsplit(':').next().unwrap_or(name), 200))
+                .map(|name| name[..name.floor_char_boundary(200)].trim_end().to_owned())
+                .unwrap_or_else(|| footprint.reference.clone()),
             license: "NOASSERTION".into(),
             source: definition::Source {
                 kind: "kicad-board".into(),
@@ -427,6 +432,22 @@ mod tests {
         assert!(front.graphics.iter().any(|graphic| graphic.purpose == GraphicPurpose::Fabrication));
         let bytes = crate::persistence::encode_packed(converted.project).unwrap();
         let reopened = crate::persistence::decode_packed(&bytes).unwrap();
+        use crate::library::sources::{Catalog, Kind, inventory::Inventory};
+        let inventory = Inventory::from_project(&reopened.project).unwrap();
+        let catalog = Catalog::default();
+        for entry in inventory.entries() {
+            let item = &entry.item;
+            let collection = inventory.project_collection(&item.key.library);
+            match item.key.kind {
+                Kind::Symbol => assert_eq!(collection, "Schematic symbols"),
+                Kind::Footprint => {
+                    assert_eq!(collection, "Board footprints");
+                    assert_eq!(item.name, "Test");
+                }
+                _ => continue,
+            }
+            assert_eq!(inventory.status(item, &catalog), "Project-only");
+        }
         assert_eq!(crate::persistence::encode_packed(reopened.project).unwrap(), bytes);
     }
 

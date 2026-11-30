@@ -39,6 +39,10 @@ terminal identity before writing the destination. Unsupported pad geometry or
 a footprint without a matching board-eligible schematic component stops the
 import with a source reference.
 
+The project library shows pinned items under **Schematic symbols** and **Board
+footprints**. The footprint rows use source package names and list the
+placements that use them. The project carries the definitions for offline use.
+
 The report lists artwork and manufacturing settings that were left out.
 This stage uses the source copper layer order with a native stackup preset.
 It leaves board outlines, tracks, vias and zones for later import stages.
