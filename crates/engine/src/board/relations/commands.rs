@@ -149,6 +149,8 @@ enum Source {
     Assign,
     #[serde(rename = "part.set_selection")]
     Part,
+    #[serde(rename = "pcb.set_pad_properties")]
+    SetPadProperties,
 }
 
 const SOURCES: &[Source] = &[
@@ -168,6 +170,7 @@ const SOURCES: &[Source] = &[
     Source::Origin,
     Source::Assign,
     Source::Part,
+    Source::SetPadProperties,
 ];
 
 impl Source {
@@ -190,6 +193,7 @@ impl Source {
             Self::Origin => crate::SET_PLACEMENT_ORIGIN,
             Self::Assign => crate::ASSIGN_FOOTPRINT,
             Self::Part => crate::part_instances::SET_PART,
+            Self::SetPadProperties => crate::board::padstack::SET_PAD_PROPERTIES,
         }
     }
 }

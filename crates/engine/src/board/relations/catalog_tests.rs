@@ -9,6 +9,7 @@ use crate::{
     board::{
         self, clipboard,
         definition::{Artwork, CopperBinding, FootprintDefinition, GraphicPurpose, GraphicRect, PadShape},
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
         track::{
             ADD_VIA,
             tests::{copper_layers, route, view},
@@ -505,4 +506,335 @@ fn a_cat_ref_same_position_replacement_is_new_body_and_needs_repick() {
     assert_eq!(result["relations"][0]["status"], "reference");
     assert_eq!(result["relations"][0]["refs"][1], new);
     assert_eq!(s.project().unwrap().board.footprints()[2].x_nm, f.x_nm);
+}
+
+#[test]
+fn a_cat_ref_pad_override_updates_witnesses_measures_and_resets_cleanly() {
+    let mut s = fixture(false);
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let find_feature = |s: &mut Session, reference: &Value| {
+        run(s, FEATURES, json!({"fp":fp})).unwrap()["features"].as_array().unwrap().iter().find(|item| &item["reference"] == reference).cloned()
+    };
+    let corner_ref = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|item| {
+            let r = &item["reference"];
+            (r["tag"] == "pad.corner" && r["pad"] == "1" && r["corner"] == "ur").then(|| r.clone())
+        })
+        .unwrap();
+    let edge_ref = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|item| {
+            let r = &item["reference"];
+            (r["tag"] == "pad.edge" && r["pad"] == "1" && r["side"] == "right").then(|| r.clone())
+        })
+        .unwrap();
+    let corner_id = add(&mut s, "horizontal", origin(), corner_ref.clone());
+    let edge_id = add(&mut s, "point_edge", origin(), edge_ref.clone());
+    let row_by_id = |s: &mut Session, id: &Value| {
+        run(s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().iter().find(|row| &row["id"] == id).cloned().unwrap()
+    };
+    let initial_corner = row_by_id(&mut s, &corner_id);
+    let initial_edge = row_by_id(&mut s, &edge_id);
+    let initial_corner_at = initial_corner["measure"]["witnesses"][1]["at"].clone();
+    let initial_edge_w = initial_edge["measure"]["witnesses"][1].clone();
+    assert_eq!(find_feature(&mut s, &corner_ref).unwrap()["witness"]["at"], initial_corner_at);
+    assert_eq!(find_feature(&mut s, &edge_ref).unwrap()["witness"], initial_edge_w);
+
+    let mut widened = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    widened.width_nm += 400_000;
+    widened.height_nm += 200_000;
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":widened})).unwrap();
+
+    let after_corner = row_by_id(&mut s, &corner_id);
+    let after_edge = row_by_id(&mut s, &edge_id);
+    let expected_x = initial_corner_at["x_nm"].as_i64().unwrap() + 200_000;
+    let expected_y = initial_corner_at["y_nm"].as_i64().unwrap() - 100_000;
+    assert_eq!(after_corner["measure"]["signed_nm"], initial_corner["measure"]["signed_nm"].as_i64().unwrap() + 200_000);
+    assert_eq!(after_corner["measure"]["witnesses"][1]["at"], json!({"x_nm":expected_x,"y_nm":expected_y}));
+    assert_eq!(find_feature(&mut s, &corner_ref).unwrap()["witness"]["at"], json!({"x_nm":expected_x,"y_nm":expected_y}));
+    assert_eq!(after_edge["measure"]["signed_nm"], initial_edge["measure"]["signed_nm"].as_i64().unwrap() + 200_000);
+    assert_eq!(after_edge["measure"]["witnesses"][1], find_feature(&mut s, &edge_ref).unwrap()["witness"]);
+    assert_eq!(after_edge["measure"]["witnesses"][1]["a"]["x_nm"], expected_x);
+    assert_eq!(after_edge["measure"]["witnesses"][1]["b"]["x_nm"], expected_x);
+
+    // Resetting the board-local override returns both live relations and feature catalog to default geometry.
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":null})).unwrap();
+    assert_eq!(row_by_id(&mut s, &corner_id)["measure"]["witnesses"][1]["at"], initial_corner_at);
+    assert_eq!(row_by_id(&mut s, &edge_id)["measure"]["witnesses"][1], initial_edge_w);
+    assert_eq!(find_feature(&mut s, &corner_ref).unwrap()["witness"]["at"], initial_corner_at);
+
+    // Undo restores the widened override and its live witnesses.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(row_by_id(&mut s, &corner_id)["measure"]["witnesses"][1]["at"], json!({"x_nm":expected_x,"y_nm":expected_y}));
+
+    // Removing the corner relation lets a RoundedRectangle override succeed directly and trim the edge flat.
+    run(&mut s, DELETE, json!({"ids":[corner_id]})).unwrap();
+    let mut rounded = widened.clone();
+    rounded.shape = PadShape::RoundedRectangle;
+    rounded.corner_radius_nm = 100_000;
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":rounded})).unwrap();
+    let trimmed = row_by_id(&mut s, &edge_id)["measure"]["witnesses"][1].clone();
+    assert_eq!(trimmed, find_feature(&mut s, &edge_ref).unwrap()["witness"]);
+    assert_eq!(trimmed["a"]["y_nm"], after_edge["measure"]["witnesses"][1]["a"]["y_nm"].as_i64().unwrap() + 100_000);
+    assert_eq!(trimmed["b"]["y_nm"], after_edge["measure"]["witnesses"][1]["b"]["y_nm"].as_i64().unwrap() - 100_000);
+}
+
+#[test]
+fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
+    let mut s = fixture(false);
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let corner = pick(&mut s, 0, "pad.corner", Some("1"));
+    let edge = pick(&mut s, 0, "pad.edge", Some("1"));
+    let center = pick(&mut s, 0, "pad.center", Some("1"));
+    let corner_id = add(&mut s, "horizontal", origin(), corner);
+    let edge_id = add(&mut s, "point_edge", origin(), edge);
+    let initial_rows = run(&mut s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
+    let corner_witnesses = initial_rows.iter().find(|r| r["id"] == corner_id).unwrap()["measure"]["witnesses"].clone();
+    let edge_witnesses = initial_rows.iter().find(|r| r["id"] == edge_id).unwrap()["measure"]["witnesses"].clone();
+
+    let default = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    let mut circle = default.clone();
+    circle.shape = PadShape::Circle;
+    circle.height_nm = circle.width_nm;
+    circle.corner_radius_nm = 0;
+
+    let mut oval = default.clone();
+    oval.shape = PadShape::Oval;
+    oval.height_nm = oval.width_nm + 200_000;
+    oval.corner_radius_nm = 0;
+
+    let mut rotated = default.clone();
+    rotated.rotation = 45;
+
+    let mut rounded = default.clone();
+    rounded.shape = PadShape::RoundedRectangle;
+    rounded.corner_radius_nm = 50_000;
+
+    let mut omitted = default.clone();
+    omitted.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+
+    for candidate in [&circle, &oval, &rotated, &rounded, &omitted] {
+        let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":candidate})));
+        assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
+    }
+
+    // Preview + repick one relation to pad.center while accepting loss on the other.
+    let circle_args = json!({"footprint":fp,"pad":"1","properties":circle});
+    let repick_preview = run(
+        &mut s,
+        PREVIEW,
+        json!({
+            "intent": {"command": SET_PAD_PROPERTIES, "params": circle_args},
+            "remap_choices": [{"relation": corner_id, "pick": 1, "choice": {"kind": "repick", "reference": center}}]
+        }),
+    )
+    .unwrap()["relation_preview"]
+        .clone();
+    assert_eq!(repick_preview["disclosure"]["losses"].as_array().unwrap().len(), 1);
+    assert_eq!(repick_preview["disclosure"]["losses"][0]["id"], edge_id);
+    assert_eq!(repick_preview["disclosure"]["losses"][0]["last_resolved"], edge_witnesses);
+    assert_eq!(repick_preview["disclosure"]["remaps"].as_array().unwrap().len(), 1);
+    assert_eq!(repick_preview["disclosure"]["remaps"][0]["id"], corner_id);
+
+    // Missing consent refuses atomically with snapshot, revision, and Undo/Redo unchanged.
+    unchanged(&mut s, |s| run(s, APPLY, json!({"token": repick_preview["token"], "accept_loss": [], "confirm_remaps": []})));
+    run(&mut s, APPLY, decision(&repick_preview)).unwrap();
+
+    let rows = run(&mut s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
+    let after_corner = rows.iter().find(|r| r["id"] == corner_id).unwrap();
+    let after_edge = rows.iter().find(|r| r["id"] == edge_id).unwrap();
+    assert_eq!(after_corner["status"], "reference");
+    assert_eq!(after_corner["refs"][1], center);
+    assert_eq!(after_edge["status"], "lost");
+    assert_eq!(after_edge["last_resolved"], edge_witnesses);
+    assert!(after_edge.get("measure").is_none());
+
+    let offered = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"].as_array().unwrap().clone();
+    let count_pad1 = |tag: &str| offered.iter().filter(|r| r["reference"]["tag"] == tag && r["reference"]["pad"] == "1").count();
+    assert_eq!(count_pad1("pad.center"), 1);
+    assert_eq!(count_pad1("pad.corner"), 0);
+    assert_eq!(count_pad1("pad.edge"), 0);
+
+    // Undo and verify plain accept_loss marks both relations Lost preserving last_resolved.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let loss_preview = reviewed(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":circle}));
+    assert_eq!(loss_preview["disclosure"]["losses"].as_array().unwrap().len(), 2);
+    run(&mut s, APPLY, decision(&loss_preview)).unwrap();
+    let rows = run(&mut s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
+    let lost_corner = rows.iter().find(|r| r["id"] == corner_id).unwrap();
+    assert_eq!(lost_corner["status"], "lost");
+    assert_eq!(lost_corner["last_resolved"], corner_witnesses);
+}
+
+#[test]
+fn a_cat_ref_pad_override_exposes_rectangle_features_from_circle_pad() {
+    let mut s = fixture(false);
+    let mut d = pin(&s);
+    d.pads[0].shape = PadShape::Circle;
+    d.pads[0].height_nm = d.pads[0].width_nm;
+    d.pads[0].corner_radius_nm = 0;
+    d.revision += 1;
+    let old = s.project().unwrap().board.footprints()[0].clone();
+    let component = format!("component-{}", old.component);
+    run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[format!("footprint-{}", old.id)]})).unwrap();
+    stage_for_unplaced(&mut s, &component, d);
+    run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":old.x_nm,"y_nm":old.y_nm})).unwrap();
+    let index = 2;
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[index].id);
+    let count_pad1 = |s: &mut Session, tag: &str| {
+        run(s, FEATURES, json!({"fp":fp})).unwrap()["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["reference"]["tag"] == tag && r["reference"]["pad"] == "1")
+            .count()
+    };
+    assert_eq!(count_pad1(&mut s, "pad.center"), 1);
+    assert_eq!(count_pad1(&mut s, "pad.corner"), 0);
+    assert_eq!(count_pad1(&mut s, "pad.edge"), 0);
+
+    let mut rect = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    rect.shape = PadShape::Rectangle;
+    rect.width_nm = 800_000;
+    rect.height_nm = 600_000;
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":rect})).unwrap();
+    assert_eq!(count_pad1(&mut s, "pad.corner"), 4);
+    assert_eq!(count_pad1(&mut s, "pad.edge"), 4);
+
+    let corner = pick(&mut s, index, "pad.corner", Some("1"));
+    let edge = pick(&mut s, index, "pad.edge", Some("1"));
+    add(&mut s, "horizontal", origin(), corner);
+    add(&mut s, "point_edge", origin(), edge);
+
+    // Resetting back to the circular default while referenced refuses atomically.
+    let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":null})));
+    assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
+}
+
+#[test]
+fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
+    // Part A: SMD pad_stack overrides (mask-only keeps geometry; mounting copper offset shifts witnesses).
+    let mut s = fixture(false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let corner_ref = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|item| {
+            let r = &item["reference"];
+            (r["tag"] == "pad.corner" && r["pad"] == "1" && r["corner"] == "ur").then(|| r.clone())
+        })
+        .unwrap();
+    let corner_id = add(&mut s, "horizontal", origin(), corner_ref.clone());
+    let base_at = run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["witnesses"][1]["at"].clone();
+
+    let default = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    let mut mask_only = default.clone();
+    mask_only.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":mask_only})).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["witnesses"][1]["at"], base_at);
+
+    let mut offset_mounting = default.clone();
+    offset_mounting.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: default.width_nm + 200_000, height_nm: default.height_nm, ..default.land() },
+                    offset: Point { x_nm: 150_000, y_nm: -50_000 },
+                },
+            },
+        }],
+        ..PadStack::default()
+    }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":offset_mounting})).unwrap();
+    let shifted_at = run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["witnesses"][1]["at"].clone();
+    assert_eq!(shifted_at["x_nm"], base_at["x_nm"].as_i64().unwrap() + 250_000);
+    assert_eq!(shifted_at["y_nm"], base_at["y_nm"].as_i64().unwrap() - 50_000);
+
+    // Flipping the footprint to the bottom side mirrors the offset mounting land identically to BoardView.
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp,"bottom":true})).unwrap();
+    let view_stack = view(&s).footprint(&fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().stack.unwrap();
+    let back_land = view_stack.copper[0].1.as_ref().unwrap();
+    let relation_at = run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["witnesses"][1]["at"].clone();
+    assert_eq!(relation_at, json!({"x_nm": back_land.corners[1].x_nm, "y_nm": back_land.corners[1].y_nm}));
+    run(&mut s, DELETE, json!({"ids":[corner_id]})).unwrap();
+
+    // Part B: PTH (AllCopper) 4-layer stackup, uniform inner omission vs asymmetric opposite land, and ECO same_land.
+    let mut s = fixture(false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4})).unwrap();
+    let mut pth = pin(&s);
+    pth.pads[0].copper = CopperBinding::AllCopper;
+    pth.pads[0].width_nm = 1_400_000;
+    pth.pads[0].height_nm = 1_000_000;
+    pth.pads[0].drill_nm = Some(300_000);
+    pth.revision += 1;
+    let old = s.project().unwrap().board.footprints()[0].clone();
+    let component = format!("component-{}", old.component);
+    run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[format!("footprint-{}", old.id)]})).unwrap();
+    stage_for_unplaced(&mut s, &component, pth.clone());
+    run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":old.x_nm,"y_nm":old.y_nm})).unwrap();
+    run(&mut s, update::INITIALIZE_BASELINE, json!({})).unwrap();
+    let index = 2;
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[index].id);
+    let edge = pick(&mut s, index, "pad.edge", Some("1"));
+    let edge_id = add(&mut s, "point_edge", origin(), edge);
+
+    // Non-functional inner pad removal keeps a single uniform outer copper land.
+    let mut inner_omitted = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    inner_omitted.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Inner { index: 1 }, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":inner_omitted})).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
+
+    // Distinct opposite copper land makes layer-unqualified pad.edge ambiguous -> direct refusal, preview discloses loss.
+    let mut dual_face = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
+    dual_face.opposite_copper = Some(LandGeometry { width_nm: 1_800_000, ..dual_face.land() });
+    let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":dual_face})));
+    assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
+    let preview = reviewed(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":dual_face}));
+    assert_eq!(preview["disclosure"]["losses"].as_array().unwrap().len(), 1);
+    run(&mut s, APPLY, decision(&preview)).unwrap();
+    let offered = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"].as_array().unwrap().clone();
+    assert_eq!(offered.iter().filter(|r| r["reference"]["tag"] == "pad.center" && r["reference"]["pad"] == "1").count(), 1);
+    assert_eq!(offered.iter().filter(|r| r["reference"]["tag"] == "pad.corner" && r["reference"]["pad"] == "1").count(), 0);
+    assert_eq!(offered.iter().filter(|r| r["reference"]["tag"] == "pad.edge" && r["reference"]["pad"] == "1").count(), 0);
+
+    // Reset override, author pad.center, and verify ECO same_land detects padstack changes vs legacy equivalence.
+    run(&mut s, DELETE, json!({"ids":[edge_id]})).unwrap();
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":null})).unwrap();
+    let center = pick(&mut s, index, "pad.center", Some("1"));
+    add(&mut s, "horizontal", origin(), center);
+
+    let mut with_opposite = pth.clone();
+    with_opposite.revision += 1;
+    with_opposite.pads[0].opposite_copper = Some(LandGeometry { width_nm: 1_800_000, ..with_opposite.pads[0].land() });
+    stage_for_unplaced(&mut s, &component, with_opposite.clone());
+    let r1 = eco(&mut s, json!({}));
+    assert_eq!(r1["relation_detail"]["losses"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["relation_detail"]["remaps"], json!([]));
+    apply(&mut s, &r1);
+
+    // Re-author on the legacy opposite_copper revision and migrate to equivalent pad_stack -> same_land proposes remap.
+    let center_legacy = pick(&mut s, index, "pad.center", Some("1"));
+    let center_id = add(&mut s, "horizontal", origin(), center_legacy);
+    let mut adopted = with_opposite.clone();
+    adopted.revision += 1;
+    adopted.pads[0].adopt_legacy_stack();
+    stage_for_unplaced(&mut s, &component, adopted);
+    let r2 = eco(&mut s, json!({}));
+    assert_eq!(r2["relation_detail"]["losses"], json!([]));
+    assert_eq!(r2["relation_detail"]["remaps"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["relation_detail"]["remaps"][0]["id"], center_id);
 }
