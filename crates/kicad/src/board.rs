@@ -227,6 +227,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         if has_manufacturing_settings(pad) {
             notes.add("additional pad manufacturing settings left out");
         }
+        if pad.all("property").any(|property| single_word(property) == Some("pad_prop_castellated")) {
+            notes.add("castellated pad designation left out");
+        }
         pads.push(parsed);
     }
     if has_manufacturing_settings(node) {

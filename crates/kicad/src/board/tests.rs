@@ -143,3 +143,13 @@ fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
     let unknown = source.replace("(shape rect)", "(shape rect) (offset 0.1 0)");
     assert!(read_board_footprints(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
 }
+
+#[test]
+fn reports_castellation_while_retaining_pad_geometry() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Own:Module" (layer "F.Cu") (at 1 2) (property "Reference" "U1")
+          (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (property pad_prop_castellated))))"#;
+    let board = read_board_footprints(source).unwrap();
+    assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("castellated pad designation left out", 1)]);
+}

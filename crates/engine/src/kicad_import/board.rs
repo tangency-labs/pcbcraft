@@ -411,7 +411,9 @@ fn land(shape: &str, [width_nm, height_nm]: [i64; 2], ratio: Option<f64>, rotati
         "oval" => (PadShape::Oval, 0),
         "roundrect" => {
             let ratio = ratio.ok_or("rounded rectangle has no corner ratio")?;
-            (PadShape::RoundedRectangle, (width_nm.min(height_nm) as f64 * ratio).round() as i64)
+            let radius = (width_nm.min(height_nm) as f64 * ratio).round() as i64;
+            let shape = if radius == 0 { PadShape::Rectangle } else { PadShape::RoundedRectangle };
+            (shape, radius)
         }
         _ => return Err(format!("unsupported land shape {shape}")),
     };
@@ -437,6 +439,24 @@ mod tests {
         (pad "" smd rect (at 0 3 90) (size 1 1) (layers "B.Paste"))
         (pad "2" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask"))
         (pad "" np_thru_hole circle (at -4 1 90) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+
+    #[test]
+    fn roundrect_with_zero_radius_imports_as_rectangle() {
+        let source = BOARD
+            .replacen("smd rect (at 1 4 90)", "smd roundrect (roundrect_rratio 0) (at 1 4 90)", 1)
+            .replace("(shape oval) (size 2 1.5)", "(shape roundrect) (size 2 1.5) (roundrect_rratio 0)");
+        for (source, expected) in
+            [(source.clone(), (PadShape::Rectangle, 0)), (source.replace("rratio 0)", "rratio 0.25)"), (PadShape::RoundedRectangle, 150_000))]
+        {
+            let converted = import(super::super::import(SCHEMATIC, "Footprint fixture").unwrap(), &source).unwrap();
+            let board = converted.project.board_view(converted.project.board_target().unwrap()).unwrap();
+            let front = board.footprints().find(|footprint| footprint.reference == "R1").unwrap();
+            let back_layer = board.setup().unwrap().copper_stack().last().unwrap().layer;
+            let back_land = front.pads[0].copper_land_on(back_layer).unwrap();
+            assert_eq!((front.pads[1].shape, front.pads[1].corner_radius_nm), expected);
+            assert_eq!((back_land.shape, back_land.corner_radius_nm), (expected.0, if expected.1 == 0 { 0 } else { 375_000 }));
+        }
+    }
 
     /// Preserve both footprint poses, pin multiplicity and per-layer geometry through offline reopen.
     #[test]
