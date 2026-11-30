@@ -239,13 +239,18 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         notes.add("footprint manufacturing settings left out");
     }
     let mut artwork = Vec::new();
+    let mut artwork_omission = None;
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
         if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
             if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {
                 artwork.push(graphic);
             } else {
-                notes.add("footprint artwork left out");
+                let note = artwork_omission.get_or_insert_with(|| {
+                    let reference: String = reference.chars().take(64).collect();
+                    format!("footprint {reference:?}: artwork left out")
+                });
+                notes.add(note);
             }
         }
     }

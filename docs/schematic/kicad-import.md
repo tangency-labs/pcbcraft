@@ -49,7 +49,8 @@ The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
 placements that use them. The project carries the definitions for offline use.
 
-The report lists artwork and manufacturing settings that were left out.
+The report names footprints whose artwork was left out and lists omitted
+manufacturing settings.
 This stage uses the source copper layer order with a native stackup preset.
 It leaves board outlines, tracks, vias and zones for later import stages.
 

@@ -156,12 +156,19 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
             }
             definition.pads.push(native);
         }
+        let mut omitted_artwork = 0;
         for artwork in &footprint.artwork {
             if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
             } else {
-                imported.report.note("footprint artwork on an unsupported layer or outside native drawing limits left out");
+                omitted_artwork += 1;
             }
+        }
+        if omitted_artwork > 0 {
+            imported.report.add(
+                &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
+                omitted_artwork,
+            );
         }
         if definition.has_padstacks() {
             definition.format = definition::LAYER_PADSTACK_FORMAT.into();
@@ -513,6 +520,24 @@ mod tests {
         assert!(reopened.components.is_empty());
         assert_eq!(reopened.board.footprints(), board_only);
         assert!(reopened.footprint_assignments().is_empty());
+    }
+
+    /// Artwork discarded at either stage names the affected placement in a successful import.
+    #[test]
+    fn board_only_partial_artwork_omissions_name_the_footprint() {
+        let source = MECHANICAL_BOARD.replace(
+            "(property \"Reference\" \"FID1\")",
+            r#"(property "Reference" "FID1")
+               (fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type dash)) (layer "F.SilkS"))
+               (fp_line (start 0 0) (end 0 1) (stroke (width 0.12) (type solid)) (layer "F.Cu"))"#,
+        );
+        let converted = import(super::super::import(MECHANICAL_SCHEMATIC, "Mechanical").unwrap(), &source).unwrap();
+        let notes: BTreeMap<_, _> = converted.report.notes().collect();
+        assert_eq!(notes.get("footprint \"FID1\": artwork left out"), Some(&1));
+        assert_eq!(notes.get("footprint \"FID1\": artwork on an unsupported layer or outside native drawing limits left out"), Some(&1));
+        let board = converted.project.boards().next().unwrap();
+        let fiducial = board.footprints().find(|footprint| footprint.reference == "FID1").unwrap();
+        assert_eq!(fiducial.pads.len(), 1);
     }
 
     /// An absent symbol without an explicit source designation can still be a wrong board.
