@@ -1,5 +1,9 @@
 //! Immutable, board-addressed presentation and correspondence over the native model.
 
+mod net_counterparts;
+
+pub use net_counterparts::{NetCounterpart, NetCounterparts};
+
 use super::setup::Side;
 use crate::{Project, schematic::Point, selection::Selection};
 use std::{
@@ -528,22 +532,8 @@ impl<'a> BoardView<'a> {
     /// This read never accepts an update. Missing sources and split/merged groups stay pending.
     pub fn net_names_pending(self) -> bool {
         let Some(baseline) = &self.project.board.baseline else { return false };
-        let graph = self.project.electrical_connectivity();
-        let symbols: std::collections::BTreeMap<_, _> = self.project.all_symbols().map(|s| (s.ordinal, s.component)).collect();
-        let current: Vec<std::collections::BTreeSet<_>> = graph
-            .nets
-            .iter()
-            .map(|pins| {
-                pins.iter()
-                    .filter_map(|pin| {
-                        let component = *symbols.get(&pin.symbol)?;
-                        self.project
-                            .component_is_board_eligible(component)
-                            .then(|| super::update::TerminalKey { component, terminal: pin.number().into() })
-                    })
-                    .collect()
-            })
-            .collect();
+        let graph = self.project.borrowed_electrical_connectivity();
+        let current = net_counterparts::projected_terminals(self.project, graph);
         let mut accepted_groups = std::collections::BTreeSet::new();
         for (index, net) in baseline.nets.iter().enumerate() {
             let expected: std::collections::BTreeSet<_> = net.terminals.iter().cloned().collect();
