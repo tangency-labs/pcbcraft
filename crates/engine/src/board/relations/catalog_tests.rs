@@ -49,6 +49,7 @@ fn apply(s: &mut Session, p: &Value) {
     assert!(Arc::ptr_eq(&checked, &s.snapshot().unwrap()));
 }
 
+/// Verify ECO pad correspondence, loss disclosure, and explicit remap/keep-lost/repick choice binding across pad mutations.
 #[test]
 fn a_cat_ref_native_correspondence_pad_changes_and_choice_binding() {
     for case in ["same_pin", "move", "remove", "round", "swap", "copper_binding", "keep_lost", "repick"] {
@@ -268,6 +269,7 @@ fn a_cat_ref_checked_eco_same_address_repick_requires_binding_consent() {
     assert_eq!(bytes(&lookup), expected);
 }
 
+/// Verify curved pads omit edge/corner features and courtyard changes (artwork, duplicate rects, reorder) disclose loss.
 #[test]
 fn a_cat_ref_curved_pad_and_courtyard_public_offering_and_correspondence() {
     for case in ["artwork", "duplicate_rect", "reorder"] {
@@ -348,6 +350,7 @@ fn stage_for(s: &mut Session, component: &str, d: FootprintDefinition, mapping: 
     .unwrap();
 }
 
+/// Verify an explicit ECO choice on one pick fails with `lost_reference` when the other pick of the relation is lost.
 #[test]
 fn a_cat_ref_explicit_eco_pick_cannot_disappear_into_other_pick_loss() {
     let mut s = fixture(true);
@@ -386,6 +389,7 @@ fn a_cat_ref_explicit_eco_pick_cannot_disappear_into_other_pick_loss() {
     assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "lost");
 }
 
+/// Verify an explicit ECO correspondence choice on one relation preserves another relation's default loss and consent IDs.
 #[test]
 fn a_cat_ref_explicit_eco_choice_does_not_capture_another_rows_default_loss() {
     let mut s = fixture(true);
@@ -417,6 +421,7 @@ fn a_cat_ref_explicit_eco_choice_does_not_capture_another_rows_default_loss() {
     assert!(rows.iter().any(|r| r["id"] == selected && r["status"] == "reference" && r["refs"][1] == detail["remaps"][0]["new"]));
 }
 
+/// Verify ECO preview discloses changed poses of unreferenced footprints and publishes the exact certified snapshot.
 #[test]
 fn a_preview_edge_eco_discloses_changed_unreferenced_package_pose() {
     let mut s = fixture(true);
@@ -448,6 +453,7 @@ fn a_preview_edge_eco_discloses_changed_unreferenced_package_pose() {
     assert!(Arc::ptr_eq(&candidate, &events[0].project));
 }
 
+/// Verify a flat pad edge lost during an ECO stays lost even after a later ECO restores the original footprint shape.
 #[test]
 fn a_cat_ref_vanished_flat_at_same_pose_stays_lost_when_restored() {
     let mut s = fixture(true);
@@ -485,6 +491,7 @@ fn a_cat_ref_vanished_flat_at_same_pose_stays_lost_when_restored() {
     assert!(rows["relations"][0].get("measure").is_none());
 }
 
+/// Verify replacing a deleted footprint at the same coordinates creates a new body ID requiring an explicit repick.
 #[test]
 fn a_cat_ref_same_position_replacement_is_new_body_and_needs_repick() {
     let mut s = fixture(false);
@@ -525,6 +532,7 @@ fn rect_pad_fixture() -> (Session, usize, String) {
     (s, index, fp)
 }
 
+/// Verify board-local pad overrides update live corner/edge witnesses, reset cleanly to defaults, and track Undo/rounding.
 #[test]
 fn a_cat_ref_pad_override_updates_witnesses_measures_and_resets_cleanly() {
     let (mut s, _index, fp) = rect_pad_fixture();
@@ -600,6 +608,7 @@ fn a_cat_ref_pad_override_updates_witnesses_measures_and_resets_cleanly() {
     assert_eq!(trimmed["b"]["y_nm"], after_edge["measure"]["witnesses"][1]["b"]["y_nm"].as_i64().unwrap() - 100_000);
 }
 
+/// Verify feature-removing pad overrides refuse direct edits with `would_lose` and apply atomically via preview/consent.
 #[test]
 fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     let (mut s, index, fp) = rect_pad_fixture();
@@ -692,6 +701,7 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     assert_eq!(lost_corner["last_resolved"], corner_witnesses);
 }
 
+/// Verify a rectangular board-local override on a circular pad exposes corner/edge features and refuses unreviewed reset.
 #[test]
 fn a_cat_ref_pad_override_exposes_rectangle_features_from_circle_pad() {
     let mut s = fixture(false);
@@ -737,6 +747,7 @@ fn a_cat_ref_pad_override_exposes_rectangle_features_from_circle_pad() {
     assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
 }
 
+/// Verify SMD and PTH pad-stack overrides (offset lands, back flip, inner omission, asymmetric faces) resolve and check correspondence accurately.
 #[test]
 fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     // Part A: SMD pad_stack overrides (mask-only keeps geometry; mounting copper offset shifts witnesses).

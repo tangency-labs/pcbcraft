@@ -60,6 +60,7 @@ enum VanishedLayers {
 }
 
 impl VanishedLayers {
+    /// Return whether any copper layer occupied by the vanished object appears in `other`.
     fn shares(&self, other: &[Uuid]) -> bool {
         match self {
             Self::Single(layer) => other.contains(layer),
@@ -171,6 +172,8 @@ impl<'a> Copper<'a> {
         Some(Self { lands, tracks, vias, land_nodes, via_nodes, land_index, via_index, memberships })
     }
 
+    /// Return the electrical net membership for a land or via graph index, or `None`
+    /// for tracks, which have no intrinsic net binding.
     fn node_net(&self, index: usize) -> Option<usize> {
         if index < self.lands.len() {
             self.land_nodes[index].net

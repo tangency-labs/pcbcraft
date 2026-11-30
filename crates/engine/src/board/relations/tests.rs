@@ -85,6 +85,7 @@ pub(crate) fn unchanged(s: &mut Session, attempt: impl FnOnce(&mut Session) -> R
     error
 }
 
+/// Verify command parameters accept map-encoded relation inputs and reject positional tuple encodings.
 #[test]
 fn relation_command_objects_reject_positional_records() {
     let mut s = fixture(false);
@@ -124,6 +125,7 @@ fn relation_command_objects_reject_positional_records() {
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
 }
 
+/// Verify native board storage decoding rejects positional array encodings and duplicate keys in relation records.
 #[test]
 fn relation_storage_objects_reject_positional_records() {
     let mut s = fixture(false);
@@ -499,7 +501,7 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     assert_eq!(after, before);
 }
 
-/// DEC-1415: an exact reviewed loss survives native save/reopen, Undo/Redo and reappearance
+/// An exact reviewed loss survives native save/reopen, Undo/Redo and reappearance
 /// of a datum, never resolves from its witness, and never moves the surviving placement.
 #[test]
 fn a_native_outline_datum_lost_witness_reopen_no_motion() {
@@ -596,7 +598,7 @@ fn a_nest_mixed_outline_cut_and_delete_exact_publication() {
 
 /// A structurally out-of-range display record can't be admitted; it is never resolved as native geometry.
 #[test]
-fn dec_1415_witness_coordinate_and_arity_caps() {
+fn lost_witness_coordinate_and_arity_caps() {
     let mut s = fixture(false);
     let ref_b = pick(&mut s, 0, "fp.origin", None);
     add(&mut s, "horizontal", origin(), ref_b);
@@ -803,6 +805,7 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     assert!(list["relations"][0].get("measure").is_none());
 }
 
+/// Verify commands and native storage reject out-of-range footprint IDs while preserving valid max-ID lost rows on reopen.
 #[test]
 fn a_format_native_id_bound_in_commands_and_lost_readback() {
     let mut s = fixture(false);

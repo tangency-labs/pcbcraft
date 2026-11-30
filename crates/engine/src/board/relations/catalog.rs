@@ -207,6 +207,8 @@ pub(super) fn features(project: &Project, fp: &Footprint) -> Vec<(Reference, Wit
     refs.into_iter().filter_map(|reference| Some((reference.clone(), resolve(&resolver, &reference)?))).collect()
 }
 
+/// Return the measurement axis perpendicular to an axis-aligned segment witness,
+/// or `None` for points, diagonal edges, and zero-length segments.
 fn edge_axis(w: Witness) -> Option<Axis> {
     match w {
         Witness::Segment { a, b } if a.x_nm == b.x_nm && a.y_nm != b.y_nm => Some(Axis::X),
