@@ -37,9 +37,16 @@ impl PcbApp {
     }
 
     /// Resolve a presentation index through its stable key before invoking shared navigation.
+    /// A successful switch is the user's next action, so it also clears the previous library
+    /// notice; otherwise an old library error would follow into the new workspace and look
+    /// current there. A refused switch keeps the notice and shows its own error.
     pub(super) fn pick_workspace(&mut self, ctx: &egui::Context, pick: workspace::WorkspacePick) {
         if let Some(entry) = WORKSPACES.entries.get(pick.index) {
-            self.message = self.enter_workspace(ctx, entry.id, pick.placement).err();
+            let result = self.enter_workspace(ctx, entry.id, pick.placement);
+            if result.is_ok() {
+                self.library_editors.notice = None;
+            }
+            self.message = result.err();
         }
     }
 

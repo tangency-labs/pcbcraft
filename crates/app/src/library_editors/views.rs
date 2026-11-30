@@ -302,6 +302,8 @@ impl PcbApp {
         Ok(())
     }
     /// Render any definition pane in its scoped rectangle, including mixed project/library splits.
+    /// A pane pass that changes its document's revision clears the shell message and library
+    /// notice, so an older error does not stay next to the edited drawing.
     pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId) {
         let Some(id) = self.bind_library_view(view) else { return };
         // Mixed hosts can be framed by a project or Library workspace rather than
@@ -320,13 +322,21 @@ impl PcbApp {
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
+        let revision = doc.session.revision();
         let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, panel)).inner;
+        // A canvas or property edit that succeeded in this pane is the user's next action, so it
+        // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
+        let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
+        }
+        if edited {
+            self.message = None;
+            self.library_editors.notice = None;
         }
         if expanded {
             self.dialog = Dialog::LibraryProperties(id, view);

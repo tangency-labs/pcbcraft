@@ -2099,6 +2099,52 @@ fn definition_menus_separate_file_operations_from_library_actions() {
     }
 }
 
+/// Deleting the selection with Delete on the canvas is a successful edit that bypasses the
+/// editor's intents; it still replaces an older open error and library notice in the status
+/// bar (#729). A key that changes nothing keeps them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canvas_delete_replaces_an_old_library_message() {
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some(open_error.into());
+    app.library_editors.notice = Some("Old library notice".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let area = h.get_by_label("Library canvas").rect();
+    h.hover_at(area.center());
+    h.run();
+    h.input_mut().focused = true;
+    let press = |h: &mut Harness<'_, PcbApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: Some(egui::Key::Delete),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+    };
+    // Nothing selected: Delete changes nothing, so the old message stays.
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    press(&mut h);
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+    doc.selection = doc.session.snapshot().objects.keys().copied().collect();
+    press(&mut h);
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label_contains("published footprint").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
+}
+
 /// A menu choice or shortcut in a symbol or footprint editor replaces an older shell message
 /// and library notice, and the editor shows messages in its bottom status bar (#614).
 #[cfg(not(target_arch = "wasm32"))]

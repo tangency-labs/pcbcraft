@@ -1065,3 +1065,38 @@ fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
     assert_eq!(h.state().library_editors.notice(), None);
     assert!(h.query_by_label("Old library error").is_none());
 }
+
+/// Switching from the Symbol Editor to Parts Library is a successful action, so an older
+/// library error from the editor does not follow into Parts Library and look current there
+/// (#729). A refused switch keeps the notice and shows its own error.
+#[test]
+fn successful_workspace_switch_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    assert!(h.query_by_label("Old library error").is_some());
+
+    let index = |key: &str| crate::WORKSPACES.entries.iter().position(|entry| entry.id == key).unwrap();
+    // A refused switch: an open dialog blocks workspace navigation.
+    h.state_mut().dialog = crate::Dialog::LibraryClose(None);
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("schematic"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert_eq!(h.state().library_editors.notice(), Some("Old library error"));
+    assert!(h.state().message.is_some());
+    h.state_mut().dialog = crate::Dialog::None;
+
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("library"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert!(h.state().views.active.library.is_some(), "Parts Library is active");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
