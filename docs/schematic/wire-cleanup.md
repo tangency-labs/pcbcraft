@@ -13,8 +13,10 @@ tracks are not affected.
    Both drawings frame the same part of the sheet, with the redrawn wires
    highlighted. A junction is drawn as a dot; wires that only cross have none.
    When the drawings have to zoom far out to fit the changed wires, a net label
-   is drawn as a small diamond. Point at it to read its name; the names are also
-   listed below the drawings.
+   is drawn as a small diamond. Point at it to read its name. The names are also
+   listed below the drawings; when more than eight labels are marked, the list
+   shows the first eight and counts the rest, whose names you read by pointing
+   at their diamonds.
 4. Choose **Clean Up** to apply, or **Cancel** to leave the sheet as it is.
 
 Applying is one undo step and keeps the wires selected. When cleanup finds no
