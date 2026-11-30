@@ -479,6 +479,7 @@ impl Board {
             relations: _,
             zones,
             ownership,
+            pad_override_format,
             baseline,
             assignments,
             outline,
@@ -498,6 +499,7 @@ impl Board {
         } = self;
         zones == &other.zones
             && ownership == &other.ownership
+            && pad_override_format == &other.pad_override_format
             && baseline == &other.baseline
             && assignments == &other.assignments
             && outline == &other.outline

@@ -4,13 +4,15 @@
 pub(super) mod advisory;
 mod catalog;
 pub(crate) mod commands;
-mod islands;
+pub(crate) mod islands;
 #[cfg(test)]
 pub(crate) mod probes;
 mod transaction;
 mod wire;
 
-pub(crate) use transaction::{Base, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final};
+pub(crate) use transaction::{
+    Base, Disclosure, Prepared, RelationInput, RelationStage, ReviewSlot, certify, choices, reason, verify_final_with_contacts,
+};
 
 use crate::schematic::{MAX_CENTER_NM, PinNumber, Point};
 use serde::{Deserialize, Serialize};
