@@ -262,8 +262,10 @@ silkscreen reference**, and set the offsets in Properties. The canvas previews
 the template as `REF`, unclipped and in the normal silkscreen colour, so it is
 easy to position. When the default pad clearance would trim part of a stroke,
 **Default pad clearance clips part of this reference** appears below the offset
-fields until the reference moves out of the clearance. Generated output still
-clips the strokes. A board placement can add its own offset, and its
+fields once the applied offsets place it there, and disappears when the
+reference moves out of the clearance. The check measures the `REF` template, so
+a longer placed reference can still be clipped. Generated output still clips
+the strokes. A board placement can add its own offset, and its
 component still supplies the printed reference text.
 
 Selecting reference lettering opens **Silkscreen text** in PCB Properties. The
