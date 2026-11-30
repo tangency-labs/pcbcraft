@@ -90,5 +90,5 @@ name-only change can still resolve. A schematic split or merge reports a pending
 board update until the changed membership is accepted. An isolated pad-only
 group has no schematic counterpart.
 
-The returned group indices belong to the captured snapshot. The canvas and live
-MCP integration for this resolver are tracked in [#549](https://github.com/tangency-labs/pcbcraft/issues/549).
+The returned group indices belong to the captured snapshot. [Whole-net highlighting](../editor-guide.md)
+and the live MCP command `view.highlight_net` share this resolver.

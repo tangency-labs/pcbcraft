@@ -714,6 +714,7 @@ impl PcbApp {
             return;
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
+        let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -751,6 +752,7 @@ impl PcbApp {
                         &mut view.board,
                         source,
                         &highlighted,
+                        highlighted_net,
                         view.filters,
                         &self.board_appearance,
                         owner_enabled,
@@ -766,6 +768,12 @@ impl PcbApp {
                 })
             })
             .inner;
+        if let Some(net) = pick.net_probe
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message = self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board)).err();
+            self.repaint_editors(ui.ctx());
+        }
         if (pick.properties.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()

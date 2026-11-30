@@ -33,7 +33,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme};
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
-    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign},
+    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
     selection::Selection,
 };
 
@@ -196,6 +196,7 @@ pub(crate) enum Click {
     WireEdit(WireAction, wires::LegTarget),
     /// Join at Crossing from the menu of two selected wires, with the target it was opened on.
     JoinWires(wires::JoinTarget),
+    ProbeNet(Option<WireEndpoint>),
     /// A native symbol template dragged from the catalog was released at this snapped point.
     Drop(PartDrag, Point),
 }
@@ -329,6 +330,7 @@ pub(crate) fn show(
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
     highlighted: &Selection,
+    net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
@@ -488,7 +490,7 @@ pub(crate) fn show(
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, &appearances, display.appearance);
+    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -536,9 +538,19 @@ pub(crate) fn show(
 
     fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
     crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
+    if let Some(net) = net {
+        for &end in net {
+            if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
+                && let Some(at) = project.endpoint_position(end)
+                && rect.contains(screen(at))
+            {
+                painter.circle_stroke(screen(at), 4.0, Stroke::new(1.5, tokens.schematic_highlight));
+            }
+        }
+    }
     overlap_index.paint(ui, response.id, project, camera, rect);
     crate::no_connect::paint(ui, &painter, project, camera, rect, selected, highlighted);
-    crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, editing);
+    crate::net_labels::paint(ui, rect, camera, project, tool.as_ref(), label_placement, selected, net, editing);
     crate::sheet_text::paint(ui, rect, camera, project, tool.as_ref(), text_pointer, selected);
     crate::hierarchy::paint(&painter, rect, camera, project, tool.as_ref(), response.hover_pos().filter(|_| filters.sheets), selected_hierarchy);
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
@@ -547,6 +559,18 @@ pub(crate) fn show(
         && let Some(wire) = selected.single_wire()
     {
         wires::paint_handles(&painter, rect, project, camera, wire, display.appearance);
+    }
+
+    if input_enabled
+        && tool.is_none()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && let Some(pointer) = response.hover_pos()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backtick))
+    {
+        let endpoint = wires::leg_at(project, camera, rect, pointer, revision)
+            .and_then(|leg| project.wires().iter().find(|wire| wire.id() == leg.wire))
+            .map(|wire| wire.endpoints()[0]);
+        return Some(Click::ProbeNet(endpoint));
     }
 
     // A placement commits on press. Own the rest of that press/release even if one-shot

@@ -261,10 +261,19 @@ pub struct Copper {
     pub arcs: BTreeMap<Uuid, usize>,
 }
 
+impl Copper {
+    /// Look up a routed object in any supported copper geometry collection.
+    pub fn island_for(&self, id: &Uuid) -> Option<usize> {
+        self.tracks.get(id).or_else(|| self.vias.get(id)).or_else(|| self.arcs.get(id)).copied()
+    }
+}
+
 /// Physical copper and its unambiguous intended nets for one presentation snapshot.
 pub struct CopperPresentation {
     pub copper: Copper,
     pub names: BTreeMap<Uuid, String>,
+    /// Unambiguous accepted membership per physical copper island, including legacy board indices.
+    pub net_memberships: Vec<Option<usize>>,
     /// Active persistent net per physical island. Unresolved or conflicting islands have no ID.
     pub net_ids: Vec<Option<Uuid>>,
 }
@@ -368,7 +377,7 @@ impl<'a> BoardView<'a> {
             _ => islands_with_arcs(items)?,
         };
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
-        let physical_representatives = (include_ids && join_pads).then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
+        let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_pad_contacts(&lands, &copper, members) } else { members };
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
@@ -386,27 +395,8 @@ impl<'a> BoardView<'a> {
                 ids.first().copied()
             })
             .collect();
-        let net_ids = if include_ids {
-            let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
-            let group_ids = island_net.iter().map(|member| member.and_then(|index| ids.get(&index).copied()));
-            if let Some(representatives) = physical_representatives {
-                // Pad contact groups are only used to resolve intent. Callers index with the
-                // original physical islands, so each receives its group's resolved ID.
-                let mut node_ids = vec![None; intrinsic.len()];
-                for (nodes, id) in members.iter().zip(group_ids) {
-                    for &node in nodes {
-                        node_ids[node] = id;
-                    }
-                }
-                representatives.into_iter().map(|node| node.and_then(|node| node_ids[node])).collect()
-            } else {
-                group_ids.collect()
-            }
-        } else {
-            Vec::new()
-        };
         let mut nets = BTreeMap::new();
-        for (nodes, member) in members.iter().zip(island_net) {
+        for (nodes, &member) in members.iter().zip(&island_net) {
             let name = member.and_then(|member| intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone())));
             let Some(name) = name else { continue };
             for node in nodes {
@@ -422,7 +412,26 @@ impl<'a> BoardView<'a> {
                 }
             }
         }
-        Ok(CopperPresentation { copper, names: nets, net_ids })
+        let net_memberships = if let Some(representatives) = physical_representatives {
+            // Contact groups resolve intent across separated pads. Publish that membership at
+            // the physical island indices consumed by the renderer and pickers.
+            let mut by_node = vec![None; intrinsic.len()];
+            for (nodes, &membership) in members.iter().zip(&island_net) {
+                for &node in nodes {
+                    by_node[node] = membership;
+                }
+            }
+            representatives.into_iter().map(|node| node.and_then(|node| by_node[node])).collect()
+        } else {
+            island_net
+        };
+        let net_ids = if include_ids {
+            let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
+            net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids })
     }
 }
 

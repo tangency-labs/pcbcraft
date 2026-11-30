@@ -40,6 +40,17 @@ impl NetCounterparts {
 }
 
 impl BoardView<'_> {
+    /// Read a display label for one board membership in this exact snapshot.
+    pub fn net_membership_name(self, index: usize) -> Option<String> {
+        let name = if let Some(baseline) = &self.project.board.baseline {
+            baseline.net_name(index)
+        } else {
+            let graph = self.project.borrowed_electrical_connectivity();
+            graph.nets.get(index).map(|_| graph.net_name(index))
+        };
+        name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
+    }
+
     /// Resolve both directions by complete physical-terminal membership. Names are presentation
     /// metadata. Legacy boards derive membership from the current schematic, so their indices
     /// coincide whenever a net has a board-eligible terminal.

@@ -37,6 +37,7 @@ pub(super) struct EditorViews {
     primary: ViewId,
     selection_source: Option<(ViewId, Workspace)>,
     report_probe: Option<ReportProbe>,
+    pub(super) net_probe: Option<crate::net_highlight::Probe>,
     pending_reveal: BTreeMap<ViewId, PendingReveal>,
     /// The parked view created at startup until it is first shown, when it is seeded like a new view.
     spare: Option<ViewId>,
@@ -98,6 +99,7 @@ impl Default for EditorViews {
             primary: ViewId(0),
             selection_source: None,
             report_probe: None,
+            net_probe: None,
             pending_reveal: BTreeMap::new(),
             spare: Some(ViewId(1)),
         }
@@ -184,6 +186,7 @@ impl EditorViews {
         self.next_host = next_host;
         self.selection_source = None;
         self.report_probe = None;
+        self.net_probe = None;
         self.pending_reveal.clear();
         Some(())
     }
@@ -565,6 +568,7 @@ impl EditorViews {
         }
         self.selection_source = None;
         self.report_probe = None;
+        self.net_probe = None;
         self.pending_reveal.clear();
     }
 
@@ -577,6 +581,9 @@ impl EditorViews {
         if changed {
             self.selection_source = None;
             self.pending_reveal.clear();
+        }
+        if self.net_probe.is_some() && !self.net_probe_current(session) {
+            self.net_probe = None;
         }
         if self.report_probe.as_ref().is_some_and(|probe| !self.probe_is_current(probe, session)) {
             self.report_probe = None;
@@ -1461,7 +1468,15 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area);
+            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+                && !self.home
+                && !self.project_action_pending()
+                && matches!(self.dialog, Dialog::None)
+            {
+                let view = self.views.active.id();
+                self.message = self.views.set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint))).err();
+                self.repaint_editors(ui.ctx());
+            }
             properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
             covered.push(properties_rect);
         }
@@ -1632,6 +1647,7 @@ impl PcbApp {
                         && !self.parts.is_modal()
                         && !egui::Popup::is_any_open(ui.ctx());
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
+                    let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let Some(view) = self.views.view_mut(id) else {
                         return;
@@ -1655,6 +1671,7 @@ impl PcbApp {
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
                                     &highlight,
+                                    net.as_deref(),
                                     &view.inspection,
                                     view.filters,
                                     false,

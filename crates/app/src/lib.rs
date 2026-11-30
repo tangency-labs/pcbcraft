@@ -60,6 +60,7 @@ mod native_part_properties;
 mod native_sources;
 mod net_appearance;
 mod net_class_editor;
+mod net_highlight;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
@@ -1638,6 +1639,9 @@ impl PcbApp {
             ui,
             |ui| {
                 ui.label(dim(name));
+                if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
+                    ui.label(dim(probe.status()));
+                }
                 if !self.home
                     && self.views.active.workspace == Workspace::Board
                     && self.views.active.board.target.is_some()
@@ -1654,9 +1658,6 @@ impl PcbApp {
                 } else if self.views.active.workspace == Workspace::Board {
                     let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
                     ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
-                    if let Some(net) = &self.views.active.board.highlight_net {
-                        ui.label(dim(format!("Net {net} highlighted · ` over empty space clears")));
-                    }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
@@ -1919,6 +1920,7 @@ impl PcbApp {
                             return None;
                         }
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
+                        let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
                         let click = schematic_canvas::show(
                             ui,
@@ -1932,6 +1934,7 @@ impl PcbApp {
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
                             &highlight,
+                            net.as_deref(),
                             &self.views.active.inspection,
                             self.views.active.filters,
                             input_enabled,
@@ -1986,6 +1989,9 @@ impl PcbApp {
             return;
         }
         match (self.views.active.schematic.tool.clone(), click) {
+            (None, Click::ProbeNet(endpoint)) => {
+                self.message = self.views.set_net_probe(source.view(), &self.session, endpoint.map(net_highlight::Source::Schematic)).err();
+            }
             (None, Click::InspectPin(pin, modifiers)) => self.inspect_pin(pin, modifiers),
             (None, Click::SelectWithInspection(items)) => {
                 let inspection = self.views.active.inspection.clone();

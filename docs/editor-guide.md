@@ -1071,13 +1071,18 @@ active export requests, not other writers to the destination. The browser
 requests one ZIP download and cannot confirm completion or cancellation; check
 your browser for the saved ZIP.
 
-Press **Backtick** over a visible pad, track or via to highlight its net. Visible
-pads, tracks and vias on that net brighten in their own colors while the rest
-of the board dims. The status bar names the net. Each copper island takes the
-net of its first netted pad, and each pad keeps its own net. Press **Backtick**
-over empty space to clear the highlight. Starting a route on existing copper
-temporarily emphasizes its net or, for an unassigned trace or via, the connected
-copper. The previous view returns when the draft ends.
+To trace a whole net across schematic and PCB panes, press **Backtick** over a
+schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
+click the net name to highlight it. The schematic highlights its wires, labels and
+pins, while visible pads and routed copper on the PCB brighten in their layer colors.
+Selection, zoom and pan stay independent in each pane.
+
+If a schematic wiring change leaves the board with a different accepted connection,
+the source stays highlighted and the status bar indicates that the counterpart is
+pending **Update PCB**. Press **Backtick** over empty canvas to clear the probe. An
+edit, Undo or Redo also clears it so a probe always belongs to the current revision.
+Starting a route temporarily emphasizes its contact's net or copper island. The net
+probe returns when the route draft ends.
 
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or

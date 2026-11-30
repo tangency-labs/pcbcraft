@@ -238,8 +238,6 @@ pub(super) struct BoardState {
     pub(super) flip_requested: bool,
     /// `: highlight the net under the pointer, or clear the highlight over empty space.
     pub(super) net_highlight_requested: bool,
-    /// The net whose pads and copper are drawn highlighted in this view.
-    pub(super) highlight_net: Option<String>,
     /// Reuse derived copper connectivity while the addressed board and revision stay unchanged.
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
@@ -279,8 +277,14 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_ids } = board.copper_presentation(include_ids)?;
-        let connectivity = Arc::new(crate::board_appearance::Connectivity { copper, nets: names, net_ids, names_pending: board.net_names_pending() });
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let connectivity = Arc::new(crate::board_appearance::Connectivity {
+            copper,
+            nets: names,
+            net_memberships,
+            net_ids,
+            names_pending: board.net_names_pending(),
+        });
         self.copper_connectivity_cache =
             source.map(|source| CopperConnectivityCache { source, target: board.target, connectivity: connectivity.clone(), include_ids, fill });
         Ok(connectivity)
@@ -843,6 +847,7 @@ impl EditorView {
         self.board.move_requested = false;
         self.board.rotate_requested = 0;
         self.board.flip_requested = false;
+        self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.rotate_requested = false;
@@ -942,16 +947,6 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
-        // A highlighted net that no pad carries any more (after an edit, undo or rename) clears,
-        // so the status bar never names a net that nothing on the board shows.
-        if let Some(net) = &self.board.highlight_net
-            && !root
-                .as_ref()
-                .and_then(|p| board_target.and_then(|target| p.board_view(target)))
-                .is_some_and(|board| board.footprints().any(|footprint| footprint.pads.iter().any(|pad| pad.net.as_deref() == Some(net.as_str()))))
-        {
-            self.board.highlight_net = None;
-        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {
