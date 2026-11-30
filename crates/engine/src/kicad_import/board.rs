@@ -54,7 +54,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
         .collect();
     let mut seen = BTreeSet::new();
     let mut terminals = BTreeSet::new();
-    let mut source_nets = BTreeMap::<String, BTreeSet<TerminalRef>>::new();
+    let mut source_nets = BTreeMap::<SourceNet<'_>, BTreeSet<TerminalRef>>::new();
     let mut next = project.allocation_high_water();
     let library = format!("kicad-{}", project.id().simple());
     for footprint in &source.footprints {
@@ -105,6 +105,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
         let mut unconnected = Vec::new();
         let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
         let mut first = BTreeSet::new();
+        let mut numbered_nets = BTreeMap::new();
         let mut fallback_numbers = (1..=2 * footprint.pads.len()).map(|index| format!("IMP{index}"));
         for (index, pad) in footprint.pads.iter().enumerate() {
             let address = || format!("pad {:?} (record {})", pad.number, index + 1);
@@ -126,7 +127,13 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
             let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper).map_err(|why| pad_error(&why))?;
-            let net = source_net(pad.net.as_ref());
+            let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
+            if !pad.number.is_empty()
+                && let Some(net) = net
+                && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
+            {
+                return Err(pad_error("same pad number is assigned to different nets"));
+            }
             if part.definition.pin_index(&pad.number).is_some() {
                 let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
                 terminals.insert(terminal.clone());
@@ -178,20 +185,37 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     Ok(imported)
 }
 
-/// Preserve the distinction between named, legacy-numbered and disconnected board nets.
-fn source_net(net: Option<&PadNet>) -> Option<String> {
-    match net? {
-        PadNet::Single(net) if !net.is_empty() && net != "0" => Some(format!("name:{net}")),
-        PadNet::CodeAndName { code, name } if *code != 0 => Some(if name.is_empty() { format!("code:{code}") } else { format!("name:{name}") }),
-        _ => None,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceNet<'a> {
+    Name(&'a str),
+    Code(u32),
+}
+
+/// Canonicalize legacy codes through the board table, keeping quoted names distinct.
+fn source_net<'a>(net: Option<&'a PadNet>, names: &'a BTreeMap<u32, String>) -> Result<Option<SourceNet<'a>>, &'static str> {
+    let (code, inline_name) = match net {
+        None => return Ok(None),
+        Some(PadNet::Name(name)) => return Ok((!name.is_empty()).then_some(SourceNet::Name(name))),
+        Some(PadNet::Code(code)) => (*code, None),
+        Some(PadNet::CodeAndName { code, name }) => (*code, Some(name.as_str()).filter(|name| !name.is_empty())),
+    };
+    if code == 0 {
+        return Ok(None);
     }
+    let table_name = names.get(&code).map(String::as_str).filter(|name| !name.is_empty());
+    if let (Some(inline), Some(table)) = (inline_name, table_name)
+        && inline != table
+    {
+        return Err("net name disagrees with its code in the board net table");
+    }
+    Ok(Some(table_name.or(inline_name).map_or(SourceNet::Code(code), SourceNet::Name)))
 }
 
 /// Compare connected terminal sets independent of generated display names or numeric codes.
 fn verify_nets(
     project: &crate::Project,
     terminals: &BTreeSet<TerminalRef>,
-    source_nets: BTreeMap<String, BTreeSet<TerminalRef>>,
+    source_nets: BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
 ) -> Result<(), CommandError> {
     let native = project.netlist().map_err(CommandError::InvalidParams)?;
     let native_groups: BTreeSet<BTreeSet<_>> = native
@@ -296,10 +320,17 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
     if let Some(source) = &pad.padstack {
         for entry in &source.layers {
             let geometry = land(&entry.shape, entry.size_nm, entry.roundrect_ratio, rotation)?;
-            if !copper.contains(&entry.layer) {
-                return Err(format!("unsupported pad-stack layer {}", entry.layer));
+            let layers = match entry.layer.as_str() {
+                "Inner" if source.mode == "front_inner_back" => &copper[1..copper.len() - 1],
+                layer => {
+                    std::slice::from_ref(copper.iter().find(|name| *name == layer).ok_or_else(|| format!("unsupported pad-stack layer {layer}"))?)
+                }
+            };
+            for layer in layers {
+                if resolved_lands.insert(layer.as_str(), geometry).is_some() {
+                    return Err(format!("overlapping pad-stack geometry on {layer}"));
+                }
             }
-            resolved_lands.insert(entry.layer.as_str(), geometry);
         }
     }
     let sides = if plated { copper.iter().map(String::as_str).collect::<Vec<_>>() } else { vec![mounting] };
@@ -460,5 +491,51 @@ mod tests {
         let unsupported = BOARD.replacen("thru_hole circle", "thru_hole custom", 1);
         let error = import(fresh(), &unsupported).unwrap_err().to_string();
         assert!(error.contains("R1") && error.contains("pad \"1\"") && error.contains("unsupported land"));
+    }
+
+    #[test]
+    fn repeated_pad_numbers_cannot_join_distinct_explicit_nets() {
+        let board = BOARD.replace(
+            "(pad \"2\" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers \"*.Cu\" \"*.Mask\"))",
+            "(pad \"1\" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers \"*.Cu\" \"*.Mask\") (net \"singleton\"))",
+        );
+        let error = import(super::super::import(SCHEMATIC, "Footprint fixture").unwrap(), &board).unwrap_err().to_string();
+        assert!(error.contains("R2") && error.contains("pad \"1\"") && error.contains("different nets"), "{error}");
+    }
+
+    #[test]
+    fn quoted_zero_and_legacy_codes_are_distinct_net_tokens() {
+        let fresh = || super::super::import(SCHEMATIC, "Footprint fixture").unwrap();
+        let named_zero = BOARD.replace("(net \"joined\")", "(net \"0\")");
+        assert!(import(fresh(), &named_zero).is_ok());
+        let mixed = named_zero.replacen("(net \"0\")", "(net 7)", 1).replace("(layers (0", "(net 0 \"\") (net 7 \"0\") (layers (0");
+        assert!(import(fresh(), &mixed).is_ok());
+        assert!(import(fresh(), &mixed.replace("(net 7)", "(net 0)")).is_err());
+        assert!(import(fresh(), &mixed.replace("(net 7)", "(net 7 \"other\")")).is_err());
+    }
+
+    #[test]
+    fn shared_inner_padstack_land_reaches_every_inner_layer_on_both_faces() {
+        let fresh = || super::super::import(SCHEMATIC, "Footprint fixture").unwrap();
+        let shared = BOARD.replace("(mode custom) (layer \"B.Cu\"", "(mode front_inner_back) (layer \"Inner\"");
+        for bottom in [false, true] {
+            let source = if bottom {
+                shared.replacen("(layer \"F.Cu\") (at 10", "(layer \"B.Cu\") (at 10", 1).replacen(
+                    "(layers \"F.Cu\" \"F.Mask\" \"F.Paste\")",
+                    "(layers \"B.Cu\" \"B.Mask\" \"B.Paste\")",
+                    2,
+                )
+            } else {
+                shared.clone()
+            };
+            let converted = import(fresh(), &source).unwrap();
+            let board = converted.project.board_view(converted.project.board_target().unwrap()).unwrap();
+            let footprint = board.footprints().find(|footprint| footprint.reference == "R1").unwrap();
+            assert_eq!(footprint.bottom, bottom);
+            let sizes =
+                board.setup().unwrap().copper_stack().map(|layer| footprint.pads[0].copper_land_on(layer.layer).unwrap().size_nm).collect::<Vec<_>>();
+            assert_eq!(sizes, [(1_500_000, 1_500_000), (2_000_000, 1_500_000), (2_000_000, 1_500_000), (1_500_000, 1_500_000)]);
+        }
+        assert!(import(fresh(), &shared.replace("front_inner_back", "custom")).is_err());
     }
 }

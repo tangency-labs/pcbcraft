@@ -4,6 +4,7 @@ use crate::{
     Error, Notes, Point, millidegrees, nm,
     sexp::{Node, Reader},
 };
+use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
@@ -16,6 +17,8 @@ pub struct BoardFootprints {
     pub version: u32,
     /// Canonical copper layer names in physical order when a layer table is present.
     pub copper_layers: Vec<String>,
+    /// Legacy board net codes and their written names.
+    pub net_names: BTreeMap<u32, String>,
     pub footprints: Vec<Footprint>,
     pub notes: Notes,
 }
@@ -116,13 +119,9 @@ pub struct Drill {
 /// Source net attachment before the board’s net table or schematic is reconciled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PadNet {
-    /// Older files use a net code and newer files use a name. The source token is carried
-    /// without guessing from whether it contains only digits.
-    Single(String),
-    CodeAndName {
-        code: u32,
-        name: String,
-    },
+    Name(String),
+    Code(u32),
+    CodeAndName { code: u32, name: String },
 }
 
 /// Read embedded footprint placement and pad geometry. Board routing, setup and drawings are
@@ -137,6 +136,7 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
     }
     let mut version = None;
     let mut copper_layers = None;
+    let mut net_names = BTreeMap::new();
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
     let mut pad_count = 0;
@@ -171,11 +171,17 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
                 }
                 footprints.push(footprint);
             }
+            Some("net") => {
+                let (code, name) = read_net_entry(&item).map_err(|field| Error::InvalidRecord(format!("board net table has invalid {field}")))?;
+                if net_names.insert(code, name).is_some() {
+                    return Err(Error::InvalidRecord(format!("board net table repeats code {code}")));
+                }
+            }
             _ => {}
         }
     }
     let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
-    Ok(BoardFootprints { version, copper_layers: copper_layers.unwrap_or_default(), footprints, notes })
+    Ok(BoardFootprints { version, copper_layers: copper_layers.unwrap_or_default(), net_names, footprints, notes })
 }
 
 /// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
@@ -245,6 +251,11 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     if node.child("fill").and_then(|fill| fill.text(0)).is_some_and(|fill| !matches!(fill, "none" | "no")) {
         return None;
     }
+    if let Some(style) = node.child("stroke").and_then(|stroke| stroke.child("type"))
+        && !matches!(single_word(style), Some("solid" | "default"))
+    {
+        return None;
+    }
     let at = |key| node.child(key).and_then(point);
     let shape = match node.head()? {
         "fp_line" => ArtworkShape::Line(at("start")?, at("end")?),
@@ -287,6 +298,9 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
                     | "thermal_bridge_angle"
                     | "thermal_gap"
                     | "thermal_width"
+                    | "thermal_bridge_width"
+                    | "front_post_machining"
+                    | "back_post_machining"
                     | "clearance"
             )
         )
@@ -318,12 +332,13 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         return Err("drill for its pad kind");
     }
     let net = unique(node, "net")?
-        .map(|net| match net.args().len() {
-            1 => single_word(net).map(|word| PadNet::Single(word.to_owned())).ok_or("net"),
-            2 => Ok(PadNet::CodeAndName {
-                code: net.text(0).and_then(|code| code.parse().ok()).ok_or("net code")?,
-                name: net.text(1).ok_or("net name")?.to_owned(),
-            }),
+        .map(|net| match net.args() {
+            [Node::Quoted(name)] => Ok(PadNet::Name(name.to_string())),
+            [Node::Atom(code)] => code.parse().map(PadNet::Code).map_err(|_| "net code"),
+            [_, _] => {
+                let (code, name) = read_net_entry(net)?;
+                Ok(PadNet::CodeAndName { code, name })
+            }
             _ => Err("net"),
         })
         .transpose()?;
@@ -331,6 +346,11 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
     Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+}
+
+fn read_net_entry(node: &Node<'_>) -> Result<(u32, String), &'static str> {
+    let [Node::Atom(code), name] = node.args() else { return Err("net code and name") };
+    Ok((code.parse().map_err(|_| "net code")?, name.word().ok_or("net name")?.to_owned()))
 }
 
 /// Accept a per-layer override only when its complete geometry can be retained.

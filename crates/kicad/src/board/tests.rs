@@ -22,9 +22,9 @@ fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
     assert_eq!(footprint.at, Pose { position: Point { x_nm: 12_500_000, y_nm: 30_000_000 }, angle_mdeg: 310_000 });
     assert_eq!(footprint.schematic_path.as_deref(), Some("/a/b"));
     let [first, second, land, hole] = footprint.pads.as_slice() else { panic!("expected four pad records") };
-    assert_eq!(first.number, second.number);
+    assert_eq!([first.number.as_str(), second.number.as_str()], ["S1", "S1"]);
     assert_ne!(first.uuid, second.uuid);
-    assert_eq!(first.net, Some(PadNet::Single("GND".into())));
+    assert_eq!(first.net, Some(PadNet::Name("GND".into())));
     assert_eq!(first.drill, Some(Drill { oval: true, size_nm: [600_000, 1_700_000], offset: Point { x_nm: 50_000, y_nm: 0 } }));
     assert_eq!(second.drill.unwrap().size_nm, [600_000, 1_400_000]);
     assert_eq!(land.number, "");
@@ -94,6 +94,31 @@ fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() 
         board.notes.iter().collect::<Vec<_>>(),
         [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1), ("footprint manufacturing settings left out", 1),]
     );
+}
+
+#[test]
+fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
+    for setting in [
+        "(thermal_bridge_width 0.3)",
+        "(thermal_width 0.3)",
+        "(front_post_machining counterbore (size 1.4) (depth 0.3))",
+        "(back_post_machining countersink (size 1.4) (angle 90))",
+    ] {
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+            (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (property "Reference" "TP1")
+              (fp_line (start 0 0) (end 0 1) (stroke (width 0.12) (type dash)) (layer "F.Fab"))
+              (fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer "F.Fab"))
+              (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") {setting})))"#
+        );
+        let board = read_board_footprints(&source).unwrap();
+        assert_eq!(board.footprints[0].artwork.len(), 1);
+        assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
+        assert_eq!(
+            board.notes.iter().collect::<Vec<_>>(),
+            [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1)]
+        );
+    }
 }
 
 /// Original two-layer example with a distinct back land, checked under KiCad's board upgrade.
