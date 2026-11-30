@@ -131,8 +131,9 @@ dimensions or a [plated slot](footprint-schema.md#published-definition-fields).
 The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
-margin around the opening. Non-plated slots and arbitrary pad stacks remain
-unsupported. Fabrication export refuses a board with a plated slot rather than
+margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
+copper of a circular plated pad. Non-plated slots and arbitrary pad stacks
+remain unsupported. Fabrication export refuses a board with a plated slot rather than
 omitting the machining operation. Footprints allow up to 1,024 distinct pads,
 and formats 4, 6 and 7 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the

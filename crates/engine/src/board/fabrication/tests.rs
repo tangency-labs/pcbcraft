@@ -1,6 +1,7 @@
 use super::*;
 use crate::board::{
     drc::tests::outline,
+    geometry::Contour,
     track::tests::{copper_layers, route, route_with_vias, routed_fixture, view},
 };
 use std::io::Read as _;
@@ -3195,3 +3196,57 @@ fn fabrication_apply_and_execute_share_validation() {
 }
 
 mod zone_pours;
+
+/// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
+#[test]
+fn configured_fabrication_captures_only_selected_files_from_the_requested_origin() {
+    let mut session = routed_fixture();
+    outline(&mut session);
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let layers = view(&session).layers();
+    let top = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+    let mask = layers.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Back)).unwrap().id;
+    let configuration = json!({
+        "board": board, "name": "Prototype", "file_stem": "proto", "units": "mm",
+        "gerber_layers": [mask, top], "drill": false,
+        "origin": {"kind":"point","x_nm":1_000_000,"y_nm":-2_000_000}
+    });
+    let params = json!({"board": board, "configuration": configuration});
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let capture = session.export_fabrication_archive(&params).unwrap();
+    let report = session.execute(EXPORT_FABRICATION, &params).unwrap();
+    let fabrication = &report["fabrication"];
+    assert_eq!(fabrication["origin"]["source"], json!({"kind":"output_setup"}));
+    assert_eq!(fabrication["origin"]["at"], json!({"x_nm":1_000_000,"y_nm":-2_000_000}));
+    assert_eq!(fabrication["drill_chart"], json!({"rows":[]}));
+    assert!(fabrication["outline"].is_null());
+    assert_eq!(
+        fabrication["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["proto-Top.gbr", "proto-Mask_Bottom.gbr"]
+    );
+    assert_eq!(embedded_manifest(&capture), fabrication["manifest"]);
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert!(package.findings.is_empty(), "{:?}", package.findings);
+    assert_eq!(package.layers.len(), 2);
+    assert_eq!(session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    assert_eq!(capture, session.export_fabrication_archive(&params).unwrap());
+
+    let mut drill_only = params.clone();
+    drill_only["configuration"]["gerber_layers"] = json!([]);
+    drill_only["configuration"]["drill"] = json!(true);
+    let report = session.execute(EXPORT_FABRICATION, &drill_only).unwrap();
+    assert_eq!(report["fabrication"]["files"][0]["name"], "proto-PTH.drl");
+    assert_eq!(report["fabrication"]["files"].as_array().unwrap().len(), 1);
+
+    let mut bad = params.clone();
+    bad["configuration"]["gerber_layers"] = json!([Uuid::from_u128(42)]);
+    assert!(session.execute(EXPORT_FABRICATION, &bad).unwrap_err().to_string().contains("Gerber layer"));
+    bad["configuration"] = params["configuration"].clone();
+    bad["configuration"]["units"] = json!("in");
+    assert!(session.export_fabrication_archive(&bad).unwrap_err().to_string().contains("millimeters"));
+    assert_eq!(session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+}

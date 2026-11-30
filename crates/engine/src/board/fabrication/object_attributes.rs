@@ -96,6 +96,7 @@ impl Intent {
 }
 
 /// Export-local island intent. Keep one name per intended net, not a name or a set per member.
+#[derive(Default)]
 pub(super) struct RoutedNets {
     objects: BTreeMap<Uuid, Intent>,
     pads: BTreeMap<String, BTreeMap<String, usize>>,

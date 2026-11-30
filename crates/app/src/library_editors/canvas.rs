@@ -640,11 +640,7 @@ impl Document {
             )
         });
         let unused_number = |seed: &str| {
-            if item.objects.values().any(|p| match p {
-                Primitive::Pin { number, .. } => number == seed,
-                Primitive::Pad { pad } => pad.number == seed,
-                _ => false,
-            }) {
+            if pcbcraft_engine::authoring::number_in_use(item, seed) {
                 pcbcraft_engine::authoring::next_number(item, seed)
             } else {
                 Ok(seed.to_owned())
@@ -1267,21 +1263,15 @@ impl Document {
         authoring::origin(&painter, origin);
     }
 }
-/// Allocate the next unused electrical number; object allocation remains inside the engine.
+/// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
+/// the Pin and Pad tools refuse only where paste, duplicate and arrays would; object allocation
+/// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
         return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000 } });
     }
-    let number = (1..=513)
-        .map(|n| n.to_string())
-        .find(|number| {
-            !item.objects.values().any(|p| match p {
-                Primitive::Pin { number: n, .. } => n == number,
-                Primitive::Pad { pad } => &pad.number == number,
-                _ => false,
-            })
-        })
-        .ok_or("Electrical number limit reached.")?;
+    // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
+    let number = pcbcraft_engine::authoring::next_number(item, "0")?;
     let min = Point { x_nm: start.x_nm.min(end.x_nm), y_nm: start.y_nm.min(end.y_nm) };
     let max = Point { x_nm: start.x_nm.max(end.x_nm), y_nm: start.y_nm.max(end.y_nm) };
     Ok(match kind {
@@ -1305,6 +1295,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                opposite_copper: None,
             },
         },
         Place::Arc | Place::Polyline | Place::NonPlatedHole | Place::Courtyard => {
@@ -1567,6 +1558,60 @@ mod tests {
         assert_eq!(doc.session.revision(), 0);
         doc.execute(0, Action::Insert { primitive }).unwrap();
         assert_eq!(doc.session.snapshot().symbol().unwrap().pins().len(), 3);
+    }
+    /// Repeat placement in an added unit skips numbers that inactive units already use.
+    #[test]
+    fn repeat_pin_placement_in_an_added_unit_skips_numbers_of_other_units() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        doc.prototype = Some(doc.session.snapshot().objects[&1].clone());
+        doc.execute(0, Action::AddUnit { unit: "aux".into() }).unwrap();
+        let item = doc.session.snapshot();
+        let at = Point { x_nm: 0, y_nm: 0 };
+        for primitive in [doc.placement_primitive(&item, Place::Pin, at, at).unwrap(), primitive(&item, Place::Pin, at, at).unwrap()] {
+            let Primitive::Pin { number, .. } = primitive else { panic!("pin expected") };
+            assert_eq!(number, "3");
+        }
+    }
+    /// Pins 1-513 spread over two units still leave 514 for the Pin tool in an empty third unit:
+    /// the tool shares the engine's allocator rather than a private number search limit.
+    #[test]
+    fn pin_tool_numbers_past_513_when_lower_numbers_fill_other_units() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        let template = doc.session.snapshot().objects[&1].clone();
+        // Distinct 1.27 mm grid points within 12.7 mm of the center, skipping the row of the
+        // two template pins; `k` restarts in each unit.
+        let pin = |n: u32, k: u32| match template.clone() {
+            Primitive::Pin { electrical_type, alternates, appearance, .. } => {
+                let row = i64::from(k / 21);
+                Primitive::Pin {
+                    number: n.to_string(),
+                    name: None,
+                    electrical_type,
+                    alternates,
+                    at: Point { x_nm: (i64::from(k % 21) - 10) * 1_270_000, y_nm: (if row < 10 { row - 10 } else { row - 9 }) * 1_270_000 },
+                    appearance,
+                }
+            }
+            other => other,
+        };
+        for n in 3..=513 {
+            if n == 258 {
+                doc.execute(doc.session.revision(), Action::AddUnit { unit: "b".into() }).unwrap();
+            }
+            doc.execute(doc.session.revision(), Action::Insert { primitive: pin(n, if n < 258 { n } else { n - 258 }) }).unwrap();
+        }
+        doc.execute(doc.session.revision(), Action::AddUnit { unit: "c".into() }).unwrap();
+        let item = doc.session.snapshot();
+        assert_eq!(item.other_units.len(), 2);
+        let at = Point { x_nm: 0, y_nm: 0 };
+        let primitive = primitive(&item, Place::Pin, at, at).unwrap();
+        let Primitive::Pin { number, .. } = &primitive else { panic!("pin expected") };
+        assert_eq!(number, "514");
+        doc.execute(doc.session.revision(), Action::Insert { primitive }).unwrap();
     }
     /// Selecting a drawing cannot turn the Text tool into a rectangle repetition tool.
     #[test]
