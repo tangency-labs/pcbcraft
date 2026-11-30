@@ -20,6 +20,10 @@ impl Source {
     pub fn target(&self) -> BoardTarget {
         self.target
     }
+    /// Borrow the exact board snapshot captured by this job, not a live project.
+    pub fn board_view(&self) -> Option<super::view::BoardView<'_>> {
+        self.snapshot.board_view(self.target)
+    }
     /// Revision checked, including rule edits and Undo/Redo.
     pub fn revision(&self) -> u64 {
         self.revision

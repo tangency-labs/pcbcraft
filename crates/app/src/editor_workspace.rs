@@ -37,6 +37,7 @@ pub(super) struct EditorViews {
     primary: ViewId,
     selection_source: Option<(ViewId, Workspace)>,
     report_probe: Option<ReportProbe>,
+    pending_inspection: Option<ViewInput>,
     pub(super) net_probe: Option<crate::net_highlight::Probe>,
     pending_reveal: BTreeMap<ViewId, PendingReveal>,
     /// The parked view created at startup until it is first shown, when it is seeded like a new view.
@@ -100,6 +101,7 @@ impl Default for EditorViews {
             primary: ViewId(0),
             selection_source: None,
             report_probe: None,
+            pending_inspection: None,
             net_probe: None,
             pending_reveal: BTreeMap::new(),
             spare: Some(ViewId(1)),
@@ -189,6 +191,7 @@ impl EditorViews {
         self.next_host = next_host;
         self.selection_source = None;
         self.report_probe = None;
+        self.pending_inspection = None;
         self.net_probe = None;
         self.pending_reveal.clear();
         Some(())
@@ -589,6 +592,9 @@ impl EditorViews {
         if self.report_probe.as_ref().is_some_and(|probe| !live.contains(&probe.source.view())) {
             self.report_probe = None;
         }
+        if self.pending_inspection.is_some_and(|pending| !live.contains(&pending.view())) {
+            self.pending_inspection = None;
+        }
         self.pending_reveal.retain(|_, pending| live.contains(&pending.source.view()) && live.contains(&pending.target.view()));
         if self.selection_source.is_some_and(|(id, _)| self.view(id).is_none()) {
             self.selection_source = None;
@@ -620,6 +626,7 @@ impl EditorViews {
     /// and workspace choices. This explicit project replacement precedes saved-layout restoration;
     /// ordinary synchronization must still retain genuinely missing document placeholders.
     pub(super) fn bind_opened_project(&mut self, session: &Session) {
+        self.cancel_pending_inspection();
         for view in self.all_mut() {
             view.bind_opened_project(session);
         }
@@ -709,6 +716,7 @@ impl EditorViews {
     /// Remember the source workspace as well as view, so switching one view can reveal its
     /// counterpart without turning the old selection into edit authority in the new workspace.
     fn selection_changed(&mut self, session: &Session, policy: SelectionFollow) {
+        self.cancel_pending_inspection();
         self.selection_source = Some((self.active.id(), self.active.workspace));
         self.report_probe = None;
         self.pending_reveal.clear();
@@ -770,29 +778,76 @@ impl EditorViews {
     /// placement, or the PCB side alone when a placed part is pending removal.
     pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session);
+        self.cancel_pending_inspection();
+        let footprints = view.footprints_for_parts(parts);
+        let anchor = footprints.first().and_then(|id| view.footprint_anchor(id));
+        self.show_report_probe(source, parts, footprints, anchor, view, session);
     }
 
-    /// Project a current finding. The marker, not the owning placement, locates the fault.
-    fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
-        let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
-        let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session);
+    /// Inspect a valid finding in its owning PCB pane. Schematic cross-probe still reveals
+    /// linked parts, but a peer PCB pane retains its own pan and zoom.
+    pub(super) fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) -> bool {
+        if self.owner(source).is_none() {
+            return false;
+        }
+        let Some(view) = self.view_mut(source).filter(|view| view.target() == Some(DocumentTarget::Board(board))) else { return false };
+        let Some(input) = view.input(session) else { return false };
+        if !view.board.drc.focus_finding(session, board, index) {
+            return false;
+        }
+        view.camera.cancel_finding_frame();
+        if self.pending_inspection.is_some_and(|pending| pending.view() != source) {
+            self.cancel_pending_inspection();
+        }
+        self.pending_inspection = Some(input);
+        true
     }
 
-    /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
-    fn resolve_drc_items(items: &[String], view: BoardView<'_>) -> (BTreeSet<u64>, BTreeSet<String>) {
-        let owners: BTreeSet<_> = items.iter().map(|item| item.split_once(':').map_or(item.as_str(), |(owner, _)| owner)).collect();
-        let mut parts = BTreeSet::new();
-        let mut footprints = BTreeSet::new();
-        for owner in owners {
-            if let Some(part) = view.footprint_part(owner) {
-                parts.insert(part);
-                footprints.insert(owner.to_owned());
+    fn cancel_pending_inspection(&mut self) {
+        if let Some(input) = self.pending_inspection.take()
+            && let Some(view) = self.view_mut(input.view())
+        {
+            view.board.drc.cancel_inspection();
+        }
+    }
+
+    /// Poll independent check/inspection queues. Only the latest accepted activation may
+    /// navigate, and it must still refer to the same hosted document and opening.
+    pub(super) fn poll_drc(&mut self, session: &Session, ctx: &egui::Context) {
+        let current = self
+            .pending_inspection
+            .filter(|input| self.owner(input.view()).is_some() && self.view(input.view()).is_some_and(|view| view.accepts(*input, session)));
+        if current.is_none() {
+            self.cancel_pending_inspection();
+        }
+        let mut ready = None;
+        let mut done = false;
+        for view in self.all_mut() {
+            let board = view.board.target;
+            let checking = view.board.drc.poll(session, board);
+            let (inspecting, focus) = view.board.drc.poll_inspection(session, board);
+            if checking || inspecting {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            if let Some(input) = current.filter(|input| input.view() == view.id()) {
+                done = !view.board.drc.pending();
+                if let (Some(board), Some(focus)) = (board, focus) {
+                    if let Some(bounds) = focus.bounds {
+                        view.camera.request_frame_bounds(bounds);
+                    } else {
+                        view.camera.request_center(focus.at);
+                    }
+                    ready = Some((input, board, focus.counterparts));
+                }
             }
         }
-        (parts, footprints)
+        if done {
+            self.pending_inspection = None;
+        }
+        if let Some((input, board, counterparts)) = ready {
+            self.publish_report_probe(input, board, None, counterparts, session);
+            ctx.request_repaint();
+        }
     }
 
     /// Resolve a report once. Work scales with the clicked row's addresses plus at most one
@@ -800,9 +855,9 @@ impl EditorViews {
     fn show_report_probe(
         &mut self,
         source: ViewId,
-        board: BoardTarget,
         parts: &BTreeSet<u64>,
         footprints: BTreeSet<String>,
+        board_anchor: Option<Point>,
         project: BoardView<'_>,
         session: &Session,
     ) {
@@ -810,41 +865,46 @@ impl EditorViews {
         if self.owner(source).is_none() {
             return;
         }
-        let mut first_sheet = None;
-        let mut by_sheet: HashMap<_, (_, Selection)> = HashMap::new();
-        #[cfg(test)]
-        let mut symbols_visited = 0;
+        let mut counterparts = crate::board_drc::Counterparts { footprints, ..Default::default() };
         if !parts.is_empty() {
             for (sheet, part, unit) in project.sheet_symbols() {
                 #[cfg(test)]
                 {
-                    symbols_visited += 1;
+                    counterparts.symbols_visited += 1;
                 }
                 if parts.contains(&part) {
-                    first_sheet.get_or_insert(sheet);
-                    by_sheet.entry(sheet).or_insert_with(|| (unit.position, Selection::default())).1.symbols.insert(unit.id());
+                    counterparts.insert(sheet, unit);
                 }
             }
         }
-        let schematic = by_sheet.into_iter().map(|(sheet, (at, selection))| (sheet, (at, Arc::new(selection)))).collect();
-        let board_anchor = footprints.first().and_then(|id| project.footprint_anchor(id));
+        self.publish_report_probe(input, project.target, board_anchor, counterparts, session);
+    }
+
+    fn publish_report_probe(
+        &mut self,
+        input: ViewInput,
+        board: BoardTarget,
+        board_anchor: Option<Point>,
+        counterparts: crate::board_drc::Counterparts,
+        session: &Session,
+    ) {
         self.selection_source = None;
         self.pending_reveal.clear();
         self.report_probe = Some(ReportProbe {
             source: input,
             board,
-            schematic,
-            first_sheet,
-            footprints: Arc::new(footprints),
+            schematic: counterparts.schematic,
+            first_sheet: counterparts.first_sheet,
+            footprints: Arc::new(counterparts.footprints),
             board_anchor,
             #[cfg(test)]
-            symbols_visited,
+            symbols_visited: counterparts.symbols_visited,
         });
         let targets: Vec<_> = self.hosts.values().flat_map(|host| host.layout.visible_views()).collect();
         // An explicit report click reveals regardless of the automatic follow preference.
         for id in targets {
             if self.report_probe_for(id, session).is_some() {
-                self.reveal_report(id, session, source);
+                self.reveal_report(id, session, input.view());
             }
         }
     }
@@ -1662,10 +1722,10 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
             match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units) {
-                crate::board_drc::Action::Focus { at, board, index } => {
-                    self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session);
-                    self.views.active.camera.center_on(at);
-                    self.repaint_editors(ui.ctx());
+                crate::board_drc::Action::Focus { board, index } => {
+                    if self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session) {
+                        self.repaint_editors(ui.ctx());
+                    }
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::None => {}
@@ -1771,10 +1831,14 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
-                    if let Some(view) = self.views.view_mut(id)
-                        && view.camera.set_uncovered(canvas, uncovered)
-                    {
-                        ui.ctx().request_repaint();
+                    if let Some(view) = self.views.view_mut(id) {
+                        if !view.board.target.is_some_and(|board| view.board.drc.has_current_finding(self.session.revision(), board)) {
+                            view.camera.cancel_finding_frame();
+                        }
+                        let settling = view.camera.set_uncovered(canvas, uncovered);
+                        if view.board.drc.frame_obscured(view.camera.finding_frame_blocked()) || settling {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
@@ -2046,8 +2110,14 @@ mod tests {
         let pcb = views.open_beside(schematic).unwrap();
         views.switch_workspace(pcb, Workspace::Board, &session);
         for (name, items, expected) in cases {
-            let (parts, footprints) = EditorViews::resolve_drc_items(&items, board_view);
-            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session);
+            use pcbcraft_engine::board::drc::{Kind, Violation};
+            let source = session.design_check_job(&json!({"board": board.board})).unwrap().source().clone();
+            views.view_mut(pcb).unwrap().board.drc.install_test_findings(
+                source,
+                vec![Violation { kind: Kind::Short, message: String::new(), at: Point { x_nm: 0, y_nm: 0 }, items, nets: Vec::new() }],
+            );
+            assert!(views.probe_drc_finding(pcb, board, 0, &session));
+            views.poll_drc(&session, &egui::Context::default());
             let expected_symbols: BTreeSet<_> = expected.iter().map(|&i| symbols[i].clone()).collect();
             let expected_placements: BTreeSet<_> = expected.iter().map(|&i| ids[i].clone()).collect();
             assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, expected_symbols, "{name}");

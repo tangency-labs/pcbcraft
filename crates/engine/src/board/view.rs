@@ -419,6 +419,14 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.placement(id).into_iter()).next()
     }
 
+    /// Borrow one placement for bounded DRC inspection without resolving accepted nets or
+    /// clipped display silkscreen.
+    pub fn inspection_footprint(self, id: &str) -> Option<InspectionFootprint<'a>> {
+        let footprint = self.placement(id)?;
+        let definition = self.project.board.definition_for(footprint);
+        Some(InspectionFootprint { project: self.project, footprint, definition })
+    }
+
     /// Resolve canonical selected IDs in their set order, omitting unknown or unresolved IDs.
     /// The selection shares one accepted-net index instead of rebuilding it per placement.
     pub fn footprints_for_ids<'s>(self, ids: &'s BTreeSet<String>) -> impl Iterator<Item = FootprintView<'a>> + 's
@@ -679,6 +687,18 @@ impl<'a> BoardView<'a> {
         Selection { symbols, ..Selection::default() }
     }
 
+    /// Resume a sheet-ordered scan without revisiting previously inspected symbols.
+    pub fn next_sheet_symbol(self, cursor: &mut (usize, usize)) -> Option<(crate::SheetTarget, u64, &'a crate::SymbolPlacement)> {
+        loop {
+            let sheet = self.project.sheets.get(cursor.0)?;
+            if let Some(symbol) = sheet.symbols.get(cursor.1) {
+                cursor.1 += 1;
+                return Some((crate::SheetTarget { project: self.project.id(), sheet: sheet.sheet_id }, symbol.component, symbol));
+            }
+            *cursor = (cursor.0 + 1, 0);
+        }
+    }
+
     /// Iterate placed units with their sheet in project order, without projecting or cloning
     /// a new project for each sheet. Native editing caps the total at 4,096 symbols; the
     /// document decoder caps each sheet at 4,096 and admits at most 64 sheets.
@@ -690,6 +710,207 @@ impl<'a> BoardView<'a> {
     }
 }
 
+/// Incremental state carried across bounded whole-footprint extent steps so the unclipped
+/// reference step needs no second pass over pads or silkscreen.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtentTracker {
+    top_pad: Option<i64>,
+    top_line: Option<i64>,
+}
+
+/// Bounded, indexed access to one placement's physical pads and whole-footprint framing extents
+/// without resolving accepted nets or clipped display silkscreen.
+pub struct InspectionFootprint<'a> {
+    project: &'a Project,
+    footprint: &'a super::Footprint,
+    definition: Option<&'a super::definition::FootprintDefinition>,
+}
+
+impl<'a> InspectionFootprint<'a> {
+    fn effective_pad(&self, index: usize) -> Option<&'a super::definition::RectPad> {
+        let pad = self.definition?.pads.get(index)?;
+        Some(self.footprint.pad_overrides.get(&pad.number).unwrap_or(pad))
+    }
+
+    /// Number of pinned physical lands; legacy center-only markers have no physical lands.
+    pub fn pad_count(&self) -> usize {
+        self.definition.map_or(0, |definition| definition.pads.len())
+    }
+
+    /// Read a stable pad token by definition ordinal before projecting its copper.
+    pub fn pad_number(&self, index: usize) -> Option<&str> {
+        Some(self.definition?.pads.get(index)?.number.as_str())
+    }
+
+    /// Project the same four bounds corners as the ordinary board view.
+    pub fn pad_corners(&self, index: usize) -> Option<[Point; 4]> {
+        let pad = self.effective_pad(index)?;
+        Some(rectangle_points(self.footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation))
+    }
+
+    /// Total number of bounded framing items for whole-placement extent collection.
+    pub fn extent_item_count(&self) -> usize {
+        if let Some(definition) = self.definition {
+            definition.pads.len()
+                + definition.non_plated_holes.len()
+                + definition.graphics.len()
+                + definition.artwork.len()
+                + definition.silkscreen.len()
+                + 1
+        } else if self.footprint.library.is_none() {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Project one framing item's board-space `[min, max]` extent without silkscreen clipping.
+    /// Steps 0..`pad_count()` correspond to physical pads in definition order.
+    pub fn extent_item(&self, index: usize, tracker: &mut ExtentTracker) -> Option<[Point; 2]> {
+        let Some(definition) = self.definition else {
+            if self.footprint.library.is_none() {
+                let x_nm = match index {
+                    0 => -super::HALF_PAD_PITCH_NM,
+                    1 => super::HALF_PAD_PITCH_NM,
+                    _ => return None,
+                };
+                let center = self.footprint.point(Point { x_nm, y_nm: 0 });
+                return Some([center, center]);
+            }
+            return None;
+        };
+        if let Some(pad) = self.effective_pad(index) {
+            if let Some(land) = pad.mounting_land()
+                && let Some(center) = land.center(pad.center)
+            {
+                let top = center.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2;
+                tracker.top_pad = Some(tracker.top_pad.map_or(top, |prev| prev.min(top)));
+            }
+            let corners = rectangle_points(self.footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation);
+            if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
+                return point_bounds(corners, 0);
+            }
+            let copper_layers = CopperLayers::resolve(self.project.board.setup.as_ref(), pad.copper, self.footprint.bottom);
+            let stack = resolve_pad_stack(self.footprint, pad, &copper_layers);
+            let inherits = match &copper_layers {
+                CopperLayers::Resolved { layers, .. } => layers.len() > stack.as_ref().map_or(0, |s| s.copper.len()),
+                _ => true,
+            };
+            let mut points = Vec::new();
+            if inherits {
+                points.extend(corners);
+            }
+            if let Some(stack) = stack {
+                for (_, land) in stack.copper {
+                    if let Some(land) = land {
+                        points.extend(land.corners);
+                    }
+                }
+            }
+            return point_bounds(points, 0);
+        }
+        let index = index - definition.pads.len();
+        if let Some(hole) = definition.non_plated_holes.get(index) {
+            return point_bounds([self.footprint.point(hole.center)], (hole.diameter_nm + 1) / 2);
+        }
+        let index = index - definition.non_plated_holes.len();
+        if let Some(graphic) = definition.graphics.get(index) {
+            let corners = rectangle_points(self.footprint, graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation);
+            return point_bounds(corners, 0);
+        }
+        let index = index - definition.graphics.len();
+        if let Some(artwork) = definition.artwork.get(index) {
+            let half = (artwork.graphic.stroke_nm + 1) / 2;
+            return artwork_bounds(self.footprint, &artwork.graphic, half);
+        }
+        let index = index - definition.artwork.len();
+        if let Some(path) = definition.silkscreen.get(index) {
+            let style = self.project.board.silkscreen.unwrap_or_default();
+            for point in &path.points {
+                let top = point.y_nm - style.stroke_width_nm / 2;
+                tracker.top_line = Some(tracker.top_line.map_or(top, |prev| prev.min(top)));
+            }
+            return point_bounds(path.points.iter().map(|&point| self.footprint.point(point)), (style.stroke_width_nm + 1) / 2);
+        }
+        let index = index - definition.silkscreen.len();
+        if index == 0 {
+            return self.unclipped_reference_bounds(definition, *tracker);
+        }
+        None
+    }
+
+    /// Compute the unclipped generated reference extent using the tracked pad/silk top, avoiding
+    /// O(segments * pads) silkscreen clipping while enclosing all visible reference strokes.
+    fn unclipped_reference_bounds(&self, definition: &super::definition::FootprintDefinition, tracker: ExtentTracker) -> Option<[Point; 2]> {
+        let reference = self.footprint.reference_on(self.project)?;
+        let style = self.project.board.silkscreen.unwrap_or_default();
+        let offset = self.footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET);
+        let appearance = super::reference::Resolved::new(Some(definition), reference, style, self.footprint.reference_text.as_ref());
+        if !appearance.visible || !super::valid_reference_offset(offset) {
+            return None;
+        }
+        let default = definition.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET);
+        if !super::valid_reference_offset(default) {
+            return None;
+        }
+        let ref_style =
+            super::silkscreen::Settings { text_height_nm: appearance.size.height_nm, stroke_width_nm: appearance.size.stroke_width_nm, ..style };
+        let lettering = if appearance.font == "pcbcraft-technical-1" { super::silkscreen::lettering } else { super::silkscreen::legacy_lettering };
+        let paths = lettering(&appearance.text, 0, ref_style);
+        let bottom = paths.iter().flatten().map(|p| p.y_nm).max().unwrap_or(0) + (ref_style.stroke_width_nm + 1) / 2;
+        let align = match appearance.align {
+            crate::schematic::TextAlign::Start => paths.iter().flatten().map(|p| p.x_nm).min().unwrap_or(0) - ref_style.stroke_width_nm / 2,
+            crate::schematic::TextAlign::Middle => 0,
+            crate::schematic::TextAlign::End => paths.iter().flatten().map(|p| p.x_nm).max().unwrap_or(0) + (ref_style.stroke_width_nm + 1) / 2,
+        };
+        let top_pad = tracker.top_pad.unwrap_or(0);
+        let top_line = tracker.top_line.unwrap_or(top_pad);
+        let y = top_pad.min(top_line) - ref_style.pad_clearance_nm;
+        let half = (appearance.size.stroke_width_nm + 1) / 2;
+        point_bounds(
+            paths.into_iter().flatten().map(|point| {
+                let (x, local_y) = super::rotate(point.x_nm - align, point.y_nm - bottom, appearance.rotation);
+                self.footprint.point(Point { x_nm: x + default.x_nm + offset.x_nm, y_nm: local_y + default.y_nm + y + offset.y_nm })
+            }),
+            half,
+        )
+    }
+}
+
+/// Compute an axis-aligned `[min, max]` board-space box enclosing all points expanded by `inset`.
+fn point_bounds(points: impl IntoIterator<Item = Point>, inset: i64) -> Option<[Point; 2]> {
+    let mut bounds: Option<[Point; 2]> = None;
+    for at in points {
+        let lo = Point { x_nm: at.x_nm.saturating_sub(inset), y_nm: at.y_nm.saturating_sub(inset) };
+        let hi = Point { x_nm: at.x_nm.saturating_add(inset), y_nm: at.y_nm.saturating_add(inset) };
+        let [min, max] = bounds.get_or_insert([lo, hi]);
+        min.x_nm = min.x_nm.min(lo.x_nm);
+        min.y_nm = min.y_nm.min(lo.y_nm);
+        max.x_nm = max.x_nm.max(hi.x_nm);
+        max.y_nm = max.y_nm.max(hi.y_nm);
+    }
+    bounds
+}
+
+/// Bound one artwork primitive in board space without invoking silkscreen pad clipping.
+fn artwork_bounds(footprint: &super::Footprint, graphic: &crate::library_graphics::Graphic, half: i64) -> Option<[Point; 2]> {
+    use crate::library_graphics::Geometry;
+    match &graphic.geometry {
+        Geometry::Line { from, to } => point_bounds([footprint.point(*from), footprint.point(*to)], half),
+        Geometry::Rectangle { min, max } => point_bounds(
+            [
+                footprint.point(*min),
+                footprint.point(Point { x_nm: max.x_nm, y_nm: min.y_nm }),
+                footprint.point(*max),
+                footprint.point(Point { x_nm: min.x_nm, y_nm: max.y_nm }),
+            ],
+            half,
+        ),
+        Geometry::Circle { center, radius_nm } => point_bounds([footprint.point(*center)], radius_nm.saturating_add(half)),
+        Geometry::Polyline { points, .. } => point_bounds(points.iter().map(|&point| footprint.point(point)), half),
+        Geometry::Arc { .. } | Geometry::Text { .. } => point_bounds(graphic.paths().into_iter().flatten().map(|point| footprint.point(point)), half),
+    }
+}
 /// Reuse saved technical paths for identical immutable board/component inputs. The short cache
 /// lock only captures a slot; generation and cloning happen outside it. Contention or poisoning
 /// falls back to uncached geometry. Cold readers may duplicate work instead of waiting for
@@ -1168,5 +1389,125 @@ mod tests {
                 assert!(session.inspect()["project"]["board"]["footprints"][0]["pins"][0]["copper_layers"]["layers"].is_array());
             }
         }
+    }
+
+    /// Whole-placement inspection framing steps boundedly over pads, holes, graphics, artwork,
+    /// silkscreen and unclipped reference text without triggering silkscreen pad clipping or
+    /// full footprint resolution on a cold graphics cache.
+    #[test]
+    fn inspection_footprint_bounds_avoid_silkscreen_clipping_and_full_resolution() {
+        use super::super::definition::{
+            Artwork, CircularNpth, CopperBinding, FootprintDefinition, GraphicPurpose, GraphicRect, PadShape, RectPad, SilkPath, Source,
+        };
+        use crate::library_graphics::{Fill, Geometry, Graphic};
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.project().unwrap().symbols()[0].id();
+        session
+            .apply(
+                crate::PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":20_000_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let mut project = Project::clone(&session.snapshot().unwrap());
+        let fp_key = project.board.footprints()[0].key().unwrap();
+        let pads: Vec<_> = (0..1024)
+            .map(|i| RectPad {
+                number: format!("{}", i + 1),
+                center: Point { x_nm: (i % 32) as i64 * 1_000_000, y_nm: (i / 32) as i64 * 1_000_000 },
+                width_nm: 400_000,
+                height_nm: 400_000,
+                rotation: 0,
+                shape: PadShape::Rectangle,
+                copper: CopperBinding::ComponentSide,
+                corner_radius_nm: 0,
+                drill_nm: None,
+                plated_slot: None,
+                opposite_copper: None,
+                pad_stack: None,
+            })
+            .collect();
+        let non_plated_holes: Vec<_> =
+            (0..128).map(|i| CircularNpth { center: Point { x_nm: -5_000_000, y_nm: i as i64 * 500_000 }, diameter_nm: 1_000_000 }).collect();
+        let graphics: Vec<_> = (0..64)
+            .map(|i| GraphicRect {
+                purpose: GraphicPurpose::Courtyard,
+                center: Point { x_nm: 40_000_000, y_nm: i as i64 * 500_000 },
+                width_nm: 2_000_000,
+                height_nm: 500_000,
+                rotation: 0,
+            })
+            .collect();
+        let artwork: Vec<_> = (0..256)
+            .map(|i| Artwork {
+                purpose: if i % 2 == 0 { GraphicPurpose::Silkscreen } else { GraphicPurpose::Fabrication },
+                graphic: Graphic {
+                    stroke_nm: 150_000,
+                    fill: Fill::None,
+                    geometry: Geometry::Line {
+                        from: Point { x_nm: -10_000_000, y_nm: i as i64 * 100_000 },
+                        to: Point { x_nm: 50_000_000, y_nm: i as i64 * 100_000 },
+                    },
+                },
+            })
+            .collect();
+        let silkscreen: Vec<_> = (0..64)
+            .map(|i| SilkPath { points: (0..64).map(|k| Point { x_nm: k as i64 * 500_000, y_nm: i as i64 * 500_000 }).collect(), closed: true })
+            .collect();
+        let max_def = FootprintDefinition {
+            format: super::super::definition::CURRENT_FORMAT.into(),
+            library: fp_key.0.clone(),
+            id: fp_key.1.clone(),
+            revision: fp_key.2,
+            name: "Max BGA".into(),
+            license: "CC0-1.0".into(),
+            source: Source { kind: "generated".into(), reference: "test".into(), locator: "test".into() },
+            pads,
+            non_plated_holes,
+            graphics,
+            artwork,
+            silkscreen,
+            reference: Some("U1".into()),
+            reference_offset: None,
+            orientation: None,
+        };
+        Arc::make_mut(&mut project.board).definitions.insert(fp_key, Arc::new(max_def));
+        project.board_graphics.lock().unwrap().slots.clear();
+        let project = Arc::new(project);
+        let board = project.boards().next().unwrap();
+        let id = board.footprint_ids().next().unwrap();
+
+        super::super::silkscreen::CLIPPED_CALLS.with(|c| c.set(0));
+        FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.set(0));
+        super::super::PLACEMENT_GEOMETRY_VISITS.set(0);
+
+        let fp = board.inspection_footprint(&id).unwrap();
+        assert_eq!(fp.pad_count(), 1024);
+        assert_eq!(fp.extent_item_count(), 1024 + 128 + 64 + 256 + 64 + 1);
+        let mut tracker = ExtentTracker::default();
+        let mut total_bounds: Option<[Point; 2]> = None;
+        for i in 0..fp.extent_item_count() {
+            if let Some([lo, hi]) = fp.extent_item(i, &mut tracker) {
+                let [min, max] = total_bounds.get_or_insert([lo, hi]);
+                min.x_nm = min.x_nm.min(lo.x_nm);
+                min.y_nm = min.y_nm.min(lo.y_nm);
+                max.x_nm = max.x_nm.max(hi.x_nm);
+                max.y_nm = max.y_nm.max(hi.y_nm);
+            }
+        }
+        assert_eq!(super::super::silkscreen::CLIPPED_CALLS.with(|c| c.get()), 0);
+        assert_eq!(FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.get()), 0);
+        assert_eq!(super::super::PLACEMENT_GEOMETRY_VISITS.get(), 0);
+        assert!(project.board_graphics.lock().unwrap().slots.is_empty());
+        let [min, max] = total_bounds.unwrap();
+        // Placement origin is (10mm, 20mm); artwork reaches local x=-10mm..50mm (+/-75um stroke),
+        // NPTH reaches local y=63.5mm (+500um radius), graphics reach local x=41mm.
+        let origin_x = 10_000_000;
+        let origin_y = 20_000_000;
+        assert!(min.x_nm <= origin_x - 10_000_000 - 75_000);
+        assert!(max.x_nm >= origin_x + 50_000_000 + 75_000);
+        assert!(max.y_nm >= origin_y + 127 * 500_000 + 500_000);
     }
 }

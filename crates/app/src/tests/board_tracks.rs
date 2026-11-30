@@ -160,7 +160,10 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
-    let mut h = harness();
+    routable_spaced_with_harness(harness(), definition, pitch_nm)
+}
+
+fn routable_spaced_with_harness<'a>(mut h: Harness<'a, PcbApp>, definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
     let mut symbols = Vec::new();
@@ -1960,7 +1963,8 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
         Point { x_nm: line.from.position.x_nm / 2 + line.to.position.x_nm / 2, y_nm: line.from.position.y_nm / 2 + line.to.position.y_nm / 2 };
     let camera_before = h.state().views.active.camera.screen(finding, rect);
     h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
-    h.run();
+    h.step();
+    finish_drc(&mut h);
     assert_ne!(h.state().views.active.camera.screen(finding, rect), camera_before, "the view moved to the finding");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
@@ -1969,8 +1973,25 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert!(stale.accesskit_node().is_disabled());
     let centered = h.state().views.active.camera.screen(finding, rect);
     stale.click();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+    let opening = session.history_root_revision();
+    let history = session.inspect();
     h.run();
+    let session = &h.state().session;
     assert_eq!(h.state().views.active.camera.screen(finding, rect), centered);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.history_root_revision(), opening);
+    assert_eq!(session.inspect()["can_undo"], history["can_undo"]);
+    assert_eq!(session.inspect()["can_redo"], history["can_redo"]);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    let session = &mut h.state_mut().session;
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before, "the rejected click did not insert an undo entry");
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    h.run();
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert!(h.query_by_label_contains("out of date").is_none());
@@ -1979,6 +2000,533 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
     assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
+}
+
+/// Clicking a pad/track clearance row paints an inspection cue on both exact objects even
+/// with their layer hidden, and fits the union outside the actual floating cards.
+#[test]
+fn drc_clearance_frames_pad_and_track_at_two_window_sizes() {
+    let mut h = routable();
+    let app = h.state();
+    let board = app.views.active.board.target.unwrap();
+    let footprint = app.session.project().unwrap().board_view(board).unwrap().footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let corners = pad.copper.unwrap();
+    let sibling = footprint.pads[1].copper.unwrap();
+    let pad_number = pad.number.clone();
+    let owner = footprint.id.clone();
+    let x = pad.center.x_nm;
+    let start = Point { x_nm: x, y_nm: corners.iter().map(|p| p.y_nm).max().unwrap() + 425_000 };
+    let end = Point { x_nm: x, y_nm: start.y_nm + 30_000_000 };
+    let track = add_track(&mut h, start, end);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_RULES,
+        &json!({"board":board.board,"expected_revision":revision,
+            "rules":pcbcraft_engine::board::rules::Values{clearance_nm:600_000,..Default::default()}}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let report = session.check_design(&json!({"board":board.board})).unwrap();
+    let address = json!(format!("{owner}:{pad_number}"));
+    let track_address = json!(track);
+    let finding = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "clearance" && row["items"].as_array().is_some_and(|ids| ids.contains(&address) && ids.contains(&track_address)))
+        .unwrap();
+    let label = format!("Clearance · {}", finding["message"].as_str().unwrap());
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    // Keep the DRC finding list inside the card viewport when the compact ribbon wraps at 880x620.
+    click(&mut h, "Collapse Properties");
+    let top = layer_named(&h, "Top");
+    h.state_mut().views.active.board.set_layer(&top, false, Some(false));
+    let hidden = h.state().views.active.board.hidden_layers.clone();
+    assert!(hidden.contains(&top));
+    let active_layer = h.state().views.active.board.active_layer.clone();
+    let ink = pcbcraft_chrome::Tokens::get().accent;
+    let radius = 125_000; // add_track uses a 250 µm stroke; include both round ends.
+    let track_bounds = [Point { x_nm: x - radius, y_nm: start.y_nm - radius }, Point { x_nm: x + radius, y_nm: end.y_nm + radius }];
+
+    for size in [egui::vec2(1400., 900.), egui::vec2(880., 620.)] {
+        h.set_size(size);
+        h.run();
+        h.get_by_label(&label).click();
+        h.step();
+        finish_drc(&mut h);
+        let view = &h.state().views.active;
+        let rect = h.get_by_label("PCB canvas").rect();
+        let screen = |point| view.camera.screen(point, rect);
+        let pad_quad = corners.map(screen);
+        let sibling_quad = sibling.map(screen);
+        let ends = [start, end].map(screen);
+        let union = egui::Rect::from_points(&pad_quad).union(egui::Rect::from_two_pos(screen(track_bounds[0]), screen(track_bounds[1])));
+
+        // Use the real host card rectangles, not just the canvas or the camera's stored target.
+        let clear = pcbcraft_chrome::workspace::catalog::uncovered(rect, &view.canvas_cards);
+        assert!(view.canvas_cards.iter().any(|card| card.intersects(rect)), "fixture must cover the canvas");
+        assert!(clear.shrink(2.).contains_rect(union), "{size:?}: {union:?} outside {clear:?}");
+        assert!(view.canvas_cards.iter().all(|card| !card.intersects(union)), "{size:?}: finding under a floating card");
+        assert!(union.center().distance(clear.center()) < 1., "{size:?}: finding was not centered in the clear region");
+
+        // Inspect the actual canvas paint, including the clip. Position matches may be reversed
+        // for a track whose stored endpoints are ordered differently from the inserted path.
+        let mut shapes = h.output().shapes.iter().filter(|shape| shape.clip_rect == rect);
+        let has_pad = |expected: &[egui::Pos2]| {
+            shapes.clone().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Path(path) if path.closed
+                && path.stroke.color == egui::epaint::ColorMode::Solid(ink) && path.points.as_slice() == expected)
+            })
+        };
+        assert!(has_pad(&pad_quad), "the addressed hidden pad must carry the cue");
+        assert!(!has_pad(&sibling_quad), "the unaddressed sibling must not carry the cue");
+        assert!(
+            shapes.any(|shape| matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.color == ink && (*points == ends || *points == [ends[1], ends[0]]))),
+            "the addressed hidden track must carry the cue"
+        );
+        assert_eq!(view.board.hidden_layers, hidden);
+        assert_eq!(view.board.active_layer, active_layer);
+        assert!(view.board.tracks.selected.is_empty() && view.board.selection.is_empty(), "DRC does not grant edit selection");
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Frame a legal span below the ordinary zoom floor in an actual compact split pane.
+#[test]
+fn drc_long_clearance_fits_in_a_compact_split_pane() {
+    use pcbcraft_engine::board::drc::{Kind, Violation};
+    let mut h = routable();
+    let pcb = h.state().views.active.id();
+    let board = h.state().views.active.board.target.unwrap();
+    let project = h.state().session.project().unwrap();
+    let footprint = project.board_view(board).unwrap().footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let corners = pad.copper.unwrap();
+    let pad_address = format!("{}:{}", footprint.id, pad.number);
+    let start = Point { x_nm: -900_000_000, y_nm: 15_000_000 };
+    let end = Point { x_nm: 900_000_000, y_nm: start.y_nm };
+    let track = add_track(&mut h, start, end);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":0,"y_nm":20_000_000}, "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    h.run();
+    let via = vias(&h).pop().unwrap();
+    let source = h.state().session.design_check_job(&json!({"board":board.board})).unwrap().source().clone();
+    {
+        let app = h.state_mut();
+        let peer = app.views.open_beside(pcb).unwrap();
+        app.views.switch_workspace(peer, crate::editor_view::Workspace::Board, &app.session);
+        let host = app.views.hosts.get_mut(&app.views.host).unwrap();
+        let crate::editor_layout::Layout::Split { ratio, axis, .. } = &mut host.layout else { panic!("expected split") };
+        *ratio = 0.25;
+        *axis = pcbcraft_chrome::editor::SplitAxis::Columns;
+        app.preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+        app.views.view_mut(pcb).unwrap().board.drc.install_test_findings(
+            source,
+            vec![
+                Violation {
+                    kind: Kind::Clearance,
+                    message: "Long span".into(),
+                    at: start,
+                    items: vec![pad_address, track.to_string()],
+                    nets: vec![],
+                },
+                Violation { kind: Kind::ViaDiameter, message: "Via cue".into(), at: via.at, items: vec![via.id.to_string()], nets: vec![] },
+            ],
+        );
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, pcb);
+    // At 1280 px with a 25% left column split and 260 px compact edge cards, the left pane leaves a ~58.5 px clear strip.
+    h.set_size(egui::vec2(1280., 900.));
+    h.run();
+    let activate = |h: &mut Harness<'_, PcbApp>, index| {
+        let app = h.state_mut();
+        assert!(app.views.probe_drc_finding(pcb, board, index, &app.session));
+        finish_drc(h);
+        h.run_steps(3);
+    };
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != pcb).unwrap();
+    let peer_camera = h.state().views.view(other).unwrap().camera.saved_state();
+    activate(&mut h, 0);
+    let view = h.state().views.view(pcb).unwrap();
+    let canvas = view.camera.painted_rect().unwrap();
+    let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, &view.canvas_cards);
+    assert!(clear.is_positive() && clear.width() < 72., "fixture did not expose a narrow clear strip: {clear:?}");
+    let screen = |p| view.camera.screen(p, canvas);
+    let pad = egui::Rect::from_points(&corners.map(screen));
+    let stroke = egui::Rect::from_two_pos(
+        screen(Point { x_nm: start.x_nm - 125_000, y_nm: start.y_nm - 125_000 }),
+        screen(Point { x_nm: end.x_nm + 125_000, y_nm: end.y_nm + 125_000 }),
+    );
+    assert!(view.camera.zoom() < 0.005);
+    assert!(clear.contains_rect(pad.union(stroke)));
+    assert_eq!(h.state().views.view(other).unwrap().camera.saved_state(), peer_camera);
+    // Zooming out from a sub-floor fit via wheel, pinch or middle-drag must hold at the fit
+    // instead of jumping inward to MIN_ZOOM; zooming in recovers smoothly into manual range.
+    let sub_floor = view.camera.zoom();
+    let pointer = clear.center();
+    let zoom_now = |h: &Harness<'_, PcbApp>| h.state().views.view(pcb).unwrap().camera.zoom();
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -2.),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    h.run_steps(4);
+    assert_eq!(zoom_now(&h), sub_floor, "negative wheel must not jump inward from sub-floor fit");
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::Zoom(0.8));
+    h.step();
+    assert_eq!(zoom_now(&h), sub_floor, "negative pinch must not jump inward from sub-floor fit");
+    h.state_mut().preferences.navigation.middle_drag_zoom = true;
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: pointer,
+        button: egui::PointerButton::Middle,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer + egui::vec2(0., 40.)));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: pointer + egui::vec2(0., 40.),
+        button: egui::PointerButton::Middle,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert_eq!(zoom_now(&h), sub_floor, "middle-drag zoom-out must not jump inward from sub-floor fit");
+    let view = h.state().views.view(pcb).unwrap();
+    let screen = |p| view.camera.screen(p, canvas);
+    let pad = egui::Rect::from_points(&corners.map(screen));
+    let stroke = egui::Rect::from_two_pos(
+        screen(Point { x_nm: start.x_nm - 125_000, y_nm: start.y_nm - 125_000 }),
+        screen(Point { x_nm: end.x_nm + 125_000, y_nm: end.y_nm + 125_000 }),
+    );
+    assert!(clear.contains_rect(pad.union(stroke)));
+    // Zooming in advances monotonically from sub-floor into the manual range, restoring MIN_ZOOM.
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::Zoom(1.5));
+    h.step();
+    let mid = zoom_now(&h);
+    assert!(mid > sub_floor && mid < 0.005, "expected monotonic recovery from {sub_floor}, got {mid}");
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::Zoom(4.0));
+    h.step();
+    assert!(zoom_now(&h) > 0.005, "expected recovery above MIN_ZOOM");
+    h.input_mut().events.push(egui::Event::PointerMoved(pointer));
+    h.input_mut().events.push(egui::Event::Zoom(0.1));
+    h.step();
+    assert!((zoom_now(&h) - 0.005).abs() < 1e-6, "normal MIN_ZOOM floor must resume once in manual range");
+    activate(&mut h, 1);
+    let view = h.state().views.view(pcb).unwrap();
+    let canvas = view.camera.painted_rect().unwrap();
+    let center = view.camera.screen(via.at, canvas);
+    let ink = pcbcraft_chrome::Tokens::get().accent;
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Circle(circle) if circle.center == center && circle.stroke.color == ink && circle.radius >= 3.)));
+    assert_eq!(h.state().views.view(other).unwrap().camera.saved_state(), peer_camera);
+}
+
+/// Activate a synthetic short report over real, distinct authored tracks through the same
+/// card click and canvas paint path as a checker-produced row. Avoid timing the checker here.
+#[test]
+fn drc_distinct_short_activation_and_repaint_are_batched() {
+    use pcbcraft_engine::board::drc::{Kind, Violation};
+    use std::sync::{Arc, Mutex};
+    struct DeltaRecorder(Arc<Mutex<egui::TexturesDelta>>);
+    impl egui_kittest::TestRenderer for DeltaRecorder {
+        fn handle_delta(&mut self, delta: &mut egui::TexturesDelta) {
+            self.0.lock().unwrap().append(std::mem::take(delta));
+        }
+    }
+    impl Drop for DeltaRecorder {
+        fn drop(&mut self) {
+            if let Ok(mut delta) = self.0.lock() {
+                delta.clear();
+            }
+        }
+    }
+    let recorded = Arc::new(Mutex::new(egui::TexturesDelta::default()));
+    let matches_premultiplied = |p: egui::Color32, c: egui::Color32| {
+        if p.a() < 64 {
+            return false;
+        }
+        let f = f32::from(p.a()) / 255.0;
+        p.r() == (f32::from(c.r()) * f).round() as u8
+            && p.g() == (f32::from(c.g()) * f).round() as u8
+            && p.b() == (f32::from(c.b()) * f).round() as u8
+    };
+    let drain_overlay_uploads =
+        |recorded: &Arc<Mutex<egui::TexturesDelta>>, tile_ids: &BTreeSet<egui::TextureId>, tokens: pcbcraft_chrome::Tokens| {
+            let mut delta = recorded.lock().unwrap();
+            let mut tiles = 0usize;
+            let mut bytes = 0usize;
+            let mut accent = false;
+            let mut halo = false;
+            for (id, deltas) in &delta.set {
+                if tile_ids.contains(id) {
+                    tiles += 1;
+                    for item in deltas {
+                        let egui::ImageData::Color(image) = &item.image;
+                        bytes += image.pixels.len() * 4;
+                        if image.pixels.contains(&tokens.accent) {
+                            accent = true;
+                        }
+                        if image.pixels.iter().any(|&p| matches_premultiplied(p, tokens.board_canvas)) {
+                            halo = true;
+                        }
+                    }
+                }
+            }
+            delta.clear();
+            (tiles, bytes, accent, halo)
+        };
+    const TRACKS: i64 = 4_096;
+    let mut app = PcbApp::default();
+    app.parts.set_repeat(false);
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut base = Harness::builder()
+        .with_max_steps(64)
+        .with_size(egui::vec2(1000.0, 700.0))
+        .renderer(DeltaRecorder(Arc::clone(&recorded)))
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    base.run();
+    let mut h = routable_spaced_with_harness(base, "resistor-0402", 10_160_000);
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    add_track(&mut h, at(0, 15_000_000), at(1_000_000, 15_000_000));
+    let session = &h.state().session;
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let board_doc = docs.iter_mut().find(|(path, _)| path.ends_with("board.json")).unwrap().1;
+    let mut stored: Value = serde_json::from_slice(board_doc).unwrap();
+    let layer = tracks(&h)[0].layer;
+    let segments: Vec<_> = (0..TRACKS)
+        .map(|i| {
+            let x = (i % 64) * 300_000;
+            let y = 15_000_000 + i / 64 * 300_000;
+            Track {
+                id: uuid::Uuid::from_u128(1 + u128::try_from(i).unwrap()),
+                locked: false,
+                layer,
+                width_nm: 250_000,
+                start: at(x, y),
+                end: at(x + 300_000, y),
+            }
+        })
+        .collect();
+    stored["tracks"] = json!(segments);
+    *board_doc = serde_json::to_vec(&stored).unwrap();
+    let project = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+    let board = project.board_target().unwrap();
+    h.state_mut().session.open_snapshot(project);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let session = &h.state().session;
+    let source = session.design_check_job(&json!({"board":board.board})).unwrap().source().clone();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    let large = Violation {
+        kind: Kind::Short,
+        message: "Distinct test island".into(),
+        at: at(0, 15_000_000),
+        items: segments.iter().map(|track| track.id.to_string()).collect(),
+        nets: vec![],
+    };
+    let marker = Violation { kind: Kind::NoOutline, message: "Replacement marker".into(), at: at(0, 0), items: vec![], nets: vec![] };
+    h.state_mut().views.active.board.drc.install_test_findings(source, vec![large, marker]);
+    h.state_mut().views.active.board.set_layer(&layer.to_string(), false, Some(false));
+    h.run();
+    let pcb = h.state().views.active.id();
+    let click_short = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Short · Distinct test island").click();
+        h.step();
+        let drc = &h.state().views.active.board.drc;
+        assert!(drc.pending());
+        assert!(drc.inspected_addresses().is_some_and(|n| n <= 256));
+    };
+    click_short(&mut h);
+    // An invalid replacement does not cancel a valid request; a subsequent valid row does.
+    let app = h.state_mut();
+    assert!(!app.views.probe_drc_finding(pcb, board, 99, &app.session));
+    assert!(app.views.active.board.drc.pending());
+    h.get_by_label("No outline · Replacement marker").click();
+    h.step();
+    finish_drc(&mut h);
+    assert_eq!(h.state_mut().views.active.board.drc.selection(revision, board).unwrap().cue_count(), 0);
+    let zoom = h.state().views.active.camera.zoom();
+    click_short(&mut h);
+    finish_drc(&mut h);
+    assert_ne!(h.state().views.active.camera.zoom(), zoom);
+    let tokens = pcbcraft_chrome::Tokens::get();
+    recorded.lock().unwrap().clear();
+    let mut saw_accent = false;
+    let mut saw_halo = false;
+    let first_ready_upload_bytes;
+    let mut built_steps = 0usize;
+    loop {
+        h.step();
+        built_steps += 1;
+        let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+        assert_eq!(selection.cue_count(), segments.len());
+        assert!(selection.visits_this_paint <= 256);
+        let tile_ids: std::collections::BTreeSet<_> = selection.overlay_texture_ids().into_iter().collect();
+        let ready = selection.overlay_ready();
+        let (tiles_uploaded_this_frame, upload_bytes_this_frame, frame_accent, frame_halo) = drain_overlay_uploads(&recorded, &tile_ids, tokens);
+        saw_accent |= frame_accent;
+        saw_halo |= frame_halo;
+        assert!(tiles_uploaded_this_frame <= 1, "at most one overlay tile uploaded per frame, got {tiles_uploaded_this_frame}");
+        assert!(upload_bytes_this_frame <= 256 * 256 * 4, "tile upload exceeded 256 KiB: {upload_bytes_this_frame}");
+        if ready {
+            first_ready_upload_bytes = upload_bytes_this_frame;
+            break;
+        }
+        assert!(built_steps < 128, "batched raster + tiled upload should complete in bounded steps");
+    }
+    assert!(saw_accent && saw_halo, "uploaded overlay tiles must contain both accent ({saw_accent}) and halo ({saw_halo}) colors");
+    assert!(first_ready_upload_bytes <= 256 * 256 * 4);
+    let tile_ids = h.state_mut().views.active.board.drc.selection(revision, board).unwrap().overlay_texture_ids();
+    assert!(!tile_ids.is_empty() && tile_ids.len() <= 64, "expected bounded retained tiles, got {}", tile_ids.len());
+    // Run the real framework tessellator: overlay handoff through egui/renderer must stay
+    // O(retained tiles), never O(cues). Reassembling 4,096 tracks would emit ~65,536 vertices.
+    let tessellated_overlay = |h: &Harness<'_, PcbApp>, ids: &[egui::TextureId]| -> (usize, usize, usize) {
+        let output = h.output();
+        let primitives = h.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+        primitives.into_iter().fold((0, 0, 0), |(prims, verts, indices), clipped| match clipped.primitive {
+            egui::epaint::Primitive::Mesh(mesh) if ids.contains(&mesh.texture_id) => {
+                (prims + 1, verts + mesh.vertices.len(), indices + mesh.indices.len())
+            }
+            _ => (prims, verts, indices),
+        })
+    };
+    let (prims, verts, indices) = tessellated_overlay(&h, &tile_ids);
+    assert_eq!(prims, tile_ids.len(), "first ready frame emits one quad per retained tile");
+    assert_eq!(verts, tile_ids.len() * 4, "first ready frame overlay vertices must stay bounded to tile quads");
+    assert_eq!(indices, tile_ids.len() * 6, "first ready frame overlay indices must stay bounded to tile quads");
+    let tile_id_set: BTreeSet<_> = tile_ids.iter().copied().collect();
+    for _ in 0..3 {
+        h.step();
+        let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+        assert_eq!(selection.visits_this_paint, 0);
+        assert_eq!(selection.overlay_texture_ids(), tile_ids);
+        let (overlay_uploads, overlay_bytes, _, _) = drain_overlay_uploads(&recorded, &tile_id_set, tokens);
+        assert_eq!((overlay_uploads, overlay_bytes), (0, 0), "steady frames must upload zero overlay texture bytes");
+        let (steady_prims, steady_verts, steady_indices) = tessellated_overlay(&h, &tile_ids);
+        assert_eq!((steady_prims, steady_verts, steady_indices), (prims, verts, indices));
+    }
+    let finish_overlay_rebuild = |h: &mut Harness<'_, PcbApp>, retained_ids: &[egui::TextureId], max_steps: usize| -> Vec<egui::TextureId> {
+        for _ in 0..max_steps {
+            h.step();
+            let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+            assert!(selection.visits_this_paint <= 256);
+            let all_ids: std::collections::BTreeSet<_> = selection.overlay_texture_ids().into_iter().collect();
+            let ready = selection.overlay_ready();
+            let (uploaded_tiles, uploaded_bytes, _, _) = drain_overlay_uploads(&recorded, &all_ids, tokens);
+            assert!(uploaded_tiles <= 1, "at most one overlay tile uploaded per rebuild frame, got {uploaded_tiles}");
+            assert!(uploaded_bytes <= 256 * 256 * 4, "rebuild tile upload exceeded 256 KiB: {uploaded_bytes}");
+            if ready {
+                return h.state_mut().views.active.board.drc.selection(revision, board).unwrap().overlay_texture_ids();
+            }
+            assert!(tessellated_overlay(h, retained_ids).0 > 0, "retained tiles must remain painted on every rebuild frame");
+        }
+        panic!("overlay rebuild did not finish within {max_steps} frames");
+    };
+    let pointer = {
+        let view = &h.state().views.active;
+        let canvas = view.camera.painted_rect().unwrap();
+        pcbcraft_chrome::workspace::catalog::uncovered(canvas, &view.canvas_cards).center()
+    };
+    // Pan by a few points: the very next frame must keep painting transformed old tile quads.
+    let center_before_pan = h.state().views.active.camera.center();
+    h.hover_at(pointer);
+    h.step();
+    recorded.lock().unwrap().clear();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: pointer,
+        button: egui::PointerButton::Middle,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    let drag_end = pointer + egui::vec2(18., 12.);
+    h.input_mut().events.push(egui::Event::PointerMoved(drag_end));
+    h.step();
+    assert_ne!(h.state().views.active.camera.center(), center_before_pan, "middle-drag should pan camera");
+    {
+        let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+        assert!(!selection.overlay_ready(), "post-pan overlay rebuild should be in progress on first frame");
+        assert!(selection.visits_this_paint <= 256);
+    }
+    let (pan_prims, pan_verts, pan_indices) = tessellated_overlay(&h, &tile_ids);
+    assert!(pan_prims > 0 && pan_prims <= tile_ids.len(), "first pan frame must emit retained tile quads, got {pan_prims}");
+    assert_eq!((pan_verts, pan_indices), (pan_prims * 4, pan_prims * 6));
+    recorded.lock().unwrap().clear();
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: drag_end,
+        button: egui::PointerButton::Middle,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let post_pan_ids = finish_overlay_rebuild(&mut h, &tile_ids, 128);
+    assert!(!post_pan_ids.is_empty() && post_pan_ids.len() <= 64);
+    assert!(post_pan_ids.iter().all(|id| !tile_ids.contains(id)), "post-pan rebuild must swap to fresh tile IDs");
+    assert_eq!(tessellated_overlay(&h, &tile_ids), (0, 0, 0));
+    assert_eq!(tessellated_overlay(&h, &post_pan_ids), (post_pan_ids.len(), post_pan_ids.len() * 4, post_pan_ids.len() * 6));
+
+    // Zoom by one wheel step: the very next frame (and eased frames) must keep painting scaled tiles.
+    let zoom_before_wheel = h.state().views.active.camera.zoom();
+    h.hover_at(pointer);
+    h.step();
+    recorded.lock().unwrap().clear();
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 1.),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    h.step();
+    assert!(h.state().views.active.camera.zoom() > zoom_before_wheel, "wheel step should zoom camera");
+    {
+        let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+        assert!(!selection.overlay_ready(), "post-zoom overlay rebuild should be in progress on first frame");
+        assert!(selection.visits_this_paint <= 256);
+    }
+    let (zoom_prims, zoom_verts, zoom_indices) = tessellated_overlay(&h, &post_pan_ids);
+    assert!(zoom_prims > 0 && zoom_prims <= post_pan_ids.len(), "first wheel-zoom frame must emit retained tile quads, got {zoom_prims}");
+    assert_eq!((zoom_verts, zoom_indices), (zoom_prims * 4, zoom_prims * 6));
+    recorded.lock().unwrap().clear();
+    let post_zoom_ids = finish_overlay_rebuild(&mut h, &post_pan_ids, 160);
+    assert!(!post_zoom_ids.is_empty() && post_zoom_ids.len() <= 64);
+    assert!(post_zoom_ids.iter().all(|id| !post_pan_ids.contains(id)), "post-zoom rebuild must swap to fresh tile IDs");
+    assert_eq!(tessellated_overlay(&h, &post_pan_ids), (0, 0, 0));
+    assert_eq!(tessellated_overlay(&h, &post_zoom_ids), (post_zoom_ids.len(), post_zoom_ids.len() * 4, post_zoom_ids.len() * 6));
+
+    h.state_mut().views.active.camera.center_on(at(800_000_000, 800_000_000));
+    h.step();
+    recorded.lock().unwrap().clear();
+    assert_eq!(tessellated_overlay(&h, &post_zoom_ids), (0, 0, 0));
+    let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+    assert!(selection.overlay_texture_ids().is_empty());
+    assert_eq!(selection.visits_this_paint, 0);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(h.state().session.inspect()["can_undo"], false);
 }
 
 /// Keep a legal routed connection while accepting two independently named schematic nets.
@@ -2043,7 +2591,8 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert!(h.query_by_label_contains("1 short").is_some());
     let label = format!("Short · {finding}");
     h.get_by_label(&label).click();
-    h.run();
+    h.step();
+    finish_drc(&mut h);
     let app = h.state();
     assert!(app.views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
     assert_eq!(app.views.active.id(), pcb);
@@ -2052,9 +2601,12 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert!(app.views.active.board.selection.is_empty());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
+    let zoom = h.state().views.active.camera.zoom();
     h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
-    h.run();
+    h.step();
+    finish_drc(&mut h);
     let app = h.state();
+    assert_eq!(app.views.active.camera.zoom(), zoom, "marker-only fallbacks retain zoom");
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
     assert!(app.views.highlight_for(schematic, &app.session).is_empty());
     assert_eq!(h.state().session.revision(), revision);

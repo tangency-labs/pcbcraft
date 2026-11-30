@@ -3091,11 +3091,7 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
-        for view in self.views.all_mut() {
-            if view.board.drc.poll(&self.session, view.board.target) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(8));
-            }
-        }
+        self.views.poll_drc(&self.session, &ctx);
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();
         if let Some(notice) = self.arrangements.notice.take() {

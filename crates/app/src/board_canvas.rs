@@ -859,6 +859,9 @@ pub(super) fn show(
         }
     }
     paint_openings(&p, openings);
+    if let Some(selection) = source.and_then(|input| state.drc.selection(input.revision, project.target)) {
+        selection.paint(&p, camera, rect);
+    }
     for (at, focused) in markers {
         let at = camera.screen(*at, rect);
         if rect.contains(at) {

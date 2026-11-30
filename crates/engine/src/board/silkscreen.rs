@@ -178,6 +178,11 @@ pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CLIPPED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Clip centerline paths outside conservative copper bounds expanded by clearance plus half
 /// the ink width. Rounded/circular and locally rotated lands use enclosing bounds, never less
 /// clearance than requested. Each visible run stays one polyline; a path is split only where
@@ -187,6 +192,8 @@ pub(super) fn clipped<'a>(
     pads: impl IntoIterator<Item = &'a super::definition::RectPad>,
     style: Settings,
 ) -> Vec<Vec<Point>> {
+    #[cfg(test)]
+    CLIPPED_CALLS.with(|count| count.set(count.get() + 1));
     let margin = style.pad_clearance_nm as f64 + style.stroke_width_nm as f64 / 2.;
     let boxes: Vec<_> = pads
         .into_iter()

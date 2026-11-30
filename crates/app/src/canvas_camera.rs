@@ -107,6 +107,7 @@ enum FitRequest {
 enum CenterRequest {
     NextLayout(Point),
     GeometryChange(Point),
+    FrameBounds([Point; 2]),
 }
 
 /// Viewport and snapping state in egui points. Navigation and the snap grid stay outside the
@@ -197,8 +198,9 @@ impl Camera {
         let limit = (MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f64;
         let mut center_nm = [self.offset.x, self.offset.y].map(|offset| (-f64::from(offset) / scale).clamp(-limit, limit));
         center_nm[0] *= self.sign() as f64;
+        // A transient finding fit may go below the manual range in a narrow pane.
         CameraState {
-            zoom: self.zoom,
+            zoom: self.zoom.max(MIN_ZOOM),
             center_nm,
             snap_nm: self.snap_nm,
             snap_enabled: self.snap_enabled,
@@ -503,6 +505,26 @@ impl Camera {
         self.center_requested = Some(CenterRequest::NextLayout(point));
     }
 
+    /// Fit addressed model bounds once the owning pane has its unobscured layout, without
+    /// requesting a whole-board Fit or interfering with a peer camera.
+    pub(super) fn request_frame_bounds(&mut self, bounds: [Point; 2]) {
+        self.cancel_zoom();
+        self.fit_requested = None;
+        self.center_requested = Some(CenterRequest::FrameBounds(bounds));
+    }
+
+    /// Keep the pending finding frame if cards cover the entire pane.
+    pub(super) fn finding_frame_blocked(&self) -> bool {
+        matches!(self.center_requested, Some(CenterRequest::FrameBounds(_))) && self.uncovered.is_some_and(|rect| !rect.is_positive())
+    }
+
+    /// Cancel only the DRC fit, leaving ordinary camera navigation alone.
+    pub(super) fn cancel_finding_frame(&mut self) {
+        if matches!(self.center_requested, Some(CenterRequest::FrameBounds(_))) {
+            self.center_requested = None;
+        }
+    }
+
     /// Set the rectangle available to Fit and centering, relative to the full canvas. Opening
     /// or moving a card changes this target without moving the camera unless centering is pending.
     /// A center request is consumed only after panel geometry settles; true requests another
@@ -512,12 +534,26 @@ impl Camera {
         let stable = self.uncovered == next;
         self.uncovered = next;
         if let Some(request) = self.center_requested.take() {
-            let point = match request {
-                CenterRequest::NextLayout(point) => point,
-                CenterRequest::GeometryChange(point) if !stable => point,
+            match request {
+                CenterRequest::NextLayout(point) => self.center_on(point),
+                CenterRequest::GeometryChange(point) if !stable => self.center_on(point),
                 CenterRequest::GeometryChange(_) => return false,
-            };
-            self.center_on(point);
+                CenterRequest::FrameBounds([min, max]) => {
+                    if !uncovered.is_positive() {
+                        self.center_requested = Some(request);
+                        return false;
+                    }
+                    let scale = theme::SCHEMATIC_GRID_SPACING / GRID_NM as f32;
+                    let unit = |p: Point| pos2(self.sign() * p.x_nm as f32 * scale, p.y_nm as f32 * scale);
+                    let bounds = Rect::from_two_pos(unit(min), unit(max));
+                    let size = uncovered.size();
+                    let margin = Vec2::splat(theme::SCHEMATIC_FIT_MARGIN).min(size * 0.25);
+                    let available = (size - 2.0 * margin).max(Vec2::splat(1.0));
+                    let fit = (available.x / bounds.width()).min(available.y / bounds.height()).min(BOARD_FIT_MAX_ZOOM);
+                    self.zoom = if fit.is_finite() && fit > 0.0 { fit } else { BOARD_FIT_MAX_ZOOM };
+                    self.offset = self.uncovered_center() - bounds.center().to_vec2() * self.zoom;
+                }
+            }
             if !stable {
                 self.center_requested = Some(request);
                 return true;
@@ -721,9 +757,16 @@ impl Camera {
     }
 
     /// Apply a scale about a canvas-relative anchor, preserving its model point even in a mirrored view.
+    /// A transient sub-floor DRC fit acts as the lower bound until manual navigation re-enters
+    /// `[MIN_ZOOM, MAX_ZOOM]`, so zooming out never jumps inward.
     fn zoom_at(&mut self, zoom: f32, anchor: Vec2) {
+        let floor = self.zoom.min(MIN_ZOOM);
+        let next = zoom.clamp(floor, MAX_ZOOM);
+        if next == self.zoom {
+            return;
+        }
         let before = (anchor - self.offset) / self.zoom;
-        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = next;
         self.offset = anchor - before * self.zoom;
     }
 
@@ -735,7 +778,8 @@ impl Camera {
             .as_ref()
             .filter(|motion| motion.navigation == navigation && (motion.target - self.zoom).signum() == delta.signum())
             .map_or(self.zoom, |motion| motion.target);
-        let target = (base * delta.clamp(-2.0, 2.0).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+        let floor = self.zoom.min(MIN_ZOOM);
+        let target = (base * delta.clamp(-2.0, 2.0).exp()).clamp(floor, MAX_ZOOM);
         self.wheel_zoom = (target != self.zoom).then_some(WheelZoom { from: self.zoom, target, elapsed: 0.0, anchor, navigation });
     }
 
@@ -927,7 +971,7 @@ fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Ite
 }
 
 /// Fit/reveal includes real copper, mechanical openings and technical extents.
-fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> impl Iterator<Item = Point> {
+pub(super) fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> impl Iterator<Item = Point> {
     footprint
         .pads
         .into_iter()
@@ -951,6 +995,83 @@ fn extents(p: Point, half: i64) -> [Point; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fit a DRC extent into the owning pane's clear space, including when the board is flipped.
+    #[test]
+    fn finding_frame_fits_mirrored_bounds_around_panels() {
+        let mut camera = Camera::board();
+        camera.set_mirrored(true);
+        let min = Point { x_nm: -10_000_000, y_nm: -20_000_000 };
+        let max = Point { x_nm: 15_000_000, y_nm: 60_000_000 };
+        for size in [vec2(1000., 800.), vec2(600., 480.)] {
+            let canvas = Rect::from_min_size(pos2(20., 50.), size);
+            let clear = Rect::from_min_max(canvas.min + vec2(160., 20.), canvas.max - vec2(20., 50.));
+            camera.request_frame_bounds([min, max]);
+            camera.set_uncovered(canvas, clear);
+            let actual = Rect::from_two_pos(camera.screen(min, canvas), camera.screen(max, canvas));
+            assert!(clear.shrink(1.).contains_rect(actual));
+            assert!((actual.center() - clear.center()).length() < 1.);
+        }
+    }
+
+    #[test]
+    fn finding_frame_waits_for_clear_space_and_keeps_saved_navigation_valid() {
+        let mut camera = Camera::board();
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300., 500.));
+        let bounds = [Point { x_nm: -900_125_000, y_nm: -125_000 }, Point { x_nm: 900_125_000, y_nm: 125_000 }];
+        let covered = pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[canvas]);
+        let before = camera.saved_state();
+        camera.request_frame_bounds(bounds);
+        assert!(!camera.set_uncovered(canvas, covered));
+        assert!(camera.finding_frame_blocked());
+        assert_eq!(camera.saved_state(), before);
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(240., 500.));
+        let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[card]);
+        assert!(camera.set_uncovered(canvas, clear));
+        assert!(!camera.set_uncovered(canvas, clear));
+        assert!(!camera.finding_frame_blocked());
+        assert!(clear.contains_rect(Rect::from_two_pos(camera.screen(bounds[0], canvas), camera.screen(bounds[1], canvas))));
+        assert!(camera.zoom < MIN_ZOOM && camera.saved_state().valid());
+    }
+
+    /// Zooming out from a transient sub-floor DRC fit must stay at that fit instead of jumping
+    /// inward to MIN_ZOOM; zooming in recovers monotonically and restores the normal floor.
+    #[test]
+    fn sub_floor_finding_fit_holds_zoom_out_and_recovers_on_zoom_in() {
+        let mut camera = Camera::board();
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300., 500.));
+        let bounds = [Point { x_nm: -900_125_000, y_nm: -125_000 }, Point { x_nm: 900_125_000, y_nm: 125_000 }];
+        let clear = Rect::from_min_size(pos2(240., 0.), vec2(60., 500.));
+        camera.request_frame_bounds(bounds);
+        camera.set_uncovered(canvas, clear);
+        camera.set_uncovered(canvas, clear);
+        let sub_floor = camera.zoom;
+        let initial_offset = camera.offset;
+        assert!(sub_floor < MIN_ZOOM);
+        let nav = Navigation::default();
+        // Negative wheel target and direct zoom_at below sub_floor are exact no-ops.
+        camera.wheel_target(-0.5, Vec2::ZERO, nav);
+        assert!(camera.wheel_zoom.is_none());
+        assert_eq!(camera.zoom, sub_floor);
+        assert_eq!(camera.offset, initial_offset);
+        camera.zoom_at(sub_floor * 0.8, vec2(10., -15.));
+        assert_eq!(camera.zoom, sub_floor);
+        assert_eq!(camera.offset, initial_offset);
+        // Zooming in advances smoothly upward and restores MIN_ZOOM once back in manual range.
+        camera.wheel_target(0.4, Vec2::ZERO, nav);
+        assert!(camera.wheel_zoom.is_some());
+        while camera.advance_zoom(1.0 / 60.0) {}
+        assert!(camera.zoom > sub_floor && camera.zoom < MIN_ZOOM);
+        let mid = camera.zoom;
+        // Zooming out while still below MIN_ZOOM holds at current sub-floor zoom.
+        camera.zoom_at(mid * 0.5, Vec2::ZERO);
+        assert_eq!(camera.zoom, mid);
+        // Crossing above MIN_ZOOM restores the standard MIN_ZOOM lower bound.
+        camera.zoom_at(0.02, Vec2::ZERO);
+        assert_eq!(camera.zoom, 0.02);
+        camera.zoom_at(0.001, Vec2::ZERO);
+        assert_eq!(camera.zoom, MIN_ZOOM);
+    }
 
     /// Visible targets do not move, while out-of-view and oversized bounds center in the
     /// uncovered region without zooming. Missing or invalid geometry cannot move the view.

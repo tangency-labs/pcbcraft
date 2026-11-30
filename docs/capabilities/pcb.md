@@ -289,12 +289,23 @@ unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
 warning/error totals and clipboard export. Activating a review message highlights
 its affected symbols and existing footprints without approving the update or
-selecting objects for editing. Current DRC rows highlight the owners of reported
-pads and footprints; findings without linked parts still center the PCB on the
-marker. The review resolves missing choices through the package chooser and, by
-default, hands accepted unplaced parts to a spaced cursor group for one-click
-placement, with quarter-turn rotation and cancellation. Package assignment refreshes the review
-directly; compatible pad numbers are preselected for named and unnamed terminals, with
+selecting objects for editing. Current DRC rows mark the reported pads, straight
+tracks and vias for inspection even when their copper layers are hidden, without
+changing visibility or selecting them for editing. Finding preparation is cancellable
+and avoids silkscreen clipping; large overlays rasterize into retained tiled textures
+in bounded steps and upload at most one tile per frame for the current view and theme,
+so steady frames composite only those tile quads. When the camera, pane clip, DPI or
+theme changes, the last ready tiles remain painted under the new camera transform while
+replacement tiles rebuild in bounded steps and swap in once ready (clearing when panned
+off-screen). The owning PCB pane fits the resolved geometry outside
+the floating cards, even below the manual zoom range in a narrow pane; zooming out from
+a sub-floor fit holds at that fit instead of jumping inward. If no clear area exists,
+the pending frame waits for space and shows a notice. When no bounded geometry is available, the pane
+centers on the marker at its current zoom. The update review resolves missing choices through the
+package chooser and, by default, hands accepted unplaced parts to a spaced cursor
+group for one-click placement, with quarter-turn rotation and cancellation.
+Package assignment refreshes the review directly; compatible pad numbers are
+preselected for named and unnamed terminals, with
 saved choices taking precedence over revision-qualified library defaults. Full change
 records remain available in the report, and a placement option can leave the
 updated report open. Atomic group placement shares the engine and

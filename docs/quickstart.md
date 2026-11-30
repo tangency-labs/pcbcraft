@@ -702,9 +702,20 @@ Run **Analyze → DRC** to check the board. The check shows its current stage wh
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
-to center its marker; if it names pads or footprints, their parts are also
-highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+to mark its resolved pads, straight tracks and vias and fit their extents in the
+clear part of this PCB pane. While a finding is preparing, **Cancel finding**, **Esc**
+or another row can interrupt it. On large findings the exact marks rasterize and upload
+into retained overlay tiles in bounded steps for the current view and theme, while the
+focus marker stays visible; once ready, steady frames only draw those retained tiles.
+Panning, zooming, flipping, resizing, or changing scale or theme keeps painting the last
+ready tiles under the new camera transform while replacement tiles rebuild in bounded
+steps and swap in once ready, and clears them when the finding moves off-screen. If cards cover
+the pane entirely, resize it or collapse a card to finish the pending frame.
+Inspection marks appear even on hidden copper layers;
+they don't turn those layers on or select items for editing. If no bounded geometry
+is available, the pane centers on the marker without changing zoom. Linked parts
+still highlight in open views, but other PCB cameras stay where they are. Run the
+check again before navigating from an out-of-date result.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
