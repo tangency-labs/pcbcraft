@@ -45,8 +45,9 @@ fn symbol_body_fill_is_painted_behind_earlier_strokes() {
     assert!(!ink.closed);
 }
 
-/// Lettering anchored on a Solid fill is drawn in the surface colour, so a pin name over a
-/// Solid body stays readable; lettering beside the fill keeps the ink (#732).
+/// Lettering over a Solid rectangle is painted in the ink and again in the surface colour,
+/// clipped to the rectangle, so a name that only partly overlaps the fill stays readable on
+/// both sides; lettering beside the fill keeps only the ink where it shows (#732).
 #[test]
 fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     use pcbcraft_engine::{
@@ -56,7 +57,7 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let text = |x_nm| {
         Shape::Graphic(Graphic {
-            geometry: Geometry::Text { at: point(x_nm, 0), text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "OUT".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
             stroke_nm: 120_000,
             fill: Fill::None,
         })
@@ -69,9 +70,10 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     let (ink, surface) = (egui::Color32::WHITE, egui::Color32::from_rgb(10, 20, 30));
     let ctx = egui::Context::default();
     ctx.begin_pass(egui::RawInput::default());
+    // Inside the fill, straddling its right edge, and well beside it.
     paint_symbol(
         &ctx.layer_painter(egui::LayerId::background()),
-        vec![solid, text(0), text(10_160_000)],
+        vec![solid, text(0), text(2_540_000), text(10_160_000)],
         pos2(200., 200.),
         20.,
         0,
@@ -81,23 +83,30 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     );
     let mut output = ctx.end_pass();
     output.textures_delta.clear();
-    // Open stroked paths are the lettering; split them by which side of the fill they lie on.
-    let fill_right = 200. + 2.54 / 2.54 * 20. * 2.;
-    let (mut inside, mut outside) = (Vec::new(), Vec::new());
-    for shape in &output.shapes {
-        if let egui::Shape::Path(path) = &shape.shape
-            && !path.closed
-        {
-            let color = match path.stroke.color {
-                egui::epaint::ColorMode::Solid(color) => color,
-                _ => continue,
-            };
-            if path.points.iter().all(|p| p.x < fill_right) { inside.push(color) } else { outside.push(color) }
-        }
+    // The fill spans 160..240 on screen (two grid steps of 20 points on each side).
+    let fill = Rect::from_min_max(pos2(160., 160.), pos2(240., 240.));
+    let lettering: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if !path.closed => match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => Some((color, shape.clip_rect, Rect::from_points(&path.points))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let (light, dark): (Vec<&(egui::Color32, Rect, Rect)>, Vec<_>) = lettering.iter().partition(|(color, ..)| *color == surface);
+    assert!(dark.iter().all(|(color, ..)| *color == ink));
+    assert!(dark.iter().any(|(.., bounds)| bounds.min.x > fill.max.x), "lettering beside the fill keeps the ink");
+    assert!(!light.is_empty(), "lettering on the fill is repeated in the surface colour");
+    for (_, clip, _) in &light {
+        assert!(fill.expand(0.5).contains_rect(*clip), "surface-coloured lettering is clipped to the fill: {clip:?}");
     }
-    assert!(!inside.is_empty() && !outside.is_empty(), "lettering inside and beside the fill");
-    assert!(inside.iter().all(|c| *c == surface), "lettering on the Solid fill: {inside:?}");
-    assert!(outside.iter().all(|c| *c == ink), "lettering beside the fill: {outside:?}");
+    assert!(
+        light.iter().any(|(.., bounds)| bounds.min.x < fill.max.x && bounds.max.x > fill.max.x),
+        "the straddling name is repeated and clipped, so its part on the fill turns light"
+    );
 }
 
 /// The rendered LED labels stay outside its strokes at every quarter turn and at

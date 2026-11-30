@@ -255,14 +255,30 @@ impl Graphic {
     }
 }
 
-/// Whether `point` lies inside one of the closed Solid fills among `graphics`, in the same
-/// local coordinates. Renderers draw lettering anchored there in the surface colour instead of
-/// the ink, so pin names and numbers stay readable on a Solid fill (#732). Open paths, text and
+/// The Solid-filled rectangles among `graphics`, as `(min, max)` corners in local coordinates.
+///
+/// Renderers paint lettering in the ink first and then paint it again in the surface colour,
+/// clipped to each of these rectangles, so every glyph or part of a glyph on the fill stays
+/// readable (#732). Quarter turns and mirroring keep these rectangles axis-aligned.
+pub fn solid_rectangles<'a>(graphics: impl IntoIterator<Item = &'a Graphic>) -> Vec<(Point, Point)> {
+    graphics
+        .into_iter()
+        .filter_map(|graphic| match graphic.geometry {
+            Geometry::Rectangle { min, max } if graphic.fill == Fill::Solid => Some((min, max)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `point` lies inside one of the closed Solid fills among `graphics` that is not a
+/// rectangle, in the same local coordinates. Such fills cannot be clipped to a rectangle, so
+/// renderers draw lettering anchored inside them wholly in the surface colour instead of the
+/// ink (#732); rectangles are handled exactly by [`solid_rectangles`]. Open paths, text and
 /// other fills never count; a point exactly on an outline may fall either way.
 pub fn on_solid_fill<'a>(graphics: impl IntoIterator<Item = &'a Graphic>, point: Point) -> bool {
     graphics
         .into_iter()
-        .filter(|graphic| graphic.fill == Fill::Solid && graphic.closed())
+        .filter(|graphic| graphic.fill == Fill::Solid && graphic.closed() && !matches!(graphic.geometry, Geometry::Rectangle { .. }))
         .flat_map(Graphic::paths)
         .any(|polygon| contains(&polygon, point))
 }
@@ -286,13 +302,16 @@ mod tests {
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
     }
-    /// Only closed Solid fills count, for rectangles, circles and closed polylines alike.
+    /// Solid rectangles are listed for exact clipping; other closed Solid fills, circles and
+    /// closed polylines, count for the anchor rule. Other fills and open paths never count.
     #[test]
     fn on_solid_fill_finds_points_inside_closed_solid_fills_only() {
         let fill = |geometry, fill| Graphic { geometry, stroke_nm: 100_000, fill };
         let rect = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Solid);
-        assert!(on_solid_fill([&rect], p(500, 500)));
-        assert!(!on_solid_fill([&rect], p(1_500, 500)));
+        assert_eq!(solid_rectangles([&rect]), vec![(p(0, 0), p(1_000, 1_000))]);
+        assert!(!on_solid_fill([&rect], p(500, 500)), "rectangles are clipped exactly instead");
+        let body = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Background);
+        assert!(solid_rectangles([&body]).is_empty());
         let circle = fill(Geometry::Circle { center: p(0, 0), radius_nm: 1_000 }, Fill::Solid);
         assert!(on_solid_fill([&circle], p(100, -200)));
         assert!(!on_solid_fill([&circle], p(900, 900)));
@@ -300,7 +319,7 @@ mod tests {
         assert!(on_solid_fill([&triangle], p(200, 200)));
         assert!(!on_solid_fill([&triangle], p(800, 800)));
         for other in [Fill::None, Fill::Background] {
-            assert!(!on_solid_fill([&fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, other)], p(500, 500)));
+            assert!(!on_solid_fill([&fill(Geometry::Circle { center: p(0, 0), radius_nm: 1_000 }, other)], p(100, -200)));
         }
         let open = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: false }, Fill::Solid);
         assert!(!on_solid_fill([&open], p(200, 200)));

@@ -1278,6 +1278,7 @@ impl Document {
                 }
             }
         }
+        paint_lettering_on_solids(&painter, &item, &self.camera, area, graphics);
         if self.show_courtyard {
             for (id, p) in item.objects.iter().filter(|(_, p)| is_courtyard(p)) {
                 if !is_moving(id) || preview.is_empty() {
@@ -1426,6 +1427,51 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
+/// Paint all lettering of `item` again in the canvas colour, clipped to each Solid rectangle
+/// among `graphics`, so exactly the glyphs or parts of glyphs on the fill stay readable (#732).
+/// The ink copy painted before stays visible outside the rectangles.
+fn paint_lettering_on_solids(
+    painter: &egui::Painter,
+    item: &Item,
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    graphics: &[&pcbcraft_engine::library_graphics::Graphic],
+) {
+    use pcbcraft_engine::library_graphics::Geometry;
+    let t = Tokens::get();
+    let at = |point| camera.screen(point, area);
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    for (min, max) in pcbcraft_engine::library_graphics::solid_rectangles(graphics.iter().copied()) {
+        let clipped = painter.with_clip_rect(Rect::from_two_pos(at(min), at(max)).intersect(painter.clip_rect()));
+        for primitive in item.objects.values() {
+            match primitive {
+                Primitive::Graphic { graphic } if matches!(graphic.geometry, Geometry::Text { .. }) => {
+                    crate::definition_graphics::paint(&clipped, graphic, at, scale, t.canvas, t.symbol_body);
+                }
+                Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
+                    for graphic in a.graphics(*point, number, name.as_deref()).iter().filter(|g| matches!(g.geometry, Geometry::Text { .. })) {
+                        crate::definition_graphics::paint(&clipped, graphic, at, scale, t.canvas, t.symbol_body);
+                    }
+                }
+                Primitive::Text { at: point, text, align } => {
+                    clipped.text(
+                        at(*point),
+                        match align {
+                            TextAlign::Start => egui::Align2::LEFT_CENTER,
+                            TextAlign::Middle => egui::Align2::CENTER_CENTER,
+                            TextAlign::End => egui::Align2::RIGHT_CENTER,
+                        },
+                        text,
+                        egui::FontId::proportional(t.font_body),
+                        t.canvas,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Symbol ink for `graphic`, or the canvas colour for lettering anchored on one of the drawing's
 /// Solid fills, so pin names and numbers over a Solid body stay readable (#732).
 fn lettering_ink(graphic: &pcbcraft_engine::library_graphics::Graphic, graphics: &[&pcbcraft_engine::library_graphics::Graphic]) -> egui::Color32 {
@@ -1686,16 +1732,19 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Lettering anchored on a Solid fill uses the canvas colour; beside it, or on a
-    /// Background fill, it keeps the symbol ink (#732).
+    /// Lettering anchored on a non-rectangular Solid fill uses the canvas colour; beside it, on
+    /// a Background fill, or over a Solid rectangle (repainted clipped instead), it keeps the
+    /// symbol ink (#732).
     #[test]
     fn lettering_on_a_solid_fill_uses_the_canvas_colour() {
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let t = Tokens::get();
-        let rect = |fill| Graphic {
+        let rect =
+            |fill| Graphic { geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill };
+        let square = Graphic {
             geometry: Geometry::Rectangle { min: Point { x_nm: -2_540_000, y_nm: -2_540_000 }, max: Point { x_nm: 2_540_000, y_nm: 2_540_000 } },
             stroke_nm: 100_000,
-            fill,
+            fill: Fill::Solid,
         };
         let text = |x_nm| Graphic {
             geometry: Geometry::Text { at: Point { x_nm, y_nm: 0 }, text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
@@ -1703,6 +1752,7 @@ mod tests {
             fill: Fill::None,
         };
         let (solid, body) = (rect(Fill::Solid), rect(Fill::Background));
+        assert_eq!(lettering_ink(&text(0), &[&square]), t.canvas_ink, "rectangles are repainted clipped instead");
         assert_eq!(lettering_ink(&text(0), &[&solid]), t.canvas);
         assert_eq!(lettering_ink(&text(10_160_000), &[&solid]), t.canvas_ink);
         assert_eq!(lettering_ink(&text(0), &[&body]), t.canvas_ink);

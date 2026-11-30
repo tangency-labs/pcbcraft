@@ -158,11 +158,11 @@ impl Drawing {
     /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
     fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if knockout {
-            self.pdf.stroke_white(true);
+            self.pdf.lettering_white(true);
         }
         let result = self.text(at, height, degrees, align, text);
         if knockout {
-            self.pdf.stroke_white(false);
+            self.pdf.lettering_white(false);
         }
         result
     }
@@ -213,10 +213,10 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
     }
 }
 
-/// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
-fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
-    let mut bounds = [symbol.position.y_nm; 2];
-    let shapes = sheet.symbol_graphics(symbol);
+/// Draw one placed unit's shapes. Lettering anchored on a non-rectangular Solid fill prints
+/// white; lettering over a Solid rectangle is printed again in white, clipped to that rectangle,
+/// so exactly the glyphs or parts of glyphs on the fill turn white (#732).
+fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
     let graphics: Vec<&Graphic> = shapes
         .iter()
         .filter_map(|shape| match shape {
@@ -225,8 +225,26 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
         })
         .collect();
     for shape in &shapes {
-        draw_shape(page, symbol, shape, &graphics, &mut bounds)?;
+        draw_shape(page, symbol, shape, &graphics, bounds)?;
     }
+    let lettering =
+        |shape: &&Shape| matches!(shape, Shape::Text(..)) || matches!(shape, Shape::Graphic(g) if matches!(g.geometry, Geometry::Text { .. }));
+    for (min, max) in crate::library_graphics::solid_rectangles(graphics.iter().copied()) {
+        let (a, b) = (page.point(posed(symbol, min)), page.point(posed(symbol, max)));
+        page.pdf.clip_rect(a, b);
+        page.pdf.lettering_white(true);
+        for shape in shapes.iter().filter(lettering) {
+            draw_shape(page, symbol, shape, &[], bounds)?;
+        }
+        page.pdf.restore();
+    }
+    Ok(())
+}
+
+/// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
+fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
+    let mut bounds = [symbol.position.y_nm; 2];
+    draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
     let Some(part) = sheet.component(symbol) else { return Ok(()) };
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();

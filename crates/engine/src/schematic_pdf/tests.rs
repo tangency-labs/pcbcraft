@@ -826,15 +826,15 @@ fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
 }
 
-/// Lettering anchored on one of a symbol's Solid fills prints in paper white, and lettering
-/// beside the fill stays black, so pin names on a Solid body stay readable (#732).
+/// Lettering over a Solid rectangle is printed black, then again in white clipped to the
+/// rectangle, so exactly the glyphs on the fill turn white; both fill and stroke colour are
+/// set because viewers paint Type 3 glyphs with either (#732).
 #[test]
 fn lettering_on_a_solid_fill_prints_white() {
     use crate::{library_graphics::Geometry, schematic::Shape};
     let (session, target) = fixture();
     let sheet = session.project().unwrap().for_sheet(target).unwrap();
-    let symbol = &sheet.symbols()[0];
-    let mut page = Drawing::new(sheet.page().unwrap());
+    let symbol = sheet.symbols()[0].clone();
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let text = |x_nm| {
         Shape::Graphic(Graphic {
@@ -848,58 +848,15 @@ fn lettering_on_a_solid_fill_prints_white() {
         stroke_nm: 100_000,
         fill: Fill::Solid,
     });
-    let shapes = [solid, text(0), text(10_160_000)];
-    let graphics: Vec<&Graphic> = shapes
-        .iter()
-        .filter_map(|shape| match shape {
-            Shape::Graphic(graphic) => Some(graphic),
-            _ => None,
-        })
-        .collect();
-    let mut bounds = [0; 2];
-    for shape in &shapes {
-        draw_shape(&mut page, symbol, shape, &graphics, &mut bounds).unwrap();
-    }
+    let mut page = Drawing::new(sheet.page().unwrap());
+    draw_shapes(&mut page, &symbol, vec![solid, text(0), text(10_160_000)], &mut [0; 2]).unwrap();
     let ink = page.pdf.ink();
-    assert_eq!(
-        ink.matches(
-            "1 G
-"
-        )
-        .count(),
-        1,
-        "{ink}"
-    );
-    assert_eq!(
-        ink.matches(
-            "BT
-"
-        )
-        .count(),
-        2,
-        "{ink}"
-    );
-    let white = ink
-        .split(
-            "1 G
-",
-        )
-        .nth(1)
-        .unwrap()
-        .split(
-            "0 G
-",
-        )
-        .next()
-        .unwrap();
-    assert_eq!(
-        white
-            .matches(
-                "BT
-"
-            )
-            .count(),
-        1,
-        "only the lettering on the fill is white: {ink}"
-    );
+    // The page clips to its paper first; the one Solid rectangle adds one more clip.
+    assert_eq!(ink.matches("re W n\n").count(), 2, "{ink}");
+    let (black, clipped) = ink.rsplit_once("re W n\n").unwrap();
+    assert_eq!(black.matches("BT\n").count(), 2, "all lettering first in black: {ink}");
+    assert!(!black.contains("1 g 1 G"), "{ink}");
+    let clipped = clipped.split("Q\n").next().unwrap();
+    assert!(clipped.starts_with("1 g 1 G\n"), "white fill and stroke inside the clip: {ink}");
+    assert_eq!(clipped.matches("BT\n").count(), 2, "lettering repeated in white, clipped to the fill: {ink}");
 }

@@ -1600,27 +1600,46 @@ fn paint_symbol(
             _ => None,
         })
         .collect();
+    // Ink for lettering anchored at `at`: the surface colour on a non-rectangular Solid fill.
     let lettering = |at: Point| if pcbcraft_engine::library_graphics::on_solid_fill(solids.iter().copied(), at) { background } else { color };
-    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
-        match shape {
-            Shape::Graphic(graphic) => {
-                if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry {
-                    if step < theme::SCHEMATIC_MIN_GRID_SPACING {
-                        continue;
-                    }
-                    let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
-                    crate::definition_graphics::paint(
-                        painter,
-                        &text,
-                        |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
-                        step / GRID,
-                        lettering(*at),
-                        fill,
-                    );
-                } else {
-                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill);
-                }
+    // Paint one shape if it is lettering, in `ink`; returns whether it was lettering.
+    let paint_lettering = |painter: &Painter, shape: &Shape, ink: Option<egui::Color32>| match shape {
+        Shape::Graphic(graphic) => {
+            let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry else { return false };
+            if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
+                let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
+                crate::definition_graphics::paint(
+                    painter,
+                    &text,
+                    |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
+                    step / GRID,
+                    ink.unwrap_or_else(|| lettering(*at)),
+                    fill,
+                );
             }
+            true
+        }
+        Shape::Text(at, text, align) => {
+            if let Some(font) = drawing_text_font(step) {
+                pcbcraft_chrome::canvas_text::paint(
+                    painter,
+                    xy(at),
+                    text_anchor(*align, turns, mirrored),
+                    text.clone(),
+                    font,
+                    ink.unwrap_or_else(|| lettering(*at)),
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
+        if paint_lettering(painter, shape, None) {
+            continue;
+        }
+        match shape {
+            Shape::Graphic(graphic) => crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill),
             Shape::Line(from, to) => {
                 painter.line_segment([xy(from), xy(to)], stroke);
             }
@@ -1633,11 +1652,16 @@ fn paint_symbol(
             Shape::Circle(at, radius) => {
                 painter.circle_stroke(xy(at), *radius as f32 / GRID * step, stroke);
             }
-            Shape::Text(at, text, align) => {
-                if let Some(font) = drawing_text_font(step) {
-                    pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font, lettering(*at));
-                }
-            }
+            Shape::Text(..) => {}
+        }
+    }
+    // Lettering over a Solid rectangle is painted again in the surface colour, clipped to that
+    // rectangle, so exactly the glyphs or parts of glyphs on the fill stay readable (#732).
+    for (min, max) in pcbcraft_engine::library_graphics::solid_rectangles(solids.iter().copied()) {
+        let clip = Rect::from_two_pos(xy(&min), xy(&max)).intersect(painter.clip_rect());
+        let clipped = painter.with_clip_rect(clip);
+        for shape in &graphics {
+            paint_lettering(&clipped, shape, Some(background));
         }
     }
 }
