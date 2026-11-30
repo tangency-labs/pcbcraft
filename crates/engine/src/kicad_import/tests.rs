@@ -464,14 +464,14 @@ fn pin_labels_keep_source_scale_rotation_and_inset() {
     let (at, _, rotation, align) = text("V-");
     assert_eq!((at.y_nm, rotation, align), (1_143_000, 270, TextAlign::Start));
     let (at, height, rotation, align) = text("1");
-    assert!(at.x_nm > 0);
+    assert!(at.x_nm < 0);
     assert_eq!((height, rotation, align), (800_000, 270, TextAlign::Middle));
 
     let beside = import(&source.replace("(offset 0.127)", "(offset 0)"), "Pin text").unwrap();
     let graphics = beside.project.symbols()[0].unit_definition().graphics();
     assert!(graphics.iter().any(|shape| matches!(shape,
         Shape::Graphic(graphic) if matches!(&graphic.geometry,
-            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm < 0 && at.y_nm == -2_540_000))));
+            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm > 0 && at.y_nm == -2_540_000))));
 
     let default = import(&source.replace("(pin_names (offset 0.127))", ""), "Pin text").unwrap();
     let unit = default.project.symbols()[0].unit_definition();

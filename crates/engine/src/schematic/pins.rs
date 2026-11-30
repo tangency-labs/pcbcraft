@@ -140,8 +140,7 @@ impl PinAppearance {
                         PinOrientation::Right | PinOrientation::Up => TextAlign::Start,
                         PinOrientation::Left | PinOrientation::Down => TextAlign::End,
                     };
-                    // Leave clearance between the stroke glyphs and graphical pin markers.
-                    (local(self.length_nm + offset + 250_000, 0), align)
+                    (local(self.length_nm + offset, 0), align)
                 };
                 result.push(label(point, name, self.name_height_nm, align));
             }
