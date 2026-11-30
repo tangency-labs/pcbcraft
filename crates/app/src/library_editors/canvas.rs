@@ -896,13 +896,19 @@ impl Document {
                         }
                     }
                 }
-                Tool::ResizeShape { handle, original, .. } => match shape_handles::resized(original, *handle, at) {
-                    Ok(primitive) => vec![primitive],
-                    Err(_) => {
-                        drag_invalid = Some(at);
-                        Vec::new()
+                // The preview runs the same engine check as the release (drawing bounds included),
+                // so a size the edit would refuse is flagged during the drag, never shown as valid.
+                Tool::ResizeShape { object, handle, original, revision } => {
+                    match shape_handles::resized(original, *handle, at).and_then(|primitive| {
+                        self.session.preview(*revision, Action::Replace { object: *object, primitive: primitive.clone() }).map(|_| primitive)
+                    }) {
+                        Ok(primitive) => vec![primitive],
+                        Err(_) => {
+                            drag_invalid = Some(at);
+                            Vec::new()
+                        }
                     }
-                },
+                }
                 Tool::Draw { kind: Place::Courtyard, .. } => Vec::new(),
                 Tool::Draw { kind, start, .. } => self.placement_primitive(&item, *kind, start.unwrap_or(at), at).into_iter().collect(),
                 Tool::Polyline { points, .. } => {
@@ -1014,9 +1020,15 @@ impl Document {
                         result
                     }
                     Tool::ResizeShape { object, handle, original, revision } => {
-                        // An invalid size keeps the original; the error says why.
+                        // An invalid size keeps the original; the error says why. A refused edit
+                        // also drops this frame's preview, so the release paints the original.
                         let result = shape_handles::resized(&original, handle, at)
                             .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive }));
+                        if result.is_err() {
+                            preview.clear();
+                            replaced.remove(&object);
+                            resizing = None;
+                        }
                         self.tool = Tool::Select;
                         result
                     }
@@ -1806,6 +1818,68 @@ mod tests {
         h.step();
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
         assert_eq!(painted(&h).iter().filter(|s| ink_fill(s, ink)).count(), 1, "the release frame paints the body once");
+    }
+
+    /// A resize past the ±100 mm drawing bound is flagged during the drag instead of being
+    /// previewed as valid, and the release frame that refuses it paints the original body
+    /// with the revision unchanged (#730).
+    #[test]
+    fn resize_past_the_drawing_bound_is_flagged_and_release_paints_the_original() {
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let (min, max) = (Point { x_nm: 95_000_000, y_nm: 0 }, Point { x_nm: 99_060_000, y_nm: 5_080_000 });
+        let body = {
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let body =
+                *doc.session.snapshot().objects.iter().find(|(_, p)| matches!(p, Primitive::Rectangle { .. })).expect("a new symbol has a body").0;
+            let primitive =
+                Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::Solid } };
+            doc.execute(doc.session.revision(), Action::Replace { object: body, primitive }).unwrap();
+            doc.select(Some(body)).unwrap();
+            body
+        };
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.center_on(max);
+        h.run();
+        let area = h.get_by_label("Library canvas").rect();
+        let revision = h.state().library_editors.documents[&id].session.revision();
+        let (from, to, bound_x) = {
+            let doc = &h.state().library_editors.documents[&id];
+            let screen = |point| doc.camera.screen(point, area);
+            (screen(max), screen(Point { x_nm: 101_600_000, y_nm: max.y_nm }), screen(Point { x_nm: 100_000_000, y_nm: 0 }).x)
+        };
+        assert!(area.contains(to), "the drag target {to:?} must be on the canvas {area:?}");
+        let ink = Tokens::get().canvas_ink;
+        // Right edge of the painted body fill; exactly one fill is painted in each frame.
+        let fill_right = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+            let fills: Vec<_> = painted(h).into_iter().filter(|s| ink_fill(s, ink)).map(|s| s.visual_bounding_rect().right()).collect();
+            assert_eq!(fills.len(), 1, "one body fill");
+            fills[0]
+        };
+        h.hover_at(from);
+        h.run();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(matches!(h.state().library_editors.documents[&id].tool, Tool::ResizeShape { .. }));
+        assert!(fill_right(&h) < bound_x, "the out-of-bounds size must not be previewed");
+        let error = Tokens::get().error;
+        assert!(painted(&h).iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.stroke.color == error)), "the drag flags the refused size");
+
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.session.revision(), revision);
+        assert!(
+            matches!(&doc.session.snapshot().objects[&body], Primitive::Graphic { graphic } if graphic.geometry == Geometry::Rectangle { min, max })
+        );
+        assert!(fill_right(&h) < bound_x, "the release frame paints the original body");
     }
 
     /// Rotating an uncommitted pin preview must not consume or skip an electrical number.
