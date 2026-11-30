@@ -92,7 +92,11 @@ fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() 
     assert_eq!(board.footprints[0].reference, "TP1");
     assert_eq!(
         board.notes.iter().collect::<Vec<_>>(),
-        [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1), ("footprint manufacturing settings left out", 1),]
+        [
+            ("additional pad manufacturing settings left out", 1),
+            ("footprint \"TP1\": artwork left out", 1),
+            ("footprint manufacturing settings left out", 1),
+        ]
     );
 }
 
@@ -116,7 +120,7 @@ fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
         assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
         assert_eq!(
             board.notes.iter().collect::<Vec<_>>(),
-            [("additional pad manufacturing settings left out", 1), ("footprint artwork left out", 1)]
+            [("additional pad manufacturing settings left out", 1), ("footprint \"TP1\": artwork left out", 1)]
         );
     }
 }

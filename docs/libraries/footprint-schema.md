@@ -64,6 +64,8 @@ python3 -B -m unittest discover -s scripts -p 'test_footprint_schemas.py'
 
 A footprint owns pads, mechanical holes, physical artwork and a generated reference's default
 position and font. A component instance owns its reference text, such as `R12`.
+Board-only placements carry their own reference. Format 7 can also describe a
+footprint with only artwork, such as an unfilled silkscreen logo.
 Test-point marks refer to individual placed pads and are board-owned. They are
 [stored on the board](../formats/native-project-storage.md#test-point-records), not in the
 reusable footprint definition.

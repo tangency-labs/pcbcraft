@@ -144,11 +144,9 @@ impl PcbApp {
         ];
         match workspace::ribbon_group(ui, "Place", &place) {
             Some(0) => {
-                let component = self
-                    .session
-                    .project()
-                    .and_then(|p| p.board_target().and_then(|target| p.board_view(target)))
-                    .and_then(|board| board.footprints().find(|f| self.views.active.board.selection.contains(&f.id)).map(|f| f.component));
+                let component = self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).and_then(|board| {
+                    board.footprints().find(|f| !f.component.is_empty() && self.views.active.board.selection.contains(&f.id)).map(|f| f.component)
+                });
                 self.begin_footprint_assignment(component);
             }
             Some(1) => self.begin_zone(),

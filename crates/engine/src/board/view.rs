@@ -266,6 +266,7 @@ impl GraphicsCache {
 pub struct FootprintView<'a> {
     pub board: BoardTarget,
     pub id: String,
+    /// Schematic component address, or empty for a board-only placement.
     pub component: String,
     pub reference: std::borrow::Cow<'a, str>,
     /// Presentation value; typed primary quantities use SI prefixes.
@@ -446,17 +447,24 @@ impl<'a> BoardView<'a> {
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
             let component = self.project.components.get(&footprint.component);
             let historical = self.project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&footprint.component));
-            let reference = component.map(|component| component.reference()).or_else(|| historical.map(|component| component.reference.as_str()))?;
-            let value = component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value()))?;
+            let reference = footprint
+                .board_reference
+                .as_deref()
+                .or_else(|| component.map(|component| component.reference()))
+                .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
+            let value = component
+                .map(|component| component.display_value())
+                .or_else(|| historical.map(|part| part.display_value()))
+                .unwrap_or_else(|| definition.map(|definition| definition.name.as_str()).unwrap_or_default().into());
             let pins = footprint.terminals_by_pad();
-            let live = accepted.is_none().then(|| self.project.first_component_terminals(footprint.component));
+            let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
             #[cfg(test)]
             FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
             Some(FootprintView {
                 board: self.target,
                 id: format!("footprint-{}", footprint.id),
-                component: format!("component-{}", footprint.component),
+                component: footprint.schematic_owner().map(|owner| format!("component-{owner}")).unwrap_or_default(),
                 reference: reference.into(),
                 value,
                 definition: footprint.definition.as_str().into(),
@@ -501,7 +509,7 @@ impl<'a> BoardView<'a> {
                 reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
                 reference_text: footprint.reference_text.clone(),
                 reference_appearance: super::reference::Resolved::new(definition, reference, self.silkscreen(), footprint.reference_text.as_ref()),
-                pending_removal: !self.project.component_is_board_eligible(footprint.component),
+                pending_removal: footprint.pending_removal(self.project),
                 bottom: footprint.bottom,
                 locked: footprint.locked,
             })
@@ -604,7 +612,7 @@ impl<'a> BoardView<'a> {
 
     /// Resolve just the owner of a reported placement, without building graphics or net indexes.
     pub fn footprint_part(self, id: &str) -> Option<u64> {
-        Some(self.placement(id)?.component)
+        self.placement(id)?.schematic_owner()
     }
 
     /// Look up a placement anchor, without building geometry or accepted-net indexes.
@@ -622,7 +630,7 @@ impl<'a> BoardView<'a> {
             .iter()
             .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"))
             .filter_map(|id| placements.binary_search_by_key(&id, |footprint| footprint.id).ok())
-            .map(|index| placements[index].component)
+            .filter_map(|index| placements[index].schematic_owner())
             .collect();
         let symbols = components
             .into_iter()

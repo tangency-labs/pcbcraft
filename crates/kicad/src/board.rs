@@ -33,6 +33,8 @@ pub struct Footprint {
     pub at: Pose,
     pub uuid: Option<String>,
     pub schematic_path: Option<String>,
+    /// The source author explicitly excluded this placement from the schematic.
+    pub board_only: bool,
     pub pads: Vec<Pad>,
     pub artwork: Vec<Artwork>,
 }
@@ -211,6 +213,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let at = unique(node, "at").map_err(bad)?.and_then(pose).ok_or_else(|| bad("position"))?;
     let uuid = source_id(node).map_err(bad)?;
     let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
+    let board_only = node.all("attr").any(|attributes| attributes.flag("board_only"));
     let mut pads = Vec::new();
     for pad in node.all("pad") {
         if pads.len() == MAX_PADS_PER_FOOTPRINT {
@@ -236,17 +239,22 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         notes.add("footprint manufacturing settings left out");
     }
     let mut artwork = Vec::new();
+    let mut artwork_omission = None;
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
         if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
             if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {
                 artwork.push(graphic);
             } else {
-                notes.add("footprint artwork left out");
+                let note = artwork_omission.get_or_insert_with(|| {
+                    let reference: String = reference.chars().take(64).collect();
+                    format!("footprint {reference:?}: artwork left out")
+                });
+                notes.add(note);
             }
         }
     }
-    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, pads, artwork })
+    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, board_only, pads, artwork })
 }
 
 /// Decode supported unfilled geometry, retaining unknown and filled shapes as reported omissions.
