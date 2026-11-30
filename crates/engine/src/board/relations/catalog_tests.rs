@@ -508,10 +508,26 @@ fn a_cat_ref_same_position_replacement_is_new_body_and_needs_repick() {
     assert_eq!(s.project().unwrap().board.footprints()[2].x_nm, f.x_nm);
 }
 
+fn rect_pad_fixture() -> (Session, usize, String) {
+    let mut s = fixture(false);
+    let mut d = pin(&s);
+    d.pads[0].shape = PadShape::Rectangle;
+    d.pads[0].corner_radius_nm = 0;
+    d.revision += 1;
+    assert!(d.validate().is_ok());
+    let old = s.project().unwrap().board.footprints()[0].clone();
+    let component = format!("component-{}", old.component);
+    run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[format!("footprint-{}", old.id)]})).unwrap();
+    stage_for_unplaced(&mut s, &component, d);
+    run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":old.x_nm,"y_nm":old.y_nm})).unwrap();
+    let index = 2;
+    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[index].id);
+    (s, index, fp)
+}
+
 #[test]
 fn a_cat_ref_pad_override_updates_witnesses_measures_and_resets_cleanly() {
-    let mut s = fixture(false);
-    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let (mut s, _index, fp) = rect_pad_fixture();
     let find_feature = |s: &mut Session, reference: &Value| {
         run(s, FEATURES, json!({"fp":fp})).unwrap()["features"].as_array().unwrap().iter().find(|item| &item["reference"] == reference).cloned()
     };
@@ -586,11 +602,11 @@ fn a_cat_ref_pad_override_updates_witnesses_measures_and_resets_cleanly() {
 
 #[test]
 fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
-    let mut s = fixture(false);
-    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
-    let corner = pick(&mut s, 0, "pad.corner", Some("1"));
-    let edge = pick(&mut s, 0, "pad.edge", Some("1"));
-    let center = pick(&mut s, 0, "pad.center", Some("1"));
+    let (mut s, index, fp) = rect_pad_fixture();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let corner = pick(&mut s, index, "pad.corner", Some("1"));
+    let edge = pick(&mut s, index, "pad.edge", Some("1"));
+    let center = pick(&mut s, index, "pad.center", Some("1"));
     let corner_id = add(&mut s, "horizontal", origin(), corner);
     let edge_id = add(&mut s, "point_edge", origin(), edge);
     let initial_rows = run(&mut s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
@@ -618,6 +634,7 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     let mut omitted = default.clone();
     omitted.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        mounting_mask: Some(LayerFeature::Shape { land: OffsetLand { geometry: default.land(), offset: Point { x_nm: 0, y_nm: 0 } } }),
         ..PadStack::default()
     }));
 
@@ -642,7 +659,8 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     assert_eq!(repick_preview["disclosure"]["losses"][0]["id"], edge_id);
     assert_eq!(repick_preview["disclosure"]["losses"][0]["last_resolved"], edge_witnesses);
     assert_eq!(repick_preview["disclosure"]["remaps"].as_array().unwrap().len(), 1);
-    assert_eq!(repick_preview["disclosure"]["remaps"][0]["id"], corner_id);
+    assert!(repick_preview["disclosure"]["remaps"][0]["id"].is_string());
+    assert_eq!(repick_preview["disclosure"]["remaps"][0]["relation"], corner_id);
 
     // Missing consent refuses atomically with snapshot, revision, and Undo/Redo unchanged.
     unchanged(&mut s, |s| run(s, APPLY, json!({"token": repick_preview["token"], "accept_loss": [], "confirm_remaps": []})));
@@ -722,9 +740,8 @@ fn a_cat_ref_pad_override_exposes_rectangle_features_from_circle_pad() {
 #[test]
 fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     // Part A: SMD pad_stack overrides (mask-only keeps geometry; mounting copper offset shifts witnesses).
-    let mut s = fixture(false);
-    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
-    let fp = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let (mut s, index, fp) = rect_pad_fixture();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
     let corner_ref = run(&mut s, FEATURES, json!({"fp":fp})).unwrap()["features"]
         .as_array()
         .unwrap()
@@ -762,7 +779,13 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     assert_eq!(shifted_at["y_nm"], base_at["y_nm"].as_i64().unwrap() - 50_000);
 
     // Flipping the footprint to the bottom side mirrors the offset mounting land identically to BoardView.
-    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp,"bottom":true})).unwrap();
+    let placed = s.project().unwrap().board.footprints()[index].clone();
+    run(
+        &mut s,
+        crate::SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":fp,"x_nm":placed.x_nm,"y_nm":placed.y_nm,"rotation":placed.rotation,"side":"back"}),
+    )
+    .unwrap();
     let view_stack = view(&s).footprint(&fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().stack.unwrap();
     let back_land = view_stack.copper[0].1.as_ref().unwrap();
     let relation_at = run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["witnesses"][1]["at"].clone();
@@ -771,13 +794,18 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
 
     // Part B: PTH (AllCopper) 4-layer stackup, uniform inner omission vs asymmetric opposite land, and ECO same_land.
     let mut s = fixture(false);
-    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4})).unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4,"resolve_existing_footprints":true})).unwrap();
     let mut pth = pin(&s);
+    pth.pads[0].shape = PadShape::Rectangle;
+    pth.pads[0].corner_radius_nm = 0;
+    pth.pads[0].center.x_nm = -1_270_000;
+    pth.pads[1].center.x_nm = 1_270_000;
     pth.pads[0].copper = CopperBinding::AllCopper;
     pth.pads[0].width_nm = 1_400_000;
     pth.pads[0].height_nm = 1_000_000;
     pth.pads[0].drill_nm = Some(300_000);
     pth.revision += 1;
+    assert!(pth.validate().is_ok());
     let old = s.project().unwrap().board.footprints()[0].clone();
     let component = format!("component-{}", old.component);
     run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[format!("footprint-{}", old.id)]})).unwrap();
@@ -818,8 +846,10 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     add(&mut s, "horizontal", origin(), center);
 
     let mut with_opposite = pth.clone();
+    with_opposite.format = crate::board::definition::PADSTACK_FORMAT.into();
     with_opposite.revision += 1;
     with_opposite.pads[0].opposite_copper = Some(LandGeometry { width_nm: 1_800_000, ..with_opposite.pads[0].land() });
+    assert!(with_opposite.validate().is_ok());
     stage_for_unplaced(&mut s, &component, with_opposite.clone());
     let r1 = eco(&mut s, json!({}));
     assert_eq!(r1["relation_detail"]["losses"].as_array().unwrap().len(), 1);
@@ -830,11 +860,15 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     let center_legacy = pick(&mut s, index, "pad.center", Some("1"));
     let center_id = add(&mut s, "horizontal", origin(), center_legacy);
     let mut adopted = with_opposite.clone();
+    adopted.format = crate::board::definition::LAYER_PADSTACK_FORMAT.into();
     adopted.revision += 1;
     adopted.pads[0].adopt_legacy_stack();
+    assert!(adopted.validate().is_ok());
     stage_for_unplaced(&mut s, &component, adopted);
     let r2 = eco(&mut s, json!({}));
     assert_eq!(r2["relation_detail"]["losses"], json!([]));
     assert_eq!(r2["relation_detail"]["remaps"].as_array().unwrap().len(), 1);
-    assert_eq!(r2["relation_detail"]["remaps"][0]["id"], center_id);
+    assert!(r2["relation_detail"]["remaps"][0]["id"].is_string());
+    assert_eq!(r2["relation_detail"]["remaps"][0]["relation"], center_id);
+    apply(&mut s, &r2);
 }
