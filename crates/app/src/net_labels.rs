@@ -565,10 +565,12 @@ impl PcbApp {
                     }
                 }
                 more = pcbcraft_chrome::controls::button(ui, "More properties ↗").clicked();
-                net_rules = ui
-                    .add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
-                    .inner
-                    .clicked();
+                if current.label.style.contact() {
+                    net_rules = ui
+                        .add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
+                        .inner
+                        .clicked();
+                }
             },
         );
         if collapse {

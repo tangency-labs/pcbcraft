@@ -178,3 +178,107 @@ fn coincident_bus_label_does_not_close_an_open_label() {
     assert!(attached.contains(&local), "the wire closes the ordinary label");
     assert!(!attached.contains(&bus), "the bus stays unattached at the same point");
 }
+
+/// A bus label does not address a single logical net, so its Properties inspector omits single-net
+/// rules and opening Rules directly while it is selected produces no endpoint lookup error.
+#[test]
+fn bus_label_inspector_and_rules_omit_single_net_actions() {
+    let mut h = editor(1400.);
+    for (name, style, x_nm) in [("D[0..7]", "bus", 0), ("SIG", "local", 25_400_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD, &json!({"name":name,"style":style,"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let labels: Vec<_> = h.state().session.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+
+    let app = h.state_mut();
+    app.properties_open = true;
+    app.views.active.schematic.selection = pcbcraft_engine::selection::Selection::default();
+    app.views.active.schematic.selection.net_labels.insert(labels[0].clone());
+    h.run();
+    assert_eq!(h.get_by_label("Net name").value().as_deref(), Some("D[0..7]"));
+    assert!(h.query_by_label("More properties ↗").is_some());
+    assert!(h.query_by_label("Net rules…").is_none(), "single-net rules are omitted for a bus label");
+
+    h.state_mut().begin_net_rules();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Rules(_)));
+    assert!(h.state().message.is_none());
+    assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
+    assert!(h.query_by_label("No supported net selected").is_some());
+    click(&mut h, "Cancel");
+
+    let app = h.state_mut();
+    app.views.active.schematic.selection = pcbcraft_engine::selection::Selection::default();
+    app.views.active.schematic.selection.net_labels.insert(labels[1].clone());
+    h.run();
+    assert!(h.query_by_label("Net rules…").is_some(), "ordinary contact net labels still expose Net rules");
+    click(&mut h, "Net rules…");
+    assert!(matches!(h.state().dialog, Dialog::Rules(_)));
+    assert!(h.state().message.is_none());
+    assert!(h.query_by_label("Assigned classes").is_some());
+}
+
+/// Selecting multiple bus labels never surfaces bogus net controls or endpoint errors, and
+/// box-selecting a bus label alongside a wire still edits that wire's net appearance and rules.
+#[test]
+fn properties_and_rules_ignore_bus_labels_in_multi_selection() {
+    let mut h = editor(1400.);
+    for x_nm in [0, 25_400_000] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let pins: Vec<Value> = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .symbols()
+        .iter()
+        .zip(["2", "1"])
+        .map(|(symbol, terminal)| json!({"symbol":symbol.id(),"terminal":terminal}))
+        .collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":revision}));
+    for (name, y_nm) in [("D[0..7]", 10_160_000), ("A[0..3]", 15_240_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD, &json!({"name":name,"style":"bus","x_nm":0,"y_nm":y_nm,"expected_revision":revision}));
+    }
+    let project = h.state().session.project().unwrap();
+    let wire = project.wires()[0].id();
+    let bus_a = project.net_labels()[0].object_id();
+    let bus_b = project.net_labels()[1].object_id();
+
+    let app = h.state_mut();
+    app.properties_open = true;
+    app.views.active.schematic.selection = pcbcraft_engine::selection::Selection::default();
+    app.views.active.schematic.selection.net_labels.insert(bus_a.clone());
+    app.views.active.schematic.selection.net_labels.insert(bus_b);
+    h.run();
+    assert!(h.query_by_label("2 items selected").is_some());
+    assert!(h.query_by_label("Net rules…").is_none());
+    assert!(h.query_by_label("Manage net classes…").is_none());
+    assert!(h.query_by_label("Set wire color").is_none());
+    assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
+    assert!(h.state().views.active.schematic.properties.wire_appearance.is_none());
+
+    let mut wire_and_bus = pcbcraft_engine::selection::Selection::one_wire(wire);
+    wire_and_bus.net_labels.insert(bus_a);
+    h.state_mut().views.active.schematic.selection = wire_and_bus;
+    h.run();
+    assert!(h.query_by_label("2 items selected").is_some());
+    assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
+    assert!(h.query_by_label("Set wire color").is_some());
+    assert!(h.query_by_label("Net rules…").is_some());
+
+    click(&mut h, "Set wire color");
+    click(&mut h, "Apply changes");
+    assert!(h.state().message.is_none());
+    assert_eq!(h.state().session.project().unwrap().wire_appearances().unwrap().len(), 1);
+
+    click(&mut h, "Net rules…");
+    assert!(matches!(h.state().dialog, Dialog::Rules(_)));
+    assert!(h.state().message.is_none());
+    assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
+    assert!(h.query_by_label("Selection includes geometry without a supported current net.").is_none());
+    assert!(h.query_by_label("Assigned classes").is_some());
+}

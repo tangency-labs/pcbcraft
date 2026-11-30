@@ -167,7 +167,7 @@ pub(super) fn selected_target(
                     unsupported = true;
                 }
             }
-            for item in own.net_labels().iter().filter(|item| schematic.net_labels.contains(&item.object_id())) {
+            for item in own.net_labels().iter().filter(|item| item.style.contact() && schematic.net_labels.contains(&item.object_id())) {
                 if let Some(target) = project
                     .net_class_target_for_endpoint(sheet, pcbcraft_engine::schematic::WireEndpoint::NetLabel(item.id))
                     .map_err(|error| error.to_string())?
