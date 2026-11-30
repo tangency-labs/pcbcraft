@@ -49,10 +49,10 @@ fn not_an_item(bytes: &[u8], error: &str) -> String {
             "This is a library manifest (library.json), not a library item. Add its folder in Parts Library with Add library to browse its items.".into()
         }
         Some(format) if format.starts_with("pcbcraft-footprint/") => {
-            "This is a published footprint, not an editable library item. To edit it, add its library in Parts Library, select the footprint and choose Edit.".into()
+            "This is a published footprint, not an editable library item. To edit it, add its library in Parts Library, select the footprint and choose Edit, or Edit copy if the library is read-only.".into()
         }
         Some(format) if format.starts_with("pcbcraft-symbol/") => {
-            "This is a published symbol, not an editable library item. To edit it, add its library in Parts Library, select the symbol and choose Edit.".into()
+            "This is a published symbol, not an editable library item. To edit it, add its library in Parts Library, select the symbol and choose Edit, or Edit copy if the library is read-only.".into()
         }
         Some(format) if format.starts_with("pcbcraft-") && format.len() <= 64 && format.bytes().all(|b| b.is_ascii_graphic()) => format!("This is a {format} file, not an editable library item (.pcitem.json)."),
         _ => format!("This file is not a PCBcraft library item (.pcitem.json): {error}"),
@@ -1525,8 +1525,13 @@ mod tests {
         let published = footprint::basic_components("resistor-0402").unwrap();
         let native = serde_json::to_value(&*published).unwrap();
         assert!(native["format"].as_str().unwrap().starts_with("pcbcraft-footprint/"));
-        assert!(decode(native).starts_with("This is a published footprint"));
-        assert!(decode(serde_json::json!({"format":"pcbcraft-symbol/8","id":"r"})).starts_with("This is a published symbol"));
+        let footprint = decode(native);
+        assert!(footprint.starts_with("This is a published footprint"), "{footprint}");
+        // Read-only sources offer Edit copy instead of Edit, so both messages name it.
+        assert!(footprint.ends_with("choose Edit, or Edit copy if the library is read-only."), "{footprint}");
+        let symbol = decode(serde_json::json!({"format":"pcbcraft-symbol/8","id":"r"}));
+        assert!(symbol.starts_with("This is a published symbol"), "{symbol}");
+        assert!(symbol.ends_with("choose Edit, or Edit copy if the library is read-only."), "{symbol}");
         assert_eq!(
             decode(serde_json::json!({"format":"pcbcraft-part/2"})),
             "This is a pcbcraft-part/2 file, not an editable library item (.pcitem.json)."

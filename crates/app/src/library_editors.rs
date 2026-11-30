@@ -45,7 +45,7 @@ pub(super) struct Editors {
     failed_open: Option<String>,
     /// The failed-open error the shell is currently showing, so the next library result can replace it.
     shown_open_error: Option<String>,
-    /// Set when a completed save, export or open writes a new notice that is not a failed open.
+    /// Set when a completed save, export, open or publication writes a new notice that is not a failed open.
     notice_written: bool,
 }
 #[derive(Debug)]
