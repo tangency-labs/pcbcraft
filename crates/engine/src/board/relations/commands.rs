@@ -409,6 +409,8 @@ impl Session {
         })
     }
 
+    /// Return the active prepared relation preview when the review slot holds one
+    /// whose base revision and snapshot identity still match this session.
     fn current_relation_preview(&self) -> Option<&Generic> {
         match &self.update_plan {
             Some(ReviewSlot::GenericPrepared(p)) if p.base.matches(self) => Some(p),

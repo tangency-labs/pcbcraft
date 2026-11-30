@@ -5572,6 +5572,9 @@ impl Session {
         Self::finalize_relations_with_contacts(previous, project, revision, input, None)
     }
 
+    /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
+    /// prepared snapshot, optionally reusing precomputed copper-contact islands from a
+    /// budgeted edit job instead of rebuilding them on the commit thread.
     fn finalize_relations_with_contacts(
         previous: Option<&Project>,
         project: &mut Project,

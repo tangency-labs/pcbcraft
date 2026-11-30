@@ -64,6 +64,7 @@ fn apply(s: &mut Session, report: &Value) {
     assert_eq!(bytes(s), encoded);
 }
 
+/// Verify remote net splits and net-ordinal reindexing do not mark an unchanged pre-existing short as newly affected.
 #[test]
 fn a_net_locality_remote_peer_and_ordinal_reindex_leave_existing_short_unmarked() {
     for reindex in [false, true] {
@@ -109,6 +110,7 @@ fn a_net_locality_remote_peer_and_ordinal_reindex_leave_existing_short_unmarked(
     }
 }
 
+/// Verify deleting a touching track marks the local island as affected while deleting a remote same-net branch does not.
 #[test]
 fn a_net_locality_vanished_contact_not_remote_same_net() {
     for touches in [false, true] {
@@ -145,6 +147,7 @@ fn a_net_locality_vanished_contact_not_remote_same_net() {
     }
 }
 
+/// Verify an explicit via whose net alias changes during a schematic split is marked electrically changed during ECO.
 #[test]
 fn a_net_locality_explicit_via_alias_changes_without_authored_copper_edit() {
     let mut s = routed_fixture();
@@ -182,6 +185,7 @@ fn a_net_locality_explicit_via_alias_changes_without_authored_copper_edit() {
     assert_eq!(run(&mut s, super::commands::LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
 }
 
+/// Verify reordering inner copper strata leaves pre-existing shorts unmarked while removing occupied layers marks them affected.
 #[test]
 fn a_net_locality_layer_reorder_is_not_membership_change() {
     use crate::board::{definition::CopperBinding, setup::BoardSetup};
@@ -476,6 +480,7 @@ fn a_net_locality_track_merge_of_duplicate_on_shorted_relation_island_is_refused
     }
 }
 
+/// Verify a native ECO pad move refuses with `affected_short` when lands collide and succeeds cleanly when kept clear.
 #[test]
 fn a_net_locality_native_eco_changed_land_short_and_clean_control() {
     for touches in [false, true] {
