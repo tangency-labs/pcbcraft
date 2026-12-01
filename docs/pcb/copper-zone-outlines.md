@@ -68,7 +68,8 @@ file and project revision unchanged.
 ## Filling and checking
 
 Fill runs automatically after committed board or electrical edits. **Layout →
-Board → Pour copper** explicitly recalculates it. The status bar shows active
+Board → Pour copper** explicitly recalculates it. Circular tracks participate
+as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes

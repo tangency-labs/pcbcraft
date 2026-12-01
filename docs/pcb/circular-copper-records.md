@@ -59,6 +59,11 @@ Via inspection resolves derived `net` and
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
 pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
 intents, PCB Layout shows an unsupported-geometry notice in place of the canvas.
+**Pour copper** can refill authored zones on an arc-bearing board. Fill clears
+foreign and unassigned arcs on their own copper layer and includes same-net
+arc contacts in the derived connectivity. It uses curved geometry and round
+end caps.
+
 Canvas picking and editing remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers, track width, electrical shorts and spacing

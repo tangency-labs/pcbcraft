@@ -31,6 +31,8 @@ struct WireFill {
     pads: Vec<((String, String), usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
+    #[serde(default)]
+    arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -146,6 +148,9 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         let mut diagnostics = None;
         let result = decode_documents(&documents).and_then(|project| {
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
+            if request.diagnostics.is_some() {
+                view.require_linear_copper()?;
+            }
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
                 diagnostics = Some(super::diagnostics(view, &BoardGeometry::new(view), rules));
@@ -194,6 +199,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
+        arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
     })
 }
@@ -252,12 +258,19 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
         || wire.vias.keys().copied().collect::<BTreeSet<_>>() != view.vias().iter().map(|via| via.id).collect()
+        || wire.arcs.keys().copied().collect::<BTreeSet<_>>() != view.arc_tracks().iter().map(|arc| arc.id).collect()
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
-    // Fill refuses circular copper before calculating, so its islands never contain arcs.
-    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: BTreeMap::new() };
-    if copper.pads.values().chain(copper.tracks.values()).chain(copper.vias.values()).any(|index| *index >= wire.members.len()) {
+    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    if copper
+        .pads
+        .values()
+        .chain(copper.tracks.values())
+        .chain(copper.vias.values())
+        .chain(copper.arcs.values())
+        .any(|index| *index >= wire.members.len())
+    {
         return Err("Invalid fill worker copper membership.".into());
     }
     Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })

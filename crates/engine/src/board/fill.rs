@@ -16,6 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod arcs;
 mod cache;
 mod cuts;
 mod templates;
@@ -137,7 +138,7 @@ fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, Strin
 /// Resolve raw intended memberships against current persistent terminals. An accepted net
 /// containing missing or competing terminal identities stays unknown, rather than being
 /// silently assigned the first name or UUID found on its copper island.
-fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
+fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
     let project = view.project();
     let current = project.persistent_terminal_nets().map_err(|e| e.to_string())?;
     let mut membership = BTreeMap::<usize, Option<Uuid>>::new();
@@ -177,6 +178,12 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
             })
             .or_insert(Some(id));
     }
+    Ok(membership)
+}
+
+/// Pair each linear copper obstacle with its fill net and effective clearance.
+fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
+    let membership = persistent_memberships(view)?;
     let class_rules = super::class_rules::NetRules::new(view, view.effective_rules()).map_err(|e| e.to_string())?;
     let pads: BTreeSet<_> = geometry.lands.iter().map(|land| format!("{}:{}", land.key.0, land.key.1)).collect();
     Ok(geometry
@@ -218,7 +225,7 @@ fn zone_fill(
     view: BoardView<'_>,
     zone: &Zone,
     board: &Regions,
-    objects: &[Obstacle],
+    (objects, arcs): (&[Obstacle], &[arcs::ArcObstacle]),
     fill: &mut Fill,
     memo: &Memo,
     canceled: Option<&AtomicBool>,
@@ -227,7 +234,7 @@ fn zone_fill(
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = Regions::polygon(&zone.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
     let inset = board.offset(-(rules.edge_clearance_nm + CLEARANCE_RESERVE_NM)).map_err(|e| e.to_string())?;
-    let base = clip(&outline, &inset, Operation::Intersection)?;
+    let base = clip(&outline, &inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
     for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
@@ -235,6 +242,13 @@ fn zone_fill(
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
         if bounds.is_some_and(|b| near(b, other.object.contour.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::physical(&other.object.contour, margin, memo)?);
+        }
+    }
+    for arc in arcs.iter().filter(|arc| arc.layer == zone.layer && arc.net != Some(zone.net)) {
+        check_cancel(canceled)?;
+        let margin = clearance.max(arc.clearance_nm + CLEARANCE_RESERVE_NM);
+        if bounds.is_some_and(|b| near(b, arc.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
+            cuts.push(Keepout::plane(arc.exclusion(margin)?));
         }
     }
     for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net) {
@@ -292,7 +306,7 @@ fn zone_fill(
             Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
         }
     };
-    let material = cuts.subtract(base, canceled)?;
+    let material = cuts.subtract(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
     for island in material.islands() {
@@ -310,16 +324,26 @@ fn zone_fill(
             // For boundary/partial contacts keep the exact positive-area intersection test.
             if island.contains(center).map_err(|e| e.to_string())? == Some(true)
                 || (island.may_intersect_box(object.object.contour.bounds()).map_err(|e| e.to_string())?
-                    && !clip(&island, &region(&object.object.contour, 0)?, Operation::Intersection)?.is_empty())
+                    && !clip(&island, &region(&object.object.contour, 0)?, Operation::Intersection)
+                        .map_err(|err| format!("contact with {}: {err}", object.object.name))?
+                        .is_empty())
             {
                 contacts.push(index);
+            }
+        }
+        for arc in
+            arcs.iter().filter(|arc| arc.layer == zone.layer && arc.net == Some(zone.net) && near(bounds, arc.bounds(), cuts::BOUND_RESERVE_NM))
+        {
+            check_cancel(canceled)?;
+            if arc.contacts(&island).map_err(|err| format!("Arc {} contact: {err}", arc.id))? {
+                contacts.push(arc.node);
             }
         }
         let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
         if area_nm2 < zone.options.min_island_area_nm2 as f64 {
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::MinimumArea, area_nm2, bounds_nm: bounds });
-            let items: Vec<_> = contacts.iter().filter(|i| objects[**i].pad).map(|i| objects[*i].object.name.clone()).collect();
+            let items: Vec<_> = contacts.iter().filter_map(|i| objects.get(*i).filter(|o| o.pad).map(|o| o.object.name.clone())).collect();
             if !items.is_empty() {
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
@@ -351,14 +375,21 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
 /// operations. Aborted calculations return no partial physical connectivity or display mesh.
 fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
-    view.require_linear_copper()?;
+    view.require_no_teardrops()?;
     let lands = super::track::lands(view);
     let (copper, members) = super::track::islands(&lands, view.tracks(), view.vias());
-    let geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
+    let mut geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
+    let (copper, members, roots, arcs) = if view.arc_tracks().is_empty() {
+        (copper, members, None, Vec::new())
+    } else {
+        let prepared = arcs::prepare(view, &mut geometry)?;
+        (prepared.copper, prepared.members, Some(prepared.roots), prepared.obstacles)
+    };
+    let root = |node: usize| roots.as_ref().map_or_else(|| geometry.items[node].island, |roots| roots[node]);
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     if view.zones().is_empty() {
-        join_contacts(&geometry, &mut fill, canceled)?;
+        join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
     let board = board_region(view)?;
@@ -376,18 +407,19 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 items: Vec::new(),
             });
         } else {
-            let result = zone_fill(view, zone, &board, &objects, &mut fill, &memo, canceled)?;
+            let result =
+                zone_fill(view, zone, &board, (&objects, &arcs), &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);
     }
-    join_contacts(&geometry, &mut fill, canceled)?;
+    join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
 }
 
 /// Merge physical roots through actual retained fill regions, including overlaps between
 /// zones. Each region is its own node; sharing a zone UUID alone never joins disconnected islands.
-fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&AtomicBool>) -> Result<(), String> {
+fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fill: &mut Fill, canceled: Option<&AtomicBool>) -> Result<(), String> {
     let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
     let base = fill.members.len();
     let mut parent: Vec<_> = (0..base + islands.len()).collect();
@@ -405,22 +437,26 @@ fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&At
     }
     // Preserve existing direct-pad physical contacts as well as legacy routed roots. The
     // fill's node membership can then serve the same short checker without a second contact pass.
-    for nodes in &geometry.members {
+    for nodes in members {
         if let Some(first) = nodes.first() {
             for other in &nodes[1..] {
-                join(&mut parent, geometry.items[*first].island, geometry.items[*other].island);
+                join(&mut parent, island_of(*first), island_of(*other));
             }
         }
     }
     for (index, (_, island)) in islands.iter().enumerate() {
         for object in &island.contacts {
-            join(&mut parent, base + index, geometry.items[*object].island);
+            join(&mut parent, base + index, island_of(*object));
         }
     }
     for i in 0..islands.len() {
         for j in i + 1..islands.len() {
             check_cancel(canceled)?;
-            if islands[i].0.layer == islands[j].0.layer && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)?.is_empty() {
+            if islands[i].0.layer == islands[j].0.layer
+                && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)
+                    .map_err(|err| format!("Join zones {} and {}: {err}", islands[i].0.id, islands[j].0.id))?
+                    .is_empty()
+            {
                 join(&mut parent, base + i, base + j);
             }
         }
@@ -431,7 +467,9 @@ fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&At
         let next = canonical.len();
         canonical.entry(*root).or_insert(next);
     }
-    for value in fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()) {
+    for value in
+        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    {
         *value = canonical[&roots[*value]];
     }
     let mut merged = vec![Vec::new(); canonical.len()];

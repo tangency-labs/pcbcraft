@@ -998,3 +998,57 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     incomplete.insert(path, serde_json::to_vec(&incomplete_board).unwrap());
     assert!(decode_documents(&incomplete).unwrap_err().contains("required in pcbcraft-board/59"));
 }
+
+/// A pour clears unknown arcs on its layer and keeps same-net arc membership through the worker.
+#[test]
+fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
+    use super::super::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let mut s = fixture(Connection::Solid, 0);
+    let [front, back] = copper_layers(&s).try_into().unwrap();
+    let anchor = view(&s).ratsnest().unwrap().lines[0].from.clone();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = |id, layer, start: Point| ArcTrack {
+        id: Uuid::from_u128(id),
+        layer,
+        width_nm: 200_000,
+        center: p(start.x_nm, start.y_nm + 2_000_000),
+        start,
+        end: p(start.x_nm + 2_000_000, start.y_nm + 2_000_000),
+        direction: Direction::Clockwise,
+    };
+    let own = arc(1, front, anchor.position);
+    let foreign = arc(2, front, p(8_000_000, 12_000_000));
+    let opposite = arc(3, back, p(14_000_000, 12_000_000));
+    let target = view(&s).target;
+    s.apply(SET_ARCS, &json!({"arcs":[own,foreign,opposite],"board":target.board,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let native = compute(v).unwrap();
+    let area_has = |at| native.zones[0].islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    let pad = (anchor.footprint.clone(), anchor.pad.number.as_str().to_owned());
+    assert_eq!(native.copper.arcs[&Uuid::from_u128(1)], native.copper.pads[&pad]);
+    let own_node = super::super::track::lands(v).len() + v.tracks().len() + v.vias().len();
+    assert!(native.zones[0].islands.iter().any(|island| island.contacts.contains(&own_node)));
+    assert_ne!(native.copper.arcs[&Uuid::from_u128(2)], native.copper.pads[&pad]);
+    assert!(!area_has([8_000_000, 12_000_000]));
+    assert!(!area_has([8_000_000, 11_800_000]));
+    assert!(area_has([8_000_000, 11_600_000]));
+    assert!(area_has([14_000_000, 12_000_000]));
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let accepted = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
+    let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
+    corrupted["result"]["Ok"]["arcs"] = json!({});
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&corrupted.to_string()).is_err());
+    let revision = s.revision();
+    let poured = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(poured["zone_fill"]["result"]["state"], "ready");
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(s.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(revision, s.revision());
+}
