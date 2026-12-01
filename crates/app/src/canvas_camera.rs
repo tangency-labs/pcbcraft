@@ -322,7 +322,7 @@ impl Camera {
         board: pcbcraft_engine::board::view::BoardView<'_>,
         selection: &pcbcraft_engine::board::clipboard::BoardSelection,
     ) -> bool {
-        // Only the selected placements are resolved; unrelated footprints cost nothing.
+        // Only the selected placements and drawings are resolved; unrelated ones cost nothing.
         let footprints = board.footprints_for_ids(&selection.footprints).flat_map(board_extent);
         let tracks = board
             .tracks()
@@ -331,7 +331,7 @@ impl Camera {
             .flat_map(|track| [track.start, track.end].into_iter().flat_map(|end| extents(end, (track.width_nm + 1) / 2)));
         let vias = board.vias().iter().filter(|via| selection.vias.contains(&via.id)).flat_map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
-        let drawings = board.drawings().into_iter().filter(|drawing| selection.drawings.contains(&drawing.id)).flat_map(|drawing| {
+        let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
             drawing.points.into_iter().flat_map(move |point| extents(point, half))
         });
