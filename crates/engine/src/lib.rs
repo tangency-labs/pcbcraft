@@ -2422,6 +2422,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[13],
     library::sources::COMMANDS[14],
     library::sources::COMMANDS[15],
+    library::sources::COMMANDS[16],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4040,6 +4041,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::PARSE_QUANTITY
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
