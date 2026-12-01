@@ -8,7 +8,6 @@
 //! internal via with an explicit net assignment or a test-point mark are kept and
 //! reported in the result.
 use super::*;
-use std::collections::VecDeque;
 
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -297,6 +296,19 @@ impl IslandContext<'_> {
         let mut uf = UnionFind::new(track_port_base + 2 * n_tracks);
         let mut interior: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n_tracks];
 
+        // Separate copper groups of one per-layer padstack share one plated barrel,
+        // matching `IslandBuilder::join_plated_lands`.
+        let mut pad_key_port: BTreeMap<&(String, String), usize> = BTreeMap::new();
+        for (local_pi, &li) in island_lands.iter().enumerate() {
+            if let Some(land) = lands.get(li) {
+                if let Some(&first_port) = pad_key_port.get(&land.key) {
+                    uf.union(first_port, local_pi);
+                } else {
+                    pad_key_port.insert(&land.key, local_pi);
+                }
+            }
+        }
+
         let pairs = collect_contact_pairs(&contours, &bounds, &layers);
         for (i, j) in pairs {
             // Ensure i < j (already true from collect_contact_pairs).
@@ -485,20 +497,12 @@ impl IslandContext<'_> {
 
         let mut outcome = IslandOutcome::default();
 
-        // Connectivity before this route: a chain that already had a parallel old path was a
-        // deliberate ring, not copper the new route replaced, so it is never removed.
-        let mut old_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
-        for (ei, edge) in edges.iter().enumerate().filter(|(_, edge)| !edge.is_added) {
-            if let Some(list) = old_adj.get_mut(edge.u) {
-                list.push((ei, edge.v));
-            }
-            if let Some(list) = old_adj.get_mut(edge.v) {
-                list.push((ei, edge.u));
-            }
-        }
+        // Connectivity before this route: an old edge that already belonged to a multi-edge
+        // biconnected block was part of a pre-existing ring, not copper the new route replaced,
+        // so it is never removed. Computing bridge flags once avoids per-chain BFS traversals.
+        let is_old_bridge = old_bridge_flags(verts.len(), &edges);
 
         loop {
-            let blocks = biconnected_blocks(verts.len(), &edges);
             let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
             for (ei, edge) in edges.iter().enumerate() {
                 if !edge.removed {
@@ -510,8 +514,9 @@ impl IslandContext<'_> {
                     }
                 }
             }
+            let blocks = biconnected_blocks(verts.len(), &adj);
 
-            let mut eligible: Vec<Chain> = Vec::new();
+            let mut chosen_chains: Vec<Chain> = Vec::new();
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
             let mut blocked_locked: Vec<Uuid> = Vec::new();
 
@@ -520,15 +525,15 @@ impl IslandContext<'_> {
                     continue;
                 }
                 let chains = self.extract_old_chains(&block, &verts, &edges, &adj, &sub_edge_count);
+                let mut block_eligible: Vec<Chain> = Vec::new();
                 for chain in chains {
                     if !chain.atomic {
                         continue;
                     }
-                    // Only a chain the new route alone duplicates is a candidate; a side of a
-                    // pre-existing ring is kept as a ring, never reported as narrower or locked.
-                    if !still_connected_without(verts.len(), &adj, chain.u, chain.v, &chain.edge_indices)
-                        || still_connected_without(verts.len(), &old_adj, chain.u, chain.v, &chain.edge_indices)
-                    {
+                    // Every chain inside an `added`-containing biconnected block has an alternate
+                    // path in `adj` without it. Skip chains that already lay in a pre-existing old
+                    // ring so rings keep both sides and are never reported as narrower or locked.
+                    if chain.u == chain.v || !chain.edge_indices.iter().all(|&ei| is_old_bridge.get(ei).copied().unwrap_or(false)) {
                         continue;
                     }
                     if !chain.locked_ids.is_empty() {
@@ -543,31 +548,36 @@ impl IslandContext<'_> {
                         }
                         continue;
                     }
-                    eligible.push(chain);
+                    block_eligible.push(chain);
+                }
+                // Distinct biconnected blocks are edge-disjoint and share at most a cut vertex,
+                // so removing the winning chain from each block in one pass is independent.
+                if let Some(best) = block_eligible.into_iter().max_by(|a, b| a.length_nm.cmp(&b.length_nm).then_with(|| b.min_id.cmp(&a.min_id))) {
+                    chosen_chains.push(best);
                 }
             }
 
-            let best = eligible.into_iter().max_by(|a, b| a.length_nm.cmp(&b.length_nm).then_with(|| b.min_id.cmp(&a.min_id)));
-
-            let Some(chosen) = best else {
+            if chosen_chains.is_empty() {
                 outcome.kept_locked.extend(blocked_locked);
                 outcome.kept_narrower.extend(blocked_narrower);
                 break;
-            };
+            }
 
-            for &ei in &chosen.edge_indices {
-                if let Some(edge) = edges.get_mut(ei) {
-                    edge.removed = true;
+            for chosen in chosen_chains {
+                for &ei in &chosen.edge_indices {
+                    if let Some(edge) = edges.get_mut(ei) {
+                        edge.removed = true;
+                    }
                 }
-            }
-            for &lt in &chosen.track_locals {
-                if let Some(track) = island_tracks.get(lt).and_then(|&ti| tracks.get(ti)) {
-                    outcome.removed_tracks.insert(track.id);
+                for &lt in &chosen.track_locals {
+                    if let Some(track) = island_tracks.get(lt).and_then(|&ti| tracks.get(ti)) {
+                        outcome.removed_tracks.insert(track.id);
+                    }
                 }
-            }
-            for &lv in &chosen.via_locals {
-                if let Some(via) = island_vias.get(lv).and_then(|&vi| vias.get(vi)) {
-                    outcome.removed_vias.insert(via.id);
+                for &lv in &chosen.via_locals {
+                    if let Some(via) = island_vias.get(lv).and_then(|&vi| vias.get(vi)) {
+                        outcome.removed_vias.insert(via.id);
+                    }
                 }
             }
         }
@@ -786,21 +796,33 @@ fn track_length_nm(track: &Track) -> u128 {
     dx.hypot(dy).round() as u128
 }
 
-/// Iterative Tarjan's biconnected components over active edges, handling parallel edges
-/// via `parent_edge` tracking. Each returned block is a list of edge indices.
-fn biconnected_blocks(n_verts: usize, edges: &[Edge]) -> Vec<Vec<usize>> {
-    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
-    for (ei, edge) in edges.iter().enumerate() {
-        if !edge.removed {
-            if let Some(list) = adj.get_mut(edge.u) {
-                list.push((ei, edge.v));
-            }
-            if let Some(list) = adj.get_mut(edge.v) {
-                list.push((ei, edge.u));
-            }
+/// Mark every old (non-added) edge that is a bridge in the pre-route graph: an old edge in a
+/// single-edge biconnected block had no alternate old path before the new route arrived.
+fn old_bridge_flags(n_verts: usize, edges: &[Edge]) -> Vec<bool> {
+    let mut old_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
+    for (ei, edge) in edges.iter().enumerate().filter(|(_, edge)| !edge.is_added) {
+        if let Some(list) = old_adj.get_mut(edge.u) {
+            list.push((ei, edge.v));
+        }
+        if let Some(list) = old_adj.get_mut(edge.v) {
+            list.push((ei, edge.u));
         }
     }
+    let mut flags = vec![false; edges.len()];
+    for block in biconnected_blocks(n_verts, &old_adj) {
+        if block.len() == 1
+            && let Some(&ei) = block.first()
+            && let Some(slot) = flags.get_mut(ei)
+        {
+            *slot = true;
+        }
+    }
+    flags
+}
 
+/// Iterative Tarjan's biconnected components over `adj`, handling parallel edges
+/// via `parent_edge` tracking. Each returned block is a list of edge indices.
+fn biconnected_blocks(n_verts: usize, adj: &[Vec<(usize, usize)>]) -> Vec<Vec<usize>> {
     let mut disc: Vec<usize> = vec![0; n_verts];
     let mut low: Vec<usize> = vec![0; n_verts];
     let mut timer = 0usize;
@@ -886,36 +908,4 @@ fn biconnected_blocks(n_verts: usize, edges: &[Edge]) -> Vec<Vec<usize>> {
     }
 
     blocks
-}
-
-/// Verify that `start` and `goal` remain connected in `adj` when every edge in `skip` is absent.
-fn still_connected_without(n_verts: usize, adj: &[Vec<(usize, usize)>], start: usize, goal: usize, skip: &[usize]) -> bool {
-    if start == goal {
-        return true;
-    }
-    let skip_set: BTreeSet<usize> = skip.iter().copied().collect();
-    let mut seen = vec![false; n_verts];
-    let mut queue = VecDeque::new();
-    if let Some(slot) = seen.get_mut(start) {
-        *slot = true;
-    }
-    queue.push_back(start);
-    while let Some(u) = queue.pop_front() {
-        let Some(neighbors) = adj.get(u) else { continue };
-        for &(ei, v) in neighbors {
-            if skip_set.contains(&ei) {
-                continue;
-            }
-            if v == goal {
-                return true;
-            }
-            if let Some(slot) = seen.get_mut(v)
-                && !*slot
-            {
-                *slot = true;
-                queue.push_back(v);
-            }
-        }
-    }
-    false
 }

@@ -560,3 +560,176 @@ fn loop_flags_with_displacements_are_refused() {
         }
     }
 }
+
+/// Through-hole pads with per-layer padstacks split into separate `Land` groups with disjoint
+/// layers. Re-routing on the opposite layer must still recognize the shared plated barrel and
+/// remove the redundant old path.
+#[test]
+fn per_layer_padstack_loop_is_removed_across_layers() {
+    use crate::board::definition::CopperBinding;
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+
+    // Convert two pads on ACCEPTED into plated through-hole pads with an opposite-side copper
+    // override so `split_lands` emits layer-disjoint `Land` entries sharing each pad's key.
+    let targets: Vec<(String, String, Point)> = {
+        let view = tests::view(&s);
+        let mut pads: Vec<_> = view
+            .footprints()
+            .flat_map(|f| {
+                let fid = f.id.clone();
+                f.pads.into_iter().filter(|p| p.net.as_deref() == Some("ACCEPTED")).map(move |p| (fid.clone(), p.number, p.center))
+            })
+            .collect();
+        pads.sort_by_key(|(_, _, p)| (p.x_nm, p.y_nm));
+        pads
+    };
+    assert!(targets.len() >= 2);
+    for (footprint, pad_number, _) in &targets[..2] {
+        let mut props = tests::view(&s).pad_properties(footprint, pad_number).unwrap().default.clone();
+        props.copper = CopperBinding::AllCopper;
+        props.width_nm = 400_000;
+        props.height_nm = 400_000;
+        props.shape = PadShape::Circle;
+        props.corner_radius_nm = 0;
+        props.drill_nm = Some(200_000);
+        props.plated_slot = None;
+        props.opposite_copper = None;
+        props.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Opposite,
+                feature: LayerFeature::Shape {
+                    land: OffsetLand {
+                        geometry: LandGeometry { width_nm: 460_000, height_nm: 460_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                        offset: Point { x_nm: 0, y_nm: 0 },
+                    },
+                },
+            }],
+            ..PadStack::default()
+        }));
+        s.apply(SET_PAD_PROPERTIES, &json!({"footprint": footprint, "pad": pad_number, "properties": props, "expected_revision": s.revision()}))
+            .unwrap();
+    }
+
+    let (a, b) = (targets[0].2, targets[1].2);
+    let lands = super::lands(tests::view(&s));
+    assert!(lands.iter().filter(|l| l.key == (targets[0].0.clone(), targets[0].1.clone())).count() >= 2);
+
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
+    let old_tracks = all_tracks(&s);
+    assert_eq!(old_tracks.len(), 3);
+    let groups_before = pad_groups(&s);
+
+    let reply = reroute(&mut s, back, DEFAULT_WIDTH_NM, &detour(a, b, -6 * MM), false);
+    assert_eq!(reply["changed"], true, "{reply}");
+    assert_eq!(reply["removed_tracks"], json!(old_tracks));
+    assert_eq!(pad_groups(&s), groups_before);
+    for id in &old_tracks {
+        assert!(!all_tracks(&s).contains(id));
+    }
+}
+
+/// A read-only session refuses both `remove_loops` and `dry_run` on `pcb.add_tracks` before
+/// validating or changing board state.
+#[test]
+fn read_only_session_refuses_loop_removal_and_dry_run_without_mutating() {
+    let mut editor = tests::routed_fixture();
+    let front = tests::copper_layers(&editor)[0];
+    let pads = accepted_pads(&editor);
+    let (a, b) = (pads[0], pads[1]);
+    add(&mut editor, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
+
+    let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
+    ro.open_snapshot(editor.snapshot().unwrap());
+    let before = ro.snapshot().unwrap();
+    let revision = ro.revision();
+
+    for (remove_loops, dry_run) in [(true, false), (true, true), (false, true)] {
+        let params = json!({
+            "board": board(&ro),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, -6 * MM),
+            "remove_loops": remove_loops,
+            "dry_run": dry_run,
+            "expected_revision": revision,
+        });
+        assert!(matches!(ro.execute(ADD_TRACKS, &params), Err(CommandError::OutOfScope { .. })));
+        assert!(std::sync::Arc::ptr_eq(&before, &ro.snapshot().unwrap()));
+        assert_eq!(ro.revision(), revision);
+    }
+}
+
+/// Scale regression: on a single island combining a large pre-existing ring ladder and a
+/// multi-bend old path crossed repeatedly by a new straight route, loop removal removes every
+/// newly redundant loop in linear graph passes while keeping the pre-existing rings intact.
+#[test]
+fn large_island_pre_existing_ring_and_serpentine_loops_stay_fast() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let w = 100_000i64;
+
+    // Build a 100-rung pre-existing ladder of rings attached at pad `a` (302 segments).
+    let rung_step = 1_000_000i64;
+    let base_y = 20 * MM;
+    let top_y = 22 * MM;
+    let mut lower_rail = vec![a, at(a.x_nm, base_y)];
+    let mut upper_rail = vec![at(a.x_nm, base_y), at(a.x_nm, top_y)];
+    for i in 1..=100i64 {
+        lower_rail.push(at(a.x_nm + i * rung_step, base_y));
+        upper_rail.push(at(a.x_nm + i * rung_step, top_y));
+    }
+    add(&mut s, front, w, &lower_rail);
+    add(&mut s, front, w, &upper_rail);
+    for i in 1..=100i64 {
+        let x = a.x_nm + i * rung_step;
+        add(&mut s, front, w, &[at(x, base_y), at(x, top_y)]);
+    }
+    let ring_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+    assert_eq!(ring_tracks.len(), 302);
+
+    // Build a 40-lobe serpentine old path from `a` to `b` along y = -10 mm with 1 mm pitch
+    // (10x the track width) so a straight re-route along y = -10 mm creates 40 clean loops.
+    let line_y = -10 * MM;
+    let lobes = 40i64;
+    let pitch = 1_000_000i64;
+    let mut serpentine = vec![a, at(a.x_nm, line_y)];
+    for i in 0..lobes {
+        let x0 = a.x_nm + i * pitch;
+        let x1 = x0 + pitch;
+        let peak_y = if i % 2 == 0 { line_y - 2 * MM } else { line_y + 2 * MM };
+        serpentine.push(at(x0 + pitch / 4, peak_y));
+        serpentine.push(at(x0 + (3 * pitch) / 4, peak_y));
+        serpentine.push(at(x1, line_y));
+    }
+    serpentine.push(at(a.x_nm + lobes * pitch, -14 * MM));
+    serpentine.push(at(b.x_nm, -14 * MM));
+    serpentine.push(b);
+    add(&mut s, front, w, &serpentine);
+    let groups_before = pad_groups(&s);
+
+    // Re-route straight along y = -10 mm across all 40 lobe junctions.
+    let mut straight = vec![at(a.x_nm, line_y)];
+    for i in 1..=lobes {
+        straight.push(at(a.x_nm + i * pitch, line_y));
+    }
+
+    let start = std::time::Instant::now();
+    let reply = reroute(&mut s, front, w, &straight, false);
+    let elapsed = start.elapsed();
+    eprintln!("large_island_loop_removal_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
+
+    assert_eq!(reply["changed"], true, "{reply}");
+    let removed: BTreeSet<Uuid> = serde_json::from_value(reply["removed_tracks"].clone()).unwrap();
+    assert_eq!(removed.len(), (lobes * 3) as usize, "expected all 120 lobe segments removed, got {}", removed.len());
+    for id in &ring_tracks {
+        assert!(!removed.contains(id), "pre-existing ring segment {id} must not be removed");
+        assert!(all_tracks(&s).contains(id), "pre-existing ring segment {id} disappeared");
+    }
+    assert_eq!(pad_groups(&s), groups_before);
+}
