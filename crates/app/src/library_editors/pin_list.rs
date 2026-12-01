@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const DIALOG_WIDTH: f32 = 980.0;
 /// Minimum widths of the columns in [`HEADERS`], so headings and values such as `-12.7` stay whole.
 const MIN_WIDTHS: [f32; 9] = [56.0, 72.0, 96.0, 124.0, 104.0, 96.0, 88.0, 72.0, 72.0];
+/// The Unit filter's key for all units; unit IDs never contain `*`.
+const ALL_UNITS: &str = "*";
 /// Width of the Unit label and its dropdown above the table.
 const UNIT_FILTER_WIDTH: f32 = 260.0;
 /// Height of the scrolling table area.
@@ -54,10 +56,18 @@ const TYPE_LABELS: [&str; 11] = [
     "No connect",
 ];
 const STYLES: [PinStyle; 4] = [PinStyle::Line, PinStyle::Inverted, PinStyle::Clock, PinStyle::InvertedClock];
+/// Live MCP option names of [`STYLES`], as the native format spells them.
+const STYLE_KEYS: [&str; 4] = ["line", "inverted", "clock", "inverted_clock"];
 const STYLE_LABELS: [&str; 4] = ["Line", "Inverted", "Clock", "Inverted clock"];
 const ORIENTATIONS: [PinOrientation; 4] = [PinOrientation::Right, PinOrientation::Down, PinOrientation::Left, PinOrientation::Up];
+/// Live MCP option names of [`ORIENTATIONS`], as the native format spells them.
+const ORIENTATION_KEYS: [&str; 4] = ["right", "down", "left", "up"];
 const ORIENTATION_LABELS: [&str; 4] = ["Right", "Down", "Left", "Up"];
 /// Column headers; the first is the unit, shown only for symbols with more than one unit.
+/// Live MCP target names of the columns in [`HEADERS`].
+const COLUMN_KEYS: [&str; 9] = ["unit", "number", "name", "type", "style", "orientation", "length", "x", "y"];
+/// Live MCP target prefix of the pin table, matching its form's `primary` and `cancel` targets.
+const HANDLE: &str = "library_pin_list";
 const HEADERS: [&str; 9] = ["Unit", "Number", "Name", "Electrical type", "Style", "Orientation", "Length (mm)", "X (mm)", "Y (mm)"];
 
 /// One editable pin row. Lengths and coordinates stay as typed text until OK parses them.
@@ -439,22 +449,27 @@ impl Row {
     ///
     /// A click anywhere in a cell starts editing it; a dropdown opens its list at once. A text
     /// field ends the edit when it loses focus, a dropdown when an option is picked or its list
-    /// closes. The unit column is never edited here. Returns the new
+    /// closes. The unit column is never edited here. The cell is the live MCP target
+    /// `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns the new
     /// edit state for the table.
     fn draw_cell(&mut self, ui: &mut Ui, column: usize, editing: bool, opened: bool) -> Option<bool> {
+        let handle = format!("{HANDLE}:pin-{}:{}", self.key, COLUMN_KEYS[column]);
         if !editing {
-            let clicked = library_workspace::cell_value(ui, self.cell(column), HEADERS[column], self.invalid(column));
+            let clicked = library_workspace::cell_value(ui, self.cell(column), HEADERS[column], self.invalid(column), &handle);
             return (clicked && column != 0).then_some(true);
         }
         let id = ("library_pin_list_cell", self.key, column);
-        let choice = |ui: &mut Ui, value: &mut usize, labels: &[&str]| match library_workspace::cell_choice(ui, id, value, labels, opened) {
-            library_workspace::ChoiceCell::Open => None,
-            library_workspace::ChoiceCell::Picked | library_workspace::ChoiceCell::Dismissed => Some(false),
+        let choice = |ui: &mut Ui, value: &mut usize, keys: &[&str], labels: &[&str]| {
+            let options: Vec<(&str, &str)> = keys.iter().copied().zip(labels.iter().copied()).collect();
+            match library_workspace::cell_choice(ui, id, value, &options, opened, &handle) {
+                library_workspace::ChoiceCell::Open => None,
+                library_workspace::ChoiceCell::Picked | library_workspace::ChoiceCell::Dismissed => Some(false),
+            }
         };
         match column {
-            3 => choice(ui, &mut self.electrical_type, &TYPE_LABELS),
-            4 => choice(ui, &mut self.style, &STYLE_LABELS),
-            5 => choice(ui, &mut self.orientation, &ORIENTATION_LABELS),
+            3 => choice(ui, &mut self.electrical_type, &TYPES.map(ElectricalType::as_str), &TYPE_LABELS),
+            4 => choice(ui, &mut self.style, &STYLE_KEYS, &STYLE_LABELS),
+            5 => choice(ui, &mut self.orientation, &ORIENTATION_KEYS, &ORIENTATION_LABELS),
             _ => {
                 let value = match column {
                     1 => &mut self.number,
@@ -463,7 +478,7 @@ impl Row {
                     7 => &mut self.x,
                     _ => &mut self.y,
                 };
-                library_workspace::cell_field(ui, value, opened).lost_focus().then_some(false)
+                library_workspace::cell_field(ui, value, opened, &handle).lost_focus().then_some(false)
             }
         }
     }
@@ -532,7 +547,7 @@ impl PcbApp {
         let mut resorted = false;
         let mut added = false;
         let mut delete = None;
-        let form = pcbcraft_chrome::catalog::property_form_enabled(ctx, "library_pin_list", "Pin table", DIALOG_WIDTH, "OK", true, |ui| {
+        let form = pcbcraft_chrome::catalog::property_form_enabled(ctx, HANDLE, "Pin table", DIALOG_WIDTH, "OK", true, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Pins: {count}"));
                 ui.add_space(tokens.space_12);
@@ -546,20 +561,28 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 if several_units {
-                    let mut value = draft.unit_filter.and_then(|index| draft.units.get(index)).cloned().unwrap_or_default();
-                    let options: Vec<(&str, String)> =
-                        std::iter::once(("", "All units".to_owned())).chain(draft.units.iter().map(|unit| (unit.as_str(), unit.clone()))).collect();
+                    let mut value = draft.unit_filter.and_then(|index| draft.units.get(index)).cloned().unwrap_or_else(|| ALL_UNITS.to_owned());
+                    let options: Vec<(&str, String)> = std::iter::once((ALL_UNITS, "All units".to_owned()))
+                        .chain(draft.units.iter().map(|unit| (unit.as_str(), unit.clone())))
+                        .collect();
                     ui.allocate_ui(egui::vec2(UNIT_FILTER_WIDTH, tokens.control_height), |ui| {
-                        pcbcraft_chrome::properties::choice(ui, "Unit", "library_pin_list_unit", &mut value, &options);
+                        pcbcraft_chrome::properties::named_choice(
+                            ui,
+                            "Unit",
+                            "library_pin_list_unit",
+                            &mut value,
+                            &options,
+                            &format!("{HANDLE}:unit"),
+                        );
                     });
                     draft.unit_filter = draft.units.iter().position(|unit| *unit == value);
                     ui.add_space(tokens.space_12);
                 }
-                copy = controls::bounded_button(ui, "copy", "Copy CSV", 96.0, true).clicked();
+                copy = controls::form_button(ui, true, "Copy CSV", format!("{HANDLE}:copy")).clicked();
                 if !IN_BROWSER {
-                    save = controls::bounded_button(ui, "save", "Save CSV…", 96.0, !draft.is_exporting()).clicked();
+                    save = controls::form_button(ui, !draft.is_exporting(), "Save CSV…", format!("{HANDLE}:save")).clicked();
                 }
-                import = controls::bounded_button(ui, "import", "Import…", 86.0, true).clicked();
+                import = controls::form_button(ui, true, "Import…", format!("{HANDLE}:import")).clicked();
             });
             let first = if several_units { 0 } else { 1 };
             let headers: Vec<(&str, f32)> = (first..HEADERS.len()).map(|column| (HEADERS[column], MIN_WIDTHS[column])).collect();
@@ -573,7 +596,13 @@ impl PcbApp {
             let rows = &mut draft.rows;
             let output = library_workspace::edit_table(
                 ui,
-                library_workspace::EditTable { id: "library_pin_list_table", headers: &headers, height: TABLE_HEIGHT, add_label: "Add pin" },
+                library_workspace::EditTable {
+                    id: "library_pin_list_table",
+                    headers: &headers,
+                    height: TABLE_HEIGHT,
+                    add_label: "Add pin",
+                    handle: HANDLE,
+                },
                 &mut draft.sort,
                 &keys,
                 |ui, row, col| {

@@ -138,6 +138,11 @@ impl Editors {
     pub(crate) fn shows_pin_types(&self, id: u64) -> Option<bool> {
         self.documents.get(&id).map(|doc| doc.show_pin_types)
     }
+    /// The current item of a definition document, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn document_snapshot(&self, id: u64) -> Option<std::sync::Arc<Item>> {
+        self.documents.get(&id).map(|doc| doc.session.snapshot())
+    }
     #[cfg(not(target_arch = "wasm32"))]
     /// Retain a host-confirmed destination suggestion on the owning part document.
     pub(crate) fn set_part_destination(&mut self, id: u64, source: String) {

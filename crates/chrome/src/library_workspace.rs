@@ -396,6 +396,8 @@ pub struct EditTable<'a> {
     pub height: f32,
     /// Label of the add row under the last row.
     pub add_label: &'a str,
+    /// Prefix of the live MCP targets: `{handle}:add` and `{handle}:{row key}:delete`.
+    pub handle: &'a str,
 }
 
 /// What an [`edit_table`] reports after a frame.
@@ -421,7 +423,7 @@ pub fn edit_table(
     rows: &[String],
     mut cell: impl FnMut(&mut Ui, usize, usize),
 ) -> EditTableOutput {
-    let EditTable { id, headers, height, add_label } = layout;
+    let EditTable { id, headers, height, add_label, handle } = layout;
     let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
     columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
     let mut output = EditTableOutput::default();
@@ -445,35 +447,42 @@ pub fn edit_table(
                         row.cell(|ui| cell(ui, index, column));
                     }
                     row.cell(|ui| {
-                        if kit::bin_button(ui, "Delete row").clicked() {
+                        let response = kit::bin_button(ui, "Delete row");
+                        crate::automation::publish(ui, &response, format!("{handle}:{key}:delete"));
+                        if response.clicked() {
                             output.deleted = Some(index);
                         }
                     });
                 });
             }
-            output.added = table.add_prompt(ui, add_label, add_label).clicked();
+            let add = table.add_prompt(ui, add_label, add_label);
+            crate::automation::publish(ui, &add, format!("{handle}:add"));
+            output.added = add.clicked();
         });
     });
     output
 }
 
 /// A cell's value as plain text, as in the library tables. The whole cell takes the click, not
-/// only its text, and is announced by its value, or by `empty` while it has none. Returns true
-/// when it was clicked.
-pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool) -> bool {
+/// only its text, and is announced by its value, or by `empty` while it has none; `handle` is its
+/// live MCP target. Returns true when it was clicked.
+pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str) -> bool {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), egui::Sense::click());
     let font = egui::TextStyle::Body.resolve(ui.style());
     kit::paint_text(ui, rect, text, font, if error { t.error } else { t.text }, false);
     let name = if text.is_empty() { empty } else { text };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    crate::automation::publish(ui, &response, handle);
     response.clicked()
 }
 
 /// The single-line field of the Properties panel in a cell, focused when it opens. Returns the
-/// field's response; the host ends the edit when it loses focus.
-pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool) -> egui::Response {
+/// field's response; the host ends the edit when it loses focus. The field takes over the cell's
+/// `handle`.
+pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool, handle: &str) -> egui::Response {
     let response = controls::text(ui, value);
+    crate::automation::publish(ui, &response, handle);
     if open {
         response.request_focus();
     }
@@ -492,15 +501,18 @@ pub enum ChoiceCell {
 }
 
 /// The dropdown of the Properties panel in a cell. With `open`, its list opens at once, so one
-/// click on a value both starts the edit and shows the options.
-pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[&str], open: bool) -> ChoiceCell {
+/// click on a value both starts the edit and shows the options. `options` are stable keys with
+/// labels; the dropdown takes over the cell's `handle` and each option is `{handle}:{key}`.
+pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[(&str, &str)], open: bool, handle: &str) -> ChoiceCell {
     let before = *selected;
-    let current = options.get(*selected).copied().unwrap_or_default();
+    let current = options.get(*selected).map(|(_, label)| *label).unwrap_or_default();
     let response = kit::dropdown_menu(ui, id, current, |ui| {
-        for (index, option) in options.iter().enumerate() {
-            ui.selectable_value(selected, index, *option);
+        for (index, (key, label)) in options.iter().enumerate() {
+            let option = ui.selectable_value(selected, index, *label);
+            crate::automation::publish(ui, &option, format!("{handle}:{key}"));
         }
     });
+    crate::automation::publish(ui, &response, handle);
     crate::shell::keep_dropdown_above(ui, &response);
     if open {
         egui::Popup::open_id(ui.ctx(), response.id.with("popup"));
