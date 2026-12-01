@@ -622,18 +622,10 @@ pub fn color_dialog(
     let mut action = LayerColorAction::None;
     let closing = crate::shell::scrolling_dialog(ctx, "board_color", title, |ui| {
         ui.label(name);
-        let mut color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        let changed = ui
-            .scope(|ui| {
-                let t = Tokens::get();
-                ui.spacing_mut().slider_width =
-                    ui.available_width().min((ctx.content_rect().height() - t.control_height * 10.0 - t.space_8).max(t.control_height * 4.0));
-                egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque)
-            })
-            .inner;
-        if changed {
-            let [r, g, b, _] = color.to_array();
-            *rgb = [r, g, b];
+        let previous = *rgb;
+        ui.scope(|ui| crate::settings::color_picker(ui, rgb, scope));
+        if *rgb != previous {
+            let [r, g, b] = *rgb;
             *hex = format!("#{r:02X}{g:02X}{b:02X}");
         }
         if crate::properties::named_text(ui, "Hex", hex, format!("{scope}:hex")).changed() {

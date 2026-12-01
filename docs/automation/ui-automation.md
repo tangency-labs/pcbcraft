@@ -166,6 +166,14 @@ Component fields include the view and component IDs, and result handles
 include the footprint's library, definition ID, and pinned revision.
 Terminal mapping options include the pad key. Layer and net color dialogs
 expose their Hex field and actions under `board_color:VIEW_ID:BOARD_ID`.
+The shared color picker publishes subcontrols under the active color
+target's `:picker:` prefix, including `format:hex`, `hex`, and `hue`.
+
+Use `menu:Library` in the definition editor to discover
+`definition_library:` actions. The Publish form's destination and mode
+use `library_publish:DOCUMENT_ID`. Pin-table and pin-remap fields use
+`pin_table:DOCUMENT_ID` and `pin_remap:DOCUMENT_ID`. A pin table's
+mapping options use the table's zero-based source column index.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover

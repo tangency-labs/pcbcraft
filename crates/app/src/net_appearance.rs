@@ -93,8 +93,7 @@ impl Edit {
         ui.label("Net appearance");
         ui.horizontal(|ui| {
             controls::named_checkbox(ui, &mut self.use_color, "Set wire color", format!("{handle}:color:enabled"));
-            let response = ui.add_enabled_ui(self.use_color, |ui| settings::color(ui, "Wire color", &mut self.color)).inner;
-            automation::publish(ui, &response, format!("{handle}:color:value"));
+            ui.add_enabled_ui(self.use_color, |ui| settings::named_color(ui, "Wire color", &mut self.color, &format!("{handle}:color:value")));
         });
         ui.horizontal(|ui| {
             controls::named_checkbox(ui, &mut self.use_width, "Set wire width", format!("{handle}:width:enabled"));

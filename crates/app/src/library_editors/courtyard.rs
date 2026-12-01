@@ -474,21 +474,23 @@ impl PcbApp {
     /// Generate a closed courtyard polygon from the footprint's pads and optional body graphics.
     /// Applies to the captured definition/view/revision; Cancel or Escape leaves the document untouched.
     pub(crate) fn library_courtyard_dialog(&mut self, ctx: &Context, mut draft: Box<CourtyardDraft>) {
+        let scope = format!("courtyard_generate:{}", draft.document);
         let mut apply = false;
         let mut cancel = false;
         let dismissed = shell::dialog(ctx, "library_courtyard", "Generate Courtyard", |ui| {
             let prev_source = draft.source.clone();
-            properties::choice(
+            properties::named_choice(
                 ui,
                 "Source",
                 egui::Id::unique("courtyard_source"),
                 &mut draft.source,
                 &[("pads_and_body", "Pads and body".into()), ("pads_only", "Pads only".into())],
+                &format!("{scope}:source"),
             );
             if draft.source != prev_source {
                 draft.error = None;
             }
-            let clearance_resp = properties::text(ui, "Clearance (mm)", &mut draft.clearance);
+            let clearance_resp = properties::named_text(ui, "Clearance (mm)", &mut draft.clearance, format!("{scope}:clearance"));
             if clearance_resp.changed() {
                 draft.error = None;
             }
@@ -500,13 +502,15 @@ impl PcbApp {
                 // label column width used by `properties::field`/`choice`.
                 ui.add_space(72.0 + ui.spacing().item_spacing.x);
                 for (value, label, tip) in CLEARANCE_PRESETS {
-                    if controls::small_button(ui, label).on_hover_text(tip).clicked() {
+                    let response = controls::small_button(ui, label).on_hover_text(tip);
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:clearance:preset:{value}"));
+                    if response.clicked() {
                         draft.clearance = value.into();
                         draft.error = None;
                     }
                 }
             });
-            let stroke_resp = properties::text(ui, "Stroke (mm)", &mut draft.stroke);
+            let stroke_resp = properties::named_text(ui, "Stroke (mm)", &mut draft.stroke, format!("{scope}:stroke"));
             if stroke_resp.changed() {
                 draft.error = None;
             }
@@ -515,7 +519,7 @@ impl PcbApp {
             }
             if draft.has_existing {
                 let prev_replace = draft.replace_existing;
-                controls::checkbox(ui, &mut draft.replace_existing, "Replace existing courtyard");
+                controls::named_checkbox(ui, &mut draft.replace_existing, "Replace existing courtyard", format!("{scope}:replace"));
                 if draft.replace_existing != prev_replace {
                     draft.error = None;
                 }
@@ -542,8 +546,8 @@ impl PcbApp {
                 (None, None) => {}
             }
             ui.horizontal(|ui| {
-                apply |= controls::button(ui, "Generate").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                apply |= controls::named_button(ui, true, "Generate", format!("{scope}:generate")).clicked();
+                cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
             });
         });
         if apply {

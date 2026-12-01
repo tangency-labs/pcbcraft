@@ -550,6 +550,53 @@ pub fn color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3]) -> Response {
     response
 }
 
+/// Register the swatch and the toolkit's popup controls on their respective layers.
+pub fn named_color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3], scope: &str) -> Response {
+    let (response, controls) = solidcraft_ui_registry::isolated(|| {
+        let response = color(ui, name, rgb);
+        (response, color_picker_regions())
+    });
+    crate::automation::publish(ui, &response, scope);
+    if ui.is_visible() && !ui.is_sizing_pass() && response.enabled() {
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Popup::default_response_id(&response));
+        for (key, rect) in controls {
+            crate::automation::layer_region(ui.ctx(), layer, format!("{scope}:picker:{key}"), rect.intersect(ui.ctx().content_rect()), true);
+        }
+    }
+    response
+}
+
+/// Draw the same Craft picker inline, clipping targets to the enclosing scroll viewport.
+pub(crate) fn color_picker(ui: &mut Ui, rgb: &mut [u8; 3], scope: &str) {
+    let controls = solidcraft_ui_registry::isolated(|| {
+        kit::color_popover(ui, rgb);
+        color_picker_regions()
+    });
+    for (key, rect) in controls {
+        crate::automation::region(ui, format!("{scope}:picker:{key}"), rect, true);
+    }
+}
+
+/// Read interactive bounds published by this picker, including actual format segment rectangles.
+fn color_picker_regions() -> Vec<(String, Rect)> {
+    let mut controls = solidcraft_ui_registry::rects("color:")
+        .into_iter()
+        .filter_map(|(name, rect)| {
+            let key = name.strip_prefix("color:")?;
+            let interactive =
+                matches!(key, "copy" | "hex" | "sv" | "hue") || ["channel:", "spin:", "recent:"].iter().any(|prefix| key.starts_with(prefix));
+            interactive.then(|| (key.to_owned(), rect))
+        })
+        .collect::<Vec<_>>();
+    let options = solidcraft_ui_registry::rects("dialog:");
+    for (key, label) in [("rgb", "U8"), ("linear", "F"), ("hex", solidcraft_ui_text::tr("color.hex"))] {
+        if let Some((_, rect)) = options.iter().find(|(name, _)| name.strip_suffix(label).is_some_and(|prefix| prefix.ends_with(':'))) {
+            controls.push((format!("format:{key}"), *rect));
+        }
+    }
+    controls
+}
+
 /// A keyboard key or gesture as a bordered chip, for read-only shortcut lists.
 pub fn key_chip(ui: &mut Ui, text: &str) -> Response {
     let t = Tokens::get();

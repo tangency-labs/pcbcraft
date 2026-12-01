@@ -855,6 +855,13 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             let board = h.state().session.project().unwrap().board_target().unwrap().board;
             let color_scope = format!("board_color:{view}:{board}:layer:{bottom}");
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color_scope}:hex")})).is_ok());
+            for control in ["sv", "hue", "channel:R", "format:hex"] {
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color_scope}:picker:{control}")})).is_ok(), "{control}");
+            }
+            click_handle(&mut h, &format!("{color_scope}:picker:format:hex"));
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color_scope}:picker:hex")})).is_ok());
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color_scope}:picker:channel:R")})).is_err());
+            click_handle(&mut h, &format!("{color_scope}:picker:format:rgb"));
             click_handle(&mut h, &format!("{color_scope}:cancel"));
             click_handle(&mut h, &format!("board_layers:{view}:show_all"));
             assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
@@ -1599,6 +1606,19 @@ fn named_net_appearance_respects_the_current_selection() {
     let scope = toggle.strip_suffix(":width:enabled").unwrap();
     let width = format!("{scope}:width:value");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).unwrap_err().contains("disabled"));
+    let color = format!("{scope}:color:value");
+    let hue = format!("{color}:picker:hue");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hue})).is_err());
+    click_handle(&mut h, &format!("{scope}:color:enabled"));
+    click_handle(&mut h, &color);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hue})).is_ok());
+    click_handle(&mut h, &format!("{color}:picker:format:hex"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color}:picker:hex")})).is_ok());
+    command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hue})).is_err());
+    click_handle(&mut h, &format!("{scope}:color:enabled"));
     click_handle(&mut h, toggle);
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).is_ok());
     let before = h.state().session.revision();
@@ -1633,6 +1653,35 @@ fn named_definition_properties_edit_a_definition() {
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
         assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Named symbol"));
     }
+}
+
+/// Pin-table staging and publication can be reached by name without using a native file picker.
+#[test]
+fn named_definition_library_menu_reaches_pin_table_and_publish() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:publish");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"library_publish:primary"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, "library_publish:cancel");
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_table");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"pin_table:"})).unwrap();
+    let text = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":text")).unwrap();
+    let scope = text.strip_suffix(":text").unwrap();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:stage")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, text);
+    command(&mut h, "ui.text", json!({"window":0,"text":"Number,Name,Type"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"42,Supply,power_in"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{scope}:stage"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Assignment searches and picks a pinned footprint before committing the draft.

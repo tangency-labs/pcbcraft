@@ -829,10 +829,15 @@ impl PcbApp {
             },
             |ui| {
                 menu::file(ui, |ui| {
-                    if pcbcraft_chrome::MenuItem::new("Open Library Item…").enabled(!self.library_editors.busy()).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Open Library Item…")
+                        .named("definition_file:open")
+                        .enabled(!self.library_editors.busy())
+                        .show(ui)
+                    {
                         intents.borrow_mut().push(Intent::Open);
                     }
                     if pcbcraft_chrome::MenuItem::new(if IN_BROWSER { "Download Library Item…" } else { "Save Library Copy…" })
+                        .named("definition_file:save_copy")
                         .enabled(can_save)
                         .show_response(ui)
                         .on_hover_text("Save an unfinished draft file; this does not publish it to the catalog.")
@@ -840,29 +845,29 @@ impl PcbApp {
                     {
                         intents.borrow_mut().push(Intent::Save(false));
                     }
-                    if pcbcraft_chrome::MenuItem::new("Export Native Definition…").enabled(can_save).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Export Native Definition…").named("definition_file:export").enabled(can_save).show(ui) {
                         intents.borrow_mut().push(Intent::Save(true));
                     }
-                    if pcbcraft_chrome::MenuItem::new("Close Library Item").show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Close Library Item").named("definition_file:close").show(ui) {
                         intents.borrow_mut().push(Intent::Close);
                     }
-                    if !IN_BROWSER && pcbcraft_chrome::MenuItem::new("Quit").show(ui) {
+                    if !IN_BROWSER && pcbcraft_chrome::MenuItem::new("Quit").named("definition_file:quit").show(ui) {
                         intents.borrow_mut().push(Intent::Quit);
                     }
                 });
                 menu::library(ui, |ui| {
                     if self.library_editors.active_kind() == Some(Kind::Symbol) {
-                        if pcbcraft_chrome::MenuItem::new("Preview pin table…").enabled(can_save).show(ui) {
+                        if pcbcraft_chrome::MenuItem::new("Preview pin table…").named("definition_library:pin_table").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::PinTable);
                         }
-                        if pcbcraft_chrome::MenuItem::new("Remap pins…").enabled(can_save).show(ui) {
+                        if pcbcraft_chrome::MenuItem::new("Remap pins…").named("definition_library:remap").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::Remap);
                         }
                     }
-                    if pcbcraft_chrome::MenuItem::new("Publish…").enabled(can_save && !IN_BROWSER).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
                         intents.borrow_mut().push(Intent::Publish);
                     }
-                    if pcbcraft_chrome::MenuItem::new("Edit copy").enabled(can_save).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Edit copy").named("definition_library:edit_copy").enabled(can_save).show(ui) {
                         intents.borrow_mut().push(Intent::Copy);
                     }
                 });
@@ -881,13 +886,17 @@ impl PcbApp {
             },
             |ui| {
                 if tabs.len() > 1 {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("library_documents").selected_text("Documents").show_ui(ui, |ui| {
-                        for (id, name) in &tabs {
-                            if ui.selectable_label(active == Some(*id), name).clicked() {
-                                intents.borrow_mut().push(Intent::Focus(*id));
+                    let response =
+                        pcbcraft_chrome::controls::Choice::from_id_salt("library_documents").selected_text("Documents").show_ui(ui, |ui| {
+                            for (id, name) in &tabs {
+                                let response = ui.selectable_label(active == Some(*id), name);
+                                pcbcraft_chrome::automation::publish(ui, &response, format!("definition_file:documents:{id}"));
+                                if response.clicked() {
+                                    intents.borrow_mut().push(Intent::Focus(*id));
+                                }
                             }
-                        }
-                    });
+                        });
+                    pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
             },
             |ui, width| picked = crate::utilities(ui, width, assistant),

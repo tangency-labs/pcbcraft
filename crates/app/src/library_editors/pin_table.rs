@@ -270,27 +270,40 @@ fn column_option_label(headers: &[String], index: usize) -> String {
 
 /// Render one labelled column-mapping dropdown at the given bounded width and return whether the
 /// selection changed.
-fn column_selector(ui: &mut Ui, role: ColumnRole, preview: &Preview, value: &mut Option<usize>, required: bool, width: f32) -> bool {
+fn column_selector(ui: &mut Ui, role: ColumnRole, preview: &Preview, value: &mut Option<usize>, required: bool, width: f32, scope: &str) -> bool {
+    let key = match role {
+        ColumnRole::Number => "number",
+        ColumnRole::Name => "name",
+        ColumnRole::ElectricalType => "electrical_type",
+        ColumnRole::Unit => "unit",
+        ColumnRole::Side => "side",
+    };
+    let handle = format!("{scope}:column:{key}");
     let selected_text = match *value {
         Some(index) => column_option_label(&preview.headers, index),
         None if required => "Unmapped (required)".to_owned(),
         None => "Not mapped".to_owned(),
     };
     let mut changed = false;
-    controls::Choice::from_label(role.label()).selected_text(selected_text).width(width).show_ui(ui, |ui| {
+    let response = controls::Choice::from_label(role.label()).selected_text(selected_text).width(width).show_ui(ui, |ui| {
         let none_label = if required { "Unmapped (required)" } else { "Not mapped" };
-        if ui.selectable_label(value.is_none(), none_label).clicked() && value.is_some() {
+        let response = ui.selectable_label(value.is_none(), none_label);
+        pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:unmapped"));
+        if response.clicked() && value.is_some() {
             *value = None;
             changed = true;
         }
         for index in 0..preview.column_count {
             let label = column_option_label(&preview.headers, index);
-            if ui.selectable_label(*value == Some(index), label).clicked() && *value != Some(index) {
+            let response = ui.selectable_label(*value == Some(index), label);
+            pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:{index}"));
+            if response.clicked() && *value != Some(index) {
                 *value = Some(index);
                 changed = true;
             }
         }
     });
+    pcbcraft_chrome::automation::publish(ui, &response.response, handle);
     changed
 }
 
@@ -394,6 +407,7 @@ impl PcbApp {
     /// Render the modal pin-table preview dialog in the Symbol Editor.
     pub(crate) fn library_pin_table_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
         draft.poll_file_job();
+        let scope = format!("pin_table:{}", draft.document);
         let tokens = Tokens::get();
         let staged = self.library_editors.documents.get(&draft.document).and_then(|doc| doc.staged_pin_table.as_ref());
         let has_staged = staged.is_some();
@@ -436,10 +450,10 @@ impl PcbApp {
             library_workspace::heading(ui, "Source table");
             ui.horizontal_wrapped(|ui| {
                 let load_label = if loading { "Loading file…" } else { "Load file…" };
-                if controls::enabled_button(ui, !loading && !IN_BROWSER, load_label).clicked() {
+                if controls::named_button(ui, !loading && !IN_BROWSER, load_label, format!("{scope}:load")).clicked() {
                     load_file = true;
                 }
-                if controls::enabled_button(ui, !draft.raw_text.is_empty() && !loading, "Clear").clicked() {
+                if controls::named_button(ui, !draft.raw_text.is_empty() && !loading, "Clear", format!("{scope}:clear")).clicked() {
                     clear_text = true;
                 }
                 ui.add_space(tokens.space_8);
@@ -448,15 +462,18 @@ impl PcbApp {
                 } else {
                     draft.delimiter.label().to_owned()
                 };
-                controls::Choice::from_label("Delimiter").selected_text(detected_suffix).width(148.0).show_ui(ui, |ui| {
+                let response = controls::Choice::from_label("Delimiter").selected_text(detected_suffix).width(148.0).show_ui(ui, |ui| {
                     for mode in Delimiter::ALL {
-                        if ui.selectable_label(draft.delimiter == mode, mode.label()).clicked() && draft.delimiter != mode {
+                        let response = ui.selectable_label(draft.delimiter == mode, mode.label());
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:delimiter:{}", mode.as_str()));
+                        if response.clicked() && draft.delimiter != mode {
                             draft.delimiter = mode;
                             changed = true;
                         }
                     }
                 });
-                if controls::checkbox(ui, &mut draft.has_header, "First row is header").changed() {
+                pcbcraft_chrome::automation::publish(ui, &response.response, format!("{scope}:delimiter"));
+                if controls::named_checkbox(ui, &mut draft.has_header, "First row is header", format!("{scope}:header")).changed() {
                     changed = true;
                 }
             });
@@ -481,6 +498,7 @@ impl PcbApp {
                 // egui 0.37 wraps the text field's response in a WidgetAtomResponse; take the owned
                 // inner Response, because `labelled_by` consumes it.
                 let response = editor.response.response.labelled_by(source_label.id);
+                pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
                 if response.changed() {
                     draft.source_name = None;
                     draft.io_error = None;
@@ -494,7 +512,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 library_workspace::heading(ui, "Column mapping");
                 ui.add_space(tokens.space_8);
-                if controls::enabled_button(ui, draft.preview.column_count > 0, "Auto-map columns").clicked() {
+                if controls::named_button(ui, draft.preview.column_count > 0, "Auto-map columns", format!("{scope}:auto_map")).clicked() {
                     auto_map = true;
                 }
             });
@@ -507,25 +525,33 @@ impl PcbApp {
                 // viewport and clips left-aligned controls off the left edge.
                 let dropdown_width = ((ui.available_width() - 280.0) / 3.0).clamp(120.0, 168.0);
                 ui.horizontal(|ui| {
-                    if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width) {
+                    if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width, &scope) {
                         draft.manual_mapping = true;
                         changed = true;
                     }
-                    if column_selector(ui, ColumnRole::Name, &draft.preview, &mut draft.mapping.name, false, dropdown_width) {
+                    if column_selector(ui, ColumnRole::Name, &draft.preview, &mut draft.mapping.name, false, dropdown_width, &scope) {
                         draft.manual_mapping = true;
                         changed = true;
                     }
-                    if column_selector(ui, ColumnRole::ElectricalType, &draft.preview, &mut draft.mapping.electrical_type, false, dropdown_width) {
+                    if column_selector(
+                        ui,
+                        ColumnRole::ElectricalType,
+                        &draft.preview,
+                        &mut draft.mapping.electrical_type,
+                        false,
+                        dropdown_width,
+                        &scope,
+                    ) {
                         draft.manual_mapping = true;
                         changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    if column_selector(ui, ColumnRole::Unit, &draft.preview, &mut draft.mapping.unit, false, dropdown_width) {
+                    if column_selector(ui, ColumnRole::Unit, &draft.preview, &mut draft.mapping.unit, false, dropdown_width, &scope) {
                         draft.manual_mapping = true;
                         changed = true;
                     }
-                    if column_selector(ui, ColumnRole::Side, &draft.preview, &mut draft.mapping.side, false, dropdown_width) {
+                    if column_selector(ui, ColumnRole::Side, &draft.preview, &mut draft.mapping.side, false, dropdown_width, &scope) {
                         draft.manual_mapping = true;
                         changed = true;
                     }
@@ -593,16 +619,16 @@ impl PcbApp {
                     ui.horizontal_wrapped(|ui| {
                         let filter_label = format!("Show findings only ({row_issue_count})");
                         ui.add_enabled_ui(row_issue_count > 0, |ui| {
-                            if controls::checkbox(ui, &mut draft.findings_only, filter_label).changed() {
+                            if controls::named_checkbox(ui, &mut draft.findings_only, &filter_label, format!("{scope}:findings_only")).changed() {
                                 draft.page = 0;
                             }
                         });
                         ui.add_space(tokens.space_8);
-                        if controls::enabled_button(ui, draft.page > 0, "Previous").clicked() {
+                        if controls::named_button(ui, draft.page > 0, "Previous", format!("{scope}:previous")).clicked() {
                             draft.page = draft.page.saturating_sub(1);
                         }
                         ui.label(shell::dim(format!("Page {} of {} · {} shown", draft.page + 1, pages, visible_count)));
-                        if controls::enabled_button(ui, draft.page + 1 < pages, "Next").clicked() {
+                        if controls::named_button(ui, draft.page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
                             draft.page = draft.page.saturating_add(1);
                         }
                     });
@@ -643,7 +669,7 @@ impl PcbApp {
             if let Some(confirm_error) = &draft.confirm_error {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(shell::error(confirm_error));
-                    if draft.revision_stale && controls::button(ui, "Refresh revision").clicked() {
+                    if draft.revision_stale && controls::named_button(ui, true, "Refresh revision", format!("{scope}:refresh")).clicked() {
                         refresh_revision = true;
                     }
                 });
@@ -660,8 +686,8 @@ impl PcbApp {
                 let prompt = ui.label(question);
                 ui.add_space(tokens.space_4);
                 ui.horizontal(|ui| {
-                    let keep = controls::button(ui, "Keep editing");
-                    if controls::enabled_button(ui, !loading, "Discard pin-table edits").clicked() {
+                    let keep = controls::named_button(ui, true, "Keep editing", format!("{scope}:keep"));
+                    if controls::named_button(ui, !loading, "Discard pin-table edits", format!("{scope}:discard")).clicked() {
                         discard = true;
                     }
                     if draft.discard_prompt == DiscardPrompt::Opening {
@@ -691,13 +717,13 @@ impl PcbApp {
                 ui.label(shell::dim(readiness));
                 ui.add_space(tokens.space_4);
                 ui.horizontal(|ui| {
-                    if controls::enabled_button(ui, can_stage, "Stage pin table").clicked() {
+                    if controls::named_button(ui, can_stage, "Stage pin table", format!("{scope}:stage")).clicked() {
                         stage = true;
                     }
-                    if has_staged && controls::enabled_button(ui, !loading, "Clear staged plan").clicked() {
+                    if has_staged && controls::named_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
                         clear_staged = true;
                     }
-                    if controls::enabled_button(ui, !loading, "Cancel").clicked() {
+                    if controls::named_button(ui, !loading, "Cancel", format!("{scope}:cancel")).clicked() {
                         cancel = true;
                     }
                 });

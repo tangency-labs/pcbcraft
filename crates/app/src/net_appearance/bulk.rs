@@ -166,8 +166,7 @@ impl Edit {
         properties::field(ui, "Wire color", |ui| {
             self.color.choose(ui, "bulk_wire_color", &format!("{handle}:color:mode"));
             if self.color.mode == Mode::Set {
-                let response = settings::color(ui, "Wire color", &mut self.color.value);
-                automation::publish(ui, &response, format!("{handle}:color:value"));
+                settings::named_color(ui, "Wire color", &mut self.color.value, &format!("{handle}:color:value"));
             }
         });
         properties::field(ui, "Wire width", |ui| {

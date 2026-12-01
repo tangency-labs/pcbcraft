@@ -131,6 +131,7 @@ pub fn property_form_enabled(
     add: impl FnOnce(&mut Ui),
 ) -> FormAction {
     let t = Tokens::get();
+    let scope = id;
     let id = egui::Id::unique(id);
     let window = Window::new(id, "settings", title).fields().actions(primary, "Cancel", None);
     let frame = kit::navigation_popup_frame().inner_margin(0);
@@ -147,6 +148,11 @@ pub fn property_form_enabled(
             |_| {},
         );
         publish_form_actions(ui, primary, enabled);
+        for (slot, handle, enabled) in [("dialog:ok", "primary", enabled), ("dialog:cancel", "cancel", true)] {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                crate::automation::region(ui, format!("{scope}:{handle}"), rect, enabled);
+            }
+        }
         result
     });
     let (closed, action) = modal.inner;
