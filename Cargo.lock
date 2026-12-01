@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "craft-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "craft-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "pcbcraft-app",
@@ -2933,11 +2933,11 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-altium-ascii"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "craft-agents",
  "craft-control",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-board-solid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-geometry",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-chrome"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui_extras",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-mcp",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "geo-index",
  "getrandom 0.3.4",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-geometry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "pcbcraft-units",
@@ -3052,11 +3052,11 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-kicad"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "craft-control",
  "pcbcraft-engine",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dunce",
  "pcbcraft-engine",
@@ -3080,14 +3080,14 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-units"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pcbcraft-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "js-sys",

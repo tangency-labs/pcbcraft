@@ -2,9 +2,11 @@
 
 PCBcraft shares SolidCraft’s release versioning scheme. The workspace version is
 set in `[workspace.package].version` in the root `Cargo.toml` and recorded for
-the workspace packages in `Cargo.lock`. A release of version `0.1.0` uses the
-tag `v0.1.0`, the title **PCBcraft v0.1.0**, and versioned assets such as
-`pcbcraft-0.1.0-windows-x64.zip`.
+the workspace packages in `Cargo.lock`. A release of version `0.2.0` uses the
+tag `v0.2.0`, the title **PCBcraft v0.2.0**, and versioned assets such as
+`pcbcraft-0.2.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
+the same version. Arch checkout builds use it as the base for `pkgver()`, with a
+Git revision suffix for development builds.
 
 ## Prepare the version
 
@@ -13,10 +15,11 @@ tag `v0.1.0`, the title **PCBcraft v0.1.0**, and versioned assets such as
   `main` stay out of the patch.
 - Set the version in the release preparation PR. Run
   `cargo update --workspace --offline` and verify that the lockfile diff reflects
-  the intended workspace version changes. A release candidate can use a version
-  such as `0.2.0-rc.1`.
-- The first stable release can use the existing workspace version `0.1.0`.
-  Record the exact reviewed commit and confirm it is the revision to qualify.
+  the intended workspace version changes. Update the initial `pkgver` in
+  `PKGBUILD` to match, with underscores in place of any hyphens for Arch.
+  A release candidate can use a workspace version such as `0.2.0-rc.1`.
+- The first stable release is planned as `0.2.0`. Record the exact reviewed
+  commit and confirm it is the revision to qualify.
 
 ## Build and review the draft
 
