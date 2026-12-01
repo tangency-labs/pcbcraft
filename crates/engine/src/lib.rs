@@ -4538,13 +4538,15 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out.
+    /// settings, and placements with their references and positions). Track capacity reads the
+    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
+    /// boards. Fabrication checks its copper support in the writer because a configured run can
+    /// leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | board::power::TRACK_CAPACITY);
         if check_copper_geometry
             && id != board::arc::SET_ARCS
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())

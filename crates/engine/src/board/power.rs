@@ -182,39 +182,42 @@ pub(crate) struct CapacityRows {
 }
 
 impl BoardView<'_> {
-    /// Evaluate every routed track of one board net membership against a
+    /// Evaluate every routed track segment of one board net membership against a
     /// requested current.
     ///
-    /// Segments follow the board's stored track order. Vias, pads and zone
-    /// copper are not checked and the method block names that. A board
-    /// whose copper presentation is unavailable, such as one carrying
+    /// Straight and arc tracks are both evaluated, since capacity depends only on
+    /// the cross-section. Segments follow the board's stored track order. Vias,
+    /// pads and zone copper are not checked and the method block names that. A
+    /// board whose copper presentation is unavailable, such as one carrying
     /// teardrops, refuses with that reason instead of guessing.
     pub(crate) fn track_capacity(self, membership: usize, current_a: f64, rise_k: f64) -> Result<CapacityRows, CommandError> {
         let presentation = self.copper_presentation(false).map_err(CommandError::Unavailable)?;
-        let facts = StackFacts::collect(self.project().board.setup.as_ref());
+        let facts = StackFacts::collect(self.project().board_setup());
         let mut rows = CapacityRows { segments: Vec::new(), findings: Vec::new() };
-        for track in self.tracks() {
-            let Some(island) = presentation.copper.island_for(&track.id) else { continue };
+        let straight = self.tracks().iter().map(|track| (track.id, track.layer, track.width_nm));
+        let curved = self.arc_tracks().iter().map(|arc| (arc.id, arc.layer, arc.width_nm));
+        for (id, layer, width_nm) in straight.chain(curved) {
+            let Some(island) = presentation.copper.island_for(&id) else { continue };
             if presentation.net_memberships.get(island) != Some(&Some(membership)) {
                 continue;
             }
-            let (thickness, basis) = facts.thickness.get(&track.layer).copied().unzip();
-            let class = facts.class(track.layer);
-            let evaluated = evaluate(track.width_nm, thickness, rise_k, class, current_a);
+            let (thickness, basis) = facts.thickness.get(&layer).copied().unzip();
+            let class = facts.class(layer);
+            let evaluated = evaluate(width_nm, thickness, rise_k, class, current_a);
             if evaluated.status == SegmentStatus::Exceeded {
                 let capacity = evaluated.capacity_a.unwrap_or_default();
                 rows.findings.push(json!({
                     "kind": "track_capacity",
                     "message": format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity),
-                    "items": [track.id.to_string()],
+                    "items": [id.to_string()],
                     "detail": {"capacity_a": format!("{capacity:.4}"), "requested_a": current_a, "layer_class": class.as_str()},
                 }));
             }
             rows.segments.push(json!({
-                "id": track.id,
-                "layer": track.layer,
+                "id": id,
+                "layer": layer,
                 "layer_class": class.as_str(),
-                "width_nm": track.width_nm,
+                "width_nm": width_nm,
                 "thickness_nm": evaluated.thickness_nm,
                 "thickness_basis": basis,
                 "capacity_a": evaluated.capacity_a.map(|capacity| format!("{capacity:.4}")),

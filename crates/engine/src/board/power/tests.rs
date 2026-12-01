@@ -160,7 +160,10 @@ mod command {
     #[test]
     fn reports_capacity_for_a_routed_net() {
         let mut session = routed_net();
+        let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
         let reply = query(&mut session, "0.5");
+        let after = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(before, after);
         let report = &reply["track_capacity"];
         let segments = report["segments"].as_array().unwrap();
         assert_eq!(segments.len(), 1);
@@ -209,5 +212,43 @@ mod command {
             })
         };
         assert!(session.execute(TRACK_CAPACITY, &params).is_err());
+    }
+
+    /// Arc tracks on the same net are evaluated too: capacity depends only on the
+    /// cross-section, and the copper presentation accounts for circular arcs, so
+    /// boards with arcs stay analyzable.
+    #[test]
+    fn arc_tracks_on_the_net_are_evaluated() {
+        let mut session = routed_net();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        let (x, y) = {
+            let board_view = view(&session);
+            let pad = board_view.footprints().flat_map(|footprint| footprint.pads.into_iter()).find(|pad| pad.net_membership.is_some()).unwrap();
+            (pad.center.x_nm, pad.center.y_nm)
+        };
+        let arc = json!({
+            "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000001),
+            "layer": layer,
+            "width_nm": 300_000,
+            "center": {"x_nm": x + 1_000_000, "y_nm": y},
+            "start": {"x_nm": x, "y_nm": y},
+            "end": {"x_nm": x + 2_000_000, "y_nm": y},
+            "direction": "clockwise"
+        });
+        session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+        let reply = query(&mut session, "0.5");
+        let segments = reply["track_capacity"]["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        let widths: Vec<_> = segments.iter().map(|segment| segment["width_nm"].as_i64().unwrap()).collect();
+        assert!(widths.contains(&200_000) && widths.contains(&300_000), "widths were {widths:?}");
+        for segment in segments {
+            assert_eq!(segment["status"], "within");
+            assert_eq!(segment["thickness_nm"], json!(35_000));
+        }
+        // The 0.3 mm arc carries about 0.9989 A, distinct from the 0.2 mm track.
+        let arc_segment = segments.iter().find(|segment| segment["width_nm"] == json!(300_000)).unwrap();
+        let capacity: f64 = arc_segment["capacity_a"].as_str().unwrap().parse().unwrap();
+        assert!(close(capacity, 0.9989), "capacity was {capacity}");
     }
 }
