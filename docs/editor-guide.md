@@ -178,8 +178,8 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies
-numbers for placeholder references such as `R?`; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
+all unlocked parts, with selectable sheet order, anchor and per-sheet numbering; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and

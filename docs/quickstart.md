@@ -430,10 +430,10 @@ tool error without applying the edit or truncating documents. Preview confers no
 apply later: send the edit again against the same current revision, or inspect
 and review again after a concurrent edit.
 
-Inspection reports `designator_locked` even when false. Automatic annotation and
-its skipped-item report are not implemented yet; the engine's
-`PartInstance::can_annotate_designator()` predicate exposes this lock policy for
-that implementation. There is no separate unit-letter lock. See the
+Inspection reports `designator_locked` even when false.
+**Analyze → Annotate** and [`annotate.preview`/`annotate.apply`](schematic/annotation.md)
+respect this lock when filling placeholders or renumbering unlocked parts, and report
+locked placeholders that stay unnumbered. There is no separate unit-letter lock. See the
 [storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages

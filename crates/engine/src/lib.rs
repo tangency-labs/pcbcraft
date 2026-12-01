@@ -250,6 +250,8 @@ enum ParamKind {
     AssemblyProfile,
     /// Positive content revision or null to clear a board adoption.
     AssemblyProfileRevision,
+    /// Optional ordering and sheet numbering for one preview.
+    AnnotationOptions,
     /// Stable non-nil UUID chosen when authoring an output recipe.
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
@@ -440,6 +442,7 @@ impl ParamKind {
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
+            Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -832,6 +835,7 @@ impl ParamKind {
                     .map_err(|_| "must contain exact circular arc records")
                     .and_then(|arcs| arcs.iter().try_for_each(|arc| arc.validate()).map_err(|_| "invalid circular arc geometry"))
             }
+            Self::AnnotationOptions => annotation::options::parse(value).map(|_| ()).map_err(|_| "must contain valid annotation options"),
             Self::TeardropEdits => board::teardrop::Batch::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
@@ -2032,13 +2036,19 @@ const CATALOG: &[Command] = &[
     Command {
         id: annotation::PREVIEW,
         title: "Preview schematic annotation",
-        summary: "Review reference designators without editing. Propose the lowest free references for unlocked placeholders and report duplicates.",
+        summary: "Review reference designators without editing. Choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
         params: &[
             Param {
                 required: false,
                 name: "sheet",
                 summary: "Limit to this sheet UUID; omission previews the whole project",
                 kind: ParamKind::SheetId,
+            },
+            Param {
+                required: false,
+                name: "options",
+                summary: "Ordering, reference anchor, renumber mode and sheet numbering for this preview",
+                kind: ParamKind::AnnotationOptions,
             },
             Param { required: false, ..EXPECTED_REVISION },
         ],
