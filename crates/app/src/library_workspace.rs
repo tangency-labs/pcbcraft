@@ -281,6 +281,7 @@ impl PcbApp {
         // Updates reviews the open project's placed parts. A folder operation names its refusal
         // in the tool's tooltip and accessible name instead of loose text in the pane.
         let updates_refusal = self.library_sources.command_refusal(pcbcraft_engine::library::sources::AVAILABLE_REVISIONS);
+        let delete_part_refusal = self.delete_part_refusal(idle, editable);
         let updates = (
             "Updates",
             ToolIcon::Sync,
@@ -349,15 +350,8 @@ impl PcbApp {
                                 (
                                     "Delete part",
                                     ToolIcon::Delete,
-                                    "Delete selected part",
-                                    editable
-                                        && idle
-                                        && cfg!(unix)
-                                        && !crate::IN_BROWSER
-                                        && self.views.active.library.as_ref().is_some_and(|s| {
-                                            s.project.is_none()
-                                                && s.selected.as_ref().is_some_and(|k| matches!(k.kind, Kind::Part | Kind::ManufacturerPart))
-                                        }),
+                                    delete_part_refusal.unwrap_or("Delete selected part"),
+                                    delete_part_refusal.is_none(),
                                 ),
                                 ("Compare", ToolIcon::Shared("compare"), "Compare items · Planned", false),
                             ],
@@ -494,6 +488,35 @@ impl PcbApp {
         };
         Some(format!("{name}: {reason}"))
     }
+    /// Execute a source action after the presentation pass, with availability checked again.
+    /// Why **Item › Delete part** is unavailable for the active Library pane, shown as the
+    /// tool's tooltip; `None` enables it. The pane must show Browse, not a project pin or an
+    /// open authoring document, because Browse keeps its selection while a draft is shown.
+    /// `editable` already requires an idle, writable folder library and a non-conflicting
+    /// selection; an open authoring tab for the part, or an orderable draft using it, also
+    /// disables the tool. The command path repeats these checks.
+    fn delete_part_refusal(&self, idle: bool, editable: bool) -> Option<&'static str> {
+        let state = self.views.active.library.as_ref();
+        let part = state.and_then(|state| state.selected.as_ref()).filter(|key| matches!(key.kind, Kind::Part | Kind::ManufacturerPart));
+        if crate::IN_BROWSER {
+            Some("Delete part needs the desktop app")
+        } else if !cfg!(any(unix, windows)) {
+            Some("Delete part is not available on this platform")
+        } else if state.is_none_or(|state| state.project.is_some() || state.part_document.is_some()) || part.is_none() {
+            Some("Select a generic or orderable part in Browse to delete it; symbols and footprints are kept")
+        } else if !idle {
+            Some("Wait for the current library operation to finish")
+        } else if part.is_some_and(|key| self.session.libraries().conflicting(key)) {
+            Some("Resolve the conflicting revision before deleting this part")
+        } else if !editable {
+            Some("Delete part works only in a writable folder library")
+        } else if part.is_some_and(|key| self.part_drafts_open(key)) {
+            Some("Close this part's open authoring tab and any orderable drafts that use it, then delete it")
+        } else {
+            None
+        }
+    }
+
     /// Execute a source action after the presentation pass, with availability checked again.
     fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
@@ -761,12 +784,11 @@ impl PcbApp {
             target.library = Some(state);
         }
     }
-    /// Name a source row shows: the loaded library's name, else the name it was registered
-    /// with, else its source ID (a missing or failed folder without a name).
+    /// Name a source row shows, as [`crate::native_sources::Sources::display_name`] resolves it: the
+    /// loaded library's name, its registered name, the folder name of a failed first read, and
+    /// only then its source ID.
     fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
-        data.and_then(|s| s["name"].as_str())
-            .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
-            .unwrap_or(id)
+        self.library_sources.display_name(id, data.and_then(|s| s["name"].as_str()))
     }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
     /// Within each group, sources are ordered by their shown name, case-insensitively.
@@ -913,10 +935,7 @@ impl PcbApp {
         };
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == source);
         let registration = self.library_sources.registered.iter().find(|r| r.source == source);
-        chrome::title(
-            ui,
-            data.and_then(|s| s["name"].as_str()).or_else(|| registration.map(|r| r.name.as_str()).filter(|s| !s.is_empty())).unwrap_or(source),
-        );
+        chrome::title(ui, self.library_sources.display_name(source, data.and_then(|s| s["name"].as_str())));
         let builtin = data.is_some_and(|s| s["builtin"] == true);
         let kind = if builtin {
             "Built-in"
