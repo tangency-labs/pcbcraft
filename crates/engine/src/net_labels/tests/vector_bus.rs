@@ -22,9 +22,8 @@ fn net_names(s: &Session) -> Vec<String> {
 }
 
 /// The inspected members of one bus label as (member, net) pairs.
-fn members_of(s: &Session, id: &str) -> Vec<(String, Option<String>)> {
-    let inspected = s.project().unwrap().inspect_schematic();
-    let label = inspected["net_labels"].as_array().unwrap().iter().find(|label| label["id"] == id).unwrap().clone();
+fn members_of(s: &mut Session, sheet: SheetTarget, id: &str) -> Vec<(String, Option<String>)> {
+    let label = s.execute(bus::INSPECT, &json!({"sheet":sheet.id(),"id":id})).unwrap();
     label["members"]
         .as_array()
         .unwrap()
@@ -44,11 +43,11 @@ fn bus_members_resolve_to_their_named_nets() {
     names.sort();
     assert_eq!(names, expected);
     assert!(s.project().unwrap().netlist().unwrap().netlist.nets.iter().all(|net| !net.names.iter().any(|name| name.contains('['))));
-    let members = members_of(&s, &bus);
+    let members = members_of(&mut s, main, &bus);
     assert_eq!(members, expected.iter().map(|name| (name.clone(), Some(name.clone()))).collect::<Vec<_>>());
 
     apply(&mut s, SET, json!({"sheet":main.id(),"id":bus,"name":"D[0..3]","style":"bus","x_nm":0,"y_nm":-20*G}));
-    assert_eq!(members_of(&s, &bus).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["D0", "D1", "D2", "D3"]);
+    assert_eq!(members_of(&mut s, main, &bus).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["D0", "D1", "D2", "D3"]);
     let mut names = net_names(&s);
     names.sort();
     assert_eq!(names, expected, "D4..D7 still name their own nets");
@@ -59,6 +58,33 @@ fn bus_members_resolve_to_their_named_nets() {
     assert!(s.project().unwrap().for_sheet(main).unwrap().net_labels().iter().all(|label| label.style != Style::Bus));
 }
 
+/// Whole-project inspection retains the editable label, and the member query requires the
+/// correct sheet and a bus label without changing the snapshot.
+#[test]
+fn bus_member_query_is_scoped_and_read_only() {
+    let (mut s, main, bus) = bus_fixture();
+    s.apply("sheet.create", &json!({"name":"Other","expected_revision":s.revision()})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let other = snapshot.sheets().find(|sheet| sheet.target != main).unwrap().target;
+    let ordinary = snapshot.for_sheet(main).unwrap().net_labels()[0].object_id();
+    let inspection = s.inspect();
+    let labels = inspection["project"]["sheets"][0]["schematic"]["net_labels"].as_array().unwrap();
+    let summary = labels.iter().find(|label| label["id"] == bus).unwrap();
+    assert_eq!(summary["name"], "D[0..7]");
+    assert_eq!(summary["style"], "bus");
+    assert!(summary.get("members").is_none() && summary.get("endpoint").is_none());
+
+    let params = json!({"sheet":main.id(),"id":bus});
+    let reply = s.execute(bus::INSPECT, &params).unwrap();
+    assert_eq!(reply["members"].as_array().unwrap().len(), 8);
+    assert_eq!(reply["sheet"], json!(main.id()));
+    assert_eq!(reply["revision"], s.apply(bus::INSPECT, &params).unwrap());
+    assert!(matches!(s.execute(bus::INSPECT, &json!({"id":bus})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(bus::INSPECT, &json!({"sheet":other.id(),"id":bus})), Err(CommandError::NotFound(_))));
+    assert!(matches!(s.execute(bus::INSPECT, &json!({"sheet":main.id(),"id":ordinary})), Err(CommandError::InvalidParams(_))));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
 /// A member with no ordinary label on the sheet has no net, and a descending range lists its
 /// members in written order.
 #[test]
@@ -66,7 +92,7 @@ fn unresolved_and_descending_members() {
     let (mut s, main, bus) = bus_fixture();
     apply(&mut s, SET, json!({"sheet":main.id(),"id":bus,"name":"D[9..6]","style":"bus","x_nm":0,"y_nm":-20*G}));
     assert_eq!(
-        members_of(&s, &bus),
+        members_of(&mut s, main, &bus),
         [("D9", None), ("D8", None), ("D7", Some("D7")), ("D6", Some("D6"))].map(|(name, net)| (name.to_owned(), net.map(str::to_owned))).to_vec()
     );
 }

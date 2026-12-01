@@ -122,6 +122,12 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         .apply(crate::net_labels::ADD, &json!({"name":"REVIEW","style":"global","x_nm":-90_000_000,"y_nm":0,"expected_revision":editor.revision()}))
         .unwrap();
     editor.apply(ADD_DRAWING, &json!({"layer":edge,"points":[{"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],"closed":true,"expected_revision":editor.revision()})).unwrap();
+    editor
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"REVIEW[0..1]","style":"bus","x_nm":0,"y_nm":-90_000_000,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
     // A free jogged wire far from the fixture's parts gives the cleanup preview work to report.
     let far = |x: i64, y: i64| json!({"x_nm":x * crate::schematic::GRID_NM,"y_nm":y * crate::schematic::GRID_NM});
     editor
@@ -154,6 +160,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST

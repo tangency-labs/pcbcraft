@@ -12566,6 +12566,25 @@
         "type": "object"
       }
     },
+    "schematic.inspect_bus_members": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^net-label-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.join_wires": {
       "params": {
         "additionalProperties": false,

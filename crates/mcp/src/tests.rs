@@ -154,7 +154,7 @@ fn designator_lock_preview_and_apply_share_mcp_dispatch() {
 }
 
 /// A bus-label preview survives inspect:false and edits nothing; applying the same call places
-/// the bus label, whose inspection lists its members, and one Undo removes it.
+/// the bus label. A scoped query lists its members, and one Undo removes it.
 #[test]
 fn bus_label_preview_and_apply_share_mcp_dispatch() {
     let mut session = Session::default();
@@ -174,7 +174,10 @@ fn bus_label_preview_and_apply_share_mcp_dispatch() {
     let inspected = session.project().unwrap().inspect_schematic();
     let label = &inspected["net_labels"][0];
     assert_eq!(label["style"], "bus");
-    assert_eq!(label["members"], json!([{"name":"D0","net":null},{"name":"D1","net":null},{"name":"D2","net":null},{"name":"D3","net":null}]));
+    assert!(label.get("members").is_none());
+    let query = json!({"command":pcbcraft_engine::net_labels::bus::INSPECT,"params":{"id":label["id"]},"inspect":false});
+    let reply = crate::backend::call_session(&mut session, "engine.execute", &query).unwrap();
+    assert_eq!(reply["members"], json!([{"name":"D0","net":null},{"name":"D1","net":null},{"name":"D2","net":null},{"name":"D3","net":null}]));
     assert!(label.get("endpoint").is_none());
     params["params"]["name"] = json!("D[0..64]");
     params["params"]["expected_revision"] = json!(session.revision());

@@ -1555,6 +1555,15 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: net_labels::bus::INSPECT,
+        title: "Inspect Bus Members",
+        summary: "List one bus label's member nets in range order on its sheet.",
+        params: &[
+            NET_OBJECT,
+            Param { name: "sheet", kind: ParamKind::SheetId, required: false, summary: "Sheet UUID; required when the project has multiple sheets." },
+        ],
+    },
+    Command {
         id: net_labels::DELETE,
         title: "Delete Net Label",
         summary: "Remove a named anchor and its directly attached wires. Undoable.",
@@ -3682,7 +3691,7 @@ impl Project {
                 if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
                 value
             }).collect::<Vec<_>>(),
-            "net_labels": self.net_labels.iter().map(|label| self.inspect_net_label(label)).collect::<Vec<_>>(),
+            "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "netlist": self.connectivity().inspect(),
             "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -4072,6 +4081,7 @@ impl Session {
             | nets::intent::SET
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
             | nets::INSPECT_APPEARANCE
@@ -4405,6 +4415,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_net_class_target(params);
         }
+        if id == net_labels::bus::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_bus_members(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -4715,6 +4729,7 @@ impl Session {
                 | nets::intent::SET
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
+                | net_labels::bus::INSPECT
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -4858,6 +4873,9 @@ impl Session {
             nets::SET_CLASSES => self.set_net_classes(params)?,
             nets::INSPECT_CLASSES => {
                 self.inspect_net_class_target(params)?;
+            }
+            net_labels::bus::INSPECT => {
+                self.inspect_bus_members(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;

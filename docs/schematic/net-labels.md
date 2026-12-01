@@ -65,9 +65,11 @@ An ordinary label touching a pin, wire, or another contact cannot become a bus,
 even if the edit also moves it. Its anchor makes an electrical connection, even
 inside a wire segment.
 
-Inspection lists a bus label's `members` with the net each one joins on the
-sheet, or `null` when no ordinary label, hierarchical label or power symbol of
-that name exists there.
+Whole-project inspection includes each bus label's name and range.
+`schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
+project has multiple sheets. It returns the label's members in range order,
+with the net each one joins on that sheet. A member has a `null` net when no
+ordinary label, hierarchical label or power symbol of that name exists there.
 
 ## Generated names and copper labels
 
@@ -142,8 +144,8 @@ and the reply lists every native document the edit would change, before and afte
 with any new identities marked provisional.
 
 Supply the sheet UUID when more than one sheet exists. Inspect `net_labels` for
-text-label records and endpoints such as `{"net_label":"net-label-7"}`; a bus
-label has `members` instead of an endpoint. Power
+text-label records and endpoints such as `{"net_label":"net-label-7"}`.
+Bus labels have no electrical endpoint. Power
 instances instead have ordinary symbol/component IDs and terminal endpoints.
 Both the live editor and headless MCP use these same schemas and transactions.
 

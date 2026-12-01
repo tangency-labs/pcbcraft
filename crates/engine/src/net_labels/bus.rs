@@ -15,6 +15,9 @@
 //! label named `D[0..7]` still names one net with that literal name.
 use super::*;
 
+/// Read the members and their current nets for one bus label.
+pub const INSPECT: &str = "schematic.inspect_bus_members";
+
 /// Most members one bus label may carry.
 pub const MAX_WIDTH: usize = 64;
 /// Largest range index; four decimal digits keep member names short.
@@ -54,27 +57,36 @@ fn index(text: &str) -> Result<u32, String> {
     text.parse().map_err(|_| error())
 }
 
-impl Project {
-    /// Inspect a label; a bus label also reports each member with the net it joins on this
-    /// sheet, or null when no ordinary label, hierarchical label or power terminal of that
-    /// name exists here.
-    pub(crate) fn inspect_net_label(&self, label: &Label) -> Value {
-        let mut value = label.inspect();
-        if label.style == Style::Bus {
-            let graph = self.borrowed_electrical_connectivity();
-            let resolved: Vec<_> = members(&label.name)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|name| {
-                    let net = self.member_contact(&name).and_then(|end| graph.net_index_for_endpoint(end)).map(|index| graph.net_name(index));
-                    json!({"name": name, "net": net})
-                })
-                .collect();
-            value["members"] = json!(resolved);
+impl Session {
+    /// Resolve one bus on the addressed sheet and return its members without creating net identities.
+    pub(crate) fn inspect_bus_members(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_sheet(params["sheet"].as_str())?;
+        let sheet = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown schematic sheet".into()))?;
+        let id = params["id"].as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-"));
+        let label = sheet
+            .net_labels()
+            .iter()
+            .find(|label| Some(label.id) == id)
+            .ok_or_else(|| CommandError::NotFound("unknown net label on this sheet".into()))?;
+        if label.style != Style::Bus {
+            return Err(CommandError::InvalidParams("the requested net label is not a bus".into()));
         }
-        value
-    }
 
+        let graph = sheet.borrowed_electrical_connectivity();
+        let resolved: Vec<_> = members(&label.name)
+            .map_err(CommandError::InvalidParams)?
+            .into_iter()
+            .map(|name| {
+                let net = sheet.member_contact(&name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
+                json!({"name":name,"net":net})
+            })
+            .collect();
+        Ok(json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved}))
+    }
+}
+
+impl Project {
     /// The first same-sheet anchor that gives a member name its net. Every anchor of one name
     /// on a sheet is already joined, so any of them identifies the same net.
     fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
