@@ -35,7 +35,7 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
 holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
@@ -305,6 +305,47 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
+## Lifecycle assertions
+
+A publisher may supply separate `lifecycle-assertions/*.json` documents in a
+native source folder or bundle. [Schema](../schemas/lifecycle-v1.schema.json) format
+`pcbcraft-lifecycle-assertion/1` records have
+required fields `format`, `address`, `target`, `scheme`, `state`, `reason` and
+`provenance`. `address` and `scheme` each contain `library`, `id` and a positive
+`revision`; `target` adds the native item `kind`. The assertion and target must
+belong to the publishing library. `state` is a stable lowercase ID, `reason` is a
+nonempty single-line trimmed note of up to 4,096 characters (no control
+characters), and `provenance` contains `publisher` (up to 256 characters)
+without a personal registration or path. No fields accept null or unknown keys.
+The payload, not the filename, defines the exact address. Publish a new assertion
+revision to change a state; reusing an address for different content is a conflict,
+even across source registrations. A refresh that omits a revision stops serving
+that copy but retains its content for conflict checks until the registration is
+removed.
+The transfer packager and bundled-library embedding include this directory, and
+`scripts/check-library-schemas.py` validates its records.
+
+- `library.lifecycle_assertion` reads an exact `library`, `assertion` and
+  `assertion_revision` from loaded sources and returns its content `digest`.
+- `project.adopt_lifecycle` takes those fields, `digest` and `expected_revision`.
+  Optionally pass `dry_run: true` for the before/after report without editing, or
+  `policy` to supply a project mapping for that exact scheme revision. The policy
+  has a `scheme` reference and one to 64 `states` with their stable `id`, display
+  `label` and explicit `disposition`. Adoption or a policy change is one Undo step;
+  reselecting the same pin and policy leaves history unchanged.
+- `project.inspect_lifecycle` reads adopted assertions and project policy,
+  including offline. Only `pcbcraft/lifecycle` revision 1 has a default policy:
+  draft, released, deprecated and obsolete. Other schemes and unmapped state IDs
+  remain unknown until explicitly mapped; labels do not determine release status.
+
+These are shared engine commands accessible through MCP. A
+[read-only session](../mcp.md) runs the lookup and inspection; adoption returns
+`out_of_scope` there. There is no dedicated
+lifecycle editor or publisher action in this slice. Source changes are never
+automatically adopted. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
+describes offline pins. Lifecycle metadata does not change placement eligibility
+or emit a design finding.
+
 ## Find where a revision is used
 
 With a project open, select an exact item revision in Parts Library and click
@@ -367,7 +408,8 @@ notice rather than a clean report. The action is not available in the browser,
 for built-in libraries, or for pinned project copies.
 
 Paths in the command are `library.json` or one flat `.json` file in `symbols`,
-`footprints`, `categories`, `parts`, `manufacturer-parts` or `models`. Leading dots,
+`footprints`, `categories`, `parts`, `manufacturer-parts`, `models` or
+`lifecycle-assertions`. Leading dots,
 path separators in filenames, and control characters are not allowed. The
 schema expresses the path shape and character limits; the command also checks
 UTF-8 bytes (128 per filename and 1 MiB per file) and the 32 MiB aggregate
@@ -379,7 +421,8 @@ or 3D model records. The manifest binds item documents to a library identity. Us
 The check reads `library.json` and decodes footprint, symbol and part
 files structurally, so it can explain defects that strict loading rejects.
 It checks path and size limits for every file, but does not parse the contents
-of `categories/*.json`, `manufacturer-parts/*.json` or `models/*.json`. A clean report does not
+of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
+`lifecycle-assertions/*.json`. A clean report does not
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with

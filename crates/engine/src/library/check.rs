@@ -475,8 +475,8 @@ struct Transported {
 }
 
 impl Transported {
-    /// Decode every footprint, symbol and part document. Categories, manufacturer parts and 3D
-    /// model records own no pads or package maps and are not read.
+    /// Decode every footprint, symbol and part document. Category, manufacturer part, 3D model
+    /// and lifecycle assertion records own no pads or package maps and are not decoded.
     fn read(documents: &Documents, work: &mut Budget) -> Result<Self, CheckError> {
         work.checkpoint()?;
         if documents.len() <= MAX_FILES {

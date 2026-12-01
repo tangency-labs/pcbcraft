@@ -465,7 +465,7 @@ fn library_check_only_decodes_inspected_document_kinds() -> Result<(), crate::Co
     let baseline = fixture.session.execute(CHECK, &json!({"documents":fixture.documents}))?;
     assert_eq!(baseline["findings"], json!([]));
     let truncated = "{";
-    for path in ["categories/truncated.json", "manufacturer-parts/truncated.json", "models/truncated.json"] {
+    for path in ["categories/truncated.json", "manufacturer-parts/truncated.json", "models/truncated.json", "lifecycle-assertions/truncated.json"] {
         let mut documents = fixture.documents.clone();
         documents.insert(path.into(), truncated.into());
         assert_eq!(fixture.session.execute(CHECK, &json!({"documents":documents}))?, baseline, "{path}");
