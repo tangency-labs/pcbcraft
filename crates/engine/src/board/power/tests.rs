@@ -76,3 +76,138 @@ fn unknown_or_implausible_thickness_is_unknown() {
         assert_eq!(evaluation.thickness_nm, None);
     }
 }
+
+/// Command-level fixture: one track routed between two same-net pads, so the
+/// addressed net's island carries exactly that track.
+mod command {
+    use super::super::*;
+    use super::close;
+    use crate::{
+        ADD_TRACKS,
+        board::track::tests::{copper_layers, routed_fixture, view},
+        nets::State,
+    };
+    use serde_json::json;
+
+    /// Route one 0.2 mm track from a placed pad into free space, and return
+    /// the session with the routed board in place. The track attaches to its
+    /// pad's net, which is then the one net whose report covers it.
+    fn routed_net() -> crate::Session {
+        let mut session = routed_fixture();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        {
+            // Give both copper strata a finished 35 µm nominal thickness through the
+            // shared setup command, mirroring how the editor's preset chooser does it.
+            let project = session.project().unwrap();
+            let mut setup = serde_json::to_value(project.board.setup.as_ref().unwrap()).unwrap();
+            for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+                if stratum["kind"] == "copper" {
+                    stratum["thickness_nm"] = json!(35_000);
+                    stratum["thickness_basis"] = json!("nominal");
+                }
+            }
+            if setup["stackup"].get("layer_groups").is_none() {
+                setup["stackup"]["layer_groups"] = json!([]);
+            }
+            session.apply(crate::SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":session.revision()})).unwrap();
+        }
+        let board_view = view(&session);
+        let start = board_view
+            .footprints()
+            .flat_map(|footprint| footprint.pads.into_iter())
+            .find(|pad| pad.net_membership.is_some())
+            .expect("the fixture places pads on connected nets")
+            .center;
+        let end = crate::schematic::Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
+        session
+            .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":200_000,"expected_revision":session.revision()}))
+            .unwrap();
+        session
+    }
+
+    /// Find the one active net whose capacity report covers routed tracks.
+    fn query(session: &mut crate::Session, current: &str) -> serde_json::Value {
+        let targets: Vec<_> = {
+            let project = session.project().unwrap();
+            let scope = project.net_scope();
+            project
+                .net_registry
+                .records
+                .iter()
+                .filter(|record| matches!(record.state, State::Active {}))
+                .map(|record| json!({"kind":"persistent","project":project.id,"scope":scope,"net":record.id}))
+                .collect()
+        };
+        let mut found = None;
+        for target in targets {
+            let params = json!({
+                "target":target,
+                "current":{"value":current,"unit":"A"},
+                "temperature_rise":{"value":"10","unit":"K"}
+            });
+            let Ok(reply) = session.execute(TRACK_CAPACITY, &params) else { continue };
+            if !reply["track_capacity"]["segments"].as_array().is_some_and(Vec::is_empty) {
+                found = Some(reply);
+                break;
+            }
+        }
+        found.expect("one net carries the routed track")
+    }
+
+    /// The command reports the routed track's width, the stackup's finished
+    /// thickness, the outer class and a capacity matching the formula.
+    #[test]
+    fn reports_capacity_for_a_routed_net() {
+        let mut session = routed_net();
+        let reply = query(&mut session, "0.5");
+        let report = &reply["track_capacity"];
+        let segments = report["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 1);
+        let segment = &segments[0];
+        assert_eq!(segment["width_nm"], json!(200_000));
+        assert_eq!(segment["thickness_nm"], json!(35_000));
+        assert_eq!(segment["thickness_basis"], json!("nominal"));
+        assert_eq!(segment["layer_class"], json!("outer"));
+        assert_eq!(segment["status"], json!("within"));
+        // 0.2 mm × 35 µm outer copper at a 10 K rise carries about 0.7446 A.
+        let capacity: f64 = segment["capacity_a"].as_str().unwrap().parse().unwrap();
+        assert!(close(capacity, 0.7446), "capacity was {capacity}");
+        assert!(report["findings"].as_array().unwrap().is_empty());
+        assert_eq!(reply["revision"], json!(session.revision()));
+    }
+
+    /// A current above the capacity produces an exceeded status and one
+    /// finding that names the segment.
+    #[test]
+    fn current_above_capacity_is_exceeded_with_a_finding() {
+        let mut session = routed_net();
+        let reply = query(&mut session, "1");
+        let report = &reply["track_capacity"];
+        let segment = &report["segments"].as_array().unwrap()[0];
+        assert_eq!(segment["status"], json!("exceeded"));
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["kind"], json!("track_capacity"));
+        assert_eq!(findings[0]["items"][0], segment["id"]);
+        let detail = &findings[0]["detail"];
+        assert_eq!(detail["requested_a"], json!(1.0));
+        assert_eq!(detail["layer_class"], json!("outer"));
+    }
+
+    /// The query refuses a foreign unit spelling and leaves nothing changed.
+    #[test]
+    fn refuses_non_base_units() {
+        let mut session = routed_net();
+        let params = {
+            let project = session.project().unwrap();
+            let record = project.net_registry.records.iter().find(|record| matches!(record.state, State::Active {})).unwrap();
+            json!({
+                "target":{"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":record.id},
+                "current":{"value":"500","unit":"mA"},
+                "temperature_rise":{"value":"10","unit":"K"}
+            })
+        };
+        assert!(session.execute(TRACK_CAPACITY, &params).is_err());
+    }
+}
