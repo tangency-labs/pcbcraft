@@ -88,9 +88,22 @@ supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
 2 nm long. Successful repairs and unsupported contours appear in the import
-report. Board-level text, other
-non-outline board graphics, and copper zones are deferred. The report also
-covers omitted via treatments and circular-track locks where present.
+report. Board-level text and other non-outline board graphics are deferred.
+The report also covers omitted via treatments and circular-track locks.
+
+Supported copper zone outlines become editable native zones on their declared
+copper layers. KiCad zones spanning multiple layers become one outline per
+layer, sharing a net resolved through verified schematic pad membership.
+The importer preserves priority, clearance, thermal gap and spoke width, pad
+connection style and unconditional removal of disconnected islands where
+specified. The report names skipped zone records, including unsupported
+keepouts, outline cutouts, hatched fills, through-hole-only thermal connections
+and isolated-island area thresholds.
+
+The import carries authored intent. Cached KiCad fill, minimum fill thickness
+and outline smoothing are reported when omitted. A later native pour uses
+PCBcraft's own [fill rules](../pcb/copper-zone-outlines.md), and equivalence with the source
+fill is unverified.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import

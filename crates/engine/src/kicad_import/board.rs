@@ -24,6 +24,7 @@ mod outline;
 mod routing;
 mod silkscreen;
 mod stackup;
+mod zones;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
@@ -205,10 +206,11 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     outline::import(&mut project, &source.edges, &mut imported.report)?;
     silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
+    zones::import(&mut project, &source.zones, &source.net_names, &copper, &source_nets, &mut imported.report)?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
-    imported.report.note("other board drawings and zones left out");
+    imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
 }
@@ -237,6 +239,18 @@ fn source_net<'a>(net: Option<&'a PadNet>, names: &'a BTreeMap<u32, String>) -> 
         return Err("net name disagrees with its code in the board net table");
     }
     Ok(Some(table_name.or(inline_name).map_or(SourceNet::Code(code), SourceNet::Name)))
+}
+
+/// Address a verified imported pad's terminal in the project net registry.
+fn terminal_anchor(project: &crate::Project, terminal: &TerminalRef) -> Option<crate::nets::Anchor> {
+    Some(crate::nets::Anchor {
+        kind: crate::nets::AnchorKind::Terminal,
+        project: project.id(),
+        scope: project.net_scope(),
+        occurrence: uuid::Uuid::nil(),
+        object: crate::schematic::wiring::parse_id(&terminal.part, "component-")?,
+        terminal: terminal.terminal.clone(),
+    })
 }
 
 /// Compare connected terminal sets independent of generated display names or numeric codes.
@@ -640,6 +654,52 @@ mod tests {
         let imported = import(super::super::import(SCHEMATIC, "Quantized ring").unwrap(), &source).unwrap();
         assert!(imported.report.notes().any(|(note, n)| n == 1 && note.contains("collapsing contour edges up to 2 nm")));
         assert!(!imported.report.notes().any(|(note, _)| note.contains("silkscreen polygon left out")));
+    }
+
+    /// A layered thermal zone resolves through verified pads and reopens without source fill.
+    #[test]
+    fn imports_layered_zone_intent_with_a_verified_net() {
+        let source = format!(
+            r#"{}{OUTLINE}
+            (zone (net 3) (net_name "joined") (layers "F.Cu" "B.Cu") (name "Thermal plane")
+              (uuid "6b210b06-806f-4d97-9de3-89792481705f") (priority 7)
+              (connect_pads (clearance 0.25)) (min_thickness 0.15)
+              (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) (island_removal_mode 0))
+              (polygon (pts (xy 7 7) (xy 23 7) (xy 23 14) (xy 7 14) (xy 7 7)))
+              (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 2 1) (xy 2 2))))
+            (zone (name "Track keepout") (layer "F.Cu") (net 0)
+              (keepout (tracks not_allowed)) (polygon (pts (xy 2 2) (xy 5 2) (xy 5 5))))
+            (zone (net "missing") (layer "F.Cu")
+              (polygon (pts (xy 2 2) (xy 5 2) (xy 5 5)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Thermal zones").unwrap(), &source).unwrap();
+        for (label, reason) in [
+            ("Thermal plane", "cached KiCad fill left out"),
+            ("Thermal plane", "minimum fill thickness left out"),
+            ("Track keepout", "keepout rules are unsupported"),
+            ("missing", "no matching schematic net"),
+        ] {
+            assert!(imported.report.notes().any(|(note, _)| note.contains(label) && note.contains(reason)), "{reason}");
+        }
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = project.boards().next().unwrap();
+        let [first, second] = view.zones() else { panic!("expected one zone on each copper face") };
+        let stack = view.setup().unwrap();
+        let layers = stack.copper_stack().map(|row| row.layer).collect::<Vec<_>>();
+        assert_eq!(BTreeSet::from([first.layer, second.layer]), BTreeSet::from([layers[0], layers[3]]));
+        assert_eq!(first.net, second.net);
+        assert_eq!(view.zone_net_state(first.net), "active");
+        assert_eq!(first.points.len(), 4);
+        assert_eq!(first.options, second.options);
+        assert_eq!(first.options.priority, 7);
+        assert_eq!(first.options.clearance_nm, Some(250_000));
+        assert_eq!(first.options.thermal_gap_nm, 300_000);
+        assert_eq!(first.options.spoke_width_nm, 400_000);
+        assert!(first.options.remove_unconnected_islands);
+        assert_eq!(first.options.connection, board::zones::Connection::Thermal);
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
     const STACKUP: &str = r#"

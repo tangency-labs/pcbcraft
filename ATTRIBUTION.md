@@ -2014,6 +2014,10 @@ The board silkscreen converter uses the published [graphical polygon format](htt
 The regression geometry is original. The private project board was used locally
 to verify filled artwork on both faces.
 
+Board zone intent follows the published [KiCad zone format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#zone).
+The regression fixture was independently authored. The project owner's private
+board is used for local import verification.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in
