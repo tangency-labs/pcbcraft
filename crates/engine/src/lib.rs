@@ -242,6 +242,7 @@ enum ParamKind {
     ImpedanceSelector,
     ImpedanceTopology,
     ImpedanceMode,
+    ImpedanceSignalLayer,
     ImpedanceReferenceLayers,
     ImpedanceTarget,
     PlacementOrigin,
@@ -435,14 +436,17 @@ impl ParamKind {
             Self::BoardRules => board::rules::schema(),
             Self::ImpedanceTopology => json!({"type":"string","enum":board::impedance::Topology::ALL}),
             Self::ImpedanceMode => json!({"type":"string","enum":board::impedance::CalculationMode::ALL}),
+            Self::ImpedanceSignalLayer => non_nil_uuid_schema(),
             Self::ImpedanceReferenceLayers => {
-                json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":non_nil_uuid_schema()})
+                let mut item = non_nil_uuid_schema();
+                item["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])");
+                json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":item})
             }
             Self::ImpedanceTarget => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
             Self::ImpedanceSelector => json!({
                 "type":"object",
                 "properties":{
-                    "frequency_hz":{"type":"integer","minimum":1},
+                    "frequency_hz":{"type":"integer","minimum":1,"maximum":u64::MAX},
                     "value_kind":{"type":"string","enum":["test","design"]},
                     "axis":{"type":"string","enum":["x","y","z"]},
                     "method":{"type":"string"},
@@ -887,13 +891,23 @@ impl ParamKind {
             Self::ImpedanceTopology => Err("must name a transmission-line topology"),
             Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
             Self::ImpedanceMode => Err("must be forward, inverse_width or inverse_gap"),
+            Self::ImpedanceSignalLayer if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::ImpedanceSignalLayer => Err("must identify a signal copper layer by non-nil UUID"),
             Self::ImpedanceReferenceLayers => value
                 .as_array()
-                .filter(|ids| (1..=2).contains(&ids.len()) && ids.iter().all(Value::is_string))
-                .and_then(|_| Vec::<uuid::Uuid>::deserialize(value).ok())
-                .filter(|ids| ids.iter().all(|id| !id.is_nil()) && (ids.len() == 1 || ids[0] != ids[1]))
+                .filter(|ids| (1..=2).contains(&ids.len()))
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|item| {
+                            let text = item.as_str()?;
+                            let id = uuid::Uuid::parse_str(text).ok()?;
+                            (!id.is_nil() && id.hyphenated().to_string() == text).then_some(id)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|ids| ids.len() == 1 || ids[0] != ids[1])
                 .map(|_| ())
-                .ok_or("must contain one or two distinct non-nil reference layer UUIDs"),
+                .ok_or("must contain one or two distinct canonical non-nil reference layer UUIDs"),
             Self::ImpedanceTarget => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
             Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
                 .map(|_| ())
@@ -2413,7 +2427,12 @@ const CATALOG: &[Command] = &[
         summary: "Evaluate stackup impedance inputs with explicit status, provenance and unverified disclaimer, without editing.",
         params: &[
             BOARD,
-            Param { name: "signal_layer", required: true, summary: "Signal copper layer UUID from board setup", kind: ParamKind::DrawingId },
+            Param {
+                name: "signal_layer",
+                required: true,
+                summary: "Signal copper layer UUID from board setup",
+                kind: ParamKind::ImpedanceSignalLayer,
+            },
             Param {
                 name: "reference_layers",
                 required: true,
@@ -4718,14 +4737,7 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(
-                id,
-                INSPECT_LAYER_GROUPS
-                    | SET_OUTPUT_RECIPE
-                    | CHECK_ASSEMBLY
-                    | EXPORT_FABRICATION
-                    | board::impedance::CALCULATE_IMPEDANCE
-            );
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | board::impedance::CALCULATE_IMPEDANCE);
         if check_copper_geometry
             && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())

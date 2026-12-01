@@ -100,8 +100,10 @@ fn missing_dk_returns_unresolved_with_no_number() {
     setup_json["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
     apply_setup(&mut fixture.session, setup_json.clone());
 
+    let before_inspect = fixture.session.inspect();
     let before_snapshot = fixture.session.snapshot().unwrap();
     let before_revision = fixture.session.revision();
+    let before_root = fixture.session.history_root_revision();
 
     let reply = fixture
         .session
@@ -118,7 +120,8 @@ fn missing_dk_returns_unresolved_with_no_number() {
         )
         .unwrap();
 
-    assert_eq!(fixture.session.revision(), before_revision);
+    assert_eq!(fixture.session.inspect(), before_inspect);
+    assert_eq!((fixture.session.revision(), fixture.session.history_root_revision()), (before_revision, before_root));
     assert!(Arc::ptr_eq(&before_snapshot, &fixture.session.snapshot().unwrap()));
 
     let imp = &reply["impedance"];
@@ -505,11 +508,14 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     stripline["target_zdiff_milliohm"] = json!(1_000_000_000_u64);
     assert!(crate::check_params(command, &stripline).is_ok());
     for (field, value) in [
+        ("signal_layer", json!(Uuid::nil())),
         ("topology", json!("unknown")),
         ("mode", json!("reverse")),
         ("reference_layers", json!([])),
         ("reference_layers", json!([layers[1], layers[2], layers[3]])),
         ("reference_layers", json!([layers[1], layers[1]])),
+        ("reference_layers", json!(["00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000A"])),
+        ("reference_layers", json!(["00000000-0000-0000-0000-00000000000A"])),
         ("reference_layers", json!([Uuid::nil()])),
         ("target_z0_milliohm", json!(0)),
         ("target_zdiff_milliohm", json!(-1)),
@@ -634,6 +640,9 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
     request.selector.frequency_hz = Some(0);
     assert!(matches!(calculate_impedance(Some(setup), &request, &StubRangeSolver), Err(CommandError::InvalidParams(_))));
     let mut params = serde_json::to_value(request).unwrap();
+    let before_inspect = session.inspect();
+    let before_snapshot = session.snapshot().unwrap();
+    let (before_revision, before_root) = (session.revision(), session.history_root_revision());
     for bad in [
         json!({"frequency_hz": 0}),
         json!({"frequency_hz": null}),
@@ -646,6 +655,9 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
         assert!(matches!(serde_json::from_value::<DielectricSelector>(bad.clone()), Err(error) if error.is_data()), "{bad}");
         params["selector"] = bad;
         assert!(matches!(session.execute(CALCULATE_IMPEDANCE, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert_eq!(session.inspect(), before_inspect);
+        assert_eq!((session.revision(), session.history_root_revision()), (before_revision, before_root));
+        assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
     }
     params["selector"] = json!({"frequency_hz": 1, "report_index": 0, "axis": "z"});
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();

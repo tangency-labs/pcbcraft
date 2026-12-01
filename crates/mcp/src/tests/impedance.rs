@@ -66,7 +66,12 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
     let snapshot = editor.snapshot().unwrap();
     let mut direct = Session::with_scope(SessionScope::ReadOnly);
     direct.open_snapshot(snapshot.clone());
+    let direct_before = direct.inspect();
+    let (direct_rev, direct_root) = (direct.revision(), direct.history_root_revision());
     let expected = direct.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(direct.inspect(), direct_before);
+    assert_eq!((direct.revision(), direct.history_root_revision()), (direct_rev, direct_root));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &direct.snapshot().unwrap()));
 
     let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
     let before = body(&call(&mut headless, "inspect_project", json!({})));
