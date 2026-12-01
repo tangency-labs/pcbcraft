@@ -1057,7 +1057,8 @@ impl PcbApp {
             match index {
                 0 => self.split_editors(ui.ctx(), !split),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One library editor view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
         if let Some(pick) = response.workspace {

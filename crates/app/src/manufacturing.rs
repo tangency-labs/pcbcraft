@@ -231,7 +231,8 @@ impl PcbApp {
             match action {
                 0 => self.split_editors(ui.ctx(), !self.views.is_split()),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One Manufacturing view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
         match package_action {
