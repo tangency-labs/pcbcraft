@@ -15,7 +15,7 @@ use super::{
     materials::{Construction, DielectricReport, DielectricValueKind, Material, MaterialRef, MeasurementAxis, ReportBasis, Source as MaterialSource},
     setup::{BoardSetup, Stratum, ThicknessBasis},
 };
-use crate::{CommandError, Session};
+use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
 #[cfg(test)]
 mod tests;
@@ -110,7 +110,7 @@ pub struct DielectricSelector {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
     pub basis: Option<ReportBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")]
-    pub report_index: Option<usize>,
+    pub report_index: Option<u32>,
 }
 
 /// Deserialize a supplied selector value as its declared type, not as nullable.
@@ -182,7 +182,7 @@ pub struct ResolvedDielectricGap {
     pub thickness_nm: Option<i64>,
     pub material_refs: Vec<MaterialRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report_index: Option<usize>,
+    pub report_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk_millionths: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,25 +381,56 @@ fn validate_request(request: &ImpedanceRequest) -> Result<(), CommandError> {
     if request.target_z0_milliohm == Some(0) || request.target_zdiff_milliohm == Some(0) {
         return Err(CommandError::InvalidParams("impedance targets must be positive milliohms".into()));
     }
+    if let Some(width_nm) = request.width_nm
+        && !(1..=MAX_CENTER_NM).contains(&width_nm)
+    {
+        return Err(CommandError::InvalidParams("width_nm must be positive and within the board coordinate range".into()));
+    }
+    if let Some(gap_nm) = request.gap_nm
+        && !(1..=MAX_CENTER_NM).contains(&gap_nm)
+    {
+        return Err(CommandError::InvalidParams("gap_nm must be positive and within the board coordinate range".into()));
+    }
     match request.mode {
         CalculationMode::Forward => {
-            if !request.width_nm.is_some_and(|w| w > 0) {
+            if request.width_nm.is_none() {
                 return Err(CommandError::InvalidParams("forward mode requires positive width_nm".into()));
             }
-            if request.topology.is_differential() && !request.gap_nm.is_some_and(|g| g > 0) {
+            if request.topology.is_differential() && request.gap_nm.is_none() {
                 return Err(CommandError::InvalidParams("differential forward mode requires positive gap_nm".into()));
             }
         }
         CalculationMode::InverseWidth => {
-            if !request.target_z0_milliohm.is_some_and(|z| z > 0) {
-                return Err(CommandError::InvalidParams("inverse_width mode requires positive target_z0_milliohm".into()));
+            if request.topology.is_differential() {
+                if request.target_z0_milliohm.is_some() {
+                    return Err(CommandError::InvalidParams(
+                        "differential inverse_width mode requires target_zdiff_milliohm, not target_z0_milliohm".into(),
+                    ));
+                }
+                if request.gap_nm.is_none() || request.target_zdiff_milliohm.is_none() {
+                    return Err(CommandError::InvalidParams(
+                        "differential inverse_width mode requires positive gap_nm and target_zdiff_milliohm".into(),
+                    ));
+                }
+            } else {
+                if request.target_zdiff_milliohm.is_some() {
+                    return Err(CommandError::InvalidParams(
+                        "single-ended inverse_width mode requires target_z0_milliohm, not target_zdiff_milliohm".into(),
+                    ));
+                }
+                if request.target_z0_milliohm.is_none() {
+                    return Err(CommandError::InvalidParams("inverse_width mode requires positive target_z0_milliohm".into()));
+                }
             }
         }
         CalculationMode::InverseGap => {
             if !request.topology.is_differential() {
                 return Err(CommandError::InvalidParams("inverse_gap mode requires a differential topology".into()));
             }
-            if !request.width_nm.is_some_and(|w| w > 0) || !request.target_zdiff_milliohm.is_some_and(|z| z > 0) {
+            if request.target_z0_milliohm.is_some() {
+                return Err(CommandError::InvalidParams("inverse_gap mode requires target_zdiff_milliohm, not target_z0_milliohm".into()));
+            }
+            if request.width_nm.is_none() || request.target_zdiff_milliohm.is_none() {
                 return Err(CommandError::InvalidParams("inverse_gap mode requires positive width_nm and target_zdiff_milliohm".into()));
             }
         }
@@ -422,7 +453,7 @@ fn resolve_material_dk<'a>(
     stratum_id: Uuid,
     selector: &DielectricSelector,
     unresolved: &mut Vec<UnresolvedInput>,
-) -> Option<(usize, &'a DielectricReport)> {
+) -> Option<(u32, &'a DielectricReport)> {
     let mat_ref = material.reference();
     if material.dielectric.is_empty() {
         unresolved.push(UnresolvedInput {
@@ -434,7 +465,7 @@ fn resolve_material_dk<'a>(
         return None;
     }
     if let Some(index) = selector.report_index {
-        let Some(report) = material.dielectric.get(index) else {
+        let Some(report) = usize::try_from(index).ok().and_then(|i| material.dielectric.get(i)) else {
             unresolved.push(UnresolvedInput {
                 kind: UnresolvedReason::MissingDielectricReport,
                 stratum_id: Some(stratum_id),
@@ -507,7 +538,7 @@ fn resolve_material_dk<'a>(
         });
         return None;
     }
-    with_dk.first().copied()
+    with_dk.first().and_then(|&(index, report)| u32::try_from(index).ok().map(|i| (i, report)))
 }
 
 /// Locate the physical stratum index of a copper layer in the stackup.

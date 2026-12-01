@@ -77,7 +77,12 @@
 - `pcb.calculate_impedance` inspects the board stackup without editing it. Supply `selector.report_index`
   or report conditions such as `selector.frequency_hz` to select one pinned Dk report explicitly, even
   when only one report contains Dk. Omit unused criteria rather than setting them to `null`; frequency
-  must be a positive integer in Hz. Missing or ambiguous inputs return `unresolved`, with no number.
+  must be a positive integer in Hz and `report_index` is a 0-based `u32` index. When supplied, `width_nm`
+  and `gap_nm` must be positive integer nanometers within the board coordinate range; `forward` requires
+  `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
+  single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
+  `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. Missing or
+  ambiguous inputs return `unresolved`, with no number.
   Surface microstrip requires an outer signal layer; stripline references must bracket the signal.
   Each reference must be separated from the signal by exactly one dielectric gap and no copper.
   Stripline provenance identifies each reference and gap by physical side, with separate heights;

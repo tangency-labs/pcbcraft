@@ -505,7 +505,10 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     stripline["topology"] = json!("edge_coupled_stripline");
     stripline["mode"] = json!("inverse_gap");
     stripline["reference_layers"] = json!([layers[1], layers[2]]);
+    stripline["width_nm"] = json!(1);
+    stripline["gap_nm"] = json!(MAX_CENTER_NM);
     stripline["target_zdiff_milliohm"] = json!(1_000_000_000_u64);
+    stripline["selector"] = json!({"report_index": u32::MAX});
     assert!(crate::check_params(command, &stripline).is_ok());
     for (field, value) in [
         ("signal_layer", json!(Uuid::nil())),
@@ -517,13 +520,149 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
         ("reference_layers", json!(["00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000A"])),
         ("reference_layers", json!(["00000000-0000-0000-0000-00000000000A"])),
         ("reference_layers", json!([Uuid::nil()])),
+        ("width_nm", json!(0)),
+        ("width_nm", json!(-1)),
+        ("width_nm", json!(MAX_CENTER_NM + 1)),
+        ("gap_nm", json!(0)),
+        ("gap_nm", json!(-1)),
+        ("gap_nm", json!(MAX_CENTER_NM + 1)),
         ("target_z0_milliohm", json!(0)),
         ("target_zdiff_milliohm", json!(-1)),
+        ("selector", json!({"report_index": -1})),
+        ("selector", json!({"report_index": u64::from(u32::MAX) + 1})),
     ] {
         let mut invalid = params.clone();
         invalid[field] = value;
         assert!(matches!(crate::check_params(command, &invalid), Err(CommandError::InvalidParams(_))), "{invalid}");
     }
+}
+
+/// Differential `inverse_width` requires positive `gap_nm` and `target_zdiff_milliohm` (never
+/// `target_z0_milliohm`); zero/negative/oversized `width_nm` and `gap_nm` are rejected across all
+/// modes; and `selector.report_index` enforces a portable `u32` upper bound across native/wasm32.
+#[test]
+fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() {
+    let mut session = complete_stack(4);
+    let setup = session.project().unwrap().board_setup().unwrap().clone();
+    let layers = copper_layers(&setup);
+    let selector = DielectricSelector { report_index: Some(0), ..Default::default() };
+
+    let valid_diff_inv_width = ImpedanceRequest {
+        signal_layer: layers[0],
+        reference_layers: vec![layers[1]],
+        topology: Topology::EdgeCoupledMicrostrip,
+        mode: CalculationMode::InverseWidth,
+        width_nm: None,
+        gap_nm: Some(150_000),
+        target_z0_milliohm: None,
+        target_zdiff_milliohm: Some(100_000),
+        selector: selector.clone(),
+        model: None,
+    };
+    let solver = RecordingSolver::default();
+    let microstrip_reply = calculate_impedance(Some(&setup), &valid_diff_inv_width, &solver).unwrap();
+    assert_eq!(microstrip_reply.status, CalculationStatus::Unsupported);
+    assert_eq!(solver.0.borrow().len(), 1);
+
+    let valid_stripline_inv_width = ImpedanceRequest {
+        signal_layer: layers[1],
+        reference_layers: vec![layers[0], layers[2]],
+        topology: Topology::EdgeCoupledStripline,
+        ..valid_diff_inv_width.clone()
+    };
+    let stripline_reply = calculate_impedance(Some(&setup), &valid_stripline_inv_width, &solver).unwrap();
+    assert_eq!(stripline_reply.status, CalculationStatus::Unsupported);
+    assert_eq!(solver.0.borrow().len(), 2);
+
+    let valid_se_inv_width = ImpedanceRequest {
+        signal_layer: layers[0],
+        reference_layers: vec![layers[1]],
+        topology: Topology::SurfaceMicrostrip,
+        mode: CalculationMode::InverseWidth,
+        width_nm: None,
+        gap_nm: None,
+        target_z0_milliohm: Some(50_000),
+        target_zdiff_milliohm: None,
+        selector: selector.clone(),
+        model: None,
+    };
+    assert!(calculate_impedance(Some(&setup), &valid_se_inv_width, &solver).is_ok());
+    assert_eq!(solver.0.borrow().len(), 3);
+
+    let valid_inv_gap = ImpedanceRequest {
+        signal_layer: layers[0],
+        reference_layers: vec![layers[1]],
+        topology: Topology::EdgeCoupledMicrostrip,
+        mode: CalculationMode::InverseGap,
+        width_nm: Some(150_000),
+        gap_nm: None,
+        target_z0_milliohm: None,
+        target_zdiff_milliohm: Some(100_000),
+        selector: selector.clone(),
+        model: None,
+    };
+    assert!(calculate_impedance(Some(&setup), &valid_inv_gap, &solver).is_ok());
+    assert_eq!(solver.0.borrow().len(), 4);
+
+    let valid_se_forward = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+
+    let invalid_requests = [
+        // Differential InverseWidth with single-ended target (with or without gap) or missing gap/target
+        ImpedanceRequest { gap_nm: None, target_z0_milliohm: Some(50_000), target_zdiff_milliohm: None, ..valid_diff_inv_width.clone() },
+        ImpedanceRequest { target_z0_milliohm: Some(50_000), ..valid_diff_inv_width.clone() },
+        ImpedanceRequest { gap_nm: None, ..valid_diff_inv_width.clone() },
+        ImpedanceRequest { target_zdiff_milliohm: None, ..valid_diff_inv_width.clone() },
+        ImpedanceRequest { gap_nm: None, target_z0_milliohm: Some(50_000), target_zdiff_milliohm: None, ..valid_stripline_inv_width.clone() },
+        // Single-ended InverseWidth with differential target; InverseGap with single-ended target
+        ImpedanceRequest { target_zdiff_milliohm: Some(100_000), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { target_z0_milliohm: Some(50_000), ..valid_inv_gap.clone() },
+        // Unconditional positive width_nm/gap_nm enforcement across non-required modes and out-of-range values
+        ImpedanceRequest { width_nm: Some(0), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { width_nm: Some(-10), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { width_nm: Some(MAX_CENTER_NM + 1), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { gap_nm: Some(0), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { gap_nm: Some(-10), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { gap_nm: Some(0), ..valid_se_forward.clone() },
+        ImpedanceRequest { gap_nm: Some(-1), ..valid_se_forward.clone() },
+        ImpedanceRequest { gap_nm: Some(MAX_CENTER_NM + 1), ..valid_se_forward },
+        ImpedanceRequest { gap_nm: Some(0), ..valid_inv_gap.clone() },
+        ImpedanceRequest { gap_nm: Some(-1), ..valid_inv_gap },
+        ImpedanceRequest { gap_nm: Some(0), ..valid_diff_inv_width.clone() },
+        ImpedanceRequest { width_nm: Some(0), ..valid_diff_inv_width.clone() },
+    ];
+
+    let before_inspect = session.inspect();
+    let before_snapshot = session.snapshot().unwrap();
+    let (before_revision, before_root) = (session.revision(), session.history_root_revision());
+    for invalid in &invalid_requests {
+        assert!(matches!(calculate_impedance(Some(&setup), invalid, &solver), Err(CommandError::InvalidParams(_))), "{invalid:?}");
+        let params = serde_json::to_value(invalid).unwrap();
+        assert!(matches!(session.execute(CALCULATE_IMPEDANCE, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert_eq!(session.inspect(), before_inspect);
+        assert_eq!((session.revision(), session.history_root_revision()), (before_revision, before_root));
+        assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
+    }
+    assert_eq!(solver.0.borrow().len(), 4);
+
+    // Command route accepts differential InverseWidth with gap_nm + target_zdiff_milliohm.
+    let diff_params = serde_json::to_value(&valid_diff_inv_width).unwrap();
+    let diff_cmd_reply = session.execute(CALCULATE_IMPEDANCE, &diff_params).unwrap();
+    assert_eq!(diff_cmd_reply["impedance"]["status"], "unsupported");
+
+    // Portable u32 selector.report_index boundary: u32::MAX yields Unresolved, u32::MAX + 1 is InvalidParams.
+    let mut boundary_params = serde_json::to_value(&valid_se_inv_width).unwrap();
+    boundary_params["selector"] = json!({"report_index": u32::MAX});
+    let max_u32_reply = session.execute(CALCULATE_IMPEDANCE, &boundary_params).unwrap();
+    assert_eq!(max_u32_reply["impedance"]["status"], "unresolved");
+    assert_eq!(max_u32_reply["impedance"]["unresolved"][0]["kind"], "missing_dielectric_report");
+
+    let overflow_selector = json!({"report_index": u64::from(u32::MAX) + 1});
+    assert!(matches!(serde_json::from_value::<DielectricSelector>(overflow_selector.clone()), Err(error) if error.is_data()));
+    boundary_params["selector"] = overflow_selector;
+    assert!(matches!(session.execute(CALCULATE_IMPEDANCE, &boundary_params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(session.inspect(), before_inspect);
+    assert_eq!((session.revision(), session.history_root_revision()), (before_revision, before_root));
+    assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
 }
 
 /// Inner surface signals, crossed copper, non-bracketing stripline references and geometries

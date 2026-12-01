@@ -244,6 +244,7 @@ enum ParamKind {
     ImpedanceMode,
     ImpedanceSignalLayer,
     ImpedanceReferenceLayers,
+    ImpedanceLength,
     ImpedanceTarget,
     PlacementOrigin,
     TestPointTarget,
@@ -442,6 +443,7 @@ impl ParamKind {
                 item["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])");
                 json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":item})
             }
+            Self::ImpedanceLength => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::ImpedanceTarget => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
             Self::ImpedanceSelector => json!({
                 "type":"object",
@@ -451,7 +453,7 @@ impl ParamKind {
                     "axis":{"type":"string","enum":["x","y","z"]},
                     "method":{"type":"string"},
                     "basis":{"type":"string","enum":["typical","minimum","maximum","measured"]},
-                    "report_index":{"type":"integer","minimum":0}
+                    "report_index":{"type":"integer","minimum":0,"maximum":u32::MAX}
                 },
                 "additionalProperties":false
             }),
@@ -908,6 +910,8 @@ impl ParamKind {
                 .filter(|ids| ids.len() == 1 || ids[0] != ids[1])
                 .map(|_| ())
                 .ok_or("must contain one or two distinct canonical non-nil reference layer UUIDs"),
+            Self::ImpedanceLength if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::ImpedanceLength => Err("must be a positive length within the board coordinate range"),
             Self::ImpedanceTarget => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
             Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
                 .map(|_| ())
@@ -2441,8 +2445,13 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "topology", required: true, summary: "Transmission-line topology identifier", kind: ParamKind::ImpedanceTopology },
             Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::ImpedanceMode },
-            Param { name: "width_nm", required: false, summary: "Trace width in integer nanometers", kind: ParamKind::RuleLength },
-            Param { name: "gap_nm", required: false, summary: "Differential spacing in integer nanometers", kind: ParamKind::RuleLength },
+            Param { name: "width_nm", required: false, summary: "Positive trace width in integer nanometers", kind: ParamKind::ImpedanceLength },
+            Param {
+                name: "gap_nm",
+                required: false,
+                summary: "Positive differential spacing in integer nanometers",
+                kind: ParamKind::ImpedanceLength,
+            },
             Param {
                 name: "target_z0_milliohm",
                 required: false,
