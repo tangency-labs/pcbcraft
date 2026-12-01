@@ -3063,9 +3063,10 @@ impl BoardSizeCheck {
     }
 
     /// Monotonic `(completed, total)` work count. Sections are counted from list lengths, except
-    /// the [`BoardChecks`] identity-set release, the accepted baseline and the test-point scan in
-    /// [`BoardRows`]: these start from lower bounds and grow while they are stepped, so `total`
-    /// never decreases and equals `completed` once the check is done. No poll scans a baseline.
+    /// the [`BoardChecks`] identity-set and pad-stack definition releases, the accepted baseline
+    /// and the test-point scan in [`BoardRows`]: these start from lower bounds and grow while they
+    /// are stepped, so `total` never decreases and equals `completed` once the check is done. No
+    /// poll scans a baseline.
     pub(crate) fn progress(&self, project: &Project) -> (usize, usize) {
         if self.phase == SIZE_DONE {
             return (self.completed, self.completed);
@@ -3408,22 +3409,26 @@ impl BoardChecks {
         !board.arcs.is_empty() || (!self.skip_teardrops && !board.teardrops.is_empty())
     }
 
-    /// Lower bound on this pass's steps from list lengths alone. The final identity-set release
-    /// counts one step here; it takes one more per collected identity and teardrop site.
+    /// Lower bound on this pass's steps from list lengths alone. The identity-set release counts
+    /// one step here and takes one more per collected identity and teardrop site; when any pinned
+    /// definition carries pad stacks, the closing pad-stack set release adds one step per such
+    /// definition plus its end step.
     fn steps_lower_bound(&self, project: &Project) -> usize {
         let board = &project.board;
         let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
+        let definitions = board.definitions.len();
         let footprints = board.footprints().len();
         if !self.needs_copper_ids(board) {
-            return 3usize.saturating_add(zones).saturating_add(footprints);
+            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints);
         }
         let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
-        8usize
+        9usize
             .saturating_add(zones)
             .saturating_add(board.tracks.len())
             .saturating_add(board.vias.len())
             .saturating_add(board.arcs.len())
             .saturating_add(teardrops)
+            .saturating_add(definitions)
             .saturating_add(footprints)
     }
 
