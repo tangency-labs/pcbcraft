@@ -223,7 +223,10 @@ struct CompEdge {
     v: usize,
     is_added: bool,
     removed: bool,
-    in_tree: bool,
+    /// Index of one representative base edge inside the current block's `HdtConnectivity` graph.
+    rep_base_edge: usize,
+    /// Set once `HdtConnectivity` proves this chain is a bridge of the current block.
+    known_bridge: bool,
     /// Map from local track index to the count of sub-edges of that track in this chain.
     track_counts: BTreeMap<usize, usize>,
     /// Number of tracks in `track_counts` missing at least one sub-edge (`count != sub_edge_count`).
@@ -246,7 +249,8 @@ impl CompEdge {
             v: 0,
             is_added: false,
             removed: true,
-            in_tree: false,
+            rep_base_edge: usize::MAX,
+            known_bridge: false,
             track_counts: BTreeMap::new(),
             incomplete_tracks: 0,
             via_locals: BTreeSet::new(),
@@ -718,7 +722,8 @@ impl IslandContext<'_> {
                     v,
                     is_added: true,
                     removed: false,
-                    in_tree: false,
+                    rep_base_edge: usize::MAX,
+                    known_bridge: false,
                     track_counts: BTreeMap::new(),
                     incomplete_tracks: 0,
                     via_locals: BTreeSet::new(),
@@ -736,27 +741,47 @@ impl IslandContext<'_> {
             let mut chain_edges = vec![start_ei];
             visited.insert(start_ei);
             let mut internal_verts = Vec::new();
+            let mut walk_steps = 0usize;
 
-            let mut walk = |mut cur_v: usize, mut prev_ei: usize| -> usize {
-                while is_internal_orig(cur_v) {
-                    let Some(neighbors) = adj.get(cur_v) else { break };
-                    let next = neighbors.iter().copied().find(|&(ei, _)| ei != prev_ei);
-                    let Some((next_ei, next_v)) = next else { break };
-                    if !block_set.contains(&next_ei) || visited.contains(&next_ei) || edges.get(next_ei).is_none_or(|e| e.is_added) {
-                        break;
-                    }
-                    internal_verts.push(cur_v);
-                    visited.insert(next_ei);
-                    chain_edges.push(next_ei);
-                    prev_ei = next_ei;
-                    cur_v = next_v;
+            let mut end_u = start_edge.u;
+            let mut prev_ei = start_ei;
+            while is_internal_orig(end_u) {
+                walk_steps += 1;
+                if walk_steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
                 }
-                cur_v
-            };
+                let Some(neighbors) = adj.get(end_u) else { break };
+                let next = neighbors.iter().copied().find(|&(ei, _)| ei != prev_ei);
+                let Some((next_ei, next_v)) = next else { break };
+                if !block_set.contains(&next_ei) || visited.contains(&next_ei) || edges.get(next_ei).is_none_or(|e| e.is_added) {
+                    break;
+                }
+                internal_verts.push(end_u);
+                visited.insert(next_ei);
+                chain_edges.push(next_ei);
+                prev_ei = next_ei;
+                end_u = next_v;
+            }
 
-            let end_u = walk(start_edge.u, start_ei);
-            let end_v = walk(start_edge.v, start_ei);
-            drop(walk);
+            let mut end_v = start_edge.v;
+            prev_ei = start_ei;
+            while is_internal_orig(end_v) {
+                walk_steps += 1;
+                if walk_steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
+                let Some(neighbors) = adj.get(end_v) else { break };
+                let next = neighbors.iter().copied().find(|&(ei, _)| ei != prev_ei);
+                let Some((next_ei, next_v)) = next else { break };
+                if !block_set.contains(&next_ei) || visited.contains(&next_ei) || edges.get(next_ei).is_none_or(|e| e.is_added) {
+                    break;
+                }
+                internal_verts.push(end_v);
+                visited.insert(next_ei);
+                chain_edges.push(next_ei);
+                prev_ei = next_ei;
+                end_v = next_v;
+            }
             let u = cv_of(end_u, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
             let v = cv_of(end_v, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
             comp_edges.push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, is_old_bridge).await);
@@ -1016,63 +1041,43 @@ impl IslandContext<'_> {
                         }
                     }
                     any_removed = true;
-                    clear_local_map(&mut cv_to_local, &local_verts);
+                    clear_local_map_async(&mut cv_to_local, &local_verts).await;
                     continue;
                 }
 
-                // General exact pass: seed a minimum spanning forest `T` with `added` and
-                // non-eligible edges, then keep shortest eligible chains (Kruskal). Redundant
-                // eligible chains are peeled longest-first with incremental small-to-large
-                // contraction of unpinned degree-2 vertices so unpinned comb/tree spines peel
-                // in O(|cblock| log |cblock|) without rescanning the block per rung.
-                let mut keep_uf = UnionFind::new(local_n);
-                let mut tree_deg = vec![0usize; local_n];
-                let mut elig: Vec<usize> = Vec::new();
+                // General exact pass: peel eligible non-bridge chains longest-first (tie-breaking
+                // by smallest `min_id`) using decremental Holm-de Lichtenberg-Thorup dynamic
+                // connectivity on the block's base edges, with incremental small-to-large
+                // contraction of unpinned degree-2 vertices. Because every eligible chain has
+                // `all_old_bridges == true`, every cycle containing it includes an `is_added`
+                // edge, and contracting unpinned degree-2 vertices preserves base-graph
+                // connectivity with dangling stubs, giving exact greedy order in
+                // O(|cblock| log^2 |cblock|) amortized time without outer-pass restarts.
+                let mut base_edges: Vec<(usize, usize)> = Vec::with_capacity(cblock.len());
+                let mut elig_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
 
                 for (step, &ci) in cblock.iter().enumerate() {
                     if step > 0 && step % WORK_CHUNK == 0 {
                         yield_unit().await;
                     }
-                    let Some((u, v, is_added, eligible, atomic, all_old_bridges, max_width_nm)) = comp_edges.get_mut(ci).map(|ce| {
-                        ce.in_tree = false;
-                        (ce.u, ce.v, ce.is_added, ce.eligible, ce.atomic, ce.all_old_bridges, ce.max_width_nm)
+                    let base_idx = base_edges.len();
+                    let Some((u, v, is_added, eligible, atomic, all_old_bridges, max_width_nm, key)) = comp_edges.get_mut(ci).map(|ce| {
+                        ce.rep_base_edge = base_idx;
+                        ce.known_bridge = false;
+                        (ce.u, ce.v, ce.is_added, ce.eligible, ce.atomic, ce.all_old_bridges, ce.max_width_nm, RemoveKey::of(ci, ce))
                     }) else {
                         continue;
                     };
+                    let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v)) else {
+                        continue;
+                    };
+                    base_edges.push((lu, lv));
                     if is_added {
-                        if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
-                            && keep_uf.find(lu) != keep_uf.find(lv)
-                        {
-                            keep_uf.union(lu, lv);
-                            if let Some(ce) = comp_edges.get_mut(ci) {
-                                ce.in_tree = true;
-                            }
-                            if let Some(d) = tree_deg.get_mut(lu) {
-                                *d += 1;
-                            }
-                            if let Some(d) = tree_deg.get_mut(lv) {
-                                *d += 1;
-                            }
-                        }
                         continue;
                     }
                     if eligible {
-                        elig.push(ci);
+                        elig_heap.push(key);
                         continue;
-                    }
-                    if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
-                        && keep_uf.find(lu) != keep_uf.find(lv)
-                    {
-                        keep_uf.union(lu, lv);
-                        if let Some(ce) = comp_edges.get_mut(ci) {
-                            ce.in_tree = true;
-                        }
-                        if let Some(d) = tree_deg.get_mut(lu) {
-                            *d += 1;
-                        }
-                        if let Some(d) = tree_deg.get_mut(lv) {
-                            *d += 1;
-                        }
                     }
                     if !atomic || u == v || !all_old_bridges {
                         continue;
@@ -1090,142 +1095,38 @@ impl IslandContext<'_> {
                     }
                 }
 
-                if elig.is_empty() {
-                    clear_local_map(&mut cv_to_local, &local_verts);
+                if elig_heap.is_empty() {
+                    clear_local_map_async(&mut cv_to_local, &local_verts).await;
                     continue;
                 }
 
-                // Keep order: shortest `length_nm` first, largest `min_id` first on tie
-                // (exact inverse of longest `length_nm`, smallest `min_id` removal order).
-                elig.sort_by(|&a, &b| {
-                    let ca = comp_edges.get(a);
-                    let cb = comp_edges.get(b);
-                    match (ca, cb) {
-                        (Some(ca), Some(cb)) => ca.length_nm.cmp(&cb.length_nm).then_with(|| cb.min_id.cmp(&ca.min_id)),
-                        _ => std::cmp::Ordering::Equal,
-                    }
-                });
-
-                let mut non_tree_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
-                let mut dirty_tree_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
-                for (step, &ci) in elig.iter().enumerate() {
-                    if step > 0 && step % WORK_CHUNK == 0 {
-                        yield_unit().await;
-                    }
-                    let Some((u, v, key)) = comp_edges.get(ci).map(|ce| (ce.u, ce.v, RemoveKey::of(ci, ce))) else {
-                        continue;
-                    };
-                    if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
-                        && keep_uf.find(lu) != keep_uf.find(lv)
-                    {
-                        keep_uf.union(lu, lv);
-                        if let Some(ce) = comp_edges.get_mut(ci) {
-                            ce.in_tree = true;
-                        }
-                        if let Some(d) = tree_deg.get_mut(lu) {
-                            *d += 1;
-                        }
-                        if let Some(d) = tree_deg.get_mut(lv) {
-                            *d += 1;
-                        }
-                    } else {
-                        non_tree_heap.push(key);
-                    }
-                }
-
+                let mut hdt = HdtConnectivity::new_async(local_n, &base_edges).await;
                 let mut peel_steps = 0usize;
-                let mut need_recheck = false;
-                while !need_recheck {
+
+                while let Some(key) = elig_heap.pop() {
                     peel_steps += 1;
                     if peel_steps % WORK_CHUNK == 0 {
                         yield_unit().await;
                     }
-
-                    let top_nt = loop {
-                        match non_tree_heap.peek().copied() {
-                            Some(key) if comp_edges.get(key.ci.0).is_some_and(|ce| !ce.removed && !ce.in_tree && ce.eligible) => {
-                                break Some(key);
-                            }
-                            Some(_) => {
-                                non_tree_heap.pop();
-                            }
-                            None => break None,
-                        }
-                    };
-                    let top_dt = loop {
-                        match dirty_tree_heap.peek().copied() {
-                            Some(key) if comp_edges.get(key.ci.0).is_some_and(|ce| !ce.removed && ce.in_tree && ce.eligible) => {
-                                break Some(key);
-                            }
-                            Some(_) => {
-                                dirty_tree_heap.pop();
-                            }
-                            None => break None,
-                        }
-                    };
-
-                    let remove_ci = match (top_nt, top_dt) {
-                        (None, None) => break,
-                        (Some(nt), None) => {
-                            non_tree_heap.pop();
-                            nt.ci.0
-                        }
-                        (Some(nt), Some(d)) if nt > d => {
-                            non_tree_heap.pop();
-                            nt.ci.0
-                        }
-                        (_, Some(dt)) => {
-                            // A tree edge whose length grew after degree-2 contraction is at least
-                            // as long as every non-tree edge. If either endpoint is a leaf of `T`,
-                            // its incident non-tree edges are the exact fundamental cut of `d_ci`,
-                            // so swapping in the globally lightest one preserves the exact MST;
-                            // otherwise re-run Kruskal in the next outer pass.
-                            dirty_tree_heap.pop();
-                            let d_ci = dt.ci.0;
-                            let Some((du, dv, d_keep)) = comp_edges.get(d_ci).map(|ce| (ce.u, ce.v, keep_key(ce))) else {
-                                continue;
-                            };
-                            let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, du), local_idx(&cv_to_local, dv)) else {
-                                break;
-                            };
-                            let leaf_pair = if tree_deg.get(lu).copied() == Some(1) {
-                                Some((lu, lv))
-                            } else if tree_deg.get(lv).copied() == Some(1) {
-                                Some((lv, lu))
-                            } else {
-                                None
-                            };
-                            let Some((leaf_l, other_l)) = leaf_pair else {
-                                break;
-                            };
-                            match find_leaf_cut_replacement(leaf_l, d_ci, d_keep, &mut local_adj, &cv_to_local, &comp_edges) {
-                                LeafCut::Swap(f_ci, f_other_l) => {
-                                    if let Some(f) = comp_edges.get_mut(f_ci) {
-                                        f.in_tree = true;
-                                    }
-                                    if let Some(d) = comp_edges.get_mut(d_ci) {
-                                        d.in_tree = false;
-                                    }
-                                    if let Some(d) = tree_deg.get_mut(other_l) {
-                                        *d = d.saturating_sub(1);
-                                    }
-                                    if let Some(d) = tree_deg.get_mut(f_other_l) {
-                                        *d += 1;
-                                    }
-                                    d_ci
-                                }
-                                LeafCut::KeepInTree => continue,
-                                LeafCut::Overflow => break,
-                            }
-                        }
-                    };
-
-                    let Some((u, v)) = comp_edges.get_mut(remove_ci).map(|ce| {
-                        ce.removed = true;
-                        (ce.u, ce.v)
-                    }) else {
+                    let remove_ci = key.ci.0;
+                    let Some((u, v, rep_base)) = comp_edges
+                        .get(remove_ci)
+                        .filter(|ce| !ce.removed && ce.eligible && !ce.known_bridge)
+                        .map(|ce| (ce.u, ce.v, ce.rep_base_edge))
+                    else {
                         continue;
                     };
+
+                    if !hdt.delete_if_non_bridge_async(rep_base).await {
+                        if let Some(ce) = comp_edges.get_mut(remove_ci) {
+                            ce.known_bridge = true;
+                        }
+                        continue;
+                    }
+
+                    if let Some(ce) = comp_edges.get_mut(remove_ci) {
+                        ce.removed = true;
+                    }
                     if let Some(ce) = comp_edges.get(remove_ci) {
                         self.record_removed_edge_async(ce, outcome).await;
                     }
@@ -1244,6 +1145,10 @@ impl IslandContext<'_> {
                     }
 
                     while let Some(w_cv) = pending_deg2.pop() {
+                        peel_steps += 1;
+                        if peel_steps % WORK_CHUNK == 0 {
+                            yield_unit().await;
+                        }
                         let Some(lw) = local_idx(&cv_to_local, w_cv) else { continue };
                         if local_pinned.get(lw).copied().unwrap_or(true) || local_deg.get(lw).copied().unwrap_or(0) != 2 {
                             continue;
@@ -1262,10 +1167,9 @@ impl IslandContext<'_> {
                         }
                         let x_cv = if e1.u == w_cv { e1.v } else { e1.u };
                         let y_cv = if e2.u == w_cv { e2.v } else { e2.u };
-                        let (e1_in_tree, e2_in_tree) = (e1.in_tree, e2.in_tree);
-                        let (e1_elig, e2_elig) = (e1.eligible, e2.eligible);
 
                         if x_cv == y_cv {
+                            let c1_rep = e1.rep_base_edge;
                             if let Some(ce) = comp_edges.get_mut(c1) {
                                 ce.removed = true;
                             }
@@ -1275,18 +1179,9 @@ impl IslandContext<'_> {
                             if let Some(d) = local_deg.get_mut(lw) {
                                 *d = 0;
                             }
-                            if let Some(d) = tree_deg.get_mut(lw) {
-                                *d = 0;
-                            }
                             if let Some(lx) = local_idx(&cv_to_local, x_cv) {
                                 if let Some(d) = local_deg.get_mut(lx) {
                                     *d = d.saturating_sub(2);
-                                }
-                                let dec = usize::from(e1_in_tree) + usize::from(e2_in_tree);
-                                if dec > 0
-                                    && let Some(d) = tree_deg.get_mut(lx)
-                                {
-                                    *d = d.saturating_sub(dec);
                                 }
                                 if let Some(p) = local_pinned.get_mut(lx) {
                                     *p = true;
@@ -1295,23 +1190,17 @@ impl IslandContext<'_> {
                             if let Some(p) = cv_pinned.get_mut(x_cv) {
                                 *p = true;
                             }
-                            if e1_in_tree && e2_in_tree {
-                                need_recheck = true;
-                                break;
-                            }
+                            let _ = hdt.delete_if_non_bridge_async(c1_rep).await;
                             continue;
                         }
 
                         let a = comp_edges.get_mut(c1).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let b = comp_edges.get_mut(c2).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let mid_ov = orig_v.get(w_cv).copied().unwrap_or(usize::MAX);
-                        let mut merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count).await;
+                        let merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count).await;
 
                         let new_ci = comp_edges.len();
                         if let Some(d) = local_deg.get_mut(lw) {
-                            *d = 0;
-                        }
-                        if let Some(d) = tree_deg.get_mut(lw) {
                             *d = 0;
                         }
                         if let Some(lx) = local_idx(&cv_to_local, x_cv)
@@ -1325,48 +1214,15 @@ impl IslandContext<'_> {
                             list.push(new_ci);
                         }
 
-                        match (e1_in_tree, e2_in_tree) {
-                            (true, false) | (false, true) => {
-                                // `w` was a leaf of `T`; removing `w` and its tree edge keeps `T`
-                                // an exact MST of `V \ {w}` with `merged` as a non-tree edge.
-                                let tree_end_cv = if e1_in_tree { x_cv } else { y_cv };
-                                if let Some(lt) = local_idx(&cv_to_local, tree_end_cv)
-                                    && let Some(d) = tree_deg.get_mut(lt)
-                                {
-                                    *d = d.saturating_sub(1);
-                                }
-                                merged.in_tree = false;
-                                let merged_elig = merged.eligible;
-                                let merged_key = RemoveKey::of(new_ci, &merged);
-                                comp_edges.push(merged);
-                                if e1_elig && e2_elig && merged_elig {
-                                    non_tree_heap.push(merged_key);
-                                } else {
-                                    need_recheck = true;
-                                    break;
-                                }
-                            }
-                            (true, true) => {
-                                // Both incident edges were in `T`; `merged` replaces them in `T`.
-                                merged.in_tree = true;
-                                let merged_elig = merged.eligible;
-                                let merged_key = RemoveKey::of(new_ci, &merged);
-                                comp_edges.push(merged);
-                                if merged_elig {
-                                    dirty_tree_heap.push(merged_key);
-                                }
-                            }
-                            (false, false) => {
-                                merged.in_tree = false;
-                                comp_edges.push(merged);
-                                need_recheck = true;
-                                break;
-                            }
+                        let push_key = (merged.eligible && !merged.known_bridge).then(|| RemoveKey::of(new_ci, &merged));
+                        comp_edges.push(merged);
+                        if let Some(mkey) = push_key {
+                            elig_heap.push(mkey);
                         }
                     }
                 }
 
-                clear_local_map(&mut cv_to_local, &local_verts);
+                clear_local_map_async(&mut cv_to_local, &local_verts).await;
             }
 
             if !any_removed {
@@ -1431,29 +1287,51 @@ impl IslandContext<'_> {
                 *slot = true;
             }
             let mut merged_internal_cvs = Vec::new();
+            let mut walk_steps = 0usize;
 
-            let mut walk = |mut cur_cv: usize, mut prev_ci: usize| -> usize {
-                while internal_cv.get(cur_cv).copied().unwrap_or(false) {
-                    let Some(neighbors) = cadj.get(cur_cv) else { break };
-                    let next = neighbors.iter().copied().find(|&(ci, _)| ci != prev_ci);
-                    let Some((next_ci, next_cv)) = next else { break };
-                    if visited.get(next_ci).copied().unwrap_or(true) || comp_edges.get(next_ci).is_none_or(|e| e.removed || e.is_added) {
-                        break;
-                    }
-                    merged_internal_cvs.push(cur_cv);
-                    if let Some(slot) = visited.get_mut(next_ci) {
-                        *slot = true;
-                    }
-                    run.push(next_ci);
-                    prev_ci = next_ci;
-                    cur_cv = next_cv;
+            let mut end_u = start_u;
+            let mut prev_ci = start_ci;
+            while internal_cv.get(end_u).copied().unwrap_or(false) {
+                walk_steps += 1;
+                if walk_steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
                 }
-                cur_cv
-            };
+                let Some(neighbors) = cadj.get(end_u) else { break };
+                let next = neighbors.iter().copied().find(|&(ci, _)| ci != prev_ci);
+                let Some((next_ci, next_cv)) = next else { break };
+                if visited.get(next_ci).copied().unwrap_or(true) || comp_edges.get(next_ci).is_none_or(|e| e.removed || e.is_added) {
+                    break;
+                }
+                merged_internal_cvs.push(end_u);
+                if let Some(slot) = visited.get_mut(next_ci) {
+                    *slot = true;
+                }
+                run.push(next_ci);
+                prev_ci = next_ci;
+                end_u = next_cv;
+            }
 
-            let end_u = walk(start_u, start_ci);
-            let end_v = walk(start_v, start_ci);
-            drop(walk);
+            let mut end_v = start_v;
+            prev_ci = start_ci;
+            while internal_cv.get(end_v).copied().unwrap_or(false) {
+                walk_steps += 1;
+                if walk_steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
+                let Some(neighbors) = cadj.get(end_v) else { break };
+                let next = neighbors.iter().copied().find(|&(ci, _)| ci != prev_ci);
+                let Some((next_ci, next_cv)) = next else { break };
+                if visited.get(next_ci).copied().unwrap_or(true) || comp_edges.get(next_ci).is_none_or(|e| e.removed || e.is_added) {
+                    break;
+                }
+                merged_internal_cvs.push(end_v);
+                if let Some(slot) = visited.get_mut(next_ci) {
+                    *slot = true;
+                }
+                run.push(next_ci);
+                prev_ci = next_ci;
+                end_v = next_cv;
+            }
             if run.len() <= 1 {
                 continue;
             }
@@ -1462,12 +1340,18 @@ impl IslandContext<'_> {
             let Some(first_ci) = iter.next() else { continue };
             let mut acc = comp_edges.get_mut(first_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
             let mut cv_iter = merged_internal_cvs.into_iter();
-            for next_ci in iter {
+            for (merge_step, next_ci) in iter.enumerate() {
+                if merge_step > 0 && merge_step % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
                 let next_ce = comp_edges.get_mut(next_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                 let mid_ov = cv_iter.next().and_then(|cv| orig_v.get(cv).copied()).unwrap_or(usize::MAX);
                 acc = self.merge_two_comp_edges_async(acc, next_ce, end_u, end_v, mid_ov, verts, sub_edge_count).await;
             }
-            for cv in cv_iter {
+            for (via_step, cv) in cv_iter.enumerate() {
+                if via_step > 0 && via_step % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
                 if let Some(&ov) = orig_v.get(cv) {
                     self.absorb_vertex_vias(&mut acc, ov, verts);
                 }
@@ -1552,7 +1436,10 @@ impl IslandContext<'_> {
         dst.v = new_v;
         dst.is_added = false;
         dst.removed = false;
-        dst.in_tree = false;
+        if dst.rep_base_edge == usize::MAX {
+            dst.rep_base_edge = src.rep_base_edge;
+        }
+        dst.known_bridge = dst.known_bridge || src.known_bridge;
         dst.atomic = dst.incomplete_tracks == 0;
         dst.all_old_bridges = dst.all_old_bridges && src.all_old_bridges;
         dst.eligible = dst.atomic && new_u != new_v && dst.all_old_bridges && dst.locked_ids.is_empty() && self.new_width_nm >= dst.max_width_nm;
@@ -1646,7 +1533,8 @@ impl IslandContext<'_> {
             v,
             is_added: false,
             removed: false,
-            in_tree: false,
+            rep_base_edge: usize::MAX,
+            known_bridge: false,
             track_counts,
             incomplete_tracks,
             via_locals,
@@ -1695,8 +1583,11 @@ fn local_idx(cv_to_local: &[usize], cv: usize) -> Option<usize> {
 }
 
 /// Reset the reusable `cv_to_local` scratch map for the vertices touched by one `cblock`.
-fn clear_local_map(cv_to_local: &mut [usize], local_verts: &[usize]) {
-    for &cv in local_verts {
+async fn clear_local_map_async(cv_to_local: &mut [usize], local_verts: &[usize]) {
+    for (step, &cv) in local_verts.iter().enumerate() {
+        if step > 0 && step % WORK_CHUNK == 0 {
+            yield_unit().await;
+        }
         if let Some(slot) = cv_to_local.get_mut(cv) {
             *slot = usize::MAX;
         }
@@ -1711,74 +1602,565 @@ fn live_two_edges(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdg
     Some((c1, c2))
 }
 
-/// Result of inspecting the exact fundamental cut of a leaf-incident tree edge.
-enum LeafCut {
-    /// Replace the leaf edge in `T` with `(edge_idx, other_local_vertex)` and remove the leaf edge.
-    Swap(usize, usize),
-    /// No strictly lighter live edge leaves the leaf vertex, so the tree edge stays in `T`.
-    KeepInTree,
-    /// The leaf vertex had too many live incident edges for a bounded scan; re-run Kruskal.
-    Overflow,
+/// Sentinel index for a missing node in treap-backed Euler tour trees.
+const ETT_NONE: u32 = u32::MAX;
+/// Node flag: vertex occurrence (contributes 1 to `vert_count`).
+const ETT_IS_VERT: u8 = 1 << 0;
+/// Node flag: forward half-edge belonging to a tree edge at this HDT level.
+const ETT_HAS_TREE: u8 = 1 << 1;
+/// Subtree OR of `ETT_HAS_TREE`.
+const ETT_SUB_TREE: u8 = 1 << 2;
+/// Node flag: vertex with at least one pending non-tree edge at this HDT level.
+const ETT_HAS_NT: u8 = 1 << 3;
+/// Subtree OR of `ETT_SUB_NT`.
+const ETT_SUB_NT: u8 = 1 << 4;
+
+/// Deterministic splitmix64 hash used for balanced treap priorities.
+fn ett_prio(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
-/// Keep-priority key for Kruskal: non-eligible edges first, then shortest length, then largest `min_id`.
-fn keep_key(ce: &CompEdge) -> (bool, u128, Reverse<Uuid>) {
-    (ce.eligible, ce.length_nm, Reverse(ce.min_id))
+/// One node in a treap-backed Euler tour tree (either a vertex occurrence or a directed half-edge).
+struct EttNode {
+    prio: u64,
+    left: u32,
+    right: u32,
+    parent: u32,
+    vert_count: u32,
+    payload: u32,
+    flags: u8,
 }
 
-/// Inspect all live incident edges of a leaf `leaf_l` of `T` (compacting tombstones on the fly)
-/// to find the globally lightest replacement edge across the fundamental cut of `d_ci`.
-fn find_leaf_cut_replacement(
-    leaf_l: usize,
-    d_ci: usize,
-    d_keep: (bool, u128, Reverse<Uuid>),
-    local_adj: &mut [Vec<usize>],
-    cv_to_local: &[usize],
-    comp_edges: &[CompEdge],
-) -> LeafCut {
-    const MAX_LIVE_SCAN: usize = 64;
-    let Some(list) = local_adj.get_mut(leaf_l) else {
-        return LeafCut::KeepInTree;
-    };
-    let mut best: Option<((bool, u128, Reverse<Uuid>), usize, usize)> = None;
-    let mut live_seen = 0usize;
-    let mut idx = 0usize;
-    while idx < list.len() {
-        let Some(&ci) = list.get(idx) else { break };
-        let Some(ce) = comp_edges.get(ci) else {
-            list.swap_remove(idx);
-            continue;
+/// One level of Holm-de Lichtenberg-Thorup decremental connectivity backed by a treap Euler tour forest.
+struct EttLevel {
+    nodes: Vec<EttNode>,
+    edge_fwd: Vec<u32>,
+    nt_adj: Vec<Vec<usize>>,
+    level_seed: u64,
+}
+
+impl EttLevel {
+    fn new(n_verts: usize, n_edges: usize, level_idx: usize) -> Self {
+        let level_seed = (level_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mut nodes = Vec::with_capacity(n_verts);
+        for v in 0..n_verts {
+            nodes.push(EttNode {
+                prio: ett_prio(level_seed ^ (v as u64)),
+                left: ETT_NONE,
+                right: ETT_NONE,
+                parent: ETT_NONE,
+                vert_count: 1,
+                payload: v as u32,
+                flags: ETT_IS_VERT,
+            });
+        }
+        Self { nodes, edge_fwd: vec![ETT_NONE; n_edges], nt_adj: vec![Vec::new(); n_verts], level_seed }
+    }
+
+    fn pull(&mut self, idx: u32) {
+        let i = idx as usize;
+        let Some((left, right, self_flags)) = self.nodes.get(i).map(|n| (n.left, n.right, n.flags)) else {
+            return;
         };
-        if ce.removed {
-            list.swap_remove(idx);
-            continue;
+        let mut vc = u32::from((self_flags & ETT_IS_VERT) != 0);
+        let mut sub_tree = (self_flags & ETT_HAS_TREE) != 0;
+        let mut sub_nt = (self_flags & ETT_HAS_NT) != 0;
+        if left != ETT_NONE
+            && let Some(ln) = self.nodes.get(left as usize)
+        {
+            vc += ln.vert_count;
+            sub_tree |= (ln.flags & ETT_SUB_TREE) != 0;
+            sub_nt |= (ln.flags & ETT_SUB_NT) != 0;
         }
-        idx += 1;
-        if ci == d_ci {
-            continue;
+        if right != ETT_NONE
+            && let Some(rn) = self.nodes.get(right as usize)
+        {
+            vc += rn.vert_count;
+            sub_tree |= (rn.flags & ETT_SUB_TREE) != 0;
+            sub_nt |= (rn.flags & ETT_SUB_NT) != 0;
         }
-        live_seen += 1;
-        if live_seen > MAX_LIVE_SCAN {
-            return LeafCut::Overflow;
-        }
-        if ce.in_tree {
-            continue;
-        }
-        let (Some(lu), Some(lv)) = (local_idx(cv_to_local, ce.u), local_idx(cv_to_local, ce.v)) else {
-            continue;
-        };
-        if lu == lv {
-            continue;
-        }
-        let other = if lu == leaf_l { lv } else { lu };
-        let cand = (keep_key(ce), ci, other);
-        if best.is_none_or(|cur| cand.0 < cur.0) {
-            best = Some(cand);
+        if let Some(n) = self.nodes.get_mut(i) {
+            n.vert_count = vc;
+            let mut flags = n.flags & !(ETT_SUB_TREE | ETT_SUB_NT);
+            if sub_tree {
+                flags |= ETT_SUB_TREE;
+            }
+            if sub_nt {
+                flags |= ETT_SUB_NT;
+            }
+            n.flags = flags;
         }
     }
-    match best {
-        Some((k, ci, other)) if k < d_keep => LeafCut::Swap(ci, other),
-        _ => LeafCut::KeepInTree,
+
+    fn root(&self, mut x: u32) -> u32 {
+        while let Some(n) = self.nodes.get(x as usize) {
+            if n.parent == ETT_NONE {
+                break;
+            }
+            x = n.parent;
+        }
+        x
+    }
+
+    fn vert_count(&self, root: u32) -> u32 {
+        self.nodes.get(root as usize).map_or(0, |n| n.vert_count)
+    }
+
+    fn payload(&self, node: u32) -> u32 {
+        self.nodes.get(node as usize).map_or(0, |n| n.payload)
+    }
+
+    fn set_flag_bit(&mut self, mut node: u32, bit: u8, on: bool) {
+        if let Some(n) = self.nodes.get_mut(node as usize) {
+            if on {
+                n.flags |= bit;
+            } else {
+                n.flags &= !bit;
+            }
+        }
+        while node != ETT_NONE {
+            self.pull(node);
+            node = self.nodes.get(node as usize).map_or(ETT_NONE, |n| n.parent);
+        }
+    }
+
+    fn merge(&mut self, a: u32, b: u32) -> u32 {
+        if a == ETT_NONE {
+            if b != ETT_NONE
+                && let Some(nb) = self.nodes.get_mut(b as usize)
+            {
+                nb.parent = ETT_NONE;
+            }
+            return b;
+        }
+        if b == ETT_NONE {
+            if let Some(na) = self.nodes.get_mut(a as usize) {
+                na.parent = ETT_NONE;
+            }
+            return a;
+        }
+        let pa = self.nodes.get(a as usize).map_or(0, |n| n.prio);
+        let pb = self.nodes.get(b as usize).map_or(0, |n| n.prio);
+        if pa >= pb {
+            let a_right = self.nodes.get(a as usize).map_or(ETT_NONE, |n| n.right);
+            let merged_right = self.merge(a_right, b);
+            if let Some(na) = self.nodes.get_mut(a as usize) {
+                na.right = merged_right;
+                na.parent = ETT_NONE;
+            }
+            if merged_right != ETT_NONE
+                && let Some(nr) = self.nodes.get_mut(merged_right as usize)
+            {
+                nr.parent = a;
+            }
+            self.pull(a);
+            a
+        } else {
+            let b_left = self.nodes.get(b as usize).map_or(ETT_NONE, |n| n.left);
+            let merged_left = self.merge(a, b_left);
+            if let Some(nb) = self.nodes.get_mut(b as usize) {
+                nb.left = merged_left;
+                nb.parent = ETT_NONE;
+            }
+            if merged_left != ETT_NONE
+                && let Some(nl) = self.nodes.get_mut(merged_left as usize)
+            {
+                nl.parent = b;
+            }
+            self.pull(b);
+            b
+        }
+    }
+
+    /// Split the treap containing `x` into `(strictly before x, x and after x)`.
+    fn split_before(&mut self, x: u32) -> (u32, u32) {
+        let mut left = self.nodes.get(x as usize).map_or(ETT_NONE, |n| n.left);
+        let mut cur = x;
+        let mut parent = self.nodes.get(x as usize).map_or(ETT_NONE, |n| n.parent);
+        if let Some(nx) = self.nodes.get_mut(x as usize) {
+            nx.left = ETT_NONE;
+            nx.parent = ETT_NONE;
+        }
+        if left != ETT_NONE
+            && let Some(nl) = self.nodes.get_mut(left as usize)
+        {
+            nl.parent = ETT_NONE;
+        }
+        self.pull(x);
+        let mut right = x;
+
+        while parent != ETT_NONE {
+            let (gp, was_right) = self.nodes.get(parent as usize).map_or((ETT_NONE, false), |p| (p.parent, p.right == cur));
+            if let Some(np) = self.nodes.get_mut(parent as usize) {
+                np.parent = ETT_NONE;
+                if was_right {
+                    np.right = left;
+                } else {
+                    np.left = right;
+                }
+            }
+            if was_right {
+                if left != ETT_NONE
+                    && let Some(nl) = self.nodes.get_mut(left as usize)
+                {
+                    nl.parent = parent;
+                }
+                self.pull(parent);
+                left = parent;
+            } else {
+                if right != ETT_NONE
+                    && let Some(nr) = self.nodes.get_mut(right as usize)
+                {
+                    nr.parent = parent;
+                }
+                self.pull(parent);
+                right = parent;
+            }
+            cur = parent;
+            parent = gp;
+        }
+        (left, right)
+    }
+
+    /// Split the treap containing `x` into `(before x and x, strictly after x)`.
+    fn split_after(&mut self, x: u32) -> (u32, u32) {
+        let mut right = self.nodes.get(x as usize).map_or(ETT_NONE, |n| n.right);
+        let mut cur = x;
+        let mut parent = self.nodes.get(x as usize).map_or(ETT_NONE, |n| n.parent);
+        if let Some(nx) = self.nodes.get_mut(x as usize) {
+            nx.right = ETT_NONE;
+            nx.parent = ETT_NONE;
+        }
+        if right != ETT_NONE
+            && let Some(nr) = self.nodes.get_mut(right as usize)
+        {
+            nr.parent = ETT_NONE;
+        }
+        self.pull(x);
+        let mut left = x;
+
+        while parent != ETT_NONE {
+            let (gp, was_right) = self.nodes.get(parent as usize).map_or((ETT_NONE, false), |p| (p.parent, p.right == cur));
+            if let Some(np) = self.nodes.get_mut(parent as usize) {
+                np.parent = ETT_NONE;
+                if was_right {
+                    np.right = left;
+                } else {
+                    np.left = right;
+                }
+            }
+            if was_right {
+                if left != ETT_NONE
+                    && let Some(nl) = self.nodes.get_mut(left as usize)
+                {
+                    nl.parent = parent;
+                }
+                self.pull(parent);
+                left = parent;
+            } else {
+                if right != ETT_NONE
+                    && let Some(nr) = self.nodes.get_mut(right as usize)
+                {
+                    nr.parent = parent;
+                }
+                self.pull(parent);
+                right = parent;
+            }
+            cur = parent;
+            parent = gp;
+        }
+        (left, right)
+    }
+
+    fn reroot(&mut self, v: u32) -> u32 {
+        let (left, right) = self.split_before(v);
+        self.merge(right, left)
+    }
+
+    /// Return whether `a` precedes `b` in inorder within the same treap.
+    fn comes_before(&self, a: u32, b: u32) -> bool {
+        let mut path_a = Vec::new();
+        let mut cur = a;
+        while cur != ETT_NONE {
+            path_a.push(cur);
+            cur = self.nodes.get(cur as usize).map_or(ETT_NONE, |n| n.parent);
+        }
+        let mut path_b = Vec::new();
+        cur = b;
+        while cur != ETT_NONE {
+            path_b.push(cur);
+            cur = self.nodes.get(cur as usize).map_or(ETT_NONE, |n| n.parent);
+        }
+        let mut lca = ETT_NONE;
+        while let (Some(&ra), Some(&rb)) = (path_a.last(), path_b.last()) {
+            if ra != rb {
+                break;
+            }
+            lca = ra;
+            path_a.pop();
+            path_b.pop();
+        }
+        let lca_left = self.nodes.get(lca as usize).map_or(ETT_NONE, |n| n.left);
+        match (path_a.last().copied(), path_b.last().copied()) {
+            (Some(ca), Some(_)) => ca == lca_left,
+            (Some(ca), None) => ca == lca_left,
+            (None, Some(cb)) => cb != lca_left,
+            (None, None) => false,
+        }
+    }
+
+    fn link(&mut self, e: usize, u: usize, v: usize, is_level_tree: bool) {
+        let f_idx = self.nodes.len() as u32;
+        let r_idx = f_idx + 1;
+        let f_flags = if is_level_tree { ETT_HAS_TREE | ETT_SUB_TREE } else { 0 };
+        self.nodes.push(EttNode {
+            prio: ett_prio(self.level_seed ^ ((f_idx as u64).wrapping_mul(0x9e37_79b9))),
+            left: ETT_NONE,
+            right: ETT_NONE,
+            parent: ETT_NONE,
+            vert_count: 0,
+            payload: e as u32,
+            flags: f_flags,
+        });
+        self.nodes.push(EttNode {
+            prio: ett_prio(self.level_seed ^ ((r_idx as u64).wrapping_mul(0x9e37_79b9))),
+            left: ETT_NONE,
+            right: ETT_NONE,
+            parent: ETT_NONE,
+            vert_count: 0,
+            payload: e as u32,
+            flags: 0,
+        });
+        if let Some(slot) = self.edge_fwd.get_mut(e) {
+            *slot = f_idx;
+        }
+        let tu = self.reroot(u as u32);
+        let tv = self.reroot(v as u32);
+        let t1 = self.merge(tu, f_idx);
+        let t2 = self.merge(t1, tv);
+        let _ = self.merge(t2, r_idx);
+    }
+
+    fn cut(&mut self, e: usize) {
+        let Some(&f_idx) = self.edge_fwd.get(e) else { return };
+        if f_idx == ETT_NONE {
+            return;
+        }
+        let r_idx = f_idx + 1;
+        if let Some(slot) = self.edge_fwd.get_mut(e) {
+            *slot = ETT_NONE;
+        }
+        let (first, second) = if self.comes_before(f_idx, r_idx) { (f_idx, r_idx) } else { (r_idx, f_idx) };
+        let (a, _) = self.split_before(first);
+        let (_, _) = self.split_after(first);
+        let (_, _) = self.split_before(second);
+        let (_, c) = self.split_after(second);
+        let _ = self.merge(a, c);
+    }
+
+    fn add_nt_edge(&mut self, e: usize, u: usize, v: usize) {
+        if let Some(list) = self.nt_adj.get_mut(u) {
+            list.push(e);
+        }
+        self.set_flag_bit(u as u32, ETT_HAS_NT, true);
+        if let Some(list) = self.nt_adj.get_mut(v) {
+            list.push(e);
+        }
+        self.set_flag_bit(v as u32, ETT_HAS_NT, true);
+    }
+
+    fn find_flagged(&self, root: u32, sub_bit: u8, self_bit: u8) -> Option<u32> {
+        let mut cur = root;
+        if cur == ETT_NONE || self.nodes.get(cur as usize).is_none_or(|n| (n.flags & sub_bit) == 0) {
+            return None;
+        }
+        loop {
+            let n = self.nodes.get(cur as usize)?;
+            if n.left != ETT_NONE && self.nodes.get(n.left as usize).is_some_and(|ln| (ln.flags & sub_bit) != 0) {
+                cur = n.left;
+            } else if (n.flags & self_bit) != 0 {
+                return Some(cur);
+            } else if n.right != ETT_NONE && self.nodes.get(n.right as usize).is_some_and(|rn| (rn.flags & sub_bit) != 0) {
+                cur = n.right;
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+/// Decremental Holm-de Lichtenberg-Thorup dynamic connectivity structure supporting exact
+/// bridge detection and edge deletion in O(log^2 N) amortized time per edge.
+struct HdtConnectivity {
+    n_verts: usize,
+    edge_u: Vec<usize>,
+    edge_v: Vec<usize>,
+    edge_deleted: Vec<bool>,
+    edge_in_tree: Vec<bool>,
+    edge_level: Vec<usize>,
+    levels: Vec<EttLevel>,
+}
+
+impl HdtConnectivity {
+    async fn new_async(n_verts: usize, edges: &[(usize, usize)]) -> Self {
+        let n_edges = edges.len();
+        let mut edge_u = Vec::with_capacity(n_edges);
+        let mut edge_v = Vec::with_capacity(n_edges);
+        let edge_deleted = vec![false; n_edges];
+        let mut edge_in_tree = vec![false; n_edges];
+        let edge_level = vec![0usize; n_edges];
+        let mut level0 = EttLevel::new(n_verts, n_edges, 0);
+        let mut uf = UnionFind::new(n_verts);
+
+        for (e, &(u, v)) in edges.iter().enumerate() {
+            if e > 0 && e % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            edge_u.push(u);
+            edge_v.push(v);
+            if u == v || u >= n_verts || v >= n_verts {
+                continue;
+            }
+            if uf.find(u) != uf.find(v) {
+                uf.union(u, v);
+                if let Some(slot) = edge_in_tree.get_mut(e) {
+                    *slot = true;
+                }
+                level0.link(e, u, v, true);
+            } else {
+                level0.add_nt_edge(e, u, v);
+            }
+        }
+        Self { n_verts, edge_u, edge_v, edge_deleted, edge_in_tree, edge_level, levels: vec![level0] }
+    }
+
+    fn ensure_level(&mut self, lvl: usize) {
+        let n_edges = self.edge_u.len();
+        while self.levels.len() <= lvl {
+            let idx = self.levels.len();
+            self.levels.push(EttLevel::new(self.n_verts, n_edges, idx));
+        }
+    }
+
+    /// Delete base edge `e` if it lies on a cycle and return `true`; if `e` is a bridge, leave
+    /// it permanently cut from the connectivity forest (preserving all remaining cycles) and
+    /// return `false`.
+    async fn delete_if_non_bridge_async(&mut self, e: usize) -> bool {
+        if self.edge_deleted.get(e).copied().unwrap_or(true) {
+            return false;
+        }
+        if !self.edge_in_tree.get(e).copied().unwrap_or(false) {
+            if let Some(slot) = self.edge_deleted.get_mut(e) {
+                *slot = true;
+            }
+            return true;
+        }
+
+        if let Some(slot) = self.edge_deleted.get_mut(e) {
+            *slot = true;
+        }
+        if let Some(slot) = self.edge_in_tree.get_mut(e) {
+            *slot = false;
+        }
+        let l0 = self.edge_level.get(e).copied().unwrap_or(0);
+        let u = self.edge_u.get(e).copied().unwrap_or(0);
+        let v = self.edge_v.get(e).copied().unwrap_or(0);
+
+        for lvl in 0..=l0 {
+            if let Some(ett) = self.levels.get_mut(lvl) {
+                ett.cut(e);
+            }
+        }
+
+        let mut steps = 0usize;
+        for lvl in (0..=l0).rev() {
+            let (small_root, has_work) = match self.levels.get(lvl) {
+                Some(ett) => {
+                    let ru = ett.root(u as u32);
+                    let rv = ett.root(v as u32);
+                    let sr = if ett.vert_count(ru) <= ett.vert_count(rv) { ru } else { rv };
+                    (sr, true)
+                }
+                None => (ETT_NONE, false),
+            };
+            if !has_work || small_root == ETT_NONE {
+                continue;
+            }
+
+            // Promote every level-`lvl` tree edge in the smaller component to `lvl + 1`.
+            loop {
+                let next_tree = self.levels.get(lvl).and_then(|ett| ett.find_flagged(small_root, ETT_SUB_TREE, ETT_HAS_TREE));
+                let Some(tnode) = next_tree else { break };
+                steps += 1;
+                if steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
+                let te = self.levels.get(lvl).map_or(0, |ett| ett.payload(tnode) as usize);
+                if let Some(ett) = self.levels.get_mut(lvl) {
+                    ett.set_flag_bit(tnode, ETT_HAS_TREE, false);
+                }
+                if let Some(slot) = self.edge_level.get_mut(te) {
+                    *slot = lvl + 1;
+                }
+                self.ensure_level(lvl + 1);
+                let (tu, tv) = (self.edge_u.get(te).copied().unwrap_or(0), self.edge_v.get(te).copied().unwrap_or(0));
+                if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
+                    next_ett.link(te, tu, tv, true);
+                }
+            }
+
+            // Scan level-`lvl` non-tree edges incident to vertices in the smaller component.
+            loop {
+                let next_nt = self.levels.get(lvl).and_then(|ett| ett.find_flagged(small_root, ETT_SUB_NT, ETT_HAS_NT));
+                let Some(wnode) = next_nt else { break };
+                let w = wnode as usize;
+                loop {
+                    steps += 1;
+                    if steps % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
+                    let popped = self.levels.get_mut(lvl).and_then(|ett| ett.nt_adj.get_mut(w)).and_then(Vec::pop);
+                    let Some(f) = popped else {
+                        if let Some(ett) = self.levels.get_mut(lvl) {
+                            ett.set_flag_bit(wnode, ETT_HAS_NT, false);
+                        }
+                        break;
+                    };
+                    if self.edge_deleted.get(f).copied().unwrap_or(true)
+                        || self.edge_in_tree.get(f).copied().unwrap_or(false)
+                        || self.edge_level.get(f).copied().unwrap_or(usize::MAX) != lvl
+                    {
+                        continue;
+                    }
+                    let (fu, fv) = (self.edge_u.get(f).copied().unwrap_or(0), self.edge_v.get(f).copied().unwrap_or(0));
+                    let other = if fu == w { fv } else { fu };
+                    let crosses = self.levels.get(lvl).is_some_and(|ett| ett.root(other as u32) != small_root);
+                    if crosses {
+                        if let Some(slot) = self.edge_in_tree.get_mut(f) {
+                            *slot = true;
+                        }
+                        for k in 0..=lvl {
+                            if let Some(ett) = self.levels.get_mut(k) {
+                                ett.link(f, fu, fv, k == lvl);
+                            }
+                        }
+                        return true;
+                    }
+                    if let Some(slot) = self.edge_level.get_mut(f) {
+                        *slot = lvl + 1;
+                    }
+                    self.ensure_level(lvl + 1);
+                    if let Some(next_ett) = self.levels.get_mut(lvl + 1) {
+                        next_ett.add_nt_edge(f, fu, fv);
+                    }
+                }
+            }
+        }
+
+        false
     }
 }
 

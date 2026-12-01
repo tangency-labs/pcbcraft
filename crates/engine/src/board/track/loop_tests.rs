@@ -2,6 +2,7 @@
 //! Loop-removal regressions on boards built through the shared production commands.
 use super::*;
 use crate::persistence::{decode_documents, encode_documents};
+use std::cmp::Reverse;
 
 const MM: i64 = 1_000_000;
 
@@ -1391,7 +1392,7 @@ fn build_comb_board(rungs: usize) -> (Session, Uuid, Vec<Point>) {
     (s, front, leaf_pts)
 }
 
-/// Large unpinned degree-3 comb spines (`K = 255` and `K = 1,000` rungs) peel in O(K log K)
+/// Large unpinned degree-3 comb spines (`K = 255` and `K = 1,000` rungs) peel in O(K log^2 K)
 /// without quadratic outer-pass restarts, and yield cooperatively when stepped one unit at a time.
 #[test]
 fn large_unpinned_comb_spine_peels_in_subquadratic_time_with_bounded_steps() {
@@ -1439,6 +1440,722 @@ fn large_unpinned_comb_spine_peels_in_subquadratic_time_with_bounded_steps() {
         }
     }
     assert!(loop_steps > 10, "expected cooperative yields across the 255-rung comb, got {loop_steps}");
+    let prepared = job.take_result().unwrap().unwrap();
+    let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);
+    assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
+    assert_eq!(actual["removed_vias"], expected["removed_vias"]);
+}
+
+/// Build an `m_bays`-bay periodic comb (`4 * m_bays` spine segments of length `0.1 mm`, `m_bays + 1`
+/// boundary rungs at `j % 4 == 0` of length `1.0 mm` that are either locked or `2 * w` wide, and
+/// `3 * m_bays` unlocked interior chevron rungs of length ~`1.003 mm`) bypassed by one straight
+/// `is_added` rail touching every rung tip.
+fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uuid, Vec<Point>, Vec<Uuid>, usize) {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (ac, bc) = (pads[0], pads[1]);
+    let w = 20_000i64;
+    let pitch = 100_000i64;
+    let spine_y = -6 * MM;
+    let rail_y = spine_y - 1 * MM;
+    let total_rungs = 4 * m_bays;
+
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let mut next_id = 1u128;
+    let mut push_track = |start: Point, end: Point, width_nm: i64, locked: bool| -> Uuid {
+        let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+        next_id += 1;
+        board_data.tracks.push(Track { id, layer: front, width_nm, start, end, locked });
+        id
+    };
+
+    push_track(ac, at(ac.x_nm, spine_y), w, false);
+    for j in 1..=total_rungs {
+        let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
+        let x1 = ac.x_nm - (j as i64) * pitch;
+        push_track(at(x0, spine_y), at(x1, spine_y), w, false);
+    }
+
+    let mut boundary_ids = Vec::with_capacity(m_bays + 1);
+    for j in 0..=total_rungs {
+        let x = ac.x_nm - (j as i64) * pitch;
+        if j % 4 == 0 {
+            let width_nm = if widen_boundary { w * 2 } else { w };
+            let locked = !widen_boundary;
+            boundary_ids.push(push_track(at(x, spine_y), at(x, rail_y), width_nm, locked));
+        } else {
+            let elbow = at(x + 40_000, spine_y - 500_000);
+            push_track(at(x, spine_y), elbow, w, false);
+            push_track(elbow, at(x, rail_y), w, false);
+        }
+    }
+
+    push_track(at(ac.x_nm, rail_y), at(bc.x_nm, rail_y), w, false);
+    push_track(at(bc.x_nm, rail_y), bc, w, false);
+    board_data.tracks.sort_by_key(|track| track.id);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let rail_pts = vec![at(ac.x_nm, rail_y), at(ac.x_nm - (total_rungs as i64) * pitch, rail_y)];
+    // Every bay peels all 3 interior chevrons (6 tracks). Removing even bay `k`'s merged 4-track
+    // spine drops boundary `4k+4` to degree 2, merging bay `k+1`'s spine with the protected
+    // boundary rung so no dangling stub is created; thus for even `m_bays`, exactly `m_bays / 2`
+    // bay spines peel (`(m_bays / 2) * 4 + (3 * m_bays) * 2 = 8 * m_bays` tracks total).
+    debug_assert_eq!(m_bays % 2, 0);
+    let expected_removed = 8 * m_bays;
+    (s, front, rail_pts, boundary_ids, expected_removed)
+}
+
+/// Periodic `M`-bay locked/wider-rung combs (`M = 250` and `M = 1,000`) peel every unlocked
+/// interior rung and even-bay merged spine in a single decremental HDT pass without quadratic restarts.
+#[test]
+fn locked_and_wider_bay_comb_peels_without_quadratic_restarts() {
+    let w = 20_000i64;
+
+    for m_bays in [250usize, 1_000usize] {
+        let (mut s, front, rail_pts, boundary_ids, expected_removed) = build_periodic_bay_comb(m_bays, false);
+        let groups_before = pad_groups(&s);
+        let start = std::time::Instant::now();
+        let reply = reroute(&mut s, front, w, &rail_pts, false);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("locked_bay_comb_bays={m_bays}_ms={elapsed_ms:.3}");
+
+        assert_eq!(reply["changed"], true, "{reply}");
+        let removed: BTreeSet<Uuid> = serde_json::from_value(reply["removed_tracks"].clone()).unwrap();
+        let kept_locked: BTreeSet<Uuid> = serde_json::from_value(reply["kept_locked"].clone()).unwrap();
+        assert_eq!(removed.len(), expected_removed, "expected all interior rungs + even bay spines removed");
+        assert!(!removed.contains(&boundary_ids[0]), "boundary rung 0 becomes the bridge from pad ac and must stay");
+        assert!(!kept_locked.contains(&boundary_ids[0]), "bridge boundary rung 0 is no longer in a cycle");
+        for id in &boundary_ids[1..] {
+            assert!(!removed.contains(id), "locked boundary rung must be preserved");
+            assert!(kept_locked.contains(id), "locked boundary rung remaining in cycle must be reported");
+        }
+        assert_eq!(pad_groups(&s), groups_before);
+    }
+
+    // Wider (unlocked) boundary rungs behave identically and report in `kept_narrower`.
+    let (mut s_wide, front_w, rail_w, wide_ids, expected_removed_w) = build_periodic_bay_comb(50, true);
+    let groups_w = pad_groups(&s_wide);
+    let reply_w = reroute(&mut s_wide, front_w, w, &rail_w, false);
+    assert_eq!(reply_w["changed"], true, "{reply_w}");
+    let removed_w: BTreeSet<Uuid> = serde_json::from_value(reply_w["removed_tracks"].clone()).unwrap();
+    let kept_narrower: BTreeSet<Uuid> = serde_json::from_value(reply_w["kept_narrower"].clone()).unwrap();
+    assert_eq!(removed_w.len(), expected_removed_w);
+    assert!(!removed_w.contains(&wide_ids[0]));
+    assert!(!kept_narrower.contains(&wide_ids[0]));
+    for id in &wide_ids[1..] {
+        assert!(!removed_w.contains(id));
+        assert!(kept_narrower.contains(id));
+    }
+    assert_eq!(pad_groups(&s_wide), groups_w);
+}
+
+/// Build an unlocked alternating-rung comb with `k_rungs` outer rungs: bridge rung `0` has length
+/// `0.70 mm`, spine segments `0.40 mm` (so each merged 2-segment spine is `0.80 mm`), even rungs
+/// `0.728..0.762 mm`, and odd rungs `0.860 mm`, connected by a single straight `is_added` rail
+/// touching every rung tip so every odd rung peels first and triggers a non-leaf contraction.
+fn build_alternating_rung_comb(k_rungs: usize) -> (Session, Uuid, Vec<Point>, Uuid) {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (ac, bc) = (pads[0], pads[1]);
+    let w = 20_000i64;
+    let pitch = 400_000i64;
+    let spine_y = -6 * MM;
+    let rail_y = spine_y - 700_000;
+
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let mut next_id = 1u128;
+    let mut push_track = |start: Point, end: Point| -> Uuid {
+        let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+        next_id += 1;
+        board_data.tracks.push(Track { id, layer: front, width_nm: w, start, end, locked: false });
+        id
+    };
+
+    push_track(ac, at(ac.x_nm, spine_y));
+    for j in 1..=k_rungs {
+        let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
+        let x1 = ac.x_nm - (j as i64) * pitch;
+        push_track(at(x0, spine_y), at(x1, spine_y));
+    }
+
+    let bridge_id = push_track(at(ac.x_nm, spine_y), at(ac.x_nm, rail_y));
+    for j in 1..=k_rungs {
+        let x = ac.x_nm - (j as i64) * pitch;
+        let dx = if j % 2 == 1 { 250_000 } else { (100_000 + (j as i64) * 50).min(150_000) };
+        let elbow = at(x + dx, spine_y - 350_000);
+        push_track(at(x, spine_y), elbow);
+        push_track(elbow, at(x, rail_y));
+    }
+
+    push_track(at(ac.x_nm, rail_y), at(bc.x_nm, rail_y));
+    push_track(at(bc.x_nm, rail_y), bc);
+    board_data.tracks.sort_by_key(|track| track.id);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let rail_pts = vec![at(ac.x_nm, rail_y), at(ac.x_nm - (k_rungs as i64) * pitch, rail_y)];
+    (s, front, rail_pts, bridge_id)
+}
+
+/// Plain unlocked alternating-rung combs (`K = 250` and `K = 1,000`, zero locks) peel every outer
+/// rung and spine segment in exact greedy order without non-leaf contraction restarts.
+#[test]
+fn alternating_rung_comb_without_locks_peels_in_subquadratic_time() {
+    let w = 20_000i64;
+
+    for k_rungs in [250usize, 1_000usize] {
+        let (mut s, front, rail_pts, bridge_id) = build_alternating_rung_comb(k_rungs);
+        let groups_before = pad_groups(&s);
+        let start = std::time::Instant::now();
+        let reply = reroute(&mut s, front, w, &rail_pts, false);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("alt_comb_rungs={k_rungs}_ms={elapsed_ms:.3}");
+
+        assert_eq!(reply["changed"], true, "{reply}");
+        let removed: BTreeSet<Uuid> = serde_json::from_value(reply["removed_tracks"].clone()).unwrap();
+        assert!(!removed.contains(&bridge_id), "unique shortest bridge rung must stay");
+        assert_eq!(removed.len(), k_rungs * 3, "expected all {k_rungs} outer chevrons (2 segments each) + {k_rungs} spine segments removed");
+        assert_eq!(pad_groups(&s), groups_before);
+    }
+}
+
+/// Periodic locked vias along an unpinned spine contract into non-eligible chains without forcing
+/// outer-pass restarts, preserving all locked vias and reporting them in `kept_locked`.
+#[test]
+fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (ac, bc) = (pads[0], pads[1]);
+    let w = 100_000i64;
+    let pitch = 1 * MM;
+    let spine_y = -6 * MM;
+    let rail_y = spine_y - 1 * MM;
+    let m_bays = 60usize;
+    let total_rungs = 4 * m_bays;
+
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let mut next_id = 1u128;
+    let mut push_track = |start: Point, end: Point, locked: bool| -> Uuid {
+        let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+        next_id += 1;
+        board_data.tracks.push(Track { id, layer: front, width_nm: w, start, end, locked });
+        id
+    };
+
+    push_track(ac, at(ac.x_nm, spine_y), false);
+    for j in 1..=total_rungs {
+        let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
+        let x1 = ac.x_nm - (j as i64) * pitch;
+        push_track(at(x0, spine_y), at(x1, spine_y), false);
+    }
+
+    let mut locked_via_ids = Vec::new();
+    for k in 1..m_bays {
+        let x = ac.x_nm - ((4 * k) as i64) * pitch;
+        let vid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0001_0000_0000 | (k as u128));
+        board_data.vias.push(Via {
+            id: vid,
+            net_assignment: None,
+            locked: true,
+            at: at(x, spine_y),
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            test_points: crate::board::test_points::Flags::default(),
+        });
+        locked_via_ids.push(vid);
+    }
+
+    let bridge_id = push_track(at(ac.x_nm, spine_y), at(ac.x_nm, rail_y), true);
+    let end_locked_id = push_track(at(ac.x_nm - (total_rungs as i64) * pitch, spine_y), at(ac.x_nm - (total_rungs as i64) * pitch, rail_y), true);
+    for j in 1..total_rungs {
+        let x = ac.x_nm - (j as i64) * pitch;
+        let elbow = at(x + 550_000, spine_y - 500_000);
+        push_track(at(x, spine_y), elbow, false);
+        push_track(elbow, at(x, rail_y), false);
+    }
+    push_track(at(ac.x_nm, rail_y), at(bc.x_nm, rail_y), false);
+    push_track(at(bc.x_nm, rail_y), bc, false);
+    board_data.tracks.sort_by_key(|track| track.id);
+    board_data.vias.sort_by_key(|via| via.id);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let groups_before = pad_groups(&s);
+    let rail_pts = vec![at(ac.x_nm, rail_y), at(ac.x_nm - (total_rungs as i64) * pitch, rail_y)];
+    let reply = reroute(&mut s, front, w, &rail_pts, false);
+    assert_eq!(reply["changed"], true, "{reply}");
+    let removed: BTreeSet<Uuid> = serde_json::from_value(reply["removed_tracks"].clone()).unwrap();
+    let kept_locked: BTreeSet<Uuid> = serde_json::from_value(reply["kept_locked"].clone()).unwrap();
+    assert!(!removed.contains(&bridge_id));
+    assert!(!removed.contains(&end_locked_id));
+    // Exact greedy order: bay 0 has no locked via on vertices 1..3, so chevrons 1..3 (6 tracks)
+    // and bay-0 spine segments 0..4 (4 tracks) peel first; chevron 4 then merges across the locked
+    // via at x_4 with spine 4..5, locking the remaining spine while chevrons 5..239 (470 tracks)
+    // peel and contract into that single protected chain (6 + 4 + 470 = 480 tracks).
+    assert_eq!(removed.len(), 480, "expected bay-0 chevrons/spine plus all unlocked chevrons 5..239 removed");
+    assert_eq!(reply["removed_vias"], json!([]), "no locked via may be removed");
+    for vid in &locked_via_ids {
+        assert!(kept_locked.contains(vid), "locked via on remaining cycle must be reported");
+    }
+    // Removing bay-0 spine leaves `bridge_id` as the unique bridge from pad `ac` (not in a cycle),
+    // while `end_locked_id` stays on the remaining cycle protected by the locked vias.
+    assert!(!kept_locked.contains(&bridge_id));
+    assert!(kept_locked.contains(&end_locked_id));
+    assert_eq!(pad_groups(&s), groups_before);
+}
+
+/// Expected sets from the independent step-by-step greedy loop-removal oracle.
+struct OracleReport {
+    removed_tracks: BTreeSet<Uuid>,
+    removed_vias: BTreeSet<Uuid>,
+    kept_locked: BTreeSet<Uuid>,
+    kept_narrower: BTreeSet<Uuid>,
+}
+
+fn pt_key(p: Point) -> (i64, i64) {
+    (p.x_nm, p.y_nm)
+}
+
+/// Simple reference greedy loop remover for single-layer non-crossing endpoint-only test graphs:
+/// repeatedly finds bridges by O(V + E) DFS, compresses maximal unpinned degree-2 old chains, and
+/// removes the single longest eligible non-bridge chain (breaking ties by smallest `min_id`).
+fn reference_greedy_remove(tracks: &[Track], vias: &[Via], added: &BTreeSet<Uuid>, pinned_pts: &BTreeSet<(i64, i64)>) -> OracleReport {
+    let new_width_nm = tracks.iter().filter(|t| added.contains(&t.id)).map(|t| t.width_nm).min().unwrap_or(0);
+    let mut live_tracks: BTreeSet<Uuid> = tracks.iter().map(|t| t.id).collect();
+    let mut live_vias: BTreeSet<Uuid> = vias.iter().map(|v| v.id).collect();
+    let mut removed_tracks = BTreeSet::new();
+    let mut removed_vias = BTreeSet::new();
+
+    // Compute which old tracks were already bridges BEFORE `added` existed (the only old tracks
+    // that are allowed to be removed when `added` creates a cycle).
+    let old_only: Vec<&Track> = tracks.iter().filter(|t| !added.contains(&t.id)).collect();
+    let old_bridges = find_bridges_in_tracks(&old_only);
+
+    let mut kept_locked = BTreeSet::new();
+    let mut kept_narrower = BTreeSet::new();
+
+    loop {
+        let cur: Vec<&Track> = tracks.iter().filter(|t| live_tracks.contains(&t.id)).collect();
+        let cur_bridges = find_bridges_in_tracks(&cur);
+
+        let mut pt_to_idx: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut idx_to_pt: Vec<(i64, i64)> = Vec::new();
+        let mut pt_idx = |p: Point| -> usize {
+            let k = pt_key(p);
+            if let Some(&i) = pt_to_idx.get(&k) {
+                i
+            } else {
+                let i = idx_to_pt.len();
+                pt_to_idx.insert(k, i);
+                idx_to_pt.push(k);
+                i
+            }
+        };
+        let mut edge_uv = Vec::with_capacity(cur.len());
+        for t in &cur {
+            let u = pt_idx(t.start);
+            let v = pt_idx(t.end);
+            edge_uv.push((u, v));
+        }
+        drop(pt_idx);
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); idx_to_pt.len()];
+        for (ei, &(u, v)) in edge_uv.iter().enumerate() {
+            adj[u].push((ei, v));
+            adj[v].push((ei, u));
+        }
+
+        let mut via_at_pt: BTreeMap<(i64, i64), Vec<&Via>> = BTreeMap::new();
+        for v in vias.iter().filter(|v| live_vias.contains(&v.id)) {
+            via_at_pt.entry(pt_key(v.at)).or_default().push(v);
+        }
+
+        let is_internal = |vi: usize| -> bool {
+            let pt = idx_to_pt[vi];
+            if pinned_pts.contains(&pt) {
+                return false;
+            }
+            if adj[vi].len() != 2 {
+                return false;
+            }
+            adj[vi].iter().all(|&(ei, _)| !added.contains(&cur[ei].id))
+        };
+
+        let mut visited_e = vec![false; cur.len()];
+        let mut best: Option<(u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>)> = None;
+        kept_locked.clear();
+        kept_narrower.clear();
+
+        for start_ei in 0..cur.len() {
+            if visited_e[start_ei] || added.contains(&cur[start_ei].id) {
+                continue;
+            }
+            // Walk maximal chain of old edges through unpinned degree-2 vertices.
+            visited_e[start_ei] = true;
+            let mut chain = vec![start_ei];
+            let mut internal_pts = Vec::new();
+            let (u0, v0) = edge_uv[start_ei];
+            let mut ends = [u0, v0];
+            for end in &mut ends {
+                let mut cur_v = *end;
+                let mut prev_e = start_ei;
+                while is_internal(cur_v) {
+                    let Some(&(next_e, next_v)) = adj[cur_v].iter().find(|&&(ei, _)| ei != prev_e) else { break };
+                    if visited_e[next_e] || added.contains(&cur[next_e].id) {
+                        break;
+                    }
+                    internal_pts.push(idx_to_pt[cur_v]);
+                    visited_e[next_e] = true;
+                    chain.push(next_e);
+                    prev_e = next_e;
+                    cur_v = next_v;
+                }
+                *end = cur_v;
+            }
+
+            if ends[0] == ends[1] {
+                continue;
+            }
+            // Chain is a bridge of the current graph iff any edge in it is a current bridge.
+            if chain.iter().any(|&ei| cur_bridges.contains(&cur[ei].id)) {
+                continue;
+            }
+            // Only remove chains whose old edges were all bridges before the new route was added.
+            if !chain.iter().all(|&ei| old_bridges.contains(&cur[ei].id)) {
+                continue;
+            }
+
+            let mut length_nm = 0u128;
+            let mut min_id = Uuid::from_u128(u128::MAX);
+            let mut max_width_nm = 0i64;
+            let mut locked_ids = Vec::new();
+            let mut chain_track_ids = Vec::new();
+            for &ei in &chain {
+                let t = cur[ei];
+                let dx = (t.end.x_nm - t.start.x_nm) as f64;
+                let dy = (t.end.y_nm - t.start.y_nm) as f64;
+                length_nm += dx.hypot(dy).round() as u128;
+                min_id = min_id.min(t.id);
+                max_width_nm = max_width_nm.max(t.width_nm);
+                if t.locked {
+                    locked_ids.push(t.id);
+                }
+                chain_track_ids.push(t.id);
+            }
+            let mut chain_via_ids = Vec::new();
+            for pt in &internal_pts {
+                if let Some(vs) = via_at_pt.get(pt) {
+                    for v in vs {
+                        if v.locked || !v.test_points.is_empty() || v.net_assignment.is_some() {
+                            locked_ids.push(v.id);
+                        } else {
+                            chain_via_ids.push(v.id);
+                        }
+                    }
+                }
+            }
+
+            if !locked_ids.is_empty() {
+                kept_locked.extend(locked_ids);
+                continue;
+            }
+            if new_width_nm < max_width_nm {
+                kept_narrower.extend(chain_track_ids);
+                continue;
+            }
+            let cand = (length_nm, Reverse(min_id), chain_track_ids, chain_via_ids);
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+
+        let Some((_, _, tids, vids)) = best else {
+            break;
+        };
+        for tid in tids {
+            live_tracks.remove(&tid);
+            removed_tracks.insert(tid);
+        }
+        for vid in vids {
+            live_vias.remove(&vid);
+            removed_vias.insert(vid);
+        }
+    }
+
+    OracleReport { removed_tracks, removed_vias, kept_locked, kept_narrower }
+}
+
+/// Find bridge track IDs in an undirected track graph via Tarjan DFS.
+fn find_bridges_in_tracks(tracks: &[&Track]) -> BTreeSet<Uuid> {
+    let mut pt_to_idx: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    let mut n = 0usize;
+    let mut pt_idx = |p: Point| -> usize {
+        let k = pt_key(p);
+        if let Some(&i) = pt_to_idx.get(&k) {
+            i
+        } else {
+            let i = n;
+            n += 1;
+            pt_to_idx.insert(k, i);
+            i
+        }
+    };
+    let mut edge_uv = Vec::with_capacity(tracks.len());
+    for t in tracks {
+        edge_uv.push((pt_idx(t.start), pt_idx(t.end)));
+    }
+    drop(pt_idx);
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (ei, &(u, v)) in edge_uv.iter().enumerate() {
+        adj[u].push((ei, v));
+        adj[v].push((ei, u));
+    }
+    let mut disc = vec![0usize; n];
+    let mut low = vec![0usize; n];
+    let mut timer = 0usize;
+    let mut bridges = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        u: usize,
+        pe: usize,
+        adj: &[Vec<(usize, usize)>],
+        tracks: &[&Track],
+        disc: &mut [usize],
+        low: &mut [usize],
+        timer: &mut usize,
+        bridges: &mut BTreeSet<Uuid>,
+    ) {
+        *timer += 1;
+        disc[u] = *timer;
+        low[u] = *timer;
+        for &(ei, v) in &adj[u] {
+            if ei == pe {
+                continue;
+            }
+            if disc[v] == 0 {
+                dfs(v, ei, adj, tracks, disc, low, timer, bridges);
+                low[u] = low[u].min(low[v]);
+                if low[v] > disc[u] {
+                    bridges.insert(tracks[ei].id);
+                }
+            } else {
+                low[u] = low[u].min(disc[v]);
+            }
+        }
+    }
+
+    for v in 0..n {
+        if disc[v] == 0 {
+            dfs(v, usize::MAX, &adj, tracks, &mut disc, &mut low, &mut timer, &mut bridges);
+        }
+    }
+    bridges
+}
+
+/// Decremental HDT peeling matches an independent step-by-step brute-force greedy oracle identically
+/// across multi-bay combs, equal-length ties, locked/wider rungs, protected vias, and irregular
+/// pseudo-random tree-plus-rail topologies.
+#[test]
+fn general_peeling_matches_reference_greedy_removal_order() {
+    let w = 100_000i64;
+    let pitch = 1 * MM;
+
+    // 10 deterministic pseudo-random tree-plus-rail graphs with varying lengths, equal-length ties,
+    // occasional locked tracks, wider tracks, and locked/unlocked vias on internal spine vertices.
+    for seed in 1u64..=10 {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (ac, bc) = (pads[0], pads[1]);
+        let spine_y = -6 * MM;
+        let rail_y = spine_y - 1 * MM;
+        let rungs = 12usize;
+
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point, width_nm: i64, locked: bool| -> Uuid {
+            // Scramble UUID order deterministically so tie-breaking by `min_id` is exercised too.
+            let salt = (next_id.wrapping_mul(0x9e37_79b9) ^ (seed as u128).wrapping_mul(0x517c_c1b7)) & 0xffff;
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | (salt << 16) | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm, start, end, locked });
+            id
+        };
+
+        // Anchor tree rooted at `ac` with spine + rungs + occasional upper spurs.
+        push_track(ac, at(ac.x_nm, spine_y), w, false);
+        for j in 1..=rungs {
+            let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
+            let x1 = ac.x_nm - (j as i64) * pitch;
+            let locked = (next_u64() % 11) == 0;
+            let width_nm = if !locked && (next_u64() % 13) == 0 { w * 2 } else { w };
+            push_track(at(x0, spine_y), at(x1, spine_y), width_nm, locked);
+
+            if j < rungs && (next_u64() % 5) == 0 {
+                let vid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0002_0000_0000 | ((seed as u128) << 8) | (j as u128));
+                let v_locked = (next_u64() % 2) == 0;
+                board_data.vias.push(Via {
+                    id: vid,
+                    net_assignment: None,
+                    locked: v_locked,
+                    at: at(x1, spine_y),
+                    diameter_nm: 600_000,
+                    drill_nm: 300_000,
+                    test_points: crate::board::test_points::Flags::default(),
+                });
+            }
+        }
+
+        // Build rungs with a mix of straight (1.0 mm), equal-length chevrons (ties!), and varied chevrons.
+        for j in 0..=rungs {
+            let x = ac.x_nm - (j as i64) * pitch;
+            let mode = next_u64() % 4;
+            let locked = j > 0 && (next_u64() % 9) == 0;
+            let width_nm = if !locked && j > 0 && (next_u64() % 11) == 0 { w * 2 } else { w };
+            if mode == 0 || j == 0 {
+                push_track(at(x, spine_y), at(x, rail_y), width_nm, locked);
+            } else {
+                let dx = match mode {
+                    1 => 300_000,
+                    2 => 450_000,
+                    _ => 550_000,
+                };
+                let elbow = at(x + dx, spine_y - 500_000);
+                push_track(at(x, spine_y), elbow, width_nm, locked);
+                push_track(elbow, at(x, rail_y), width_nm, locked);
+            }
+        }
+
+        // Connect `bc` cleanly to `(ac.x_nm, rail_y)`.
+        push_track(at(ac.x_nm, rail_y), at(bc.x_nm, rail_y), w, false);
+        push_track(at(bc.x_nm, rail_y), bc, w, false);
+
+        // Add explicit segment-by-segment rail tracks (avoiding interior crossings so our simple
+        // endpoint-only oracle operates on the exact same topological graph).
+        let mut added = BTreeSet::new();
+        for j in 1..=rungs {
+            let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
+            let x1 = ac.x_nm - (j as i64) * pitch;
+            added.insert(push_track(at(x0, rail_y), at(x1, rail_y), w, false));
+        }
+
+        board_data.tracks.sort_by_key(|track| track.id);
+        board_data.vias.sort_by_key(|via| via.id);
+        let pinned: BTreeSet<(i64, i64)> = pads.iter().copied().map(pt_key).collect();
+        let expected = reference_greedy_remove(&board_data.tracks, &board_data.vias, &added, &pinned);
+
+        let cand_arc = std::sync::Arc::new(project);
+        s.open_snapshot(cand_arc.clone());
+        let groups_before = pad_groups(&s);
+        let lands = std::sync::Arc::new(super::lands(tests::view(&s)));
+        let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
+        while !ib.step(usize::MAX) {}
+        let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
+        let mut planner = super::loops::Planner::new(cand_arc, lands, members, added);
+        let (cleaned, report) = loop {
+            if let Some(done) = planner.step(usize::MAX) {
+                break done;
+            }
+        };
+
+        let got_tracks: BTreeSet<Uuid> = report.removed_tracks.iter().copied().collect();
+        let got_vias: BTreeSet<Uuid> = report.removed_vias.iter().copied().collect();
+        let got_locked: BTreeSet<Uuid> = report.kept_locked.iter().copied().collect();
+        let got_narrower: BTreeSet<Uuid> = report.kept_narrower.iter().copied().collect();
+        assert_eq!(got_tracks, expected.removed_tracks, "seed {seed}: removed_tracks mismatch");
+        assert_eq!(got_vias, expected.removed_vias, "seed {seed}: removed_vias mismatch");
+        assert_eq!(got_locked, expected.kept_locked, "seed {seed}: kept_locked mismatch");
+        assert_eq!(got_narrower, expected.kept_narrower, "seed {seed}: kept_narrower mismatch");
+
+        s.open_snapshot(cleaned);
+        assert_eq!(pad_groups(&s), groups_before, "seed {seed}: pad connectivity broken");
+    }
+}
+
+/// Long unbranched chains (`>= 512` segments) yield cooperatively inside chain walking and
+/// degree-2 merging when stepped with budget = 1, producing the exact same diff as synchronous
+/// execution.
+#[test]
+fn long_unbranched_chain_yields_cooperatively_during_walk_and_merge() {
+    let w = 100_000i64;
+    let segments = 600usize;
+    let step_nm = 200_000i64;
+
+    let build_long_chain = || -> (Session, Uuid, Vec<Point>) {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (ac, bc) = (pads[0], pads[1]);
+        let dir = if bc.x_nm >= ac.x_nm { 1i64 } else { -1i64 };
+        let start_pt = at(ac.x_nm, -6 * MM);
+        let end_pt = at(ac.x_nm + dir * (segments as i64) * step_nm, -6 * MM);
+        let arch_y = -10 * MM;
+
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        let mut next_id = 1u128;
+        let mut push_track = |start: Point, end: Point| {
+            let id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | next_id);
+            next_id += 1;
+            board_data.tracks.push(Track { id, layer: front, width_nm: w, start, end, locked: false });
+        };
+
+        push_track(ac, start_pt);
+        push_track(start_pt, at(start_pt.x_nm, arch_y));
+        for i in 0..segments {
+            let x0 = start_pt.x_nm + dir * (i as i64) * step_nm;
+            let x1 = start_pt.x_nm + dir * ((i + 1) as i64) * step_nm;
+            push_track(at(x0, arch_y), at(x1, arch_y));
+        }
+        push_track(at(end_pt.x_nm, arch_y), end_pt);
+        push_track(end_pt, at(end_pt.x_nm, -3 * MM));
+        push_track(at(end_pt.x_nm, -3 * MM), at(bc.x_nm, -3 * MM));
+        push_track(at(bc.x_nm, -3 * MM), bc);
+        board_data.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        (s, front, vec![start_pt, end_pt])
+    };
+
+    let (mut s_sync, front_sync, pts_sync) = build_long_chain();
+    let sync_params = json!({
+        "board": board(&s_sync),
+        "layer": front_sync,
+        "width_nm": w,
+        "points": pts_sync,
+        "remove_loops": true,
+        "expected_revision": s_sync.revision(),
+    });
+    let expected = s_sync.execute(ADD_TRACKS, &sync_params).unwrap()["loop_removal"].clone();
+    assert_eq!(expected["removed_tracks"].as_array().unwrap().len(), segments + 2);
+
+    let (s_step, front_step, pts_step) = build_long_chain();
+    let step_params = json!({
+        "board": board(&s_step),
+        "layer": front_step,
+        "width_nm": w,
+        "points": pts_step,
+        "remove_loops": true,
+        "expected_revision": s_step.revision(),
+    });
+    let mut job = s_step.prepare_copper_edit(ADD_TRACKS, &step_params).unwrap();
+    let mut loop_steps = 0usize;
+    while !job.step(1) {
+        if job.progress().stage == "Removing redundant loops" {
+            loop_steps += 1;
+        }
+    }
+    assert!(loop_steps >= 15, "expected cooperative yields across the {segments}-segment chain walk, got {loop_steps}");
     let prepared = job.take_result().unwrap().unwrap();
     let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
