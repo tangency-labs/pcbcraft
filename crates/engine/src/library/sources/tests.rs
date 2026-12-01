@@ -385,7 +385,7 @@ fn revision_history_limit_rejects_reload_atomically() {
     record["revision"] = json!(MAX_FILES + 1);
     files.insert(format!("models/sot-23.r{}.json", MAX_FILES + 1), record.to_string());
     let error = catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap_err();
-    assert!(error.contains("distinct revisions"));
+    assert!(matches!(error, CommandError::CapExceeded(message) if message.contains("distinct revisions")));
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);

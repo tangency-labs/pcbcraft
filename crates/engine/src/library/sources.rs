@@ -894,14 +894,14 @@ impl Catalog {
     /// Atomically replace a source snapshot. Reusing an immutable revision with changed content
     /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
     /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
-    pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), String> {
-        self.check_writable(id)?;
+    pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
+        self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
-            return Err("Invalid or reserved source ID".into());
+            return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
         if !self.sources.contains_key(id) && self.sources.len() - usize::from(self.sources.contains_key(super::compatibility::SOURCE)) >= MAX_SOURCES
         {
-            return Err("At most 32 native sources may be loaded".into());
+            return Err(CommandError::InvalidParams("At most 32 native sources may be loaded".into()));
         }
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for item in &source.items {
@@ -914,9 +914,9 @@ impl Catalog {
                 })
                 .or_insert(Some(item.digest));
             if observed.len() > MAX_FILES {
-                return Err(format!(
-                    "A source registration can remember at most {MAX_FILES} distinct revisions; remove and re-add the source to reset its history."
-                ));
+                return Err(CommandError::CapExceeded(format!(
+                    "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
+                )));
             }
         }
         self.observed.insert(id.into(), Arc::new(observed));
@@ -1124,7 +1124,7 @@ impl Session {
     /// Adopt a source parsed by a background filesystem worker through the same catalog transaction
     /// as library.load_source. This never changes project revision, dirty state or undo history.
     pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
-        Arc::make_mut(&mut self.libraries).install(id, source).map_err(CommandError::InvalidParams)
+        Arc::make_mut(&mut self.libraries).install(id, source)
     }
 
     /// Apply an application preference to the disposable catalog, leaving authored history intact.

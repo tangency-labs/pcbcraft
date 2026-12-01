@@ -139,10 +139,11 @@ content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
 A registration remembers up to 8,192 distinct revisions during the session,
 including revisions omitted on a refresh, so changed content at the same address
-is still detected. A refresh that exceeds this limit leaves the current source
-snapshot intact. Use a new revision for changed content. Removing and re-adding
-a source resets its revision history, while projects still refuse placements
-that conflict with an already pinned revision.
+is still detected. A refresh that exceeds this limit reports the refusal and
+leaves the last accepted snapshot and its availability intact. Use a new
+revision for changed content. Removing and re-adding a source resets its revision
+history, while projects still refuse placements that conflict with an already
+pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.
