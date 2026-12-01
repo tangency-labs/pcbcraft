@@ -879,11 +879,16 @@ impl IslandBuilder {
         layers && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && self.shapes[i].touches(&self.shapes[j])
     }
 
-    /// Resolve export-only contact groups. Start a fresh builder's traversal at the first pad
-    /// so direct pad contacts count, using the same index and contact rules as ordinary copper.
-    pub(super) fn fabrication_roots(mut self) -> Vec<usize> {
-        self.node = 0;
-        while !self.step(usize::MAX) {}
+    /// Start contact traversal at the first pad so direct pad contacts count, using the same index
+    /// and contact rules as ordinary copper while letting callers advance in bounded budgets.
+    pub(super) fn for_fabrication(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
+        let mut builder = Self::new(lands, tracks, vias);
+        builder.node = 0;
+        builder
+    }
+
+    /// Finalize union-find roots after [`Self::step`] returns `true`.
+    pub(super) fn finish_roots(mut self) -> Vec<usize> {
         (0..self.parent.len()).map(|i| find(&mut self.parent, i)).collect()
     }
 

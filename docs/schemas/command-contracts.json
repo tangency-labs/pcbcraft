@@ -5345,6 +5345,16 @@
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "properties": {
+            "neutral_net_names": {
+              "const": true
+            }
+          },
+          "required": [
+            "neutral_net_names"
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",
@@ -5532,6 +5542,9 @@
               }
             ]
           },
+          "neutral_net_names": {
+            "type": "boolean"
+          },
           "recipe": {
             "format": "uuid",
             "not": {
@@ -5541,6 +5554,11 @@
           }
         },
         "required": [],
+        "then": {
+          "properties": {
+            "recipe": false
+          }
+        },
         "type": "object"
       }
     },

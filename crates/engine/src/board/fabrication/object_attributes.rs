@@ -12,6 +12,38 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use uuid::Uuid;
 
+/// The `.N` values of one export: the design's net names, or neutral names for a fabricator
+/// that must not see them. Geometry, functions, `.C` and `.P` never depend on this choice.
+pub(super) enum NetNames {
+    Design,
+    /// Each distinct non-empty design name of the board's copper objects becomes `N1`, `N2`, …
+    /// in ascending order of the design names (Unicode scalar values), so the same board always
+    /// gives the same map, whichever layers are written. A neutral name can never collide with
+    /// the reserved `N/C` (Ucamco Gerber 2026.05 §5.6.13).
+    Neutral(BTreeMap<String, String>),
+}
+
+impl NetNames {
+    /// Number a pre-collected set of distinct non-empty design names in ascending Unicode order.
+    pub(super) fn from_sorted_set(names: BTreeSet<String>) -> Self {
+        Self::Neutral(names.into_iter().filter(|name| !name.is_empty()).zip(1_usize..).map(|(name, number)| (name, format!("N{number}"))).collect())
+    }
+
+    /// The `.N` value written for a design value. No net (`""`) and unresolved intent (`None`)
+    /// keep their meaning. A design name absent from the map is left unresolved rather than leaked.
+    pub(super) fn rename<'a>(&'a self, net: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Design => net,
+            Self::Neutral(names) => net.and_then(|name| if name.is_empty() { Some(name) } else { names.get(name).map(String::as_str) }),
+        }
+    }
+
+    /// The same object with its `.N` value renamed; its component and pin stay as they are.
+    pub(super) fn object<'a>(&'a self, object: Object<'a>) -> Object<'a> {
+        Object { net: self.rename(object.net), ..object }
+    }
+}
+
 /// Attributes captured by a single pad, track or via's drawing operations.
 pub(super) struct Object<'a> {
     /// `Some("")` means no net; `None` leaves unresolved or conflicting intent unspecified.
@@ -144,9 +176,16 @@ fn add_unaccepted_pad_groups(project: &Project, lands: &[Land], intrinsic: &mut 
     }
 }
 
-impl RoutedNets {
-    /// Share one name table across all copper layers, keyed by intended membership rather than
-    /// display text. Only routed objects need physical contact traversal; pads keep their own intent.
+/// Incrementally resolves export-local copper island intents using bounded contact steps.
+pub(super) struct RoutedNetsBuilder {
+    lands: Vec<Land>,
+    memberships: Memberships,
+    intrinsic: Vec<Option<usize>>,
+    islands: Option<IslandBuilder>,
+}
+
+impl RoutedNetsBuilder {
+    /// Capture pad lands, intrinsic intent and the fabrication island builder without stepping.
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let (tracks, vias) = (view.tracks(), view.vias());
         let lands = lands(view);
@@ -156,14 +195,24 @@ impl RoutedNets {
         if project.board.baseline.is_none() {
             add_unaccepted_pad_groups(project, &lands, &mut intrinsic, &mut memberships);
         }
-        let land_count = lands.len();
+        let islands = (!(tracks.is_empty() && vias.is_empty())).then(|| IslandBuilder::for_fabrication(&lands, tracks, vias));
+        Self { lands, memberships, intrinsic, islands }
+    }
+
+    /// Advance contact traversal by at most `budget` units; returns `true` when complete.
+    pub(super) fn step(&mut self, budget: usize) -> bool {
+        self.islands.as_mut().is_none_or(|builder| builder.step(budget))
+    }
+
+    /// Finalize island intents and pad/net tables after [`Self::step`] returns `true`.
+    pub(super) fn finish(self, view: BoardView<'_>) -> RoutedNets {
+        let (tracks, vias) = (view.tracks(), view.vias());
+        let land_count = self.lands.len();
         let mut names = BTreeMap::new();
-        let objects = if tracks.is_empty() && vias.is_empty() {
-            BTreeMap::new()
-        } else {
-            let roots = IslandBuilder::new(&lands, tracks, vias).fabrication_roots();
+        let objects = if let Some(builder) = self.islands {
+            let roots = builder.finish_roots();
             let mut intents = vec![Intent::Unnamed; roots.len()];
-            for (node, (&root, &member)) in roots.iter().zip(&intrinsic).enumerate() {
+            for (node, (&root, &member)) in roots.iter().zip(&self.intrinsic).enumerate() {
                 let intent = match member {
                     Some(net) => Intent::Named(net),
                     None if node.checked_sub(land_count + tracks.len()).and_then(|i| vias.get(i)).is_some_and(|via| via.net_assignment.is_some()) => {
@@ -174,9 +223,11 @@ impl RoutedNets {
                 intents[root] = intents[root].combine(intent);
             }
             tracks.iter().map(|t| t.id).chain(vias.iter().map(|v| v.id)).zip(roots[land_count..].iter().map(|&i| intents[i])).collect()
+        } else {
+            BTreeMap::new()
         };
         let mut pads = BTreeMap::<String, BTreeMap<String, usize>>::new();
-        for (land, &member) in lands.into_iter().zip(&intrinsic) {
+        for (land, &member) in self.lands.into_iter().zip(&self.intrinsic) {
             if let Some(id) = member {
                 let (footprint, pad) = land.key;
                 pads.entry(footprint).or_default().insert(pad, id);
@@ -185,23 +236,27 @@ impl RoutedNets {
                 }
             }
         }
-        for id in intrinsic.into_iter().flatten() {
-            names.entry(id).or_insert_with(|| memberships.names.get(&id).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| "Net".into()));
+        for id in self.intrinsic.into_iter().flatten() {
+            names
+                .entry(id)
+                .or_insert_with(|| self.memberships.names.get(&id).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| "Net".into()));
         }
         let mut zones = BTreeMap::new();
         if !view.zones().is_empty() {
             // A zone names a persistent net. Resolve it to the membership its pads use, so a
             // pour and the pads it connects carry one Gerber net name.
-            let accepted = project.accepted_net_memberships();
+            let accepted = view.project().accepted_net_memberships();
             for zone in view.zones() {
                 let Some(&id) = accepted.ids.get(&zone.net) else { continue };
                 names.entry(id).or_insert_with(|| accepted.names.get(&id).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| "Net".into()));
                 zones.insert(zone.net, id);
             }
         }
-        Self { objects, pads, zones, names: distinct_names(names) }
+        RoutedNets { objects, pads, zones, names: distinct_names(names) }
     }
+}
 
+impl RoutedNets {
     /// Attributes of a pour of the zone net `net`. A net without a current membership gets no
     /// .N, like unresolved routed copper, rather than a guessed name.
     pub(super) fn zone(&self, net: Uuid) -> Object<'_> {

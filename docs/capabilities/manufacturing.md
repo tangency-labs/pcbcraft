@@ -45,6 +45,9 @@ strokes through saves and clipboard operations. Silkscreen, mask and paste
 artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
+A recipe-free [`pcb.export_fabrication`](../manufacturing/fabrication-mcp.md) call
+can use neutral net names (`N1`, `N2`, …) without changing geometry or component
+and pin attributes. The editor's ZIP export keeps the design net names.
 The Gerber profile plots each closed Board Outline path as a separate loop,
 including cutouts. Export omits open outline paths.
 For exported pads, Gerber retains C flashes for round pads. R/O flashes require individually quarter-turn library and placement rotations

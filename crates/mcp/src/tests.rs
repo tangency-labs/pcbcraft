@@ -2635,7 +2635,7 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
     let response = call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":false},"inspect":false}),
     );
     assert_ne!(response["isError"], true, "{response}");
     let result = body(&response);
@@ -2683,6 +2683,115 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
         json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
     );
     assert_eq!(missing["isError"], true, "{missing}");
+    let neutral_recipe = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_eq!(neutral_recipe["isError"], true, "{neutral_recipe}");
+    assert!(neutral_recipe.to_string().contains("neutral_net_names is not supported when running a saved output recipe"), "{neutral_recipe}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Positive recipe-free `neutral_net_names: true` export through MCP renames copper `.N` values
+/// to `N1`, `N2`, ... while keeping manifest hashes, origin, drill chart and project state sound;
+/// command discovery explicitly excludes `recipe` when `neutral_net_names` is `true`.
+#[test]
+fn fabrication_neutral_net_names_succeeds_and_discovery_schema_forbids_recipe_combination() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let outline_layer = project
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline_layer,"closed":true,
+                "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],
+                "expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    for (idx, name) in ["SIG_B", "SIG_A"].into_iter().enumerate() {
+        let y = (idx as i64) * 5_000_000;
+        setup
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+        let target = setup.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["name"] == name)
+            .map(|net| json!({"kind":"derived","anchor":net["anchor"]}))
+            .unwrap();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":(idx as i64 + 1) * 2_000_000,"y_nm":5_000_000},"target":target,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+    }
+
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::EXPORT_FABRICATION})));
+    assert_eq!(described["params"]["if"], json!({"properties":{"neutral_net_names":{"const":true}},"required":["neutral_net_names"]}));
+    assert_eq!(described["params"]["then"], json!({"properties":{"recipe":false}}));
+
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let design_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":false},"inspect":false}),
+    );
+    assert_ne!(design_resp["isError"], true, "{design_resp}");
+    let design = body(&design_resp);
+
+    let neutral_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_ne!(neutral_resp["isError"], true, "{neutral_resp}");
+    let neutral = body(&neutral_resp);
+    assert_eq!(neutral["revision"], before["revision"]);
+    assert!(neutral.get("project").is_none());
+    assert_eq!(neutral["fabrication"]["origin"], design["fabrication"]["origin"]);
+    assert_eq!(neutral["fabrication"]["drill_chart"], design["fabrication"]["drill_chart"]);
+
+    let files = neutral["fabrication"]["files"].as_array().unwrap();
+    let design_files = design["fabrication"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), design_files.len());
+    let manifest_files = neutral["fabrication"]["manifest"]["files"].as_array().unwrap();
+    let design_manifest_files = design["fabrication"]["manifest"]["files"].as_array().unwrap();
+    assert_eq!(manifest_files.len(), files.len());
+    for ((file, entry), design_entry) in files.iter().zip(manifest_files).zip(design_manifest_files) {
+        let name = file["name"].as_str().unwrap();
+        let contents = file["contents"].as_str().unwrap();
+        assert_eq!(entry["name"], name);
+        assert_eq!(entry["size_bytes"], contents.len());
+        if name.ends_with(".gbr") && contents.contains("%TF.FileFunction,Copper,") {
+            assert_ne!(entry["sha256"], design_entry["sha256"], "neutral copper hash should reflect renamed .N fields");
+        } else {
+            assert_eq!(entry["sha256"], design_entry["sha256"], "non-copper output {name} must stay byte-identical");
+        }
+    }
+    let expected = setup.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({"board":board.board,"neutral_net_names":true})).unwrap();
+    assert_eq!(neutral["fabrication"], expected["fabrication"]);
+
+    let copper_text: String =
+        files.iter().filter(|f| f["name"].as_str().unwrap().ends_with(".gbr")).map(|f| f["contents"].as_str().unwrap()).collect();
+    assert!(copper_text.contains("%TO.N,N1*%\n") && copper_text.contains("%TO.N,N2*%\n"));
+    assert!(!copper_text.contains("%TO.N,SIG_A*%\n") && !copper_text.contains("%TO.N,SIG_B*%\n"));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 

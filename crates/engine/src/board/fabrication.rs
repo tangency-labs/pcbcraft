@@ -24,15 +24,18 @@
 //! still being poured or failed, rather than writing stale or missing copper.
 mod drill_chart;
 mod file_attributes;
+mod job;
+pub use job::FabricationExportJob;
 mod object_attributes;
 mod outline_view;
 mod pours;
 mod run;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
-use self::object_attributes::{Object, RoutedNets};
+use self::object_attributes::{NetNames, Object, RoutedNets, RoutedNetsBuilder};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
+use super::work::yield_unit;
 use super::{
     definition::{GraphicPurpose, PadShape},
     fill::CapturedZoneFill,
@@ -746,6 +749,18 @@ impl BoardView<'_> {
         snapshot_header: &str,
         zone_fill: Option<&CapturedZoneFill>,
     ) -> Result<Fabrication, String> {
+        job::finish(self.write_fabrication(selection, origin_source, snapshot_header, zone_fill, false))
+    }
+
+    /// Both synchronous callers and the live worker drive this same writer.
+    async fn write_fabrication(
+        self,
+        selection: Selection<'_>,
+        origin_source: OriginSource,
+        snapshot_header: &str,
+        zone_fill: Option<&CapturedZoneFill>,
+        neutral_nets: bool,
+    ) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
             if content.units != Units::Mm {
@@ -808,7 +823,15 @@ impl BoardView<'_> {
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
         let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
-        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
+        let routed_nets = if has_copper {
+            let mut builder = RoutedNetsBuilder::new(self);
+            while !builder.step(256) {
+                yield_unit().await;
+            }
+            builder.finish(self)
+        } else {
+            RoutedNets::default()
+        };
         let nets = &routed_nets;
         let pours = if has_copper {
             let zone_fill = zone_fill.cloned().unwrap_or_else(|| self.capture_zone_fill());
@@ -845,6 +868,24 @@ impl BoardView<'_> {
             Vec::new()
         };
         let mut files = Vec::new();
+        let net_names = if neutral_nets {
+            // Number the names of every copper object on the board, independent of the order
+            // in which layers and objects are written.
+            let pad_names = pads.iter().map(|(.., net)| *net);
+            let tracks = self.tracks().iter().map(|track| track.id);
+            let routed = tracks.chain(self.vias().iter().map(|via| via.id)).filter_map(|id| nets.object(id).net);
+            let zones = self.zones().iter().filter_map(|zone| nets.zone(zone.net).net);
+            let mut distinct = BTreeSet::new();
+            for name in pad_names.chain(routed).chain(zones) {
+                if !name.is_empty() && !distinct.contains(name) {
+                    distinct.insert(name.to_owned());
+                }
+                yield_unit().await;
+            }
+            NetNames::from_sorted_set(distinct)
+        } else {
+            NetNames::Design
+        };
 
         for (index, layer_id) in order.iter().enumerate() {
             if !selection.layer(*layer_id) {
@@ -854,27 +895,33 @@ impl BoardView<'_> {
             let mut gerber = Gerber::new(frame);
             let outer = index == 0 || index + 1 == order.len();
             for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+                yield_unit().await;
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
-                gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, function)
-                })?;
+                gerber.object(
+                    Object { net: net_names.rename(Some(net)), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) },
+                    |gerber| gerber.pad(land, *placed_cardinal && land.cardinal, function),
+                )?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
             for track in tracks {
-                gerber.object(routed_nets.object(track.id), |gerber| {
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(track.id)), |gerber| {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
             for via in self.vias() {
-                gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(via.id)), |gerber| {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad))
+                });
             }
-            pours.write(&mut gerber, layer.id, nets);
+            pours.write(&mut gerber, layer.id, nets, &net_names);
             let position = match (index, layer.side) {
                 (_, Some(Side::Front)) => "Top",
                 (_, Some(Side::Back)) => "Bot",
@@ -1173,8 +1220,9 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let fabrication =
-            view.fabrication_selection(Selection(content.as_ref()), OriginSource::OutputSetup, "", None).map_err(CommandError::Unavailable)?;
+        let neutral = params.get("neutral_net_names").and_then(Value::as_bool) == Some(true);
+        let fabrication = job::finish(view.write_fabrication(Selection(content.as_ref()), OriginSource::OutputSetup, "", None, neutral))
+            .map_err(CommandError::Unavailable)?;
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => {
                 let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
@@ -1203,19 +1251,24 @@ impl Session {
             }));
         }
         let fabrication = self.fabrication(params)?.fabrication;
-        let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        Ok(json!({
-            "files": fabrication.files,
-            "origin": fabrication.origin,
-            "drill_chart": fabrication.drill_chart,
-            "outline": fabrication.outline,
-            "manifest": manifest,
-        }))
+        Ok(report_value(fabrication, has_selection(params)))
     }
+}
+
+fn report_value(fabrication: Fabrication, selected: bool) -> Value {
+    let manifest = Manifest::from_outputs(&fabrication.files, selected);
+    json!({
+        "files": fabrication.files,
+        "origin": fabrication.origin,
+        "drill_chart": fabrication.drill_chart,
+        "outline": fabrication.outline,
+        "manifest": manifest,
+    })
 }
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.
 fn requested_recipe(params: &Value) -> Result<Option<Uuid>, CommandError> {
+    crate::check_params(crate::command(EXPORT_FABRICATION).expect("registered fabrication command"), params)?;
     let Some(value) = params.get("recipe") else {
         return Ok(None);
     };

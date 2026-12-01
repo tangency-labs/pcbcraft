@@ -165,9 +165,9 @@ impl Pours {
     }
 
     /// Write this layer's pours, each with the zone net's object attribute.
-    pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
+    pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets, names: &super::NetNames) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
-            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours));
+            gerber.object(names.object(nets.zone(pour.net)), |gerber| region(&mut gerber.body, &pour.contours));
         }
     }
 }

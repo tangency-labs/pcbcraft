@@ -1129,6 +1129,10 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == EXPORT_FABRICATION {
+            schema["if"] = json!({"properties":{"neutral_net_names":{"const":true}},"required":["neutral_net_names"]});
+            schema["then"] = json!({"properties":{"recipe":false}});
+        }
         json!({
             "id": self.id,
             "title": self.title,
@@ -2999,6 +3003,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "neutral_net_names",
+                required: false,
+                summary: "Replace nonempty copper net names with neutral numbers; not supported with a saved recipe",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -5876,6 +5886,9 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             param.kind.validate(value).map_err(str::to_owned)
         };
         checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+    }
+    if command.id == EXPORT_FABRICATION && given.get("recipe").is_some() && given.get("neutral_net_names").and_then(Value::as_bool) == Some(true) {
+        return Err(CommandError::InvalidParams("neutral_net_names is not supported when running a saved output recipe".into()));
     }
     Ok(())
 }
