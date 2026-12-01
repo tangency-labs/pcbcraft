@@ -42,9 +42,12 @@ the work. For example, `[Bug]: KiCad import drops schematic paper size` matches
 `bug`, `area: interchange`, and `area: schematic`.
 
 When a PR completes an issue in this repository, use a closing reference such as
-`Fixes #675` in the PR description. The workflow can inherit the issue's area
-labels and an unambiguous classification. Use a plain issue reference for partial
-work, and apply and verify the relevant labels yourself.
+`Fixes #675` in the PR description. For partial work, add a standalone line such
+as `Part of #83` or `Part of #86 and #70` so the issue stays open. The workflow
+inherits area labels from both forms. It keeps an existing classification.
+Otherwise, it uses a title prefix, an unambiguous classification from closing
+references, or one from partial references if the closing references provide
+none. Verify that the labels fit the scope of the PR.
 
 ## License and sources: the rule that can't be undone
 

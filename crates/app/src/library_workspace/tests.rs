@@ -134,6 +134,110 @@ fn adoption_review_is_refused_during_a_folder_operation() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// A remembered writable folder that no longer loads (here it was moved away) cannot be
+/// deleted, while Relocate and Remove stay available to find it again or forget it (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
+    /// Copy the example library so the test can move it away.
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    /// Run frames until the folder worker has reported.
+    fn settle(h: &mut Harness<'static, PcbApp>) {
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run();
+        }
+        h.run();
+    }
+    let mut h = fixture(1800.);
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("library");
+    copy(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &folder);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("remembered".into(), folder.to_str().unwrap().into(), &ctx, generation).unwrap();
+    settle(&mut h);
+    let writable = |h: &Harness<'static, PcbApp>| h.state().library_sources.registered.iter().any(|r| r.source == "remembered" && r.writable);
+    assert!(writable(&h));
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("remembered".into());
+    h.run();
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
+    std::fs::rename(&folder, root.path().join("moved")).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(writable(&h), "the saved registration still says writable");
+    let reason = "Delete library: This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+}
+
+/// A disabled Sources tool names why, after its own name, in its tooltip and accessible
+/// name (#728): a folder
+/// that did not load can only be removed, a library loaded without a folder has nothing to
+/// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
+/// no folder actions. Hovering the disabled Delete library shows the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_source_actions_name_their_reason() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "empty-folder");
+    let failed = "Delete library: This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(failed).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    h.get_by_label(failed).hover();
+    h.run();
+    assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label("Delete library: Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Relocate: Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(h.get_by_label("Delete library: This library folder is read-only").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Built-in libraries are read-only")).accesskit_node().is_disabled());
+    }
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Wait for the current library operation to finish")).accesskit_node().is_disabled());
+    }
+}
+
 /// The review is keyboard operable: Space selects, Tab moves to Preview and Apply, Enter acts.
 #[test]
 fn adoption_review_is_keyboard_operable() {
@@ -944,4 +1048,98 @@ fn parts_library_file_menu_matches_the_project_state() {
         h.run();
         assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
     }
+}
+
+/// Library notices sit in the painted status bar at the bottom of the window, not in the
+/// unpainted band under the ribbon, and the next Parts Library action replaces an old one
+/// so it no longer looks current (#614).
+#[test]
+fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
+    let mut h = fixture(1400.);
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    let notice = h.get_by_label("Old library error").rect();
+    assert!(notice.top() > 950. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Refresh library");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Switching from the Symbol Editor to Parts Library is a successful action, so an older
+/// library error from the editor does not follow into Parts Library and look current there
+/// (#729). A refused switch keeps the notice and shows its own error.
+#[test]
+fn successful_workspace_switch_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    assert!(h.query_by_label("Old library error").is_some());
+
+    let index = |key: &str| crate::WORKSPACES.entries.iter().position(|entry| entry.id == key).unwrap();
+    // A refused switch: an open dialog blocks workspace navigation.
+    h.state_mut().dialog = crate::Dialog::LibraryClose(None);
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("schematic"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert_eq!(h.state().library_editors.notice(), Some("Old library error"));
+    assert!(h.state().message.is_some());
+    h.state_mut().dialog = crate::Dialog::None;
+
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("library"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert!(h.state().views.active.library.is_some(), "Parts Library is active");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Delete part names why it is unavailable in its tooltip and enables only for an idle,
+/// writable, non-conflicting part selection in Browse with no open authoring tab (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_part_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert!(app.delete_part_refusal(false, true).unwrap().contains("Wait"));
+    assert!(app.delete_part_refusal(true, false).unwrap().contains("writable folder library"));
+    let record = app.session.libraries().item(&key).unwrap().part().unwrap();
+    let id =
+        app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::Part((*record).clone()), true, Some("deletable-item".into())).unwrap();
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("authoring tab"));
+    app.library_editors.close_part(id, false).unwrap();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    // Browse keeps its selection while an unrelated draft is shown in the pane.
+    app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("in Browse"));
+    app.views.active.library.as_mut().unwrap().part_document = None;
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
+}
+
+/// Sources and catalog shortcuts use the same successful navigation boundary as the
+/// workspace picker, so an older notice from the editor does not follow them.
+#[test]
+fn direct_library_navigation_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    h.run();
+    assert!(h.query_by_label("Old library notice").is_some());
+
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.library.is_some());
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library notice").is_none());
 }

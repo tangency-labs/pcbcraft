@@ -67,7 +67,7 @@ class FootprintSchemaTests(unittest.TestCase):
 
     def test_courtyard_heights_require_new_format_and_courtyard_purpose(self):
         """Accept bounded courtyard bands and the courtyard flag only in format 15."""
-        names = tuple(f"footprint-v{n}" for n in (1, 4, 5, 6, 7, 15))
+        names = tuple(f"footprint-v{n}" for n in (1, 4, 5, 6, 7, 8, 9, 15))
         schemas = [json.loads((ROOT / f"docs/schemas/{name}.schema.json").read_text()) for name in names]
         registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in schemas)
         validator = Draft202012Validator(schemas[-1], registry=registry)
@@ -79,8 +79,12 @@ class FootprintSchemaTests(unittest.TestCase):
         validator.validate(value)
         validator.validate(dict(plain, courtyard_required=True))
         validator.validate(plain)
-        historical = Draft202012Validator(schemas[-2], registry=registry)
+        historical = Draft202012Validator(schemas[4], registry=registry)
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/7")))
+        for idx, fmt in ((5, "pcbcraft-footprint/8"), (6, "pcbcraft-footprint/9")):
+            self.assertFalse(Draft202012Validator(schemas[idx], registry=registry).is_valid(dict(value, format=fmt)))
+        stacked_pad = dict(plain["pads"][0], pad_stack={"mounting_mask": {"kind": "omitted"}})
+        validator.validate(dict(value, pads=[stacked_pad, plain["pads"][1]]))
         for invalid in (
             dict(banded, purpose="silkscreen"),
             dict(banded, height_min_nm=-1),
@@ -107,7 +111,9 @@ class FootprintSchemaTests(unittest.TestCase):
         hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
         padless = dict(plain, courtyard_required=True, pads=[])
         validator.validate(dict(padless, non_plated_holes=[hole]))
-        self.assertFalse(validator.is_valid(padless))
+        validator.validate(padless)
+        empty = {key: item for key, item in padless.items() if key not in ("artwork", "silkscreen")}
+        self.assertFalse(validator.is_valid(empty))
 
     def test_reference_metadata_and_pad_identifiers_reject_control_characters(self):
         """Catch newline suffixes that Python's dollar anchor previously accepted."""
@@ -183,8 +189,8 @@ for (const item of cases) {
             with self.subTest(invalid=value):
                 self.assertFalse(validator.is_valid(value))
 
-    def test_format_7_is_format_6_with_an_optional_orientation(self):
-        """Format 7 accepts a plain definition or a closed orientation object, with round holes or slots."""
+    def test_format_7_accepts_orientation_and_artwork_only_footprints(self):
+        """Format 7 accepts authored orientation, supported holes and artwork-only definitions."""
         npth, slots, historical, schema = [
             json.loads((ROOT / f"docs/schemas/footprint-v{version}.schema.json").read_text())
             for version in (4, 5, 6, 7)
@@ -206,7 +212,11 @@ for (const item of cases) {
         slotted_pad = dict(value["pads"][0], copper="all_copper", plated_slot=slot)
         validator.validate(dict(value, pads=[slotted_pad, value["pads"][1]], non_plated_holes=[hole]))
         self.assertFalse(validator.is_valid(dict(value, pads=[dict(slotted_pad, drill_nm=125000)])))
-        self.assertFalse(validator.is_valid(dict(value, pads=[])), "a package needs a pad or a hole")
+        artwork_only = dict(value, pads=[])
+        del artwork_only["orientation"]
+        validator.validate(artwork_only)
+        empty = {key: item for key, item in artwork_only.items() if key not in ("artwork", "silkscreen")}
+        self.assertFalse(validator.is_valid(empty), "a footprint needs a pad, a hole, or artwork")
         self.assertFalse(validator.is_valid(dict(value, non_plated_holes=[])))
         self.assertFalse(Draft202012Validator(npth, registry=registry).is_valid(dict(value, format="pcbcraft-footprint/4", non_plated_holes=[hole])))
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/6")), "format 6 has no orientation")

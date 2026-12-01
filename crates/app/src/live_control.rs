@@ -832,15 +832,11 @@ pub(super) struct LiveEditor<'a> {
 impl Editor for LiveEditor<'_> {
     /// Removal revokes every addressed board-view worker through the shared command path.
     fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
-        let result = self.app.queue_zone_unfill(params);
-        self.ctx.request_repaint();
-        Some(result)
+        Some(self.app.queue_zone_unfill(self.ctx, params))
     }
     /// Refill returns source-qualified pending state while the existing bounded worker runs.
     fn zone_refill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
-        let result = self.app.queue_zone_refill(params);
-        self.ctx.request_repaint();
-        Some(result)
+        Some(self.app.queue_zone_refill(self.ctx, params))
     }
     /// UI actions retain normal dialog and text-field interaction rather than bypassing them
     /// through project commands. The queue validates native focus and endpoint ownership.
@@ -2220,7 +2216,7 @@ pub(crate) fn measure_envelope_v1_native_merge() {
     copper_tests::measure_envelope_v1_native_merge();
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod item_delete_tests {
     use super::*;
     /// Only the reviewed part-deletion command passes its own modal guard; other commands and

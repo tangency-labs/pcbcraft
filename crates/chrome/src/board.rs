@@ -4,6 +4,9 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
 
+/// Traditional green used for both solder-mask faces unless a layer has a personal color.
+pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
+
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
 pub fn copper_emphasis(color: Color32, emphasized: Option<bool>) -> Color32 {
     match emphasized {
@@ -392,7 +395,7 @@ impl GraphicDrawing {
 /// Bounds include pads and fixed technical graphics. Legacy markers retain their
 /// generous selection affordance; physical dimensions are never inflated to match that affordance.
 pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center: Pos2) -> Rect {
-    if pads.iter().all(|p| p.copper.is_none()) && graphics.is_empty() {
+    if pads.iter().all(|p| p.copper.is_none() && p.drill_radius.is_none() && p.plated_slot.is_none()) && graphics.is_empty() {
         return marker_bounds(&pads.iter().map(|p| p.center).collect::<Vec<_>>(), center);
     }
     let mut bounds = Rect::from_pos(center);
@@ -402,6 +405,10 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
             for point in points {
                 bounds = bounds.union(Rect::from_pos(point));
             }
+        } else if let Some((ends, radius)) = pad.plated_slot {
+            bounds = bounds.union(Rect::from_two_pos(ends[0], ends[1]).expand(radius));
+        } else if let Some(radius) = pad.drill_radius {
+            bounds = bounds.union(Rect::from_pos(pad.center).expand(radius));
         }
     }
     for graphic in graphics.iter().filter(|graphic| !graphic.reference) {
@@ -453,6 +460,27 @@ pub struct SlotOpening {
     dimmed: bool,
 }
 
+/// Paint a polyline as a round aperture of diameter `width` sweeps it, as Gerber plots it.
+///
+/// Each adjacent pair is drawn as its own segment at exactly `width`, and a disc of half that
+/// width fills each vertex once. A multi-point egui stroke would miter its joins, leaving a
+/// corner outside the swept stroke. A closed path also joins its last vertex to the first.
+fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
+    let stroke = Stroke::new(width, color);
+    for pair in points.windows(2) {
+        p.line_segment([pair[0], pair[1]], stroke);
+    }
+    if closed
+        && points.len() > 2
+        && let (Some(last), Some(first)) = (points.last(), points.first())
+    {
+        p.line_segment([*last, *first], stroke);
+    }
+    for point in points {
+        p.circle_filled(*point, width / 2., color);
+    }
+}
+
 /// Paint a deferred slot opening and its pad label exactly as its own footprint pass would have.
 pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
     land_opening(p, &context_painter(p, opening.dimmed), &opening.pad, opening.corners, opening.color);
@@ -488,15 +516,15 @@ pub fn footprint_in_bounds(
         };
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
         let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        let stroke = Stroke::new(graphic.stroke_width.unwrap_or(width), color);
-        context.add(if graphic.closed {
-            egui::Shape::closed_line(graphic.points.clone(), stroke)
-        } else {
-            egui::Shape::line(graphic.points.clone(), stroke)
-        });
-        if let Some(width) = graphic.stroke_width {
-            for point in &graphic.points {
-                context.circle_filled(*point, width / 2., color);
+        match graphic.stroke_width {
+            Some(width) => physical_stroke(&context, &graphic.points, graphic.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if graphic.closed {
+                    egui::Shape::closed_line(graphic.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(graphic.points.clone(), stroke)
+                });
             }
         }
     }
@@ -519,9 +547,11 @@ pub fn footprint_in_bounds(
                 _ => land_opening(p, &context, pad, points, color),
             }
         } else {
-            p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
-            p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
-            p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            if !plated_opening(p, &context, pad) {
+                p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
+                p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
+                p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            }
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), t.board_ink);
         }
     }
@@ -536,6 +566,14 @@ pub fn footprint_in_bounds(
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.
 fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2; 4], color: Color32) {
+    plated_opening(p, context, pad);
+    let mut label_painter = p.clone();
+    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
+    pad_label(&label_painter, pad, points, color);
+}
+
+/// Paint a physical plated opening even when its displayed layer omits copper.
+fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
     let t = Tokens::get();
     let hole_edge = Stroke::new(0.7, t.board_ink.gamma_multiply(0.5));
     if let Some((ends, radius)) = pad.plated_slot.filter(|(ends, _)| ends[0] != ends[1]) {
@@ -545,10 +583,10 @@ fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2;
     } else if let Some(radius) = pad.plated_slot.map(|(_, radius)| radius).or(pad.drill_radius) {
         p.circle_filled(pad.center, radius, t.board_canvas);
         context.circle_stroke(pad.center, radius, hole_edge);
+    } else {
+        return false;
     }
-    let mut label_painter = p.clone();
-    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
-    pad_label(&label_painter, pad, points, color);
+    true
 }
 
 /// Explain an empty board once in the canvas; normal populated views need no instructional copy.
@@ -568,7 +606,7 @@ pub enum LayerColorAction {
     Cancel,
 }
 
-/// Use the existing modal surface and egui color picker for an opaque copper color draft.
+/// Use the shared modal surface and egui picker for an opaque PCB color draft.
 /// Hex edits stay pending until Apply; Cancel never changes any layer appearance.
 pub fn color_dialog(
     ctx: &egui::Context,
@@ -796,6 +834,9 @@ fn outlined_copper_label(text: egui::epaint::TextShape, halo: Color32) -> egui::
 
 #[cfg(test)]
 mod net_label_tests;
+
+#[cfg(test)]
+mod stroke_tests;
 
 #[cfg(test)]
 mod slot_tests {

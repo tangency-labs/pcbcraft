@@ -167,15 +167,21 @@ electrical numbers in row order. The whole operation is one validated undo step.
 Duplicate and paste have a cancellable placement preview. The internal clipboard
 works between documents of the same kind. Pin/pad repeat placement inherits the
 selected prototype's dimensions, type and orientation while allocating an unused
-number. Selected pin names remain unchanged so users can name related signals.
+number; in a multi-unit symbol that is a number no unit uses yet. Selected pin names
+remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
 Drawing and movement snap to the editor grid; symbol attachment points retain the
 native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm. Set origin moves the entire definition relative to one selected anchor,
+±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A single selected rectangle or circle shows drag handles: corners and edge
+midpoints resize a rectangle, and four points on a circle set its radius. A drag
+snaps to the grid, previews live and commits one undoable edit on release;
+Escape or a right click cancels it, and a zero width, height or radius is refused.
+Courtyard outlines keep their own vertex handles.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
@@ -187,9 +193,10 @@ symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
-`pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. A footprint draft with a courtyard height or the courtyard
-requirement uses `pcbcraft-library-item/14` until both are removed. The envelope records definition identity,
+`pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
+plated slots, and `pcbcraft-library-item/9` with per-layer pad stacks. A
+footprint draft with a courtyard height or the courtyard requirement uses
+`pcbcraft-library-item/14` until both are removed. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512

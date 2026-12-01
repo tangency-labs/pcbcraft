@@ -15,7 +15,7 @@ use crate::{
     schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
-pub use operations::next_number;
+pub use operations::{next_number, number_in_use};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -34,9 +34,32 @@ const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
 const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
-/// Footprint drafts with a courtyard height band or a courtyard requirement, plus any supported holes.
+const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
+const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+/// Footprint drafts with a courtyard height band or a courtyard requirement, plus any supported holes or pad stacks.
 const COURTYARD_HEIGHT_FORMAT: &str = "pcbcraft-library-item/14";
 const HISTORY: usize = 64;
+
+/// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
+/// document's `format` names what was chosen instead: a library manifest, a published definition
+/// or another PCBcraft file each get a plain next step; other input keeps the decoder's detail.
+fn not_an_item(bytes: &[u8], error: &str) -> String {
+    let format = serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|value| value["format"].as_str().map(str::to_owned));
+    match format.as_deref() {
+        Some(format) if format.starts_with("pcbcraft-library-item/") => format!("This library item could not be read: {error}"),
+        Some(format) if format.starts_with("pcbcraft-library/") => {
+            "This is a library manifest (library.json), not a library item. Add its folder in Parts Library with Add library to browse its items.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-footprint/") => {
+            "This is a published footprint, not an editable library item. To edit it, add its library in Parts Library, select the footprint and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-symbol/") => {
+            "This is a published symbol, not an editable library item. To edit it, add its library in Parts Library, select the symbol and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-") && format.len() <= 64 && format.bytes().all(|b| b.is_ascii_graphic()) => format!("This is a {format} file, not an editable library item (.pcitem.json)."),
+        _ => format!("This file is not a PCBcraft library item (.pcitem.json): {error}"),
+    }
+}
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +537,8 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            opposite_copper: None,
+                            pad_stack: None,
                         },
                     },
                 );
@@ -614,6 +639,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
@@ -692,12 +718,15 @@ impl Item {
             })
     }
 
-    /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
-    /// Courtyard height content takes its own format, which also carries every hole type, so
-    /// drafts without it keep their existing format and bytes.
+    /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Courtyard height content takes its own format, which also carries every hole and pad-stack
+    /// type, so drafts without it keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
         if self.has_courtyard_height_content() {
             return COURTYARD_HEIGHT_FORMAT;
+        }
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
+            return PADSTACK_ITEM_FORMAT;
         }
         let mut format = FORMAT;
         for object in self.objects.values() {
@@ -792,6 +821,7 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
                 _ => library::SYMBOL_FORMAT_V5,
@@ -829,8 +859,21 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
+            let has_height = self.courtyard_required
+                || artwork.iter().any(footprint::Artwork::has_height)
+                || graphics.iter().any(footprint::GraphicRect::has_height);
+            let format = if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+                for pad in &mut pads {
+                    pad.adopt_legacy_stack();
+                }
+                if has_height { footprint::CURRENT_FORMAT } else { footprint::LAYER_PADSTACK_FORMAT }
+            } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
+                if has_height { footprint::CURRENT_FORMAT } else { footprint::PADSTACK_FORMAT }
+            } else {
+                footprint::CURRENT_FORMAT
+            };
             let definition = footprint::FootprintDefinition {
-                format: footprint::CURRENT_FORMAT.into(),
+                format: format.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -859,7 +902,9 @@ impl Item {
     /// Maximum primitives permitted in each drawing for this document kind and format.
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
-            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) => MAX_EXACT_SYMBOL_OBJECTS,
+            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) => {
+                MAX_EXACT_SYMBOL_OBJECTS
+            }
             Kind::Symbol => MAX_SYMBOL_OBJECTS,
             Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
         }
@@ -878,10 +923,14 @@ impl Item {
                 | PIN_FUNCTION_FORMAT
                 | EXACT_SYMBOL_FORMAT
                 | SHARED_CONTACT_FORMAT
+                | WIDE_SYMBOL_FORMAT
+                | PADSTACK_ITEM_FORMAT
                 | COURTYARD_HEIGHT_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | COURTYARD_HEIGHT_FORMAT))
-            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) && self.has_alternate_functions())
+            || (self.kind == Kind::Symbol
+                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | COURTYARD_HEIGHT_FORMAT))
+            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
+                && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
                 && (self.unit_order.len() != self.other_units.len() + 1
@@ -924,6 +973,13 @@ impl Item {
         }
         item.validate()?;
         Ok(item)
+    }
+
+    /// Decode a library item file a person chose to open. Failures say what kind of file was
+    /// chosen and how to continue (#615); [`Self::decode`] keeps the decoder's own text for
+    /// MCP and other callers that pass item data rather than a file.
+    pub fn decode_file(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode(bytes).map_err(|error| not_an_item(bytes, &error))
     }
 
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
@@ -1109,7 +1165,7 @@ impl Session {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
                             return Err("A new symbol unit needs an unused portable identity.".into());
                         }
-                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) {
+                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
                         if next.unit_order.is_empty() {
@@ -1284,7 +1340,7 @@ impl Session {
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT)
+                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                     && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -1449,6 +1505,127 @@ fn bounded_text(mut text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Rotate and reflect offset vectors without translating them or tying their angle to the base land.
+    #[test]
+    fn pad_stack_features_follow_authoring_transform() {
+        use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        use crate::library_graphics::Transform;
+
+        let mut pad = footprint::basic_components("header-1x02-254").unwrap().pads[0].clone();
+        let feature = LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
+                offset: Point { x_nm: 90_000, y_nm: -40_000 },
+            },
+        };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }],
+            mounting_mask: Some(feature),
+            opposite_mask: Some(LayerFeature::Omitted),
+            mounting_paste: Some(feature),
+            opposite_paste: Some(feature),
+        }));
+        let transform = Transform {
+            pivot: Point { x_nm: -120_000, y_nm: 80_000 },
+            offset: Point { x_nm: 20_000, y_nm: -15_000 },
+            quarter_turns: 1,
+            mirror_x: true,
+            mirror_y: false,
+        };
+        let center = transform.point(pad.center).unwrap();
+        let Primitive::Pad { pad } = (Primitive::Pad { pad }).transformed(transform).unwrap() else { panic!("expected pad") };
+        assert_eq!(pad.center, center);
+        let stack = pad.pad_stack.unwrap();
+        assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
+        for feature in [Some(stack.copper[0].feature), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
+            let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
+            assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
+            assert_eq!(land.geometry.rotation, 245);
+        }
+    }
+
+    /// Migrate legacy-only pads in a mixed draft, but reject both representations on one pad.
+    #[test]
+    fn pad_stack_export_rejects_conflicting_geometry() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad: legacy } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        legacy.opposite_copper = Some(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() });
+        let Primitive::Pad { pad: current } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
+        current.pad_stack = Some(Box::new(stack.clone()));
+        let exported = draft.native().unwrap();
+        assert_eq!(exported["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(exported["pads"][0]["pad_stack"]["copper"][0]["layer"]["side"], "opposite");
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+
+        let Primitive::Pad { pad: conflicting } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        conflicting.pad_stack = Some(Box::new(stack));
+        assert!(draft.native().is_err());
+    }
+
+    /// Combining a pad stack with courtyard metadata uses library-item/14 and footprint/15,
+    /// while clearing the courtyard metadata restores library-item/9 and footprint/9.
+    #[test]
+    fn pad_stack_with_courtyard_height_uses_current_formats_and_reverts_when_cleared() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::LAYER_PADSTACK_FORMAT);
+
+        draft.courtyard_required = true;
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, COURTYARD_HEIGHT_FORMAT);
+        let exported = draft.export_native().unwrap();
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
+        assert_eq!(exported["courtyard_required"], true);
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+        let parsed = footprint::read_saved(&serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert!(parsed.has_padstacks() && parsed.has_height_content());
+        let reopened = Item::edit_footprint(&parsed).unwrap();
+        assert_eq!(reopened.format, COURTYARD_HEIGHT_FORMAT);
+
+        draft.courtyard_required = false;
+        draft.refresh_footprint_format();
+        assert_eq!(draft.format, PADSTACK_ITEM_FORMAT);
+        assert_eq!(draft.export_native().unwrap()["format"], footprint::LAYER_PADSTACK_FORMAT);
+    }
+
+    /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's
+    /// missing-field text (#615); unrelated or damaged input keeps the parser detail.
+    #[test]
+    fn decoding_another_file_kind_explains_what_was_chosen() {
+        let decode = |value: serde_json::Value| Item::decode_file(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        let manifest = decode(serde_json::json!({"format":"pcbcraft-library/1","id":"mcu","name":"MCU","license":"MIT"}));
+        assert!(manifest.starts_with("This is a library manifest (library.json)"), "{manifest}");
+        let published = footprint::basic_components("resistor-0402").unwrap();
+        let native = serde_json::to_value(&*published).unwrap();
+        assert!(native["format"].as_str().unwrap().starts_with("pcbcraft-footprint/"));
+        let footprint = decode(native);
+        assert!(footprint.starts_with("This is a published footprint"), "{footprint}");
+        // Read-only sources offer Edit copy instead of Edit, so both messages name it.
+        assert!(footprint.ends_with("choose Edit, or Edit copy if the library is read-only."), "{footprint}");
+        let symbol = decode(serde_json::json!({"format":"pcbcraft-symbol/8","id":"r"}));
+        assert!(symbol.starts_with("This is a published symbol"), "{symbol}");
+        assert!(symbol.ends_with("choose Edit, or Edit copy if the library is read-only."), "{symbol}");
+        assert_eq!(
+            decode(serde_json::json!({"format":"pcbcraft-part/2"})),
+            "This is a pcbcraft-part/2 file, not an editable library item (.pcitem.json)."
+        );
+        let long = format!("pcbcraft-{}", "x".repeat(100));
+        assert!(decode(serde_json::json!({ "format": long })).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        assert!(decode(serde_json::json!({"hello":1})).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        let damaged = decode(serde_json::json!({"format":"pcbcraft-library-item/8"}));
+        assert!(damaged.starts_with("This library item could not be read: missing field"), "{damaged}");
+    }
+
     /// Stable IDs and source preservation survive geometry edits, undo, redo and reopening.
     #[test]
     fn footprint_authoring_preserves_source_and_history() {

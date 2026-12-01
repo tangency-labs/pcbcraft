@@ -15,6 +15,29 @@ use uuid::Uuid;
 
 /// Replace one authored recipe or remove it with null.
 pub const SET_OUTPUT_RECIPE: &str = "pcb.set_output_recipe";
+
+/// Allocate an identity for a new saved output recipe.
+pub fn new_id() -> Result<Uuid, CommandError> {
+    crate::fresh_id()
+}
+
+/// Convert a human-facing output name to the portable stem used by saved recipes and files.
+pub fn file_stem_from_name(name: &str) -> Result<String, String> {
+    if !name.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return Err("Enter an output name containing a letter A–Z or a digit.".into());
+    }
+    let stem = crate::persistence::layout::slug(name);
+    if !portable_segment(&stem) {
+        return Err("Choose another output name. This one is reserved by Windows.".into());
+    }
+    Ok(stem)
+}
+
+/// Suggest a portable output stem from the project title.
+pub fn default_file_stem(title: &str) -> String {
+    file_stem_from_name(title).unwrap_or_else(|_| "board".into())
+}
+
 const MAX_RECIPES: usize = 32;
 const MAX_RECIPE_LAYERS: usize = 128;
 const MAX_RECIPE_NAME: usize = 80;
@@ -122,7 +145,7 @@ fn is_edge_whitespace(ch: char) -> bool {
 impl Content {
     /// Validate authored data without resolving layers or profile revisions at save time.
     /// A later design change may leave a selection unresolved; that is not a save error.
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.board.is_nil()
             || self.name.is_empty()
             || self.name.trim_matches(is_edge_whitespace) != self.name
@@ -140,6 +163,9 @@ impl Content {
             || (!self.drill && self.gerber_layers.is_empty())
         {
             return Err("Select distinct non-nil Gerber layer UUIDs (at most 128), drill, or both.".into());
+        }
+        if let Some(anchor) = self.origin {
+            anchor.validate()?;
         }
         if self.assembly_profile.as_ref().is_some_and(|address| address.profile.is_nil() || address.revision == 0) {
             return Err("An output recipe assembly profile address requires a non-nil UUID and positive revision.".into());
@@ -188,7 +214,7 @@ pub(crate) fn schema() -> Value {
 /// Decode the same content type used in native documents and apply its intrinsic bounds.
 /// Integer-valued JSON numbers in the origin point and profile revision are accepted, as the
 /// published integer schema allows them; native documents keep their exact integer syntax.
-fn parse(value: &Value) -> Result<Option<Content>, String> {
+pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
     if !canonical_layer_ids(value) {
         return Err("Gerber layer UUIDs must use the lowercase hyphenated spelling.".into());
     }

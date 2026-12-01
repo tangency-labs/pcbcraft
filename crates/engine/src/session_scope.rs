@@ -3,7 +3,7 @@
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
     PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, library::sources,
-    net_classes, netlist, nets, no_connect, parameters, part_groups, sheet_split, sheets,
+    net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
 
 /// Command access set by the host when a session is created.
@@ -52,9 +52,10 @@ impl Session {
 /// These commands return data or manage only ephemeral review state. In particular, Copy
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
-/// preview keeps its proposal and Apply token only in the session; sheet split preview
-/// caches no proposal. Zone fill inspection starts no pour. Applying annotation, splitting
-/// a sheet, loading/removing library sources, pouring or removing zone fill, and Cut are not reads.
+/// preview keeps its proposal and Apply token only in the session; sheet split and wire
+/// cleanup previews cache no proposal. Zone fill inspection starts no pour. Applying
+/// annotation, splitting a sheet, cleaning up wires, loading/removing library sources,
+/// pouring or removing zone fill, and Cut are not reads.
 /// MCP also returns these commands' own replies when a caller suppresses inspection.
 pub fn is_read_command(id: &str) -> bool {
     matches!(
@@ -69,6 +70,7 @@ pub fn is_read_command(id: &str) -> bool {
             | parameters::RESOLVE
             | annotation::PREVIEW
             | sheet_split::PREVIEW
+            | crate::wire::cleanup::PREVIEW
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | netlist::EXPORT_BOARD_NETLIST
@@ -92,6 +94,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
+            | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS

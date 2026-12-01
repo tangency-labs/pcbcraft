@@ -1,6 +1,8 @@
 //! In-memory schematic placement. Positions are nanometers in schematic space.
 
 #[cfg(test)]
+mod capacity_tests;
+#[cfg(test)]
 mod designator_tests;
 pub(crate) mod wiring;
 
@@ -19,8 +21,6 @@ pub const GRID_NM: i64 = 1_270_000;
 pub const PIN_OFFSET_NM: i64 = 5 * GRID_NM;
 /// How far a library pin may sit from its symbol's center on either axis.
 pub const MAX_PIN_OFFSET_NM: i64 = 2 * PIN_OFFSET_NM;
-/// Exact symbol pins share the 100 mm local bound used by symbol artwork.
-pub(crate) const MAX_EXACT_PIN_OFFSET_NM: i64 = 100_000_000;
 
 /// Whether a pin can be stored by the original grid-constrained symbol formats.
 pub(crate) fn legacy_pin_offset(x_nm: i64, y_nm: i64) -> bool {
@@ -233,6 +233,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            8 => crate::library::SYMBOL_FORMAT_V8,
             7 => crate::library::SYMBOL_FORMAT_V7,
             6 => crate::library::SYMBOL_FORMAT_V6,
             5 => crate::library::SYMBOL_FORMAT_V5,
@@ -545,11 +546,12 @@ impl SymbolPlacement {
         Terminal::for_symbol(self.ordinal, self.unit_definition())
     }
 
-    /// Legacy pins always fit at a valid center. Exact pins may need more room at the edges.
+    /// Legacy pins always fit at a valid center. Exact pins may need more room at the edges, up
+    /// to the reach their definition's format allows.
     pub(crate) fn pins_fit_sheet(&self) -> bool {
-        const INNER_EDGE: u64 = (SHEET_EDGE_NM - MAX_EXACT_PIN_OFFSET_NM) as u64;
+        let inner_edge = (SHEET_EDGE_NM - crate::library::symbol_reach_nm(self.definition.format_version)).unsigned_abs();
         self.definition.format_version < 6
-            || self.position.x_nm.unsigned_abs().max(self.position.y_nm.unsigned_abs()) <= INNER_EDGE
+            || self.position.x_nm.unsigned_abs().max(self.position.y_nm.unsigned_abs()) <= inner_edge
             || self.pins().iter().all(|pin| pin.x_nm.unsigned_abs().max(pin.y_nm.unsigned_abs()) <= SHEET_EDGE_NM as u64)
     }
 

@@ -39,7 +39,8 @@ while **Edit copy** authors a separate library definition.
 
 The engine reads, validates and deterministically encodes these record kinds.
 Native folder loading, portable bundles, source inspection and search accept
-`parts/*.json`, `categories/*.json` and `manufacturer-parts/*.json`. `library.resolve_part` validates exact
+`parts/*.json`, `categories/*.json`, `manufacturer-parts/*.json` and
+[`models/*.json`](../design/3d-model-records.md). `library.resolve_part` validates exact
 dependencies, typed fixed values and every package map without mutating a
 project. The same source/resolution operations are available through MCP.
 Library sources displays the record kinds and reports unresolved dependencies.

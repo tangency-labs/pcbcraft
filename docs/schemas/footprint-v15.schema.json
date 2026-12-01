@@ -9,6 +9,8 @@
   "dependentRequired": { "reference_offset": ["reference"] },
   "anyOf": [
     { "required": ["non_plated_holes"] },
+    { "required": ["artwork"], "properties": { "artwork": { "minItems": 1 } } },
+    { "required": ["silkscreen"], "properties": { "silkscreen": { "minItems": 1 } } },
     { "properties": { "pads": { "minItems": 1 } } }
   ],
   "properties": {
@@ -35,7 +37,17 @@
     "reference_offset": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/reference_offset" },
     "orientation": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/orientation" },
     "courtyard_required": { "type": "boolean" },
-    "pads": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/pads" },
+    "pads": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "anyOf": [
+          { "$ref": "urn:pcbcraft:schema:footprint:6#/properties/pads/items" },
+          { "$ref": "urn:pcbcraft:schema:footprint:8#/$defs/asymmetric_pad" },
+          { "$ref": "urn:pcbcraft:schema:footprint:9#/$defs/pad_with_stack" }
+        ]
+      }
+    },
     "non_plated_holes": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/non_plated_holes" }
   },
   "$defs": {

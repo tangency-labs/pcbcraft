@@ -29,7 +29,9 @@ revisions retain their original formats and addresses.
 | Historical footprint with plated slots | `pcbcraft-footprint/5` | [Format 5 schema](../schemas/footprint-v5.schema.json) |
 | Historical footprint with any supported mix of pads and holes and no orientation statement | `pcbcraft-footprint/6` | [Format 6 schema](../schemas/footprint-v6.schema.json) |
 | Historical footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
-| Current footprint definition, with optional courtyard metadata and assembly orientation | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
+| Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
+| Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
+| Current footprint definition, with optional courtyard metadata, pad stacks and assembly orientation | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -64,6 +66,8 @@ python3 -B -m unittest discover -s scripts -p 'test_footprint_schemas.py'
 
 A footprint owns pads, mechanical holes, physical artwork and a generated reference's default
 position and font. A component instance owns its reference text, such as `R12`.
+Board-only placements carry their own reference. Formats 7 and 15 can also
+describe a footprint with only artwork, such as an unfilled silkscreen logo.
 Test-point marks refer to individual placed pads and are board-owned. They are
 [stored on the board](../formats/native-project-storage.md#test-point-records), not in the
 reusable footprint definition.
@@ -105,7 +109,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in formats 7 and 15 | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `orientation` | Optional in formats 7, 8, 9 and 15 | Polarity, pin 1 pad and stated zero orientation for assembly |
 | `courtyard_required` | Optional in format 15 | Report a footprint with pads but no courtyard |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
@@ -124,6 +128,22 @@ at least width. `rotation_mdeg` is an independent counterclockwise angle in
 0…359999, not a rotation relative to the copper land. Bottom placement mirrors
 the entire hole before applying placement rotation. Equal dimensions produce a
 round outline; the record remains a slot. Null slot records are not accepted.
+
+Format 8 requires a pad with an `opposite_copper` object. This object has
+`width_nm`, `height_nm`, `rotation`, `shape` and, for a rounded rectangle,
+`corner_radius_nm`. The land shares the pad center and must enclose the same
+`drill_nm` with a positive ring. It applies to the face opposite mounting.
+The regular land applies to the mounting face and all inner copper layers.
+Flipping swaps the override's physical face. The plated round hole still spans
+the stack and is emitted once. Layer UUIDs are resolved on the placed board,
+never stored in the footprint. Nominal mask openings derive from the copper on
+each outer face, and the pad has no paste opening.
+
+A version 8 footprint pins and reopens offline like a version 7 footprint.
+Layer-specific pads require a configured board stackup. The Footprint Editor,
+package replacement review, Unroute Connection and route replacement refuse
+these pads until they can handle both contours. Simple pads keep their existing
+formats and bytes.
 
 Parameterized artwork uses the existing shared drawing geometry, with physical
 stroke width and `fill` equal to `none`.
@@ -357,6 +377,21 @@ common way to break the symmetry.
 that shows no mark and states no `zero`; see
 [assembly orientation check](../automation/board-commands.md#assembly-orientation-check).
 
+## Per-layer pad stacks
+
+Format 9 accepts a `pad_stack` record on a pad. Copper entries select mounting,
+opposite, or an inner layer numbered from 1 starting at the mounting face.
+An unlisted layer inherits the shared land. Each entry either supplies a shape
+and an offset in footprint-local nanometers or explicitly omits the land.
+The round plated drill and its span are independent of the copper entries.
+A saved format 8 opposite-face land resolves through the same layer model.
+
+Mask and paste each accept independent mounting-face and opposite-face
+openings. An omitted opening closes the derived aperture, and an unspecified
+opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
+Properties overrides keyed by the placed footprint and pad number. Footprint
+Editor changes define reusable defaults.
+
 ## Semantic validation
 
 JSON Schema checks object shapes, required fields, enumerations and numeric
@@ -371,7 +406,7 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in footprint formats 7 and 15, and its
+- An `orientation` statement appears only in footprint formats 7, 8, 9 and 15, and its
   `pin_1`, when given, names one of the definition's pads.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -385,8 +420,9 @@ other fields or project state.
 Editable authoring documents retain `pcbcraft-library-item/1` when there are no
 non-plated holes or plated slots. A draft with only round holes uses
 `pcbcraft-library-item/3`; any slot moves it to `pcbcraft-library-item/4`.
+A draft with a per-layer pad stack uses `pcbcraft-library-item/9`.
 A courtyard height band or `courtyard_required` moves the draft to
-`pcbcraft-library-item/14`, which also carries both hole types.
+`pcbcraft-library-item/14`, which also carries both hole types and pad stacks.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.
@@ -403,10 +439,13 @@ definitions carrying this extension. Definitions with no new data keep their
 existing bytes on no-op save. The format-15 board extension provides an explicit
 version for placed overrides.
 
-Version 7 is version 6 plus an optional `orientation` statement. Both accept
-surface lands, round plated holes, plated slots and circular non-plated holes.
-Format 15 retains these fields and is the current write format. Formats 1, 4,
-5, 6 and 7 keep their historical requirements and remain readable.
+Version 7 is version 6 plus an optional `orientation` statement and artwork-only
+footprints. Both accept surface lands, round plated holes, plated slots and
+circular non-plated holes. Format 8 adds distinct opposite-face copper lands and
+format 9 adds per-layer pad stacks. Format 15 retains all of these fields and is
+the current write format for ordinary footprints and footprints with courtyard
+metadata. Formats 1, 4, 5, 6, 7, 8 and 9 keep their historical requirements and
+remain readable.
 Format 1 accepts surface and round plated lands. Format 4 requires a circular
 non-plated hole and excludes plated slots. Format 5 requires at least one plated
 slot and permits circular non-plated holes. Format 6 accepts any supported mix.
@@ -443,16 +482,17 @@ unbanded courtyards keep the plain overlap finding.
 `courtyard_required: true` asks the library check to report the footprint
 when it has pads and draws no courtyard. The field is written only when true.
 
-A format 15 footprint without pads needs at least one non-plated hole.
-Earlier readers refuse format 15 rather than silently dropping a height.
-Removing every band and the flag omits those fields from the next export but
-keeps the current footprint format. Clipboard envelopes keep their existing
-format numbers, because the footprint definitions they embed carry their own
-formats. Editable library-item drafts embed primitives rather than definitions,
-so a draft that records a band or the requirement is saved as
+A format 15 footprint without pads needs at least one non-plated hole or
+artwork. Earlier readers refuse format 15 rather than silently dropping a
+height. Removing every band and the flag omits those fields from the next export
+but keeps the current footprint format (or format 8/9 for a pad-stack footprint
+without courtyard metadata). Clipboard envelopes keep their existing format
+numbers, because the footprint definitions they embed carry their own formats.
+Editable library-item drafts embed primitives rather than definitions, so a
+draft that records a band or the requirement is saved as
 `pcbcraft-library-item/14`, and earlier readers refuse it rather than dropping
-the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3` or `/4`
-and their bytes, and removing the last band and the flag returns a draft to
+the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3`, `/4` or
+`/9` and their bytes, and removing the last band and the flag returns a draft to
 that format.
 
 The board-local appearance fields above extend the first format-15 implementation

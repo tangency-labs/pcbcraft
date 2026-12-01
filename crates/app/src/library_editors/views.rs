@@ -218,7 +218,18 @@ impl PcbApp {
     }
     /// A completed import opens in its initiating pane, or the surviving main host if that
     /// pane was closed. It never replaces another definition's session or unsaved fields.
+    /// A failed open becomes the shell message, so it shows in any workspace, including the
+    /// schematic or board from which Libraries > Open was started. The next save, export,
+    /// open or publication result clears that message again, so the newer library notice is not hidden by it.
     pub(crate) fn adopt_opened_library(&mut self, ctx: &Context) {
+        if let Some(error) = self.library_editors.take_failed_open() {
+            self.library_editors.shown_open_error = Some(error.clone());
+            self.message = Some(error);
+        } else if self.library_editors.take_notice_written()
+            && self.library_editors.shown_open_error.take().is_some_and(|shown| self.message.as_ref() == Some(&shown))
+        {
+            self.message = None;
+        }
         if let Some(id) = self.library_editors.pending_document.take() {
             if let Some(view) = self.library_editors.open_target.take()
                 && let Some(host) = self.views.owner(view)
@@ -257,6 +268,19 @@ impl PcbApp {
         self.library_editors.documents.get_mut(&id)?.bind_view(view, simultaneous);
         Some(id)
     }
+    /// Commit a dialog edit to its originating pane and retire status messages on a revision change.
+    pub(super) fn apply_library_pane_edit(&mut self, view: ViewId, document: u64, revision: u64, action: Action) -> Result<(), String> {
+        if self.bind_library_view(view) != Some(document) {
+            return Err("The source definition pane is no longer open.".into());
+        }
+        self.library_editors.edit(document, revision, action)?;
+        if self.library_editors.documents.get(&document).is_some_and(|doc| doc.session.revision() != revision) {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
+        Ok(())
+    }
+
     /// Keep the bound host's focused presentation current without changing its document or selection.
     pub(crate) fn sync_library_focus(&mut self) {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
@@ -302,6 +326,8 @@ impl PcbApp {
         Ok(())
     }
     /// Render any definition pane in its scoped rectangle, including mixed project/library splits.
+    /// A pane pass that changes its document's revision clears the shell message and library
+    /// notice, so an older error does not stay next to the edited drawing.
     pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId) {
         let Some(id) = self.bind_library_view(view) else { return };
         // Mixed hosts can be framed by a project or Library workspace rather than
@@ -312,17 +338,29 @@ impl PcbApp {
         if self.views.active.id() == view && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx()) {
             self.take_panel_escape(ui.ctx());
         }
+        // No item gap below the "Used by" row: nothing paints that strip, so it would show black.
+        let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.part_drawing_actions(ui, id);
+        ui.spacing_mut().item_spacing.y = spacing;
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
-        let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, active, panel)).inner;
+        let grid = self.preferences.definition_grid();
+        let revision = doc.session.revision();
+        let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, panel)).inner;
+        // A canvas or property edit that succeeded in this pane is the user's next action, so it
+        // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
+        let edited = doc.session.revision() != revision;
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {
             self.dialog = Dialog::LibraryCourtyard(Box::new(draft));
+        }
+        if edited {
+            self.message = None;
+            self.library_editors.notice = None;
         }
         if expanded {
             self.dialog = Dialog::LibraryProperties(id, view);

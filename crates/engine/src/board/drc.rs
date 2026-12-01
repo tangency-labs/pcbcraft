@@ -174,6 +174,13 @@ fn midpoint(a: Point, b: Point) -> Point {
     Point { x_nm: a.x_nm / 2 + b.x_nm / 2, y_nm: a.y_nm / 2 + b.y_nm / 2 }
 }
 
+/// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
+/// objects. The pair is taken in name order, so the marker does not depend on object order.
+fn clearance_marker(a: &Item, b: &Item) -> Point {
+    let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
+    first.contour.gap_midpoint(&second.contour)
+}
+
 /// Keep the existing copper diagnostics and identify mechanical openings in both DRC paths.
 fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> String {
     if a.mechanical || b.mechanical {
@@ -310,7 +317,7 @@ impl BoardView<'_> {
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
         self.check_dimensions(rules, class_rules.as_ref(), &mut found);
-        self.check_slot_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
+        self.check_plated_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
         self.check_shorts(&geometry.lands, members, items, &mut found);
@@ -325,7 +332,7 @@ impl BoardView<'_> {
                 let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
                 let mut names = vec![a.name.clone(), b.name.clone()];
                 names.sort();
-                found.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
+                found.push(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() });
             }
         }
 
@@ -395,17 +402,22 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot ring minima on the same resolved geometry used for copper preparation.
-    fn check_slot_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         for land in lands {
-            let Some(slot) = land.plated_slot else { continue };
+            let (kind, ring) = if let Some(slot) = land.plated_slot {
+                ("Plated slot", slot.annular_ring_nm(&land.contour()))
+            } else if let Some(ring) = land.circular_ring_nm() {
+                ("Plated pad", ring)
+            } else {
+                continue;
+            };
             let key = format!("{}:{}", land.key.0, land.key.1);
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
-            let ring = slot.annular_ring_nm(&land.contour());
             if ring < minimum as f64 {
                 found.push(Violation {
                     kind: Kind::AnnularRing,
-                    message: format!("Plated slot annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
+                    message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
                     items: vec![key],
                     nets: Vec::new(),
@@ -590,7 +602,7 @@ impl BoardView<'_> {
         for item in items {
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
-            if let Some(around) = outline.off_board(&item.contour) {
+            if let Some((at, around)) = outline.off_board(&item.contour) {
                 let mut names = vec![item.name.clone()];
                 let message = if around.is_empty() {
                     format!("{subject} lies outside the Board Outline")
@@ -598,7 +610,7 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at: item.at, items: names, nets: Vec::new() });
+                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, nets: Vec::new() });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
@@ -610,7 +622,7 @@ impl BoardView<'_> {
                     } else {
                         format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(rules.edge_clearance_nm as f64))
                     },
-                    at: item.at,
+                    at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
                     nets: Vec::new(),
                 });
@@ -714,6 +726,16 @@ pub(super) fn edge_gap(edges: &[OutlineEdge], contour: &Contour) -> (f64, bool) 
     })
 }
 
+/// Mark an edge finding between the copper and the edge that decides it: a crossing edge
+/// before a merely near one, then the smallest gap, then drawing order. `None` without edges.
+fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
+    let (edge, _) = edges
+        .iter()
+        .map(|edge| (edge, edge.measure(contour)))
+        .min_by(|(_, (a_gap, a_crosses)), (_, (b_gap, b_crosses))| b_crosses.cmp(a_crosses).then_with(|| a_gap.total_cmp(b_gap)))?;
+    Some(contour.gap_midpoint(&Contour::capsule(edge.start, edge.end, 0.)))
+}
+
 impl Outline {
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
@@ -722,6 +744,15 @@ impl Outline {
         }
         let (gap, crosses) = edge_gap(&self.edges, contour);
         !crosses && gap >= clearance_nm as f64 && self.contains(contour)
+    }
+
+    /// Group closed outline polygons whose boundaries meet, as used by the board containment test.
+    pub(super) fn closed_components(&self) -> Vec<Vec<&[Point]>> {
+        let mut components = vec![Vec::new(); self.component_count];
+        for (polygon, &component) in self.polygons.iter().zip(&self.component) {
+            components[component].push(polygon.as_slice());
+        }
+        components
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
@@ -744,12 +775,20 @@ impl Outline {
         around % 2 == 1
     }
 
-    /// The closed drawings around the copper's first core anchor that is off the board, or
-    /// `None` when every anchor is on the board. The list is empty when that anchor lies
-    /// outside every closed contour; otherwise it lies inside a cut-out of the listed drawings.
-    pub(super) fn off_board(&self, contour: &Contour) -> Option<Vec<Uuid>> {
-        let point = contour.core.iter().copied().find(|point| !self.on_board(*point))?;
-        Some(self.polygons.iter().zip(&self.drawings).filter(|(polygon, _)| in_polygon(point, polygon)).map(|(_, drawing)| *drawing).collect())
+    /// A marker point of copper that is off the board, and the closed drawings around the
+    /// copper's first off-board core anchor, or `None` when every anchor is on the board. The
+    /// list is empty when that anchor lies outside every closed contour; otherwise it lies inside
+    /// a cut-out of the listed drawings. The marker is the first off-board anchor that is not on
+    /// an outline edge, so copper starting on the outline is marked where it is outside; when
+    /// every off-board anchor touches an edge, it is the first one.
+    pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
+        let mut off = contour.core.iter().copied().filter(|point| !self.on_board(*point));
+        let point = off.next()?;
+        let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
+        let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
+        let around =
+            self.polygons.iter().zip(&self.drawings).filter(|(polygon, _)| in_polygon(point, polygon)).map(|(_, drawing)| *drawing).collect();
+        Some((marker, around))
     }
 
     /// The innermost closed drawing enclosing the copper's first off-board anchor when that
@@ -909,3 +948,6 @@ mod courtyard;
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};
+
+pub mod dirty;
+pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

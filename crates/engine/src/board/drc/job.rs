@@ -185,7 +185,7 @@ impl CheckJob {
             4 => {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
-                    view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
+                    view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
                     if let Some(problems) = self.zone_problems.take() {
                         BoardView::add_zone_problems(problems, &mut self.found);
                     } else {
@@ -217,7 +217,13 @@ impl CheckJob {
                             let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
                             let mut names = vec![a.name.clone(), b.name.clone()];
                             names.sort();
-                            self.found.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
+                            self.found.push(Violation {
+                                kind: Kind::Clearance,
+                                message,
+                                at: super::clearance_marker(a, b),
+                                items: names,
+                                nets: Vec::new(),
+                            });
                         }
                     }
                     if !done {

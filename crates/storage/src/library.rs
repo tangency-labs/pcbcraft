@@ -4,9 +4,17 @@ use std::{fs, io::Read, path::Path};
 pub mod deletion;
 pub mod publishing;
 
+/// Folder of hash-named model geometry files inside `models/`; skipped by the document reader.
+const MODEL_ASSETS: &str = "models/assets";
+
+/// Shown when a chosen folder has no `library.json`, instead of the operating system's
+/// file-not-found text, so the reader learns what a library folder needs and how to make one.
+pub const NOT_A_LIBRARY: &str = "This folder is not a PCBcraft library: it has no library.json. Choose the folder that contains library.json, or create a library with New → Library.";
+
 /// Read only library.json and flat native item directories. Symlinks and special
-/// files are refused. Bad item files become individual diagnostics; a bad manifest or source
-/// exceeding aggregate bounds fails without returning a partial snapshot. No locks or writes occur.
+/// files are refused. A regular `models/assets/` directory is skipped. Bad item files become individual
+/// diagnostics; a bad manifest or source exceeding aggregate bounds fails without returning a
+/// partial snapshot. No locks or writes occur.
 pub fn load(root: &Path) -> Result<NativeSource, String> {
     let (documents, problems) = read_documents(root)?;
     let mut source = NativeSource::load(&documents)?;
@@ -15,17 +23,22 @@ pub fn load(root: &Path) -> Result<NativeSource, String> {
 }
 
 /// Retain bounded original text for pre-publication capacity checks without re-encoding prior revisions.
+/// A folder without `library.json` fails with [`NOT_A_LIBRARY`]; other read errors keep their detail.
 fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
     let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
     if !metadata.is_dir() {
         return Err("Library source must be a directory, not a symlink or special file".into());
     }
     let mut documents = Documents::new();
-    documents.insert("library.json".into(), read_file(&root.join("library.json"))?);
+    let manifest = root.join("library.json");
+    if matches!(fs::symlink_metadata(&manifest), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Err(NOT_A_LIBRARY.into());
+    }
+    documents.insert("library.json".into(), read_file(&manifest)?);
     let mut problems = recovery_problems(root)?;
     let mut total = documents["library.json"].len();
     let mut count = 1;
-    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts"] {
+    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models"] {
         let path = root.join(directory);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -51,6 +64,10 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
                 continue;
             };
             let relative = format!("{directory}/{name}");
+            // Model geometry bytes live beside the records; they are read by hash, not as documents.
+            if relative == MODEL_ASSETS && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                continue;
+            }
             if !is_document_path(&relative) {
                 problems.push(format!("{relative}: unsupported native item path"));
                 continue;
@@ -146,6 +163,17 @@ mod tests {
         assert_eq!(source.items().len(), 2);
     }
 
+    /// A folder without library.json is named as not being a library, with the way to make one,
+    /// instead of the operating system's file-not-found text (#615). A library.json that exists
+    /// but cannot be read as a file keeps its specific diagnostic.
+    #[test]
+    fn folder_without_manifest_says_it_is_not_a_library() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), NOT_A_LIBRARY);
+        fs::create_dir(root.path().join("library.json")).unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), "Not a regular file (symlinks and special files are unsupported)");
+    }
+
     /// An original source reuses our licensed starter geometry under a different library identity.
     fn fixture(root: &Path) {
         fs::create_dir(root.join("symbols")).unwrap();
@@ -176,6 +204,30 @@ mod tests {
         assert_eq!(again.items()[0].key, loaded.items()[0].key);
         assert_eq!(bytes, fs::read(moved.join("symbols/resistor.json")).unwrap());
         assert!(load(&original).is_err());
+    }
+
+    /// Model records load from `models/`; the hash-named geometry folder beside them is not a
+    /// diagnostic, while any other stray entry in `models/` still is.
+    #[test]
+    fn model_records_load_and_the_geometry_folder_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let hash = "a".repeat(64);
+        fs::create_dir_all(root.path().join("models/assets")).unwrap();
+        fs::write(root.path().join(format!("models/assets/{hash}.step")), b"ISO-10303-21;").unwrap();
+        let record = serde_json::json!({"format":"pcbcraft-model/1","library":"local-demo","id":"sot-23","revision":1,"name":"SOT-23 body",
+            "license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+            "geometry":{"kind":"step","sha256":hash,"size_bytes":13}});
+        fs::write(root.path().join("models/sot-23.r1.json"), record.to_string()).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+        assert_eq!(loaded.items().len(), 2);
+        assert!(loaded.items().iter().any(|item| item.model().is_some_and(|model| model.geometry.size_bytes == 13)));
+        fs::create_dir(root.path().join("models/extra")).unwrap();
+        fs::write(root.path().join("models/readme.txt"), "notes").unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 2);
+        assert_eq!(loaded.problems().len(), 2, "{:?}", loaded.problems());
     }
 
     /// A symlink cannot make a source quietly ingest another folder's files.
@@ -306,5 +358,26 @@ mod installation_tests {
         fs::set_permissions(&actual, fs::Permissions::from_mode(0o555)).unwrap();
         assert!(deletion_snapshot(&actual).is_err());
         fs::set_permissions(&actual, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Delete library on Windows (#630): through a UNC path with no Recycle Bin the folder is
+    /// kept with a clear error; through the local path it goes to the real Recycle Bin. Run on
+    /// demand: `cargo test -p pcbcraft-storage -- --ignored trash_library_recycle`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
+    fn trash_library_recycle_bin_or_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library-recycle-test");
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("recycle-test", "Recycle test", "MIT OR Apache-2.0").unwrap();
+        publishing::create(&root, &manifest).unwrap();
+        let before = read_documents(&root).unwrap().0;
+        let local = root.to_str().unwrap();
+        let unc = std::path::PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let reason = trash_library(&unc).unwrap_err();
+        assert!(reason.contains("Recycle Bin"), "{reason}");
+        assert_eq!(read_documents(&root).unwrap().0, before);
+        trash_library(&root).unwrap();
+        assert!(!root.exists());
     }
 }

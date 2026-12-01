@@ -106,7 +106,17 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         draw_symbol(sheet, &mut page, symbol)?;
     }
     draw_labels(sheet, &mut page, nav)?;
+    draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
+}
+
+/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
+    for text in sheet.texts() {
+        let (degrees, align) = text.drawn();
+        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+    }
+    Ok(())
 }
 
 struct Drawing {
@@ -238,9 +248,9 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
     Ok(())
 }
 
-/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
-/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
-fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+/// The extent of the posed body drawing without generated pin ink, or `None` for an empty
+/// drawing. A body of collinear strokes has an extent without area.
+pub(crate) fn body_extent(symbol: &SymbolPlacement, drawing: &[Shape]) -> Option<[Point; 2]> {
     let mut points = Vec::new();
     for shape in drawing {
         match shape {
@@ -252,15 +262,19 @@ fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
         }
     }
     let mut points = points.into_iter().map(|p| posed(symbol, p));
-    if let Some(first) = points.next() {
-        let [low, high] = points.fold([first; 2], |[low, high], p| {
-            [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
-        });
-        if low.x_nm < high.x_nm && low.y_nm < high.y_nm {
-            return [low, high];
-        }
+    let first = points.next()?;
+    Some(points.fold([first; 2], |[low, high], p| {
+        [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
+    }))
+}
+
+/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
+/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
+pub(crate) fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+    match body_extent(symbol, drawing) {
+        Some([low, high]) if low.x_nm < high.x_nm && low.y_nm < high.y_nm => [low, high],
+        _ => [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)],
     }
-    [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)]
 }
 
 /// Reuse physical graphics polylines, but keep all lettering as PDF text rather than outlining it.

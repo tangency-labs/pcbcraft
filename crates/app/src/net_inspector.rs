@@ -4,7 +4,7 @@ use pcbcraft_chrome::{properties, shell, workspace};
 use pcbcraft_engine::{
     Project,
     nets::{SheetOverview, SheetOverviewBasis, Via},
-    schematic::Terminal,
+    schematic::{Terminal, WireEndpoint},
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -48,6 +48,7 @@ struct Net {
     name: String,
     aliases: Vec<String>,
     pins: Vec<String>,
+    endpoint: Option<WireEndpoint>,
 }
 #[derive(Debug)]
 struct Snapshot {
@@ -74,7 +75,12 @@ impl Snapshot {
                 .nets
                 .iter()
                 .enumerate()
-                .map(|(i, net)| Net { name: graph.net_name(i), aliases: graph.net_names(i).to_vec(), pins: pins(net) })
+                .map(|(i, net)| Net {
+                    name: graph.net_name(i),
+                    aliases: graph.net_names(i).to_vec(),
+                    pins: pins(net),
+                    endpoint: graph.endpoints(i).next(),
+                })
                 .collect(),
             unconnected: pins(&graph.unconnected),
         }
@@ -144,10 +150,10 @@ impl NetInspector {
 
     /// Float a stable Craft card inside its pane, sharing the Properties inspector
     /// footprint without resizing the canvas or changing document history.
-    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) {
+    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<WireEndpoint> {
         if !self.open {
             self.rect = Rect::NOTHING;
-            return;
+            return None;
         }
         let active = project.as_ref().map(|project| project.sheet_target().id());
         if let Some(project) = project {
@@ -168,6 +174,7 @@ impl NetInspector {
             self.overview = None;
         }
         let width = if area.width() < 600. { area.width() } else { 260. };
+        let mut picked = None;
         let (rect, collapse) =
             workspace::floating_card_width(ui, ui.scope_id().with("net_inspector"), "Net Inspector", area, self.collapsed, true, width, |ui| {
                 properties::inspector_body(ui);
@@ -196,8 +203,25 @@ impl NetInspector {
                     } else {
                         format!("{} pins", net.pins.len())
                     };
-                    if row(ui, ("net", index), &net.name, 0, (!net.pins.is_empty()).then_some(expanded), &tip) && !self.folded.remove(&index) {
+                    let accessible = (!net.pins.is_empty()).then(|| format!("Net {}", net.name));
+                    let response = workspace::tree_row(
+                        ui,
+                        ui.scope_id().with(("net", index)),
+                        &workspace::TreeRow {
+                            depth: 0,
+                            fold: (!net.pins.is_empty()).then_some(expanded),
+                            icon: None,
+                            label: &net.name,
+                            accessibility_label: accessible.as_deref(),
+                            tip: &format!("Highlight net · {tip}"),
+                            selected: false,
+                        },
+                    );
+                    if response.fold && !self.folded.remove(&index) {
                         self.folded.insert(index);
+                    }
+                    if response.clicked {
+                        picked = net.endpoint;
                     }
                     if expanded {
                         for pin in &net.pins {
@@ -255,6 +279,7 @@ impl NetInspector {
         if collapse {
             self.collapsed = !self.collapsed;
         }
+        picked
     }
 }
 
