@@ -13,6 +13,18 @@ use crate::board::{
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
+/// Authority of a design-rule check that reached completion. Only [`CheckJob`] constructs one,
+/// so downstream output runs cannot mistake a pending or canceled job for a completed pass.
+#[derive(Clone)]
+pub struct CompletedCheck(CheckSource);
+
+impl CompletedCheck {
+    /// Source authority of the completed check; compare against a session or captured run.
+    pub fn source(&self) -> &CheckSource {
+        &self.0
+    }
+}
+
 /// One captured read-only DRC. Dropping it cancels unfinished work without publishing a
 /// partial report. Pair-heavy phases yield after a caller-supplied work budget.
 pub struct CheckJob {
@@ -96,6 +108,10 @@ impl CheckJob {
     /// Captured source authority; a host must additionally validate its view/request generation.
     pub fn source(&self) -> &CheckSource {
         &self.source
+    }
+    /// Source authority once every checker phase finished; `None` while pending or canceled.
+    pub fn completed_source(&self) -> Option<CompletedCheck> {
+        (self.phase == 10).then(|| CompletedCheck(self.source.clone()))
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {

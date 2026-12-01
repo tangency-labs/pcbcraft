@@ -30,7 +30,11 @@
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
-use crate::board::{fill::ProblemKind, origin::Frame, view::BoardView};
+use crate::board::{
+    fill::{CapturedZoneFill, ProblemKind},
+    origin::Frame,
+    view::BoardView,
+};
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,19 +111,23 @@ pub(super) struct Pours {
 }
 
 impl Pours {
-    /// Convert the board's current fill. A board without zones has no pours. Refuses, without
-    /// writing anything, when pours were removed, when the fill for the current board is still
-    /// pending or failed, or when a zone produced no fill because its net is unavailable: a
-    /// stale or missing pour is never exported as if it were current. A zone whose fill cannot be
-    /// written safely is refused with the description `name` gives from its net and layer.
-    pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
+    /// Convert the board's copper zone fill (live or frozen in a captured run). A board without
+    /// zones has no pours. Refuses, without writing anything, when pours were removed, when the
+    /// fill for the board is still pending or failed, or when a zone produced no fill because its
+    /// net is unavailable: a stale or missing pour is never exported as if it were current. A zone
+    /// whose fill cannot be written safely is refused with the description `name` gives from its
+    /// net and layer.
+    pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
             return Ok(Self::default());
         }
-        if !view.zone_fill_enabled() {
-            return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
-        }
-        let fill = match view.filled_zones() {
+        let filled = match zone_fill {
+            CapturedZoneFill::Disabled => {
+                return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
+            }
+            CapturedZoneFill::Enabled(filled) => filled,
+        };
+        let fill = match filled {
             Some(Ok(fill)) if fill.board == view.target => fill,
             Some(Err(message)) => {
                 return Err(format!(

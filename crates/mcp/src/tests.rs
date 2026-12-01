@@ -2586,6 +2586,106 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
+/// `.CreationDate` and `.ProjectId` headers and returns provenance without editing the project;
+/// ordinary exports without `recipe` keep omitting those headers, combining `recipe` with
+/// `configuration` is refused, and unknown recipes are refused.
+#[test]
+fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let layers = project.board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let top = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline,"closed":true,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+    let recipe = "11111111-1111-4111-8111-111111111111";
+    let content = json!({
+        "name": "Prototype",
+        "board": board.board,
+        "units": "mm",
+        "file_stem": "proto",
+        "gerber_layers": [top, outline],
+        "drill": true
+    });
+    let saved = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::SET_OUTPUT_RECIPE,
+            "params": {
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": content
+            }
+        }),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+
+    let response = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+    );
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    let run = &result["fabrication"]["run"];
+    assert_eq!(run["recipe"], recipe);
+    assert_eq!(result["fabrication"]["manifest"]["selected_outputs"], true);
+    assert!(!result["fabrication"]["outline"].is_null());
+    let captured_at = run["captured_at_utc"].as_str().unwrap();
+    let source_revision = run["source_revision"].as_str().unwrap();
+    let files = result["fabrication"]["files"].as_array().unwrap();
+    let gerbers: Vec<_> = files.iter().filter(|file| file["name"].as_str().unwrap().ends_with(".gbr")).collect();
+    assert_eq!(gerbers.len(), 2);
+    for file in gerbers {
+        let name = file["name"].as_str().unwrap();
+        let text = file["contents"].as_str().unwrap();
+        assert!(name.starts_with("proto-"), "{name}");
+        assert!(text.contains(&format!("%TF.CreationDate,{captured_at}*%\n")), "{text}");
+        assert!(text.contains(&format!(",{},", board.project)), "{text}");
+        assert!(text.contains(&format!(",{source_revision}*%\n")), "{text}");
+    }
+    assert!(files.iter().any(|file| file["name"] == "proto-PTH.drl"));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+
+    let ordinary =
+        call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board},"inspect":false}));
+    assert_ne!(ordinary["isError"], true, "{ordinary}");
+    let ordinary_body = body(&ordinary);
+    assert!(ordinary_body["fabrication"].get("run").is_none());
+    for file in ordinary_body["fabrication"]["files"].as_array().unwrap() {
+        let text = file["contents"].as_str().unwrap();
+        assert!(!text.contains("%TF.CreationDate,") && !text.contains("%TF.ProjectId,"));
+    }
+
+    let conflict = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":content},"inspect":false}),
+    );
+    assert_eq!(conflict["isError"], true, "{conflict}");
+
+    let missing = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// The placement origin is set through the shared dispatcher, and the fabrication result names
 /// the origin its coordinates are measured from.
 #[test]
