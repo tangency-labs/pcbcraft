@@ -7,7 +7,6 @@ use crate::Dialog;
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::library::sources::ItemRemoval;
 use pcbcraft_engine::library::sources::Key;
-#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::part_authoring::Record;
 
 /// The confirmed path and snapshot remain host-owned; live inspection exposes only a token
@@ -35,6 +34,17 @@ impl PcbApp {
         }
         Ok(())
     }
+    /// Whether an open authoring document edits the selected part identity, or an orderable
+    /// draft references it. Any revision counts, so the check errs toward refusing; deletion
+    /// itself repeats the exact check in [`Self::check_item_delete_documents`].
+    pub(crate) fn part_drafts_open(&self, key: &Key) -> bool {
+        let same = |reference: &pcbcraft_engine::library::parts::Reference| reference.library == key.library && reference.id == key.id;
+        self.library_editors.parts.values().any(|doc| {
+            let record = doc.session.record();
+            let dependent = key.kind == sources::Kind::Part && matches!(record, Record::Orderable(record) if same(&record.part));
+            (record.kind() == key.kind && same(&record.reference())) || dependent
+        })
+    }
     /// Review actual native files on a worker. The GUI and live command enter this same path;
     /// preparing or cancelling never changes a record, registration or project history.
     pub(crate) fn begin_library_item_delete(&mut self, ctx: &egui::Context, source: &str, key: &Key) -> Result<(), String> {
@@ -45,7 +55,7 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !cfg!(unix) {
+            if !cfg!(any(unix, windows)) {
                 return Err("Safe per-part deletion is not available on this platform.".into());
             }
             if self.library_sources.busy() || self.library_mutation_busy() {
@@ -192,7 +202,7 @@ impl PcbApp {
     }
 }
 
-#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+#[cfg(all(test, any(unix, windows), not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use pcbcraft_engine::{

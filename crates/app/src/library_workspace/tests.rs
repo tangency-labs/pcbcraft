@@ -1049,3 +1049,97 @@ fn parts_library_file_menu_matches_the_project_state() {
         assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
     }
 }
+
+/// Library notices sit in the painted status bar at the bottom of the window, not in the
+/// unpainted band under the ribbon, and the next Parts Library action replaces an old one
+/// so it no longer looks current (#614).
+#[test]
+fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
+    let mut h = fixture(1400.);
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    let notice = h.get_by_label("Old library error").rect();
+    assert!(notice.top() > 950. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Refresh library");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Switching from the Symbol Editor to Parts Library is a successful action, so an older
+/// library error from the editor does not follow into Parts Library and look current there
+/// (#729). A refused switch keeps the notice and shows its own error.
+#[test]
+fn successful_workspace_switch_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    assert!(h.query_by_label("Old library error").is_some());
+
+    let index = |key: &str| crate::WORKSPACES.entries.iter().position(|entry| entry.id == key).unwrap();
+    // A refused switch: an open dialog blocks workspace navigation.
+    h.state_mut().dialog = crate::Dialog::LibraryClose(None);
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("schematic"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert_eq!(h.state().library_editors.notice(), Some("Old library error"));
+    assert!(h.state().message.is_some());
+    h.state_mut().dialog = crate::Dialog::None;
+
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("library"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert!(h.state().views.active.library.is_some(), "Parts Library is active");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Delete part names why it is unavailable in its tooltip and enables only for an idle,
+/// writable, non-conflicting part selection in Browse with no open authoring tab (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_part_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert!(app.delete_part_refusal(false, true).unwrap().contains("Wait"));
+    assert!(app.delete_part_refusal(true, false).unwrap().contains("writable folder library"));
+    let record = app.session.libraries().item(&key).unwrap().part().unwrap();
+    let id =
+        app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::Part((*record).clone()), true, Some("deletable-item".into())).unwrap();
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("authoring tab"));
+    app.library_editors.close_part(id, false).unwrap();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    // Browse keeps its selection while an unrelated draft is shown in the pane.
+    app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("in Browse"));
+    app.views.active.library.as_mut().unwrap().part_document = None;
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
+}
+
+/// Sources and catalog shortcuts use the same successful navigation boundary as the
+/// workspace picker, so an older notice from the editor does not follow them.
+#[test]
+fn direct_library_navigation_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    h.run();
+    assert!(h.query_by_label("Old library notice").is_some());
+
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.library.is_some());
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library notice").is_none());
+}
