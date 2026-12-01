@@ -131,6 +131,7 @@ impl PcbApp {
             self.refresh_wire_cleanup(&mut edit);
         }
         let paper = self.preferences.paper();
+        let scope = format!("wire_cleanup:{}:{}", edit.source.view().0, edit.sheet.id());
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "wire_cleanup_dialog", "Clean Up Wires", 560.0, |ui| {
             match &edit.preview {
@@ -190,8 +191,8 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit = ui.add_enabled_ui(current && edit.can_clean_up(), |ui| pcbcraft_chrome::controls::button(ui, "Clean Up")).inner.clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                submit = pcbcraft_chrome::controls::named_button(ui, current && edit.can_clean_up(), "Clean Up", format!("{scope}:ok")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
             });
         });
         if submit && current && edit.can_clean_up() {

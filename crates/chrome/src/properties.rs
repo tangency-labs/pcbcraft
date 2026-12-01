@@ -41,6 +41,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
     .inner
 }
 
+/// Register a caller-owned identity for the shared labelled text field.
+pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
+    let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// A labelled single-line field whose empty state shows `hint` dimmed, such as an inherited
 /// value. Its accessible and automation names come from `label`, like [`text`].
 pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
@@ -55,8 +62,8 @@ pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> eg
 }
 
 /// Keep a labelled value and its trailing action inside the form, reserving the action's measured width.
-/// The returned flag reports only the action; its accessible name includes the field label.
-pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -> bool {
+/// The returned flag reports only the action. A supplied handle also names the field and its action.
+pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str, handle: Option<&str>) -> bool {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
@@ -66,9 +73,15 @@ pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -
                 + ui.spacing().item_spacing.x;
         let field_width = (ui.available_width() - action_width).max(0.0);
         ui.allocate_ui_with_layout(vec2(field_width, t.control_height), Layout::left_to_right(Align::Center), |ui| {
-            crate::controls::text(ui, value).labelled_by(label_response.id);
+            let response = crate::controls::text(ui, value).labelled_by(label_response.id);
+            if let Some(handle) = handle {
+                crate::automation::publish(ui, &response, handle);
+            }
         });
         let response = crate::controls::bounded_button(ui, label, action, action_width - ui.spacing().item_spacing.x, true);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, format!("{handle}:remove"));
+        }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{action} {label}")));
         response.clicked()
     })
@@ -79,16 +92,46 @@ pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -
 /// supplies an accessible name even when the selected value contains no field identity.
 /// The shared dropdown resolves the supplied salt within its UI scope.
 pub fn choice(ui: &mut Ui, label: &str, id: impl egui::AsIdSalt, value: &mut String, options: &[(&str, String)]) -> egui::Response {
+    choice_control(ui, label, id, value, options, None)
+}
+
+/// Name a choice trigger and its open options using a caller-owned feature scope and stable keys.
+pub fn named_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    value: &mut String,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
+    choice_control(ui, label, id, value, options, Some(handle))
+}
+
+/// Keep ordinary and named choices on the same accessible control and popup path.
+fn choice_control(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    value: &mut String,
+    options: &[(&str, String)],
+    handle: Option<&str>,
+) -> egui::Response {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
         let response = solidcraft_ui_kit::dropdown_menu(ui, id, &selected, |ui| {
             for (key, text) in options {
-                ui.selectable_value(value, (*key).into(), text);
+                let option = ui.selectable_value(value, (*key).into(), text);
+                if let Some(handle) = handle {
+                    crate::automation::publish(ui, &option, format!("{handle}:{key}"));
+                }
             }
         });
         crate::shell::keep_dropdown_above(ui, &response);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, handle);
+        }
         response.labelled_by(label.id)
     })
     .inner
@@ -96,21 +139,22 @@ pub fn choice(ui: &mut Ui, label: &str, id: impl egui::AsIdSalt, value: &mut Str
 
 /// Compose a value selector with one creation action using the shared dropdown and aligned
 /// menu rows. The host owns the selected key and handles creation after the popup dismisses.
-pub fn choice_with_action(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)], action: &str) -> bool {
+pub fn choice_with_action(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)], action: &str, scope: &str) -> bool {
     let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, name)| name.as_str()).unwrap_or("Choose library…");
     let mut create = false;
     field(ui, label, |ui| {
-        crate::controls::Choice::from_id_salt(id).selected_text(selected).width(ui.available_width()).show_ui(ui, |ui| {
+        let response = crate::controls::Choice::from_id_salt(id).selected_text(selected).width(ui.available_width()).show_ui(ui, |ui| {
             for (key, name) in options {
-                if crate::MenuItem::new(name).choice(*key == value.as_str()).show(ui) {
+                if crate::MenuItem::new(name).named(&format!("{scope}:source:{key}")).choice(*key == value.as_str()).show(ui) {
                     *value = (*key).into();
                 }
             }
             if !options.is_empty() {
                 ui.separator();
             }
-            create = crate::MenuItem::new(action).show(ui);
+            create = crate::MenuItem::new(action).named(&format!("{scope}:new")).show(ui);
         });
+        crate::automation::publish(ui, &response.response, scope);
     });
     create
 }
@@ -157,7 +201,7 @@ pub fn mapping_header(ui: &mut Ui) {
 
 /// A mapping row uses the Preferences control height and a full-width pad selector.
 /// Long terminal names wrap within their column; the accessible name remains complete.
-pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)]) -> egui::Response {
+pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)], handle: &str) -> egui::Response {
     let t = Tokens::get();
     let label_width = mapping_label_width(ui.available_width());
     ui.horizontal(|ui| {
@@ -165,23 +209,34 @@ pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String
         ui.spacing_mut().interact_size.y = t.control_height;
         let label = field_name(ui, label, label_width, false);
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str());
-        crate::controls::Choice::from_id_salt(id)
+        let response = crate::controls::Choice::from_id_salt(id)
             .width(ui.available_width())
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 for (key, text) in options {
-                    ui.selectable_value(value, (*key).into(), text);
+                    let response = ui.selectable_value(value, (*key).into(), text);
+                    let option = if key.is_empty() { format!("{handle}:none") } else { format!("{handle}:value:{key}") };
+                    crate::automation::publish(ui, &response, option);
                 }
             })
             .response
-            .labelled_by(label.id)
+            .labelled_by(label.id);
+        crate::automation::publish(ui, &response, handle);
+        response
     })
     .inner
 }
 
 /// Edit a terminal's physical pad set in the same aligned row as a single-pad mapping.
 /// Checkbox choices keep the popup open; callers validate exclusive ownership across rows.
-pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut Vec<String>, options: &[(&str, String)]) -> egui::Response {
+pub fn mapping_multi_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: egui::Id,
+    values: &mut Vec<String>,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
     let t = Tokens::get();
     let label_width = mapping_label_width(ui.available_width());
     ui.horizontal(|ui| {
@@ -192,7 +247,7 @@ pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut
         let response = solidcraft_ui_kit::dropdown_menu_with_close_behavior(ui, id, &selected, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             for (key, text) in options {
                 let mut checked = values.iter().any(|value| value == key);
-                if crate::controls::checkbox(ui, &mut checked, text).changed() {
+                if crate::controls::named_checkbox(ui, &mut checked, text, format!("{handle}:value:{key}")).changed() {
                     if checked {
                         values.push((*key).into());
                     } else {
@@ -202,6 +257,7 @@ pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut
             }
         });
         crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
         response.labelled_by(label.id)
     })
     .inner
@@ -214,18 +270,34 @@ fn mapping_label_width(width: f32) -> f32 {
 
 /// A quarter-turn field shares its label and alignment in compact and expanded properties.
 pub fn rotation(ui: &mut Ui, degrees: &mut u16) {
+    rotation_control(ui, degrees, None);
+}
+
+/// Name the rotation trigger and angle choices using the object's property scope.
+pub fn named_rotation(ui: &mut Ui, degrees: &mut u16, handle: &str) {
+    rotation_control(ui, degrees, Some(handle));
+}
+
+/// Ordinary and named rotation fields use the same shared choice and accessible label.
+fn rotation_control(ui: &mut Ui, degrees: &mut u16, handle: Option<&str>) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new("Rotation").halign(Align::Min));
-        crate::controls::Choice::from_id_salt("property_rotation")
+        let response = crate::controls::Choice::from_id_salt("property_rotation")
             .selected_text(format!("{degrees}°"))
             .show_ui(ui, |ui| {
                 for rotation in [0, 90, 180, 270] {
-                    ui.selectable_value(degrees, rotation, format!("{rotation}°"));
+                    let response = ui.selectable_value(degrees, rotation, format!("{rotation}°"));
+                    if let Some(handle) = handle {
+                        crate::automation::publish(ui, &response, format!("{handle}:{rotation}"));
+                    }
                 }
             })
             .response
             .labelled_by(label.id);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, handle);
+        }
     });
 }
 
@@ -384,17 +456,20 @@ fn field_name(ui: &mut Ui, name: &str, width: f32, header: bool) -> egui::Respon
 /// Editable field rows use a fixed left-aligned name column and the same eye toggle as layers.
 /// The accessible input/toggle names do not depend on the displayed icon or column headings.
 /// Web values expose an open-link action; `link` names an explicit link action even when its URL is empty.
-pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&mut bool>, link: Option<&str>) -> egui::Response {
+pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&mut bool>, link: Option<&str>, handle: &str) -> egui::Response {
     let t = Tokens::get();
     let width = ui.available_width();
     let label_width = field_label_width(width);
     ui.horizontal(|ui| {
         let label = field_name(ui, name, label_width, false);
         let response = ui.add(input(value).desired_width((width - label_width - 3. * t.space_8 - 2. * t.space_24).max(40.))).labelled_by(label.id);
+        crate::automation::publish(ui, &response, handle);
         let url = web_link(value);
         if url.is_some() || link.is_some() {
             let label = format!("Open {} link", link.unwrap_or(name));
-            if crate::menu::quick_action(ui, crate::menu::MenuIcon::ExternalLink, &label, "", url.is_some()).clicked()
+            let response = crate::menu::quick_action(ui, crate::menu::MenuIcon::ExternalLink, &label, "", url.is_some());
+            crate::automation::publish_enabled(ui, &response, format!("{handle}:open_link"), url.is_some());
+            if response.clicked()
                 && let Some(url) = url
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -402,13 +477,16 @@ pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&m
         } else {
             ui.allocate_space(vec2(t.space_24, t.space_24));
         }
-        if let Some(visible) = visible {
-            if crate::board::visibility(ui, name, *visible).clicked() {
+        let visibility = if let Some(visible) = visible {
+            let visibility = crate::board::visibility(ui, name, *visible);
+            if visibility.clicked() {
                 *visible = !*visible;
             }
+            visibility
         } else {
-            ui.add_enabled_ui(false, |ui| crate::board::visibility(ui, name, false));
-        }
+            ui.add_enabled_ui(false, |ui| crate::board::visibility(ui, name, false)).inner
+        };
+        crate::automation::publish(ui, &visibility, format!("{handle}:visibility"));
         response
     })
     .inner
@@ -422,6 +500,56 @@ fn field_label_width(width: f32) -> f32 {
 /// Property navigation uses shared segmented choices, falling back to a dropdown in narrow rows.
 pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str)]) {
     crate::settings::segmented(ui, current, options);
+    ui.add_space(Tokens::get().space_8);
+}
+
+/// Expose form pages through shared segments, or a named dropdown when the labels cannot fit.
+pub fn named_tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str, &str)], scope: &str) {
+    let mut selected = options.iter().position(|(option, _, _)| option == current).unwrap_or(options.len());
+    let labels = options.iter().map(|(_, _, label)| *label).collect::<Vec<_>>();
+    let handles = options.iter().map(|(_, key, _)| format!("{scope}:{key}")).collect::<Vec<_>>();
+    let tokens = solidcraft_theme::Tokens::get();
+    let required: f32 = labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(
+                    solidcraft_ui_text::tr_label(label).to_owned(),
+                    solidcraft_ui_kit::type_face::semibold(tokens.font_label),
+                    tokens.form_ink,
+                )
+                .size()
+                .x
+                .ceil()
+                + tokens.space_16
+        })
+        .sum();
+    if ui.available_width() >= required {
+        let targets = handles.iter().map(String::as_str).collect::<Vec<_>>();
+        solidcraft_ui_kit::segmented(
+            ui,
+            &mut selected,
+            &labels,
+            solidcraft_ui_kit::Segments { dense: true, intrinsic: true, enabled: &vec![true; labels.len()], targets: &targets, ..Default::default() },
+        );
+        for handle in &handles {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(handle) {
+                crate::automation::region(ui, handle, rect, true);
+            }
+        }
+    } else {
+        let current_label = solidcraft_ui_text::tr_label(labels.get(selected).copied().unwrap_or_default());
+        let dropdown = crate::controls::Choice::from_id_salt(scope).selected_text(current_label).show_ui(ui, |ui| {
+            for (index, (label, handle)) in labels.iter().zip(&handles).enumerate() {
+                let option = ui.selectable_value(&mut selected, index, solidcraft_ui_text::tr_label(label));
+                crate::automation::publish(ui, &option, handle);
+            }
+        });
+        crate::automation::publish(ui, &dropdown.response, scope);
+    }
+    if let Some((option, _, _)) = options.get(selected) {
+        *current = *option;
+    }
     ui.add_space(Tokens::get().space_8);
 }
 

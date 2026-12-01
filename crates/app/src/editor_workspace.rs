@@ -1679,7 +1679,8 @@ impl PcbApp {
                 ui.set_clip_rect(rect);
                 let active = self.views.active.id() == id;
                 if headers {
-                    let (clicked, action) = editor::pane_header(ui, &path, active, !crate::IN_BROWSER, self.views.host != self.views.main);
+                    let scope = format!("pane:{}", id.0);
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, self.views.host != self.views.main);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }
@@ -1799,6 +1800,7 @@ impl PcbApp {
                                     ui,
                                     &project,
                                     self.session.revision(),
+                                    view.id(),
                                     &mut view.camera,
                                     &mut view.schematic.overlap_cache,
                                     None,
@@ -1892,6 +1894,7 @@ impl PcbApp {
             ui,
             browser_area,
             &self.session,
+            source.view(),
             self.views.active.target()?,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,

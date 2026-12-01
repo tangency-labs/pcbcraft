@@ -814,7 +814,7 @@ impl PcbApp {
     fn command_row(&self, ui: &mut Ui, id: &str, suffix: &str, shortcut: &str, icon: MenuIcon) -> bool {
         let title = command(id).map_or(id, |c| c.title);
         let label = format!("{title}{suffix}");
-        MenuItem::new(&label).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
+        MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
     }
 
     /// Show the File commands and route them through the existing project dialogs and file jobs.
@@ -828,27 +828,28 @@ impl PcbApp {
         }
         let file_ready = !self.files.busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
-        if MenuItem::new("Open…").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
+        if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
         }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
         if IN_BROWSER {
-            if MenuItem::new("Download Project…").icon(MenuIcon::Download).enabled(can_save).show(ui) {
+            if MenuItem::new("Download Project…").named("file:download").icon(MenuIcon::Download).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
         } else {
             let save_shortcut = ui.ctx().format_shortcut(&COMMAND_S);
-            if MenuItem::new("Save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save").named("file:save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
             let save_as_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
-            if MenuItem::new("Save As…").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save As…").named("file:save_as").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
                 self.dialog = Dialog::SaveEncoding;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if MenuItem::new("Archive Project Folder…")
+                .named("file:archive_folder")
                 .icon(MenuIcon::Save)
                 .enabled(can_save && self.files.archive_source(&self.session).is_some())
                 .show(ui)
@@ -858,7 +859,7 @@ impl PcbApp {
         }
 
         menu::separator(ui);
-        if MenuItem::new("Close Project").enabled(self.can_close_document()).show(ui) {
+        if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
             self.message = self.request_close_document(ui.ctx()).err();
         }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
@@ -875,15 +876,15 @@ impl PcbApp {
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.
         menu::separator(ui);
         let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
-        if MenuItem::new("Preferences…").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
+        if MenuItem::new("Preferences…").named("file:preferences").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
             self.open_preferences();
         }
-        if MenuItem::new("Keyboard Shortcuts…").icon(MenuIcon::Keyboard).show(ui) {
+        if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
         }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
-            if MenuItem::new("Quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
+            if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
             }
         }
@@ -1938,6 +1939,7 @@ impl PcbApp {
                             ui,
                             project,
                             self.session.revision(),
+                            self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
                             self.views.active.schematic.tool.clone(),
@@ -2728,13 +2730,13 @@ impl PcbApp {
                 let mut cancel = false;
                 let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
                     ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::button(ui, "Project file or archive…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
                             selected = Some(false);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
                             selected = Some(true);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
                     });
                 });
                 if let Some(folder) = selected {
@@ -2749,13 +2751,13 @@ impl PcbApp {
                 let title = if IN_BROWSER { "Download Project" } else { "Save Project As" };
                 let closing = shell::dialog(ctx, "save_encoding", title, |ui| {
                     ui.vertical(|ui| {
-                        if !IN_BROWSER && pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if !IN_BROWSER && pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:save_as:folder").clicked() {
                             selected = Some(SaveFormat::Folder);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Packed project (.pc)…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Packed project (.pc)…", "file:save_as:archive").clicked() {
                             selected = Some(SaveFormat::Archive);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:save_as:cancel").clicked();
                     });
                 });
                 if let Some(encoding) = selected {
@@ -2772,10 +2774,16 @@ impl PcbApp {
                     let closing = shell::dialog(ctx, "archive_folder", "Archive Project Folder", |ui| {
                         ui.label("Save the current edits to a compressed .pc and switch to that archive.");
                         ui.label(source.display().to_string());
-                        pcbcraft_chrome::controls::checkbox(ui, &mut trash_source, "Move original folder to Trash");
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut trash_source,
+                            "Move original folder to Trash",
+                            "file:archive_folder:trash",
+                        );
                         ui.horizontal(|ui| {
-                            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
-                            archive = pcbcraft_chrome::controls::button(ui, "Choose archive location…").clicked();
+                            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:archive_folder:cancel").clicked();
+                            archive =
+                                pcbcraft_chrome::controls::named_button(ui, true, "Choose archive location…", "file:archive_folder:choose").clicked();
                         });
                     });
                     if archive {

@@ -233,7 +233,9 @@ impl Document {
             }
             let object = *object;
             let revision = *revision;
-            if let Some(points) = pcbcraft_chrome::menu::context(response, |ui| action.show(ui)).and_then(|popup| popup.inner)
+            let view = self.bound_view.map_or(0, |view| view.0);
+            let scope = format!("canvas_menu:{view}:definition:{object}");
+            if let Some(points) = pcbcraft_chrome::menu::named_context(response, scope, |ui| action.show(ui)).and_then(|popup| popup.inner)
                 && let Some(path) = item.objects.get(&object).and_then(DefinitionPath::of)
             {
                 let result = self.execute(revision, Action::Replace { object, primitive: path.replace(points) });

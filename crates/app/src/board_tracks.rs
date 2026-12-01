@@ -1023,7 +1023,7 @@ pub(super) fn interact(
         let Some(layer) = active else { return out };
         let menu_open = response.context_menu_opened();
         let anchor = menu_anchor(response);
-        let action = menu::context(response, |ui| {
+        let action = menu::named_context(response, format!("canvas_menu:{}:route", source.view().0), |ui| {
             route_menu(ui, state.draft.as_ref(), paired_layer(view, layer, hidden).is_some(), state.mode, state.merge_same_net)
         })
         .and_then(|menu| menu.inner);

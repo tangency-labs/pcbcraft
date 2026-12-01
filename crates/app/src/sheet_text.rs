@@ -40,6 +40,11 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The inline and expanded forms address the same note in its own view.
+    fn scope(&self) -> String {
+        format!("properties:{}:text:{}", self.source.view().0, self.text.id)
+    }
+
     /// Capture a complete property draft. A new note has ID zero until the engine allocates one.
     fn new(source: ViewInput, sheet: SheetTarget, text: Text, unit: units::Unit) -> Self {
         Self {
@@ -190,6 +195,7 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
 pub(super) fn input(
     ui: &mut Ui,
     response: &Response,
+    view: crate::editor_view::ViewId,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -251,7 +257,7 @@ pub(super) fn input(
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
-        && let Some(menu) = pcbcraft_chrome::menu::context(response, |ui| {
+        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), |ui| {
             for (name, key, action) in [
                 ("Properties…", "E", Action::Properties),
                 ("Move", "M", Action::Move),
@@ -448,16 +454,23 @@ impl PcbApp {
                     return;
                 }
                 apply |= text_fields(ui, &mut edit, false);
+                let scope = edit.scope();
                 if let Some(error) = &edit.error {
                     ui.label(shell::error(error));
                 }
                 if edit.read().as_ref() != Ok(&current.text) {
-                    apply |= pcbcraft_chrome::controls::button(ui, "Apply changes").clicked();
-                    if pcbcraft_chrome::controls::button(ui, "Reset changes").clicked() {
+                    let response = pcbcraft_chrome::controls::button(ui, "Apply changes");
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:apply"));
+                    apply |= response.clicked();
+                    let response = pcbcraft_chrome::controls::button(ui, "Reset changes");
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:reset"));
+                    if response.clicked() {
                         edit = current.clone();
                     }
                 }
-                more = pcbcraft_chrome::controls::button(ui, "More properties ↗").clicked();
+                let response = pcbcraft_chrome::controls::button(ui, "More properties ↗");
+                pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:more"));
+                more = response.clicked();
             },
         );
         if collapse {
@@ -499,26 +512,28 @@ impl PcbApp {
 /// Enter was pressed in a text field.
 fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
-    let body = form::text(ui, "Text", &mut edit.text.text);
+    let scope = edit.scope();
+    let body = form::named_text(ui, "Text", &mut edit.text.text, format!("{scope}:text"));
     if focus && !edit.focused {
         body.request_focus();
         edit.focused = true;
     }
     let mut enter = body.lost_focus();
-    enter |= form::text(ui, "Height", &mut edit.height).lost_focus();
-    form::rotation(ui, &mut edit.text.rotation);
+    enter |= form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
+    form::named_rotation(ui, &mut edit.text.rotation, &format!("{scope}:rotation"));
     let mut align = match edit.text.align {
         TextAlign::Start => "start",
         TextAlign::Middle => "middle",
         TextAlign::End => "end",
     }
     .to_owned();
-    form::choice(
+    form::named_choice(
         ui,
         "Alignment",
         ui.scope_id().with("text_align"),
         &mut align,
         &[("start", "Start".into()), ("middle", "Middle".into()), ("end", "End".into())],
+        &format!("{scope}:alignment"),
     );
     edit.text.align = match align.as_str() {
         "middle" => TextAlign::Middle,
@@ -526,8 +541,8 @@ fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
         _ => TextAlign::Start,
     };
     if edit.text.id != 0 {
-        enter |= form::text(ui, "X", &mut edit.x).lost_focus();
-        enter |= form::text(ui, "Y", &mut edit.y).lost_focus();
+        enter |= form::named_text(ui, "X", &mut edit.x, format!("{scope}:x")).lost_focus();
+        enter |= form::named_text(ui, "Y", &mut edit.y, format!("{scope}:y")).lost_focus();
     }
     enter && ui.input(|i| i.key_pressed(Key::Enter))
 }
