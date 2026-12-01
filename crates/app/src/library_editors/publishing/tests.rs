@@ -473,3 +473,39 @@ fn library_ribbon_new_item_and_publish_dialog_use_existing_workspace_host() {
         assert!(h.state().library_editors.documents[&id].session.published().is_none());
     }
 }
+
+/// A publication that completes after a failed picker open replaces the shown open error, so
+/// the Footprint Editor shows the publication result instead of the older error (#727). Every
+/// completion except a cancellation marks its notice; a cancelled publication keeps the error.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publication_result_replaces_a_shown_open_error_in_the_editor() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.library_editors.open(Item::new(Kind::Footprint).unwrap(), true).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "footprint_editor"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(open_error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    let publish = |h: &mut Harness<'_, PcbApp>, completion: Completion| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        h.state_mut().library_editors.publisher.pending = Some(receive);
+        send.send(Event::Finished(Ok(completion))).unwrap();
+        h.run();
+    };
+    publish(&mut h, Completion::Cancelled(None));
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let refused = "Could not publish r2: the library folder is read-only.";
+    publish(&mut h, Completion::NotWritten(refused.into()));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some(refused));
+    assert!(h.query_by_label_contains("Could not publish r2").is_some());
+    assert!(h.query_by_label_contains("published footprint").is_none());
+}
