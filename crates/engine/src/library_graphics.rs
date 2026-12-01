@@ -255,32 +255,57 @@ impl Graphic {
     }
 }
 
-/// The Solid-filled rectangles among `graphics`, as `(min, max)` corners in local coordinates.
-///
-/// Renderers paint lettering in the ink first and then paint it again in the surface colour,
-/// clipped to each of these rectangles, so every glyph or part of a glyph on the fill stays
-/// readable (#732). Quarter turns and mirroring keep these rectangles axis-aligned.
-pub fn solid_rectangles<'a>(graphics: impl IntoIterator<Item = &'a Graphic>) -> Vec<(Point, Point)> {
-    graphics
-        .into_iter()
-        .filter_map(|graphic| match graphic.geometry {
-            Geometry::Rectangle { min, max } if graphic.fill == Fill::Solid => Some((min, max)),
-            _ => None,
-        })
-        .collect()
+/// Closed fills in the same order in which the renderer paints them.
+pub struct LetteringFills<'a> {
+    layers: Vec<&'a Graphic>,
+    first_solid: Option<usize>,
 }
 
-/// Whether `point` lies inside one of the closed Solid fills among `graphics` that is not a
-/// rectangle, in the same local coordinates. Such fills cannot be clipped to a rectangle, so
-/// renderers draw lettering anchored inside them wholly in the surface colour instead of the
-/// ink (#732); rectangles are handled exactly by [`solid_rectangles`]. Open paths, text and
-/// other fills never count; a point exactly on an outline may fall either way.
-pub fn on_solid_fill<'a>(graphics: impl IntoIterator<Item = &'a Graphic>, point: Point) -> bool {
-    graphics
-        .into_iter()
-        .filter(|graphic| graphic.fill == Fill::Solid && graphic.closed() && !matches!(graphic.geometry, Geometry::Rectangle { .. }))
-        .flat_map(Graphic::paths)
-        .any(|polygon| contains(&polygon, point))
+impl<'a> LetteringFills<'a> {
+    /// Retain only graphics that paint a body fill.
+    pub fn new(graphics: impl IntoIterator<Item = &'a Graphic>) -> Self {
+        let layers: Vec<_> = graphics.into_iter().filter(|graphic| graphic.fill != Fill::None && graphic.closed()).collect();
+        let first_solid = layers.iter().position(|graphic| graphic.fill == Fill::Solid);
+        Self { layers, first_solid }
+    }
+
+    /// Whether any lettering needs contrast against a Solid fill.
+    pub fn has_solid(&self) -> bool {
+        self.first_solid.is_some()
+    }
+
+    /// Return the base knockout colour choice and the ordered rectangular clips for a label.
+    /// A non-rectangular fill uses the anchor for the whole label. Rectangles painted after it
+    /// override that choice within their bounds, including Background rectangles that cover ink.
+    pub fn contrast(&self, anchor: Point) -> (bool, impl Iterator<Item = (Point, Point, bool)> + '_) {
+        let first = self.first_solid.unwrap_or(self.layers.len());
+        let top = self.layers[first..].iter().rposition(|graphic| contains_non_rectangular_fill(graphic, anchor));
+        let (start, base_knockout) = top.map_or((first, false), |i| (first + i + 1, self.layers[first + i].fill == Fill::Solid));
+        let mut has_knockout = base_knockout;
+        let clips = self.layers[start..].iter().filter_map(move |graphic| {
+            let Geometry::Rectangle { min, max } = graphic.geometry else { return None };
+            if graphic.fill == Fill::Solid {
+                has_knockout = true;
+                Some((min, max, true))
+            } else {
+                has_knockout.then_some((min, max, false))
+            }
+        });
+        (base_knockout, clips)
+    }
+}
+
+/// Classify the lettering anchor against the rendered outline of a closed non-rectangular fill.
+fn contains_non_rectangular_fill(graphic: &Graphic, point: Point) -> bool {
+    match &graphic.geometry {
+        Geometry::Circle { center, radius_nm } => {
+            let dx = point.x_nm as f64 - center.x_nm as f64;
+            let dy = point.y_nm as f64 - center.y_nm as f64;
+            dx * dx + dy * dy < (*radius_nm as f64).powi(2)
+        }
+        Geometry::Polyline { points, closed: true } => contains(points, point),
+        _ => false,
+    }
 }
 
 /// Even-odd point-in-polygon test; a repeated closing vertex is harmless.
@@ -302,28 +327,30 @@ mod tests {
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
     }
-    /// Solid rectangles are listed for exact clipping; other closed Solid fills, circles and
-    /// closed polylines, count for the anchor rule. Other fills and open paths never count.
+    /// Later fills control contrast, and later rectangles override their clipped regions in order.
     #[test]
-    fn on_solid_fill_finds_points_inside_closed_solid_fills_only() {
+    fn lettering_contrast_follows_fill_order() {
         let fill = |geometry, fill| Graphic { geometry, stroke_nm: 100_000, fill };
         let rect = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Solid);
-        assert_eq!(solid_rectangles([&rect]), vec![(p(0, 0), p(1_000, 1_000))]);
-        assert!(!on_solid_fill([&rect], p(500, 500)), "rectangles are clipped exactly instead");
-        let body = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Background);
-        assert!(solid_rectangles([&body]).is_empty());
-        let circle = fill(Geometry::Circle { center: p(0, 0), radius_nm: 1_000 }, Fill::Solid);
-        assert!(on_solid_fill([&circle], p(100, -200)));
-        assert!(!on_solid_fill([&circle], p(900, 900)));
+        let body = fill(Geometry::Rectangle { min: p(100, 100), max: p(800, 800) }, Fill::Background);
+        let circle = fill(Geometry::Circle { center: p(100, 100), radius_nm: 800 }, Fill::Solid);
+        let covering_circle = fill(circle.geometry.clone(), Fill::Background);
         let triangle = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: true }, Fill::Solid);
-        assert!(on_solid_fill([&triangle], p(200, 200)));
-        assert!(!on_solid_fill([&triangle], p(800, 800)));
-        for other in [Fill::None, Fill::Background] {
-            assert!(!on_solid_fill([&fill(Geometry::Circle { center: p(0, 0), radius_nm: 1_000 }, other)], p(100, -200)));
-        }
-        let open = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: false }, Fill::Solid);
-        assert!(!on_solid_fill([&open], p(200, 200)));
+        let plan = |graphics: &[&Graphic], point| {
+            let fills = LetteringFills::new(graphics.iter().copied());
+            let (base, clips) = fills.contrast(point);
+            (base, clips.collect::<Vec<_>>())
+        };
+        assert_eq!(plan(&[&rect, &body], p(500, 500)), (false, vec![(p(0, 0), p(1_000, 1_000), true), (p(100, 100), p(800, 800), false)]));
+        assert_eq!(plan(&[&body, &rect], p(500, 500)), (false, vec![(p(0, 0), p(1_000, 1_000), true)]));
+        assert_eq!(plan(&[&circle, &body], p(500, 500)), (true, vec![(p(100, 100), p(800, 800), false)]));
+        assert_eq!(plan(&[&circle, &rect, &covering_circle], p(500, 500)), (false, vec![]));
+        assert_eq!(plan(&[&covering_circle, &circle], p(100, -200)), (true, vec![]));
+        assert_eq!(plan(&[&circle], p(900, 900)), (false, vec![]));
+        assert_eq!(plan(&[&triangle], p(200, 200)), (true, vec![]));
+        assert_eq!(plan(&[&triangle], p(800, 800)), (false, vec![]));
     }
+
     /// Extreme/unfilled/concave geometry is rejected before renderer-specific tessellation.
     #[test]
     fn filled_polygons_are_bounded_convex_and_nonintersecting() {

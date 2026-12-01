@@ -27,6 +27,26 @@ pub(super) fn paint(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, 
     }
 }
 
+/// Paint lettering once, then repaint it inside ordered fill clips using the same layout.
+pub(super) fn paint_lettering(
+    painter: &Painter,
+    fills: &pcbcraft_engine::library_graphics::LetteringFills<'_>,
+    anchor: Point,
+    project: impl Fn(Point) -> Pos2,
+    ink: Color32,
+    surface: Color32,
+    paint: impl Fn(&Painter, Color32),
+) {
+    let (base_knockout, clips) = fills.contrast(anchor);
+    paint(painter, if base_knockout { surface } else { ink });
+    for (min, max, knockout) in clips {
+        let clip = egui::Rect::from_two_pos(project(min), project(max)).intersect(painter.clip_rect());
+        if clip.is_positive() {
+            paint(&painter.with_clip_rect(clip), if knockout { surface } else { ink });
+        }
+    }
+}
+
 /// Keep native lettering readable after schematic placement mirroring and rotation, retaining
 /// its interior alignment when a half turn would otherwise put labels upside down. No file
 /// geometry changes.

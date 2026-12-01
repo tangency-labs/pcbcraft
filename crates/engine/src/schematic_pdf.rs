@@ -213,30 +213,33 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
     }
 }
 
-/// Draw one placed unit's shapes. Lettering anchored on a non-rectangular Solid fill prints
-/// white; lettering over a Solid rectangle is printed again in white, clipped to that rectangle,
-/// so exactly the glyphs or parts of glyphs on the fill turn white (#732).
+/// Draw one placed unit. When Solid fills are present, paint lettering above the geometry
+/// and apply the ordered contrast clips. Other drawings keep their authored PDF paint order.
 fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
-    let graphics: Vec<&Graphic> = shapes
-        .iter()
-        .filter_map(|shape| match shape {
-            Shape::Graphic(graphic) => Some(graphic),
-            _ => None,
-        })
-        .collect();
+    let fills = crate::library_graphics::LetteringFills::new(shapes.iter().filter_map(|shape| match shape {
+        Shape::Graphic(graphic) => Some(graphic),
+        _ => None,
+    }));
+    let anchor = |shape: &Shape| match shape {
+        Shape::Text(at, ..) | Shape::Graphic(Graphic { geometry: Geometry::Text { at, .. }, .. }) => Some(*at),
+        _ => None,
+    };
     for shape in &shapes {
-        draw_shape(page, symbol, shape, &graphics, bounds)?;
-    }
-    let lettering =
-        |shape: &&Shape| matches!(shape, Shape::Text(..)) || matches!(shape, Shape::Graphic(g) if matches!(g.geometry, Geometry::Text { .. }));
-    for (min, max) in crate::library_graphics::solid_rectangles(graphics.iter().copied()) {
-        let (a, b) = (page.point(posed(symbol, min)), page.point(posed(symbol, max)));
-        page.pdf.clip_rect(a, b);
-        page.pdf.lettering_white(true);
-        for shape in shapes.iter().filter(lettering) {
-            draw_shape(page, symbol, shape, &[], bounds)?;
+        if !fills.has_solid() || anchor(shape).is_none() {
+            draw_shape(page, symbol, shape, false, bounds)?;
         }
-        page.pdf.restore();
+    }
+    if fills.has_solid() {
+        for (shape, at) in shapes.iter().filter_map(|shape| anchor(shape).map(|at| (shape, at))) {
+            let (knockout, clips) = fills.contrast(at);
+            draw_shape(page, symbol, shape, knockout, bounds)?;
+            for (min, max, knockout) in clips {
+                page.pdf.clip_rect(page.point(posed(symbol, min)), page.point(posed(symbol, max)));
+                let result = draw_shape(page, symbol, shape, knockout, bounds);
+                page.pdf.restore();
+                result?;
+            }
+        }
     }
     Ok(())
 }
@@ -317,10 +320,8 @@ pub(crate) fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point
 }
 
 /// Reuse physical graphics polylines, but keep all lettering as PDF text rather than outlining it.
-/// Lettering anchored on one of the symbol's Solid fills (`graphics`) is printed white, so pin
-/// names and numbers stay readable on the fill.
-fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, graphics: &[&Graphic], bounds: &mut [i64; 2]) -> Result<(), PdfError> {
-    let on_solid = |at: Point| crate::library_graphics::on_solid_fill(graphics.iter().copied(), at);
+/// Use white for lettering whose contrast pass is over Solid ink.
+fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knockout: bool, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
     let mut path = |local: &[Point], width_nm, closed, fill| {
         let path = local.iter().map(|&p| posed(symbol, p)).inspect(|p| {
             bounds[0] = bounds[0].min(p.y_nm);
@@ -344,13 +345,13 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, graph
                 (0, true) | (2, false) => reverse_align(*align),
                 _ => *align,
             };
-            page.knockout_text(on_solid(*at), posed(symbol, *at), LABEL_NM, 0, align, text)?;
+            page.knockout_text(knockout, posed(symbol, *at), LABEL_NM, 0, align, text)?;
         }
         Shape::Graphic(graphic) => {
             if let Geometry::Text { at, text, height_nm, rotation, align } = &graphic.geometry {
                 let local = if symbol.is_mirrored() { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
                 let (degrees, align) = upright(local - 90 * i32::from(symbol.turns()), *align);
-                page.knockout_text(on_solid(*at), posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
+                page.knockout_text(knockout, posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
             } else {
                 for line in graphic.paths() {
                     path(&line, graphic.stroke_nm, graphic.closed(), graphic.fill);

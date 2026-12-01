@@ -141,8 +141,9 @@ fill, solid fill or background fill (filled polygons must be convex). Background
 fill is meant for symbol bodies: the Symbol Editor and the schematic paint it in a
 shared symbol-body colour for the theme, and PDF export prints it opaque white.
 Solid fill uses the drawing ink, for small marks such as arrows and dots; pin
-names, numbers and other lettering anchored on a solid fill are drawn in the
-surface colour (white in PDF) so they stay readable. Footprint
+names, numbers and other lettering use the surface colour where a Solid fill
+is visible (white in PDF). Rectangles clip the lettering at their edges, and
+circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
 width; footprint fills are not supported. Text retains editable content, size,
 alignment and rotation rather than becoming anonymous line segments.

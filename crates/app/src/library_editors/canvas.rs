@@ -7,6 +7,7 @@ use pcbcraft_chrome::{Tokens, board, grid, workspace};
 use pcbcraft_engine::{
     authoring::Primitive,
     board::definition::{self as foot, CopperBinding, GraphicPurpose, PadShape},
+    library_graphics::{Fill, Graphic, LetteringFills},
     schematic::{ElectricalType, Point, TextAlign},
 };
 
@@ -1243,64 +1244,37 @@ impl Document {
                 }
             }
         }
-        // Body fills stay behind terminal labels regardless of insertion order.
-        // Courtyard primitives render on their own layer pass above body/copper when enabled.
-        let is_courtyard = |p: &&Primitive| pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
-        let filled = |p: &&Primitive| matches!(p, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
-        let objects = item
-            .objects
-            .iter()
-            .filter(|(_, p)| !is_courtyard(p) && filled(p))
-            .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
-        let is_moving = |id: &u64| replaced.contains(id);
-        // What the canvas shows: objects replaced by the move/resize/outline preview are hidden.
-        let shown: Vec<&Primitive> = item
-            .objects
-            .iter()
-            .filter(|(id, _)| (path_preview != Some(**id) && !is_moving(id)) || preview.is_empty())
-            .map(|(_, p)| p)
-            .chain(preview.iter())
-            .collect();
-        // Lettering anchored on one of these Solid fills is drawn in the canvas colour (#732).
-        let graphics: Vec<&pcbcraft_engine::library_graphics::Graphic> = shown
-            .iter()
-            .filter_map(|p| match p {
-                Primitive::Graphic { graphic } => Some(graphic),
-                _ => None,
-            })
-            .collect();
-        let graphics = graphics.as_slice();
-        // A resize preview replaces exactly one object, so it is painted in that object's place
-        // and keeps the fill ordering; only its handles go to the foreground below.
+        // Resize previews occupy their original slot. Other previews replace hidden objects
+        // and paint above committed fills, before any lettering.
         let resized_in_place = resizing.filter(|_| preview.len() == 1);
-        for (id, p) in objects {
-            if resized_in_place == Some(*id) {
-                paint(&painter, &preview[0], &self.camera, area, true, graphics);
-            } else if (path_preview != Some(*id) && !is_moving(id)) || preview.is_empty() {
-                paint(&painter, p, &self.camera, area, self.selection.contains(id), graphics);
-                if self.selected == Some(*id)
-                    && let Some(path) = DefinitionPath::of(p)
-                {
-                    board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+        let is_courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
+        let shown: Vec<_> = item
+            .objects
+            .iter()
+            .filter_map(|(&id, primitive)| {
+                if !self.show_courtyard && is_courtyard(primitive) {
+                    return None;
                 }
-            }
-        }
-        if self.show_courtyard {
-            for (id, p) in item.objects.iter().filter(|(_, p)| is_courtyard(p)) {
-                if !is_moving(id) || preview.is_empty() {
-                    paint(&painter, p, &self.camera, area, self.selection.contains(id), graphics);
+                if resized_in_place == Some(id) {
+                    Some((Some(id), &preview[0], true))
+                } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
+                    Some((Some(id), primitive, self.selection.contains(&id)))
+                } else {
+                    None
                 }
-            }
-        }
-        for p in preview.iter().filter(|_| resized_in_place.is_none()) {
-            paint(&painter, p, &self.camera, area, true, graphics);
-            if path_preview.is_some()
-                && let Some(path) = DefinitionPath::of(p)
-            {
+            })
+            .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
+            .collect();
+        paint_shown_primitives(&painter, &shown, &self.camera, area);
+        for (id, primitive, _) in &shown {
+            let vertices = match id {
+                Some(id) => self.selected == Some(*id) && resized_in_place != Some(*id) && !is_courtyard(primitive),
+                None => path_preview.is_some(),
+            };
+            if vertices && let Some(path) = DefinitionPath::of(primitive) {
                 board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
             }
         }
-        paint_lettering_on_solids(&painter, &shown, &self.camera, area, graphics);
         if let Some(snap) = path_alignment {
             (PathCanvas { camera: &self.camera, rect: area }).paint_guides(&painter, snap);
         }
@@ -1434,76 +1408,36 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
-/// Paint the lettering of the `shown` primitives (committed objects not hidden by a move, plus
-/// the move/placement preview) again in the canvas colour, clipped to each Solid rectangle among
-/// `graphics`, so exactly the glyphs or parts of glyphs on the fill stay readable (#732). The ink
-/// copy painted before stays visible outside the rectangles.
-fn paint_lettering_on_solids(
-    painter: &egui::Painter,
-    shown: &[&Primitive],
-    camera: &crate::canvas_camera::Camera,
-    area: Rect,
-    graphics: &[&pcbcraft_engine::library_graphics::Graphic],
-) {
-    use pcbcraft_engine::library_graphics::Geometry;
-    let t = Tokens::get();
-    let at = |point| camera.screen(point, area);
-    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-    for (min, max) in pcbcraft_engine::library_graphics::solid_rectangles(graphics.iter().copied()) {
-        let clipped = painter.with_clip_rect(Rect::from_two_pos(at(min), at(max)).intersect(painter.clip_rect()));
-        for primitive in shown {
-            match primitive {
-                Primitive::Graphic { graphic } if matches!(graphic.geometry, Geometry::Text { .. }) => {
-                    crate::definition_graphics::paint(&clipped, graphic, at, scale, t.canvas, t.symbol_body);
-                }
-                Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
-                    for graphic in a.graphics(*point, number, name.as_deref()).iter().filter(|g| matches!(g.geometry, Geometry::Text { .. })) {
-                        crate::definition_graphics::paint(&clipped, graphic, at, scale, t.canvas, t.symbol_body);
-                    }
-                }
-                Primitive::Text { at: point, text, align } => {
-                    clipped.text(
-                        at(*point),
-                        match align {
-                            TextAlign::Start => egui::Align2::LEFT_CENTER,
-                            TextAlign::Middle => egui::Align2::CENTER_CENTER,
-                            TextAlign::End => egui::Align2::RIGHT_CENTER,
-                        },
-                        text,
-                        egui::FontId::proportional(t.font_body),
-                        t.canvas,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Symbol ink for `graphic`, or the canvas colour for lettering anchored on one of the drawing's
-/// Solid fills, so pin names and numbers over a Solid body stay readable (#732).
-fn lettering_ink(graphic: &pcbcraft_engine::library_graphics::Graphic, graphics: &[&pcbcraft_engine::library_graphics::Graphic]) -> egui::Color32 {
-    let t = Tokens::get();
-    match &graphic.geometry {
-        pcbcraft_engine::library_graphics::Geometry::Text { at, .. }
-            if pcbcraft_engine::library_graphics::on_solid_fill(graphics.iter().copied(), *at) =>
-        {
-            t.canvas
-        }
-        _ => t.canvas_ink,
+/// Paint visible fills in order, then the ordinary geometry and lettering, and finally
+/// courtyard artwork. Move and placement previews participate in the same fill order.
+fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
+        Primitive::Graphic { graphic } => Some(graphic),
+        _ => None,
+    }));
+    let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
+    let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
+    for (_, primitive, selected) in shown
+        .iter()
+        .filter(|(_, primitive, _)| filled(primitive))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive)))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
+    {
+        paint(painter, primitive, camera, area, *selected, &fills);
     }
 }
 
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
-/// the drawing's Solid fills (`graphics`) is drawn in the canvas colour so it stays readable.
+/// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,
     camera: &crate::canvas_camera::Camera,
     area: Rect,
     selected: bool,
-    graphics: &[&pcbcraft_engine::library_graphics::Graphic],
+    fills: &LetteringFills<'_>,
 ) {
     let t = Tokens::get();
     let at = |point| camera.screen(point, area);
@@ -1516,10 +1450,19 @@ fn paint(
             at(center) + vec2(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos())
         })
     };
-    match primitive {
-        Primitive::Graphic { graphic } => {
-            crate::definition_graphics::paint(painter, graphic, at, scale, lettering_ink(graphic, graphics), t.symbol_body)
+    let lettering = |point, f: &dyn Fn(&egui::Painter, egui::Color32)| {
+        crate::definition_graphics::paint_lettering(painter, fills, point, at, t.canvas_ink, t.canvas, f);
+    };
+    let paint_graphic = |graphic: &Graphic| {
+        let paint = |painter: &egui::Painter, ink| crate::definition_graphics::paint(painter, graphic, at, scale, ink, t.symbol_body);
+        if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = graphic.geometry {
+            lettering(at, &paint);
+        } else {
+            paint(painter, t.canvas_ink);
         }
+    };
+    match primitive {
+        Primitive::Graphic { graphic } => paint_graphic(graphic),
         Primitive::Artwork { artwork } => {
             let ink = match artwork.purpose {
                 GraphicPurpose::Silkscreen => t.board_ink,
@@ -1530,7 +1473,7 @@ fn paint(
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
-                crate::definition_graphics::paint(painter, &graphic, at, scale, lettering_ink(&graphic, graphics), t.symbol_body);
+                paint_graphic(&graphic);
             }
             if selected {
                 painter.circle_stroke(at(*point), authoring::PIN_RADIUS, authoring::selection_stroke());
@@ -1539,13 +1482,11 @@ fn paint(
         Primitive::Pin { at: point, number, name, .. } => {
             let point = at(*point);
             painter.circle_stroke(point, authoring::PIN_RADIUS, stroke);
-            painter.text(
-                point + authoring::pin_label_offset(),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{number} {}", name.as_deref().unwrap_or("")),
-                egui::FontId::proportional(t.font_small),
-                t.canvas_ink,
-            );
+            let anchor = point + authoring::pin_label_offset();
+            let text = format!("{number} {}", name.as_deref().unwrap_or(""));
+            lettering(camera.unsnapped(anchor, area), &|painter, ink| {
+                painter.text(anchor, egui::Align2::LEFT_BOTTOM, &text, egui::FontId::proportional(t.font_small), ink);
+            });
         }
         Primitive::Line { from, to } => {
             painter.line_segment([at(*from), at(*to)], stroke);
@@ -1557,17 +1498,14 @@ fn paint(
             painter.circle_stroke(at(*center), *radius_nm as f32 * scale, stroke);
         }
         Primitive::Text { at: point, text, align } => {
-            painter.text(
-                at(*point),
-                match align {
-                    TextAlign::Start => egui::Align2::LEFT_CENTER,
-                    TextAlign::Middle => egui::Align2::CENTER_CENTER,
-                    TextAlign::End => egui::Align2::RIGHT_CENTER,
-                },
-                text,
-                egui::FontId::proportional(t.font_body),
-                if pcbcraft_engine::library_graphics::on_solid_fill(graphics.iter().copied(), *point) { t.canvas } else { t.canvas_ink },
-            );
+            let alignment = match align {
+                TextAlign::Start => egui::Align2::LEFT_CENTER,
+                TextAlign::Middle => egui::Align2::CENTER_CENTER,
+                TextAlign::End => egui::Align2::RIGHT_CENTER,
+            };
+            lettering(*point, &|painter, ink| {
+                painter.text(at(*point), alignment, text, egui::FontId::proportional(t.font_body), ink);
+            });
         }
         Primitive::Polyline { points } => {
             painter.add(egui::Shape::line(points.iter().map(|p| at(*p)).collect(), stroke));
@@ -1740,82 +1678,89 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Lettering anchored on a non-rectangular Solid fill uses the canvas colour; beside it, on
-    /// a Background fill, or over a Solid rectangle (repainted clipped instead), it keeps the
-    /// symbol ink (#732).
+    /// Legacy pin lettering follows the same ordered contrast clips as other lettering.
+    /// The attachment marker is drawn only once.
     #[test]
-    fn lettering_on_a_solid_fill_uses_the_canvas_colour() {
-        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
-        let t = Tokens::get();
-        let rect =
-            |fill| Graphic { geometry: Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill };
-        let square = Graphic {
-            geometry: Geometry::Rectangle { min: Point { x_nm: -2_540_000, y_nm: -2_540_000 }, max: Point { x_nm: 2_540_000, y_nm: 2_540_000 } },
-            stroke_nm: 100_000,
-            fill: Fill::Solid,
+    fn legacy_pin_lettering_respects_overlapping_rectangle_fills() {
+        use pcbcraft_engine::library_graphics::{Geometry, Graphic};
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let rectangle =
+            |min, max, fill| Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill } };
+        let solid = rectangle(point(-5_080_000, -5_080_000), point(5_080_000, 5_080_000), Fill::Solid);
+        let body = rectangle(point(0, -2_540_000), point(2_540_000, 2_540_000), Fill::Background);
+        let pin = Primitive::Pin {
+            at: point(0, 0),
+            number: "1".into(),
+            name: Some("IN".into()),
+            electrical_type: ElectricalType::Passive,
+            alternates: Vec::new(),
+            appearance: None,
         };
-        let text = |x_nm| Graphic {
-            geometry: Geometry::Text { at: Point { x_nm, y_nm: 0 }, text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
-            stroke_nm: 120_000,
-            fill: Fill::None,
-        };
-        let (solid, body) = (rect(Fill::Solid), rect(Fill::Background));
-        assert_eq!(lettering_ink(&text(0), &[&square]), t.canvas_ink, "rectangles are repainted clipped instead");
-        assert_eq!(lettering_ink(&text(0), &[&solid]), t.canvas);
-        assert_eq!(lettering_ink(&text(10_160_000), &[&solid]), t.canvas_ink);
-        assert_eq!(lettering_ink(&text(0), &[&body]), t.canvas_ink);
-        assert_eq!(lettering_ink(&solid, &[&solid]), t.canvas_ink, "the fill itself keeps the ink");
-    }
-
-    /// The canvas-coloured lettering copy is clipped to the shown Solid rectangle, and leaves no
-    /// ghost once that rectangle is hidden by a move preview (#732).
-    #[test]
-    fn lettering_on_solid_rectangles_follows_the_shown_primitives() {
-        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
-        let square = Primitive::Graphic {
-            graphic: Graphic {
-                geometry: Geometry::Rectangle { min: Point { x_nm: -2_540_000, y_nm: -2_540_000 }, max: Point { x_nm: 2_540_000, y_nm: 2_540_000 } },
-                stroke_nm: 100_000,
-                fill: Fill::Solid,
-            },
-        };
-        let lettering = Primitive::Graphic {
-            graphic: Graphic {
-                geometry: Geometry::Text {
-                    at: Point { x_nm: 0, y_nm: 0 },
-                    text: "IN".into(),
-                    height_nm: 1_270_000,
-                    rotation: 0,
-                    align: TextAlign::Middle,
-                },
-                stroke_nm: 120_000,
-                fill: Fill::None,
-            },
-        };
-        let legacy = Primitive::Text { at: Point { x_nm: 0, y_nm: 0 }, text: "OUT".into(), align: TextAlign::Middle };
         let camera = crate::canvas_camera::Camera::default();
         let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
-        let clips = |shown: &[&Primitive]| {
-            let graphics: Vec<_> = shown
-                .iter()
-                .filter_map(|p| match p {
-                    Primitive::Graphic { graphic } => Some(graphic),
-                    _ => None,
-                })
-                .collect();
-            let ctx = egui::Context::default();
-            let mut output = ctx.run_ui(Default::default(), |ui| {
-                paint_lettering_on_solids(ui.painter(), shown, &camera, area, &graphics);
-            });
-            output.textures_delta.clear();
-            output.shapes.iter().map(|shape| shape.clip_rect).collect::<Vec<_>>()
+        let ctx = egui::Context::default();
+        let t = Tokens::get();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "1 IN" => Some((text.fallback_color, item.clip_rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].0, t.canvas_ink);
+        assert_eq!(
+            labels[1],
+            (t.canvas, Rect::from_two_pos(camera.screen(point(-5_080_000, -5_080_000), area), camera.screen(point(5_080_000, 5_080_000), area)))
+        );
+        assert_eq!(
+            labels[2],
+            (t.canvas_ink, Rect::from_two_pos(camera.screen(point(0, -2_540_000), area), camera.screen(point(2_540_000, 2_540_000), area)))
+        );
+        assert_eq!(output.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Circle(_))).count(), 1);
+    }
+
+    /// A moved Solid circle is drawn before stationary lettering and a moved-away fill leaves
+    /// no canvas-coloured lettering behind.
+    #[test]
+    fn moved_circle_previews_draw_before_stationary_lettering() {
+        use pcbcraft_engine::library_graphics::{Geometry, Graphic};
+        let origin = Point { x_nm: 0, y_nm: 0 };
+        let circle = Primitive::Graphic {
+            graphic: Graphic { geometry: Geometry::Circle { center: origin, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid },
         };
-        let at = |x_nm, y_nm| camera.screen(Point { x_nm, y_nm }, area);
-        let fill = Rect::from_two_pos(at(-2_540_000, -2_540_000), at(2_540_000, 2_540_000));
-        let shown = clips(&[&square, &lettering, &legacy]);
-        assert!(shown.len() >= 2, "both lettering kinds are repainted");
-        assert!(shown.iter().all(|clip| *clip == fill), "{shown:?} not clipped to {fill:?}");
-        assert!(clips(&[&lettering, &legacy]).is_empty(), "a moved-away rectangle leaves no ghost");
+        let legacy = Primitive::Text { at: origin, text: "IN".into(), align: TextAlign::Middle };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let t = Tokens::get();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+        });
+        output.textures_delta.clear();
+        let fill =
+            output.shapes.iter().position(|item| matches!(&item.shape, egui::Shape::Path(path) if path.closed && path.fill == t.canvas_ink)).unwrap();
+        let lettering = output
+            .shapes
+            .iter()
+            .position(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == t.canvas))
+            .unwrap();
+        assert!(fill < lettering);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+        });
+        output.textures_delta.clear();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == t.canvas_ink))
+        );
     }
 
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.

@@ -109,6 +109,29 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     );
 }
 
+/// Authored lettering earlier in the drawing still appears above a later Solid circle.
+#[test]
+fn solid_circle_draws_before_earlier_lettering() {
+    use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let text = Shape::Text(origin, "IN".into(), pcbcraft_engine::schematic::TextAlign::Middle);
+    let circle =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: origin, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
+    let (ink, surface) = (egui::Color32::WHITE, egui::Color32::from_rgb(10, 20, 30));
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    paint_symbol(&ctx.layer_painter(egui::LayerId::background()), vec![text, circle], pos2(200., 200.), 20., 0, false, Stroke::new(1., ink), surface);
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    let fill = output.shapes.iter().position(|item| matches!(&item.shape, egui::Shape::Path(p) if p.closed && p.fill == ink)).unwrap();
+    let lettering = output
+        .shapes
+        .iter()
+        .position(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == surface))
+        .unwrap();
+    assert!(fill < lettering);
+}
+
 /// The rendered LED labels stay outside its strokes at every quarter turn and at
 /// several detail zoom levels, including when the arrows point down after a half turn.
 #[test]

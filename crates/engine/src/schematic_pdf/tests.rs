@@ -848,15 +848,19 @@ fn lettering_on_a_solid_fill_prints_white() {
         stroke_nm: 100_000,
         fill: Fill::Solid,
     });
+    let covering = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(0, -1_270_000), max: point(1_270_000, 1_270_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Background,
+    });
     let mut page = Drawing::new(sheet.page().unwrap());
-    draw_shapes(&mut page, &symbol, vec![solid, text(0), text(10_160_000)], &mut [0; 2]).unwrap();
+    draw_shapes(&mut page, &symbol, vec![text(0), solid, covering], &mut [0; 2]).unwrap();
     let ink = page.pdf.ink();
-    // The page clips to its paper first; the one Solid rectangle adds one more clip.
-    assert_eq!(ink.matches("re W n\n").count(), 2, "{ink}");
-    let (black, clipped) = ink.rsplit_once("re W n\n").unwrap();
-    assert_eq!(black.matches("BT\n").count(), 2, "all lettering first in black: {ink}");
-    assert!(!black.contains("1 g 1 G"), "{ink}");
-    let clipped = clipped.split("Q\n").next().unwrap();
-    assert!(clipped.starts_with("1 g 1 G\n"), "white fill and stroke inside the clip: {ink}");
-    assert_eq!(clipped.matches("BT\n").count(), 2, "lettering repeated in white, clipped to the fill: {ink}");
+    let clips: Vec<_> = ink.split("re W n\n").collect();
+    assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
+    let base = clips[1];
+    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(!base.contains("1 g 1 G"), "{ink}");
+    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
 }
