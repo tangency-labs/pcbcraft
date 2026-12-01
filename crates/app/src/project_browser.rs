@@ -442,9 +442,11 @@ impl ProjectBrowser {
                             let widget = id.map_or_else(|| ui.make_persistent_id((node, index)), |id| ui.make_persistent_id((node, id)));
                             if let Some((id, at)) = &item.target {
                                 let kind = if matches!(node, Node::Nets(_)) { "net" } else { "symbol" };
-                                let response = tree.row(ui, widget, &row, format!("{kind}:{}:{id}", sheet.id()));
                                 tree.item(
-                                    response,
+                                    ui,
+                                    widget,
+                                    &row,
+                                    format!("{kind}:{}:{id}", sheet.id()),
                                     Action::Schematic { sheet, pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at } },
                                 );
 
@@ -470,13 +472,13 @@ impl ProjectBrowser {
                                             selected: inspection.contains(&source),
                                         };
                                         let number = terminal.number();
-                                        let response = tree.row(
+                                        tree.item(
                                             ui,
                                             ui.make_persistent_id((node, id, number)),
                                             &row,
                                             format!("pin:{}:{id}:{number}", sheet.id()),
+                                            Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) },
                                         );
-                                        tree.item(response, Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) });
                                     }
                                 }
                             } else {
@@ -520,8 +522,13 @@ impl ProjectBrowser {
                             tip: &item.tip,
                             selected: active == DocumentTarget::Board(board.target) && footprints.contains(id),
                         };
-                        let response = tree.row(ui, ui.make_persistent_id((node, id)), &row, format!("footprint:{}:{id}", board.target.board));
-                        tree.item(response, Action::Footprint { board: board.target, id: id.clone(), at: *at });
+                        tree.item(
+                            ui,
+                            ui.make_persistent_id((node, id)),
+                            &row,
+                            format!("footprint:{}:{id}", board.target.board),
+                            Action::Footprint { board: board.target, id: id.clone(), at: *at },
+                        );
                         if filters.pads
                             && let Some(number) = id.strip_prefix("footprint-").and_then(|id| id.parse::<u64>().ok())
                             && tree.branch(ui, Node::Pads(board.target, number), 5, TreeIcon::Folder, "Pads", false, None)
@@ -548,13 +555,13 @@ impl ProjectBrowser {
                                     tip: "",
                                     selected: inspection.contains(&source),
                                 };
-                                let response = tree.row(
+                                tree.item(
                                     ui,
                                     ui.make_persistent_id((node, id, number)),
                                     &row,
                                     format!("pad:{}:{id}:{number}", board.target.board),
+                                    Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) },
                                 );
-                                tree.item(response, Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) });
                             }
                         }
                     }
@@ -587,22 +594,22 @@ struct Tree<'a> {
 }
 
 impl Tree<'_> {
-    fn row(&self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String) -> workspace::TreeResponse {
-        workspace::named_tree_row(ui, id, row, format!("browser:{}:{key}", self.view.0))
-    }
-
     /// A Paper submenu listing every size and both orientations, with the sheet's current
     /// choices checked. Picking a row asks the host to run `sheet.set_page`.
-    fn paper_menu(&mut self, ui: &mut Ui, sheet: SheetTarget, page: Page) {
-        MenuItem::new("Paper").submenu(ui, |ui| {
+    fn paper_menu(&mut self, ui: &mut Ui, menu: &str, sheet: SheetTarget, page: Page) {
+        MenuItem::new("Paper").named(&format!("{menu}:paper")).submenu(ui, |ui| {
             for paper in Paper::ALL {
-                if MenuItem::new(paper.label()).choice(page.paper() == paper).show(ui) {
+                if MenuItem::new(paper.label()).named(&format!("{menu}:paper:{}", paper.as_str())).choice(page.paper() == paper).show(ui) {
                     self.picked = Some(Action::SetPage { sheet, paper, orientation: page.orientation() });
                 }
             }
             pcbcraft_chrome::menu::separator(ui);
             for orientation in Orientation::ALL {
-                if MenuItem::new(orientation.label()).choice(page.orientation() == orientation).show(ui) {
+                if MenuItem::new(orientation.label())
+                    .named(&format!("{menu}:paper:{}", orientation.as_str()))
+                    .choice(page.orientation() == orientation)
+                    .show(ui)
+                {
                     self.picked = Some(Action::SetPage { sheet, paper: page.paper(), orientation });
                 }
             }
@@ -611,15 +618,20 @@ impl Tree<'_> {
 
     /// A Frame submenu offering a plain border and every bundled template, with the sheet's
     /// current choice checked. Picking a row asks the host to run `sheet.set_template`.
-    fn frame_menu(&mut self, ui: &mut Ui, sheet: SheetTarget, page: Page) {
-        MenuItem::new("Frame").submenu(ui, |ui| {
-            if MenuItem::new("None").choice(page.template().is_none()).show(ui) {
+    fn frame_menu(&mut self, ui: &mut Ui, menu: &str, sheet: SheetTarget, page: Page) {
+        MenuItem::new("Frame").named(&format!("{menu}:frame")).submenu(ui, |ui| {
+            if MenuItem::new("None").named(&format!("{menu}:frame:none")).choice(page.template().is_none()).show(ui) {
                 self.picked = Some(Action::SetTemplate { sheet, template: None });
             }
             for frame in template::bundled() {
                 let current = page.template().is_some_and(|current| std::ptr::eq(current, frame));
-                if MenuItem::new(frame.title()).choice(current).show(ui) {
-                    self.picked = Some(Action::SetTemplate { sheet, template: Some(frame.reference()) });
+                let reference = frame.reference();
+                if MenuItem::new(frame.title())
+                    .named(&format!("{menu}:frame:{}:{}:{}", reference.library, reference.name, reference.revision))
+                    .choice(current)
+                    .show(ui)
+                {
+                    self.picked = Some(Action::SetTemplate { sheet, template: Some(reference) });
                 }
             }
         });
@@ -634,11 +646,11 @@ impl Tree<'_> {
     }
 
     /// Cross-workspace opening is an explicit menu action, shared by document and object rows.
-    fn open_menu(&mut self, ui: &mut Ui, action: &Action) -> bool {
+    fn open_menu(&mut self, ui: &mut Ui, menu: &str, action: &Action) -> bool {
         let Some(label) = action.open_label() else {
             return false;
         };
-        let clicked = MenuItem::new(label).show(ui);
+        let clicked = MenuItem::new(label).named(&format!("{menu}:open")).show(ui);
         if clicked {
             self.picked = Some(action.clone());
         }
@@ -647,9 +659,11 @@ impl Tree<'_> {
 
     /// Select objects on ordinary clicks only in their workspace; explicit opens retain the
     /// existing revision-checked navigation, selection and centering path.
-    fn item(&mut self, response: workspace::TreeResponse, action: Action) {
+    fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
+        let handle = format!("browser:{}:{key}", self.view.0);
+        let response = workspace::named_tree_row(ui, id, row, handle.clone());
         pcbcraft_chrome::menu::context(&response.response, |ui| {
-            self.open_menu(ui, &action);
+            self.open_menu(ui, &format!("{handle}:menu"), &action);
         });
         if response.clicked && self.same_workspace(&action) {
             self.picked = Some(action);
@@ -671,35 +685,44 @@ impl Tree<'_> {
         let open = self.open(node);
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
-        let response = self.row(ui, ui.make_persistent_id(("project_browser", node)), &row, node.key());
+        let handle = format!("browser:{}:{}", self.view.0, node.key());
+        let response = workspace::named_tree_row(ui, ui.make_persistent_id(("project_browser", node)), &row, handle.clone());
         if pick.is_some() || matches!(node, Node::Project | Node::Sheets | Node::Sheet(_)) {
             pcbcraft_chrome::menu::context(&response.response, |ui| {
-                if node == Node::Project && MenuItem::new("Close Project").enabled(self.can_close_project).show(ui) {
+                let menu = format!("{handle}:menu");
+                if node == Node::Project
+                    && MenuItem::new("Close Project").named(&format!("{menu}:close_project")).enabled(self.can_close_project).show(ui)
+                {
                     self.picked = Some(Action::CloseProject);
                 }
                 if let Some(pick) = &pick
-                    && self.open_menu(ui, pick)
+                    && self.open_menu(ui, &menu, pick)
                 {
                     self.reset = Some(node);
                 }
-                if matches!(node, Node::Sheet(_) | Node::Board(_)) && MenuItem::new("Update PCB from schematic…").show(ui) {
+                if matches!(node, Node::Sheet(_) | Node::Board(_))
+                    && MenuItem::new("Update PCB from schematic…").named(&format!("{menu}:update_pcb")).show(ui)
+                {
                     self.picked = Some(Action::UpdatePcb);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
-                    && MenuItem::new("New Sheet…").enabled(self.sheet_count < pcbcraft_engine::sheets::MAX_SHEETS).show(ui)
+                    && MenuItem::new("New Sheet…")
+                        .named(&format!("{menu}:new_sheet"))
+                        .enabled(self.sheet_count < pcbcraft_engine::sheets::MAX_SHEETS)
+                        .show(ui)
                 {
                     self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::CREATE_SHEET, sheet: None });
                 }
                 if let Node::Sheet(sheet) = node {
-                    if MenuItem::new("Rename Sheet…").show(ui) {
+                    if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
-                    if MenuItem::new("Delete Sheet…").enabled(self.sheet_count > 1).show(ui) {
+                    if MenuItem::new("Delete Sheet…").named(&format!("{menu}:delete_sheet")).enabled(self.sheet_count > 1).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {
-                        self.paper_menu(ui, sheet, page);
-                        self.frame_menu(ui, sheet, page);
+                        self.paper_menu(ui, &menu, sheet, page);
+                        self.frame_menu(ui, &menu, sheet, page);
                     }
                 }
             });

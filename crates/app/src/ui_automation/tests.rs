@@ -124,8 +124,16 @@ fn named_file_menu_opens_rename_and_edits_the_project() {
             h.state_mut().preferences.theme = theme;
             h.run();
             let revision = h.state().session.revision();
-            let rename = "menu:Rename Project…";
+            let rename = "file:project.rename";
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":rename})).is_err());
+            click_handle(&mut h, "menu:File");
+            let layout = format!("file:layouts:{}", h.state().arrangements.active());
+            click_handle(&mut h, "file:layouts");
+            click_handle(&mut h, &layout);
+            let delete = format!("{layout}:delete");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":delete})).unwrap_err().contains("disabled"));
+            click_handle(&mut h, &format!("{layout}:activate"));
+            assert_eq!(h.state().session.revision(), revision);
             click_handle(&mut h, "menu:File");
             click_handle(&mut h, rename);
             assert!(matches!(h.state().dialog, crate::Dialog::Name { .. }));
@@ -142,7 +150,7 @@ fn named_file_menu_opens_rename_and_edits_the_project() {
             h.run();
             click_handle(&mut h, "menu:File");
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":rename})).unwrap_err().contains("disabled"));
-            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"menu:Close Project"})).unwrap_err().contains("disabled"));
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"file:close_project"})).unwrap_err().contains("disabled"));
         }
     }
 }
@@ -893,6 +901,74 @@ fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
     }
 }
 
+/// A context target belongs to the row that opened it, including its nested choices.
+#[test]
+fn named_browser_context_actions_follow_the_sheet_that_opened_them() {
+    use pcbcraft_chrome::workspace::PanelStyle;
+    use pcbcraft_engine::sheets::{CREATE_SHEET, page::Paper};
+
+    let open_menu = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle},"button":"right"})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+
+    for (width, style, theme) in [(1600., PanelStyle::Floating, crate::ThemeChoice::Dark), (760., PanelStyle::Compact, crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 950.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().preferences.panel_style = style;
+        h.state_mut().browser.open = true;
+        h.run();
+        let view = h.state().views.active.id().0;
+        let root = h.state().session.project().unwrap().sheet_target();
+        let main = format!("browser:{view}:sheet:{}", root.id());
+        let main_rename = format!("{main}:menu:rename_sheet");
+        let main_delete = format!("{main}:menu:delete_sheet");
+
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":main_rename})).is_err());
+        open_menu(&mut h, &main);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":main_rename})).is_ok());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":main_delete})).unwrap_err().contains("disabled"));
+        command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        let revision = h.state().session.revision();
+        h.state_mut().session.apply(CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+        h.run();
+
+        let project = h.state().session.project().unwrap();
+        let power = project.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+        let main_name = project.sheet_name().to_owned();
+        let power_handle = format!("browser:{view}:sheet:{}", power.id());
+        let power_menu = format!("{power_handle}:menu");
+        open_menu(&mut h, &power_handle);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":main_rename})).is_err());
+        let paper = format!("{power_menu}:paper");
+        let size = format!("{paper}:a3");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":size})).is_err());
+        click_handle(&mut h, &paper);
+        click_handle(&mut h, &size);
+        let project = h.state().session.project().unwrap();
+        assert_eq!(project.for_sheet(power).unwrap().page().unwrap().paper(), Paper::A3);
+        assert_eq!(project.for_sheet(root).unwrap().page().unwrap().paper(), Paper::A4);
+
+        let revision = h.state().session.revision();
+        open_menu(&mut h, &power_handle);
+        click_handle(&mut h, &format!("{power_menu}:rename_sheet"));
+        assert!(matches!(h.state().dialog, crate::Dialog::Sheet(_)));
+        command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.text", json!({"window":0,"text":"Supply"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        click_handle(&mut h, "button:OK");
+        let project = h.state().session.project().unwrap();
+        assert_eq!(project.for_sheet(power).unwrap().sheet_name(), "Supply");
+        assert_eq!(project.for_sheet(root).unwrap().sheet_name(), main_name);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":power_handle})).is_ok());
+    }
+}
+
 /// The named Board toolbar and its menu run the same derived fill without a project edit.
 #[test]
 fn named_board_actions_refill_zones() {
@@ -914,8 +990,13 @@ fn named_board_actions_refill_zones() {
 
             click_handle(&mut h, "tab:Layout");
             if from_menu {
+                click_handle(&mut h, "toolbar:Route:menu");
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Pair"})).unwrap_err().contains("disabled"));
+                command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+                assert_eq!(finish(&mut h)["state"], "completed");
+                h.run();
                 click_handle(&mut h, "toolbar:Board:menu");
-                click_handle(&mut h, "menu:Pour copper");
+                click_handle(&mut h, "toolbar:Board:menu:Pour copper");
             } else {
                 click_handle(&mut h, "toolbar:Board:Pour copper");
             }

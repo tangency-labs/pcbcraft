@@ -137,6 +137,7 @@ pub struct MenuItem<'a> {
     tool: Option<crate::workspace::ToolIcon>,
     /// `Some` for a row that displays a check mark when checked.
     checked: Option<(CheckKind, bool)>,
+    handle: Option<&'a str>,
 }
 
 impl<'a> MenuItem<'a> {
@@ -162,7 +163,13 @@ impl<'a> MenuItem<'a> {
 
     /// Start with an enabled text row. Use the builders to add a glyph or shortcut.
     pub fn new(label: &'a str) -> Self {
-        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None }
+        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None }
+    }
+
+    /// Give this action an identity scoped to the object or menu that owns it.
+    pub fn named(mut self, handle: &'a str) -> Self {
+        self.handle = Some(handle);
+        self
     }
 
     /// Add a theme-aware glyph in the row's leading column.
@@ -223,13 +230,16 @@ impl<'a> MenuItem<'a> {
 
     /// Draw and size the shared row. Its check state takes precedence over a PCBcraft glyph.
     fn row(&self, ui: &mut Ui, submenu: bool) -> Response {
-        let mut item = solidcraft_ui_kit::MenuItem::new(self.label, self.label, "");
+        let mut item = solidcraft_ui_kit::MenuItem::new(self.handle.unwrap_or(self.label), self.label, "");
         item.enabled = self.enabled && ui.is_enabled();
         item.shortcut = self.shortcut;
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
         let response = item.show(ui);
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
+        if let Some(handle) = self.handle {
+            crate::automation::publish_enabled(ui, &response, handle, self.enabled);
+        }
         response.widget_info(|| match self.checked {
             Some((CheckKind::Choice, selected)) => WidgetInfo::selected(Role::RadioButton, item.enabled, selected || response.clicked(), self.label),
             Some((CheckKind::Toggle, checked)) => WidgetInfo::selected(Role::CheckBox, item.enabled, checked ^ response.clicked(), self.label),

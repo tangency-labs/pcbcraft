@@ -8,9 +8,9 @@ tokens where the control’s presentation can change.
 
 | Editor area | Current coverage and remaining checks |
 | --- | --- |
-| File actions | Named File and Rename Project open the rename form and commit one edit. Rename and Close Project report disabled on Home without a project. Audit remaining file actions and arrangement submenus. |
-| Ribbon, overflow, and context menus | Ribbon tools, group menu triggers, and tabs have shared targets. The refill regression uses both the Board toolbar and its menu. Audit overflow and context rows, including repeated actions and disabled entries. |
-| Browser rows | Named rows and disclosures cover project, sheet, board, and selectable object rows. The regression tests folding and symbol selection. Audit row context menus and panel header actions. |
+| File actions | Named File and Rename Project open the rename form and commit one edit. Rename and Close Project report disabled on Home without a project. File actions and saved layout submenus have scoped names. The test activates a layout and verifies that the sole layout cannot be deleted. Audit the remaining file workflows. |
+| Ribbon, overflow, and context menus | Ribbon tools, group menu triggers, and tabs have shared targets. The refill regression uses both the Board toolbar and its menu. Group menu rows carry the group name and publish disabled actions. Audit the remaining overflow and canvas context menus. |
+| Browser rows | Named rows and disclosures cover project, sheet, board, and selectable object rows. Regressions cover folding, symbol selection, and sheet-scoped context actions, including an unavailable Delete and the Paper submenu. Audit panel header actions. |
 | Parts Catalog | Named search, library filters, rows, package and manufacturer choices, and Place are exercised in both presentations. Named dock controls and existing-unit entries are available. Verify density, popup position choices, and the filter form. |
 | Properties | The footprint modal exposes pose fields and Apply. The regression verifies a draft side change and commit. Pad modal actions are named. Audit remaining fields and inspectors, including track and via properties. Named zone options include net, layer, priority, clearance, thermal settings, and island policy. The priority regression verifies one edit and exact Undo. |
 | Layers | Named targets cover physical-layer activation, visibility and color, group disclosures, and toolbar actions. The regression folds a group, opens a swatch, and restores visibility. |

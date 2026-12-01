@@ -1134,7 +1134,8 @@ pub fn ribbon_group_with_popups(
                 if index == tools.len() && index > 0 {
                     ui.separator();
                 }
-                let mut item = crate::MenuItem::new(tool.label).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
+                let handle = format!("toolbar:{title}:menu:{}", tool.label);
+                let mut item = crate::MenuItem::new(tool.label).named(&handle).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
                 if let Some(kind) = tool.menu_check {
                     item = item.with_check(kind, tool.active);
                 }

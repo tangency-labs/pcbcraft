@@ -814,7 +814,7 @@ impl PcbApp {
     fn command_row(&self, ui: &mut Ui, id: &str, suffix: &str, shortcut: &str, icon: MenuIcon) -> bool {
         let title = command(id).map_or(id, |c| c.title);
         let label = format!("{title}{suffix}");
-        MenuItem::new(&label).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
+        MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
     }
 
     /// Show the File commands and route them through the existing project dialogs and file jobs.
@@ -828,27 +828,28 @@ impl PcbApp {
         }
         let file_ready = !self.files.busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
-        if MenuItem::new("Open…").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
+        if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
         }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
         if IN_BROWSER {
-            if MenuItem::new("Download Project…").icon(MenuIcon::Download).enabled(can_save).show(ui) {
+            if MenuItem::new("Download Project…").named("file:download").icon(MenuIcon::Download).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
         } else {
             let save_shortcut = ui.ctx().format_shortcut(&COMMAND_S);
-            if MenuItem::new("Save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save").named("file:save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
             let save_as_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
-            if MenuItem::new("Save As…").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save As…").named("file:save_as").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
                 self.dialog = Dialog::SaveEncoding;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if MenuItem::new("Archive Project Folder…")
+                .named("file:archive_folder")
                 .icon(MenuIcon::Save)
                 .enabled(can_save && self.files.archive_source(&self.session).is_some())
                 .show(ui)
@@ -858,7 +859,7 @@ impl PcbApp {
         }
 
         menu::separator(ui);
-        if MenuItem::new("Close Project").enabled(self.can_close_document()).show(ui) {
+        if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
             self.message = self.request_close_document(ui.ctx()).err();
         }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
@@ -875,15 +876,15 @@ impl PcbApp {
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.
         menu::separator(ui);
         let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
-        if MenuItem::new("Preferences…").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
+        if MenuItem::new("Preferences…").named("file:preferences").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
             self.open_preferences();
         }
-        if MenuItem::new("Keyboard Shortcuts…").icon(MenuIcon::Keyboard).show(ui) {
+        if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
         }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
-            if MenuItem::new("Quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
+            if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
             }
         }

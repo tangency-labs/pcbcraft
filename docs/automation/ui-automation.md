@@ -94,7 +94,13 @@ New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
-tab, or open `toolbar:Board:menu` and choose `menu:Pour copper`.
+tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
+Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+
+Open File with `menu:File`. Its actions include `file:project.rename`,
+`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
+`file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
 
 Project Browser rows use `browser:VIEW_ID:KEY`, with `:fold` appended
 to address a row’s disclosure arrow. Use `project`, `sheets`, and `boards` for
@@ -105,6 +111,14 @@ A selectable object uses its owning document and object ID, for example
 wire ID it selects. Pin and pad rows append the terminal or pad number
 to the owning symbol or footprint ID. Discover the exact names with
 `ui.handles` after expanding the relevant groups.
+
+To open a Browser context menu, send `ui.click` with `button: "right"`
+and the row handle. Actions add `:menu:KEY` to that row handle. A sheet
+exposes `rename_sheet`, `delete_sheet`, `paper`, and `frame`, among other
+actions. Open `paper` to discover choices such as `paper:a3` and
+`paper:portrait`. Frame choices use `frame:none` or
+`frame:LIBRARY:NAME:REVISION`. The actions are available while their
+menu is open, with disabled actions reported in discovery.
 
 The footprint Properties modal uses
 `footprint_properties:VIEW_ID:FOOTPRINT_ID:KEY`. Its keys include `x`, `y`,
