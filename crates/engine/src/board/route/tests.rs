@@ -862,6 +862,154 @@ fn command_neck_down_does_not_relax_clearance_or_the_minimum() {
     }
 }
 
+/// Two 0805 gap pads plus two endpoint 0805s whose pads at `(0, +-3 mm)` share a classed net.
+/// An optional second net class raises clearance on the left gap pad.
+fn classed_neck_down_board(
+    board_min_nm: i64,
+    board_clearance_nm: i64,
+    route_class_min_nm: i64,
+    route_class_clearance_nm: i64,
+    gap_pad_clearance_nm: Option<i64>,
+) -> (Session, Point, Point) {
+    let mut s = Session::default();
+    add(&mut s, "project.new", json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for (i, (x, y)) in [(-1_575_000, 0), (1_575_000, 0), (-975_000, -3_000_000), (-975_000, 3_000_000)].into_iter().enumerate() {
+        add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":(i as i64) * 10_160_000}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        add(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
+        symbols.push(symbol);
+    }
+    add(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"2"},"to":{"symbol":symbols[3],"terminal":"2"}}));
+    if gap_pad_clearance_nm.is_some() {
+        add(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"2"}}));
+    }
+    add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    add(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({}));
+    let board = view(&s).target.board;
+    add(
+        &mut s,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            clearance_nm: board_clearance_nm, min_track_width_nm: board_min_nm, preferred_track_width_nm: 300_000, ..Default::default()
+        }}),
+    );
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let footprint_with_pad2 =
+        |s: &Session, at: Point| view(s).footprints().find(|fp| fp.pads.iter().any(|pad| pad.number == "2" && pad.center == at)).unwrap().id;
+    let route_fp = footprint_with_pad2(&s, from);
+    let route_target = view(&s).net_class_target_for_copper(&format!("{route_fp}:2")).unwrap().unwrap();
+    add(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Route class","rules":{
+            "clearance_nm":route_class_clearance_nm,
+            "min_track_width_nm":route_class_min_nm,
+            "preferred_track_width_nm":route_class_min_nm.max(300_000)
+        }}),
+    );
+    let route_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Route class").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":route_target,"classes":[route_class]}));
+    if let Some(gap_clearance) = gap_pad_clearance_nm {
+        let gap_fp = footprint_with_pad2(&s, p(-600_000, 0));
+        let gap_target = view(&s).net_class_target_for_copper(&format!("{gap_fp}:2")).unwrap().unwrap();
+        add(
+            &mut s,
+            crate::net_classes::CREATE,
+            json!({"name":"Gap pad class","rules":{
+                "clearance_nm":gap_clearance,
+                "min_track_width_nm":board_min_nm,
+                "preferred_track_width_nm":300_000
+            }}),
+        );
+        let gap_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Gap pad class").unwrap().id;
+        add(&mut s, crate::nets::SET_CLASSES, json!({"target":gap_target,"classes":[gap_class]}));
+    }
+    (s, from, to)
+}
+
+/// Neck-down on a classed net respects the net class minimum width and clearance rather than
+/// falling back to the board minimum, and refuses narrowing when class rules exclude it.
+#[test]
+fn command_neck_down_obeys_net_class_minimum_and_clearance() {
+    let (fixture, from, to) = classed_neck_down_board(150_000, 25_000, 200_000, 25_000, None);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+
+    let report = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":from,"to":to,"width_nm":300_000,"expected_revision":rev})).unwrap();
+    assert_eq!(report["route_plan"]["outcome"]["kind"], "reached");
+    assert_eq!(report["route_plan"]["narrowed"], json!({"index":1,"width_nm":200_000}));
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // The board minimum (150_000) is below the route net's class minimum (200_000), so a raw add
+    // must be refused without changing the board, revision, or empty Undo history.
+    let points = report["route_plan"]["points"].clone();
+    assert_eq!(points.as_array().unwrap().len(), 4);
+    let prior_ids: BTreeSet<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let board_min = json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,150_000,300_000],"expected_revision":rev});
+    assert!(s.execute(ADD_TRACKS, &board_min).is_err());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+
+    // Committing the planner's class-minimum narrowed leg succeeds, passes DRC/exhaustive pairs,
+    // round-trips bytes, and Undo restores the exact pre-edit bytes.
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000,300_000],"expected_revision":rev})).unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    let added: BTreeSet<String> = view(&s).tracks().iter().filter(|track| !prior_ids.contains(&track.id)).map(|track| track.id.to_string()).collect();
+    assert_eq!(added.len(), 3);
+    let mut widths: Vec<_> = view(&s).tracks().iter().map(|track| (track.start.y_nm, track.width_nm)).collect();
+    widths.sort_unstable();
+    assert_eq!(widths.into_iter().map(|(_, width)| width).collect::<Vec<_>>(), vec![300_000, 200_000, 300_000]);
+    let drc = view(&s).check_design(view(&s).effective_rules().values);
+    for violation in &drc.violations {
+        if matches!(violation.kind, Kind::Clearance | Kind::Short | Kind::EdgeClearance | Kind::OutsideBoard | Kind::TrackWidth) {
+            assert!(!violation.items.iter().any(|item| added.contains(item)), "{violation:?}");
+        }
+    }
+    let q = query(&s);
+    for decision in &q.exhaustive_pairs().decisions {
+        if decision.clearance_violation || decision.conflicting_nets {
+            let first = decision.first.map(|i| q.objects()[i].name.as_str()).unwrap_or("");
+            let second = q.objects()[decision.second].name.as_str();
+            assert!(!added.contains(first) && !added.contains(second), "{first} / {second}");
+        }
+    }
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // No narrowing when the class minimum >= requested width, class minimum exceeds the gap by
+    // 1 nm, the routed net's class clearance exceeds the gap, or a gap pad's class clearance does.
+    for (class_min, class_clearance, gap_pad_clearance, width) in [
+        (300_000, 25_000, None, 300_000),
+        (200_001, 25_000, None, 300_000),
+        (200_000, 25_001, None, 300_000),
+        (200_000, 25_000, Some(25_001), 300_000),
+    ] {
+        let (fixture, from, to) = classed_neck_down_board(150_000, 25_000, class_min, class_clearance, gap_pad_clearance);
+        let mut s = Session::default();
+        s.open_snapshot(fixture.snapshot().unwrap());
+        let rev = s.revision();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let layer = copper_layers(&s)[0];
+        let response = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":from,"to":to,"width_nm":width,"expected_revision":rev})).unwrap();
+        assert!(
+            response["route_plan"].get("narrowed").is_none(),
+            "class_min={class_min} class_clearance={class_clearance} gap_pad_clearance={gap_pad_clearance:?}: {response}"
+        );
+        assert_eq!(s.revision(), rev);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// An explicit mixed-width route must have one width per leg, a current revision, and widths
 /// at least the board minimum. Refusals leave the formerly empty editor history untouched.
 #[test]

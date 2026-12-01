@@ -54,7 +54,8 @@ adds no saved data and needs no format change.
 A straight walkaround approach through a gap between two opposing pads can use
 one narrower middle leg rather than detour. Both shoulders keep the requested
 width up to the last legal whole-nanometre point at each end. The middle uses
-an applicable minimum width only if all three legs pass the ordinary clearance,
+an applicable minimum width (the larger of the board minimum and the minimum of
+the net class the route's copper contacts) only if all three legs pass the ordinary clearance,
 connectivity and board-edge checks together. If those checks fail, walkaround
 tries its usual detour; it never reduces clearance. This does not apply to bent
 approaches, single obstacles, area rules or shove.
@@ -161,7 +162,10 @@ size changes, shared edits and project replacement revoke pending adoption.
 
 The canvas draws a narrowed leg at its planned width and reports that width in
 the route status. Backspace removes the generated split vertices together with
-the clicked vertex that introduced them. Validation extends the fixed vertices
+the clicked vertex that introduced them. Editor requests in every mode, including
+walkaround, now pass the gesture's adopted segments and vias as `fixed` copper,
+each segment at its captured width, so a continuation is planned against an
+earlier narrowed leg. Validation extends the fixed vertices
 with the current eligible plan and checks a pending via at the last adopted point. Returning to the fixed head can produce a
 one-point plan while an older, longer preview remains visible; that preview is
 display-only and does not determine the validated path or via location.
