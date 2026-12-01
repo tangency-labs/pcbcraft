@@ -451,31 +451,39 @@ impl Session {
             let old_texts = original.map_or(0, |original| original.texts.len());
             texts.extend(sheet.texts.iter().skip(old_texts).map(|note| json!({"sheet": sheet.sheet_name, "text": note.text})));
         }
+        let mut block_preview = json!({
+            "id": id,
+            "revision": version,
+            "name": name,
+            "references": references,
+            "labels": labels,
+            "ports": ports,
+            "sheets": sheets,
+            "texts": texts,
+            "counts": {
+                "symbols": symbols_added,
+                "wires": wires_added,
+                "junctions": junctions_added,
+                "net_labels": labels.len(),
+                "ports": ports.len(),
+                "sheets": sheets.len(),
+                "texts": texts.len(),
+            },
+        });
+        if params.get("dry_run").and_then(Value::as_bool) == Some(true)
+            && let Some(fields) = block_preview.as_object_mut()
+        {
+            fields.insert("electrical".into(), electrical::changes(&destination, &next)?);
+        }
         let preview = json!({
             "revision": self.revision(),
-            "block_preview": {
-                "id": id,
-                "revision": version,
-                "name": name,
-                "references": references,
-                "labels": labels,
-                "ports": ports,
-                "sheets": sheets,
-                "texts": texts,
-                "counts": {
-                    "symbols": symbols_added,
-                    "wires": wires_added,
-                    "junctions": junctions_added,
-                    "net_labels": labels.len(),
-                    "ports": ports.len(),
-                    "sheets": sheets.len(),
-                    "texts": texts.len(),
-                },
-            },
+            "block_preview": block_preview,
         });
         Ok((next, highest, preview))
     }
 }
+
+mod electrical;
 
 #[cfg(test)]
 mod tests;

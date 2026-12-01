@@ -3185,6 +3185,11 @@ fn reusable_block_commands_are_headless_only() {
     let preview = headless.call("engine.execute", plan.clone()).unwrap();
     assert_eq!(preview["block_preview"]["references"], json!(["R2"]));
     assert_eq!(preview["block_preview"]["name"], json!("Spare resistor"));
+    assert_eq!(preview["block_preview"]["electrical"]["wires"], json!([]));
+    assert_eq!(preview["block_preview"]["electrical"]["nets"], json!([]));
+    assert_eq!(preview["block_preview"]["electrical"]["sheet_symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["block_preview"]["electrical"]["sheet_symbols"][0]["parent_sheet"], json!("Main"));
+    assert_eq!(preview["block_preview"]["electrical"]["sheet_symbols"][0]["pins"], json!([]));
     assert_eq!(preview["revision"], revision);
     let mut insert = plan.clone();
     insert["params"]["dry_run"] = json!(false);
