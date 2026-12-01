@@ -116,7 +116,7 @@ fn read(path: &std::path::Path) -> Result<Item, String> {
     }
     let mut bytes = Vec::new();
     file.by_ref().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Item::decode(&bytes)
+    Item::decode_file(&bytes)
 }
 
 /// Publish only to a new name. Atomic no-clobber publication protects source definitions and
@@ -196,7 +196,7 @@ async fn web(save: Option<(u64, Arc<Item>, bool)>, picker: Option<js_sys::Promis
     if bytes.length() as usize > MAX_BYTES {
         return Err("Library item exceeds 1 MiB.".into());
     }
-    Item::decode(&bytes.to_vec()).map(|item| Outcome::Opened(Box::new(item)))
+    Item::decode_file(&bytes.to_vec()).map(|item| Outcome::Opened(Box::new(item)))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -726,8 +726,10 @@ fn pours_leave_drills_and_other_layers_unchanged() {
     assert!(zoned.iter().any(|o| o.name.ends_with("-PTH.drl") && o.contents.contains("T1C")), "the via is drilled");
 }
 
-/// SHA-256 of every output of `plain_board()` exported by upstream main af0c6376, before pours.
-const MAIN_PLAIN_BOARD_SHA256: &str = "af33801abdbe146c418a7c6c2d466df6566cac973c36cd341278b88006dc16d8";
+/// SHA-256 of every output of `plain_board()` exported by upstream main af0c6376, before pours,
+/// updated for #613: silkscreen strokes are written as continuous polylines. That drops repeated
+/// moves from `Silkscreen_Top.gbr` but draws the same 261 strokes with the same apertures.
+const MAIN_PLAIN_BOARD_SHA256: &str = "40104b0884b2824f419b97a57d4a20b23db7478e8d4d68657f2012a04eb7e63b";
 
 /// The standard routed fixture with its rectangular outline and no zones or tracks.
 fn plain_board() -> Session {

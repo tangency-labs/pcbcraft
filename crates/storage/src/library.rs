@@ -9,6 +9,10 @@ use std::{
 pub mod deletion;
 pub mod publishing;
 
+/// Shown when a chosen folder has no `library.json`, instead of the operating system's
+/// file-not-found text, so the reader learns what a library folder needs and how to make one.
+pub const NOT_A_LIBRARY: &str = "This folder is not a PCBcraft library: it has no library.json. Choose the folder that contains library.json, or create a library with New → Library.";
+
 /// Read only library.json and flat native item directories. Symlinks and special
 /// files are refused. Bad item files become individual diagnostics; a bad manifest or source
 /// exceeding aggregate bounds fails without returning a partial snapshot. No locks or writes occur.
@@ -32,6 +36,7 @@ pub fn documents_for_check(root: &Path, cancel: &AtomicBool) -> Result<Documents
 }
 
 /// Retain bounded original text without re-encoding prior revisions.
+/// A folder without `library.json` fails with [`NOT_A_LIBRARY`]; other read errors keep their detail.
 fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
     read_documents_with(root, &|| Ok(()))
 }
@@ -44,7 +49,11 @@ fn read_documents_with(root: &Path, checkpoint: &impl Fn() -> Result<(), String>
         return Err("Library source must be a directory, not a symlink or special file".into());
     }
     let mut documents = Documents::new();
-    documents.insert("library.json".into(), read_file(&root.join("library.json"))?);
+    let manifest = root.join("library.json");
+    if matches!(fs::symlink_metadata(&manifest), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Err(NOT_A_LIBRARY.into());
+    }
+    documents.insert("library.json".into(), read_file(&manifest)?);
     let mut problems = recovery_problems(root, checkpoint)?;
     let mut total = documents["library.json"].len();
     let mut count = 1;
@@ -171,6 +180,17 @@ mod tests {
         let source = load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-library"))).unwrap();
         assert!(source.problems().is_empty());
         assert_eq!(source.items().len(), 2);
+    }
+
+    /// A folder without library.json is named as not being a library, with the way to make one,
+    /// instead of the operating system's file-not-found text (#615). A library.json that exists
+    /// but cannot be read as a file keeps its specific diagnostic.
+    #[test]
+    fn folder_without_manifest_says_it_is_not_a_library() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), NOT_A_LIBRARY);
+        fs::create_dir(root.path().join("library.json")).unwrap();
+        assert_eq!(load(root.path()).unwrap_err(), "Not a regular file (symlinks and special files are unsupported)");
     }
 
     /// An original source reuses our licensed starter geometry under a different library identity.

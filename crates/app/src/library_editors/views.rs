@@ -218,7 +218,18 @@ impl PcbApp {
     }
     /// A completed import opens in its initiating pane, or the surviving main host if that
     /// pane was closed. It never replaces another definition's session or unsaved fields.
+    /// A failed open becomes the shell message, so it shows in any workspace, including the
+    /// schematic or board from which Libraries > Open was started. The next save, export,
+    /// open or publication result clears that message again, so the newer library notice is not hidden by it.
     pub(crate) fn adopt_opened_library(&mut self, ctx: &Context) {
+        if let Some(error) = self.library_editors.take_failed_open() {
+            self.library_editors.shown_open_error = Some(error.clone());
+            self.message = Some(error);
+        } else if self.library_editors.take_notice_written()
+            && self.library_editors.shown_open_error.take().is_some_and(|shown| self.message.as_ref() == Some(&shown))
+        {
+            self.message = None;
+        }
         if let Some(id) = self.library_editors.pending_document.take() {
             if let Some(view) = self.library_editors.open_target.take()
                 && let Some(host) = self.views.owner(view)

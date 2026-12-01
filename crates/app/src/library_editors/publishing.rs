@@ -613,7 +613,9 @@ impl PcbApp {
     }
 
     /// Adopt only durably confirmed snapshots. Refresh failures are separate and never cause a
-    /// second publication; newer edits and project history remain untouched.
+    /// second publication; newer edits and project history remain untouched. Every completion
+    /// except a cancellation, including a stopped publisher, marks its notice as written, so the
+    /// same frame's `adopt_opened_library` clears an open error the shell is still showing.
     pub(crate) fn poll_library_publication(&mut self, ctx: &Context) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -644,14 +646,19 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
+                    self.library_editors.notice_written = true;
                     self.library_editors.notice =
                         Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
                     return;
                 }
             };
             self.library_editors.publisher.pending = None;
+            // Like a save or export result, the publication outcome replaces a shown open error
+            // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
+            self.library_editors.notice_written = true;
             self.library_editors.notice = Some(match result {
                 Ok(Completion::Cancelled(return_to)) => {
+                    self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
                     if let Some(draft) = return_to {
                         self.resume_library_publish(draft);
