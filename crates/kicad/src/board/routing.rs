@@ -55,6 +55,12 @@ impl Routes {
             {
                 return Err(bad("per-layer via copper is unsupported"));
             }
+            if ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"]
+                .iter()
+                .any(|key| node.flag(key) || node.child(key).is_some())
+            {
+                return Err(bad("via post-machining is unsupported"));
+            }
             if ["covering", "plugging", "capping", "filling"].iter().any(|key| {
                 node.child(key).is_some_and(|setting| setting.args().iter().any(|entry| entry.word() == Some("yes") || entry.text(0) == Some("yes")))
             }) {

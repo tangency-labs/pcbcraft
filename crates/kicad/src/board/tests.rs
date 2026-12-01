@@ -181,6 +181,14 @@ fn reads_legacy_and_inline_route_nets() {
 /// Incomplete or unsupported routing must retain its source address in the diagnostic.
 #[test]
 fn refuses_invalid_routing_at_its_record() {
+    for field in ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"] {
+        let board = format!(
+            r#"(kicad_pcb (version 20260206)
+            (via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) ({field})))"#
+        );
+        let error = read_board(&board).unwrap_err().to_string();
+        assert!(error.contains("routing record 1") && error.contains("post-machining"), "{error}");
+    }
     for (record, cause) in [
         (r#"(segment (start 1 2) (end 3 4) (width 0.2) (width 0.3) (layer "F.Cu"))"#, "width"),
         (r#"(arc (start 1 2) (end 3 4) (width 0.2) (layer "F.Cu"))"#, "mid"),
@@ -190,6 +198,18 @@ fn refuses_invalid_routing_at_its_record() {
         let error = read_board(&format!("(kicad_pcb (version 20260206) {record})")).unwrap_err().to_string();
         assert!(error.contains("routing record 1") && error.contains(cause), "{error}");
     }
+}
+
+#[test]
+fn omitted_silkscreen_styles_do_not_consume_supported_polygon_capacity() {
+    let polygon = r#"(gr_poly (pts (xy 0 0) (xy 1 0) (xy 0 1))
+        (stroke (width 0.1) (type solid)) (fill yes) (layer "F.SilkS"))"#;
+    let full = polygon.repeat(512);
+    let dashed = polygon.replace("type solid", "type dash");
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {full}{dashed})")).unwrap();
+    assert_eq!(board.silk_polygons.len(), 512);
+    assert!(board.notes.iter().any(|(note, count)| note.contains("unsupported source geometry or style") && count == 1));
+    assert!(matches!(read_board(&format!("(kicad_pcb (version 20260206) {full}{polygon})")), Err(Error::TooLarge(_))));
 }
 
 /// Select board-level outline records and reject unsupported shapes even on otherwise valid boards.

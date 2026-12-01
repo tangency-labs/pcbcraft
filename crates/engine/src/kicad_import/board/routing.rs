@@ -65,10 +65,19 @@ pub(super) fn import<'a>(
             }
             RouteGeometry::Arc { layer: name, width_nm, start, mid, end } => {
                 let (start, mid, end) = (to_point(*start), to_point(*mid), to_point(*end));
-                let (center, direction) = circle(start, mid, end).map_err(bad)?;
-                let arc = ArcTrack { id, layer: layer(name)?, width_nm: *width_nm, center, start, end, direction };
-                arc.validate().map_err(|why| bad(&why))?;
-                ArcTrack { end: mid, ..arc.clone() }.validate().map_err(|_| bad("the midpoint does not fit the native circle within 1 nm"))?;
+                let (offset, direction) = circumcenter(start, mid, end).map_err(bad)?;
+                let layer = layer(name)?;
+                let [xs, ys] = offset.map(|delta| {
+                    let nearest = delta.round();
+                    let other = if nearest == delta.floor() { delta.ceil() } else { delta.floor() };
+                    [nearest, other]
+                });
+                let arc = xs
+                    .into_iter()
+                    .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
+                    .map(|center| ArcTrack { id, layer, width_nm: *width_nm, center, start, end, direction })
+                    .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
+                    .ok_or_else(|| bad("no native circle fits the endpoints and midpoint within 1 nm at a supported width"))?;
                 if route.locked {
                     report.note("circular track lock left out");
                 }
@@ -120,16 +129,14 @@ fn verify_contacts<'a>(
     let copper = view.copper().map_err(CommandError::InvalidParams)?;
     let mut pads = BTreeMap::<_, BTreeSet<_>>::new();
     for (pad, &island) in &copper.pads {
-        if let Some(&net) = pad_nets.get(pad) {
-            pads.entry(island).or_default().insert(net);
-        }
+        pads.entry(island).or_default().insert(pad_nets.get(pad).copied());
     }
     let mut seen = BTreeMap::new();
     let mut detached = BTreeMap::<_, (SourceNet<'_>, usize)>::new();
     for &(route, id, net) in routes {
         let island = copper.island_for(&id).ok_or_else(|| routing_error(route, "missing native copper island"))?;
         if seen.insert(island, net).is_some_and(|previous| previous != net)
-            || pads.get(&island).is_some_and(|contacts| contacts.len() != 1 || !net.is_some_and(|net| contacts.contains(&net)))
+            || pads.get(&island).is_some_and(|contacts| contacts.len() != 1 || !contacts.contains(&net))
         {
             return Err(routing_error(route, "connected copper disagrees with KiCad net membership"));
         }
@@ -177,6 +184,15 @@ fn verify_contacts<'a>(
 
 /// Recover the circular center relative to the start while preserving the midpoint's sweep.
 pub(super) fn circle(start: Point, mid: Point, end: Point) -> Result<(Point, Direction), &'static str> {
+    let (offset, direction) = circumcenter(start, mid, end)?;
+    Ok((offset_center(start, offset.map(f64::round)), direction))
+}
+
+fn offset_center(start: Point, [x, y]: [f64; 2]) -> Point {
+    Point { x_nm: start.x_nm.saturating_add(x as i64), y_nm: start.y_nm.saturating_add(y as i64) }
+}
+
+fn circumcenter(start: Point, mid: Point, end: Point) -> Result<([f64; 2], Direction), &'static str> {
     if [start, mid, end].iter().any(|point| !crate::wire::valid_point(point)) {
         return Err("arc coordinates are outside native bounds");
     }
@@ -187,13 +203,9 @@ pub(super) fn circle(start: Point, mid: Point, end: Point) -> Result<(Point, Dir
         return Err("arc requires three distinct, non-collinear points");
     }
     let (m2, e2) = (mx * mx + my * my, ex * ex + ey * ey);
-    let offset = |numerator| {
-        let delta = numerator as f64 / det as f64;
-        delta.round() as i64
-    };
-    let center = Point { x_nm: start.x_nm.saturating_add(offset(m2 * ey - e2 * my)), y_nm: start.y_nm.saturating_add(offset(e2 * mx - m2 * ex)) };
+    let offset = [(m2 * ey - e2 * my) as f64 / det as f64, (e2 * mx - m2 * ex) as f64 / det as f64];
     let direction = if det > 0 { Direction::Clockwise } else { Direction::Counterclockwise };
-    Ok((center, direction))
+    Ok((offset, direction))
 }
 
 /// Format a source address that still works on KiCad files without UUIDs.

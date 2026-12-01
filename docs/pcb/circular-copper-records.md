@@ -58,8 +58,9 @@ Via inspection resolves derived `net` and
 `assignment_mode` and registry `net_state`.
 
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
-pan, zoom, Fit, and layer visibility. Canvas picking and editing remain
-unavailable while any arc exists. Clearance queries, route-rule contact queries,
+pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
+intents, PCB Layout shows an unsupported-geometry notice in place of the canvas.
+Canvas picking and editing remain unavailable while any arc exists. Clearance queries, route-rule contact queries,
 route planning, copper preparation, group transforms, clipboard
 capture/paste and fabrication refuse instead of omitting arcs or treating their
 endpoints as a straight segment. Session DRC refuses; the direct board-view

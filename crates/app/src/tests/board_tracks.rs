@@ -5026,10 +5026,31 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     h.run();
     let has_mesh = |h: &Harness<'_, PcbApp>| {
         let projected = polygon.map(|point| at(h, point));
+        let ink = at(h, Point { x_nm: 3_100_000, y_nm: 400_000 });
+        let notch = at(h, Point { x_nm: 1_700_000, y_nm: 1_300_000 });
         h.output().shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.indices.len() == 12
-            && mesh.vertices.len() == projected.len()
-            && mesh.vertices.iter().zip(projected).all(|(vertex, point)| vertex.pos.distance(point) < 0.001))
+            let egui::Shape::Mesh(mesh) = &shape.shape else { return false };
+            if mesh.indices.len() != 12
+                || mesh.vertices.len() != projected.len()
+                || !mesh.vertices.iter().zip(projected).all(|(vertex, point)| vertex.pos.distance(point) < 0.001)
+            {
+                return false;
+            }
+            let covers = |point| {
+                mesh.indices.chunks_exact(3).any(|triangle| {
+                    let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| mesh.vertices[i as usize].pos);
+                    let side = |p: egui::Pos2, q: egui::Pos2| {
+                        let edge = q - p;
+                        let offset: egui::Vec2 = point - p;
+                        edge.x * offset.y - edge.y * offset.x
+                    };
+                    let sides = [side(a, b), side(b, c), side(c, a)];
+                    sides.iter().all(|&s| s >= 0.) || sides.iter().all(|&s| s <= 0.)
+                })
+            };
+            assert!(covers(ink));
+            assert!(!covers(notch));
+            true
         })
     };
     assert!(has_mesh(&h));

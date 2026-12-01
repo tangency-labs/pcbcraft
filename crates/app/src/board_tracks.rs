@@ -1398,8 +1398,45 @@ fn layer_color(view: BoardView<'_>, appearance: &Appearance, layer: &str) -> egu
         .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |record| appearance.color(view, record))
 }
 
-/// Project a circular track into a bounded screen path. Sampling affects paint only; the
-/// native contact and clearance queries continue to use the exact circle.
+/// Find the parts of a screen-space circle sweep inside the stroke-expanded viewport.
+fn visible_arc_ranges(center: Pos2, radius: f64, start: f64, sweep: f64, rect: Rect) -> Vec<[f64; 2]> {
+    use std::f64::consts::{PI, TAU};
+
+    let mut cuts = vec![0., sweep.abs()];
+    let mut add = |angle: f64| {
+        let progress = ((angle - start) * sweep.signum()).rem_euclid(TAU);
+        if progress > 0. && progress < sweep.abs() {
+            cuts.push(progress);
+        }
+    };
+    let relative = |edge: f32, origin: f32| (f64::from(edge) - f64::from(origin)) / radius;
+    for x in [rect.left(), rect.right()] {
+        let cosine = relative(x, center.x);
+        if (-1. ..=1.).contains(&cosine) {
+            add(cosine.acos());
+            add(-cosine.acos());
+        }
+    }
+    for y in [rect.top(), rect.bottom()] {
+        let sine = relative(y, center.y);
+        if (-1. ..=1.).contains(&sine) {
+            add(sine.asin());
+            add(PI - sine.asin());
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    cuts.windows(2)
+        .filter_map(|pair| {
+            let [a, b] = [pair[0], pair[1]];
+            let angle = start + (a + b) / 2. * sweep.signum();
+            let point = egui::pos2((f64::from(center.x) + radius * angle.cos()) as f32, (f64::from(center.y) + radius * angle.sin()) as f32);
+            rect.contains(point).then_some([a, b])
+        })
+        .collect()
+}
+
+/// Sample visible parts only. The native contact and clearance queries use the exact circle.
 fn paint_arc(
     painter: &egui::Painter,
     camera: &Camera,
@@ -1408,36 +1445,55 @@ fn paint_arc(
     color: egui::Color32,
     labels: &mut pcbcraft_chrome::board::TrackLabels,
 ) {
+    const MAX_PIECES: usize = 256;
     let Ok(geometry) = ArcGeometry::from_track(arc) else { return };
-    let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let radius = geometry.radius() * f64::from(scale);
+    let width = (arc.width_nm as f32 * scale).max(1.);
+    let visible = rect.expand(width / 2. + 1.);
     let [left, top, right, bottom] = geometry.bounds();
-    if !rect.intersects(Rect::from_two_pos(screen(left, top), screen(right, bottom)).expand(1.)) {
+    let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+    if !visible.intersects(Rect::from_two_pos(screen(left, top), screen(right, bottom))) {
         return;
     }
-    let radius = f64::from(width_px(camera, rect, geometry.radius().round() as i64)).max(1.);
-    // Keep the chord's sagitta below half a screen point at the current scale, with a fixed cap.
-    let step = (2. * (1. - 0.5 / radius).acos()).min(std::f64::consts::FRAC_PI_4);
-    let pieces = ((geometry.sweep() / step).ceil() as usize).clamp(1, 256);
+    let start_angle = geometry.start_angle();
     let sweep = match geometry.direction() {
         Direction::Clockwise => geometry.sweep(),
         Direction::Counterclockwise => -geometry.sweep(),
     };
-    let mut points = Vec::with_capacity(pieces + 1);
+    let (screen_angle, screen_sweep) = if camera.mirrored() { (std::f64::consts::PI - start_angle, -sweep) } else { (start_angle, sweep) };
+    let ranges = visible_arc_ranges(camera.screen(arc.center, rect), radius, screen_angle, screen_sweep, visible);
+    let arc_length: f64 = ranges.iter().map(|[a, b]| b - a).sum();
+    let sagitta_step = (2. * (1. - 0.5 / radius.max(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
+    let step = sagitta_step.max(arc_length / (MAX_PIECES + 1 - ranges.len()) as f64);
+    let mut budget = MAX_PIECES;
     let start = camera.screen(arc.start, rect);
     let end = camera.screen(arc.end, rect);
-    points.push(start);
-    for index in 1..pieces {
-        let (x, y) = geometry.point_at_angle(geometry.start_angle() + sweep * index as f64 / pieces as f64);
-        points.push(screen(x, y));
+    for (index, &[a, b]) in ranges.iter().enumerate() {
+        let reserve = ranges.len() - index - 1;
+        let pieces = (((b - a) / step).ceil() as usize).clamp(1, budget - reserve);
+        budget -= pieces;
+        let points: Vec<_> = (0..=pieces)
+            .map(|i| {
+                if i == 0 && a == 0. {
+                    start
+                } else if i == pieces && b == geometry.sweep() {
+                    end
+                } else {
+                    let progress = a + (b - a) * i as f64 / pieces as f64;
+                    let (x, y) = geometry.point_at_angle(start_angle + sweep.signum() * progress);
+                    screen(x, y)
+                }
+            })
+            .collect();
+        for leg in points.windows(2) {
+            labels.cover_track([leg[0], leg[1]], width);
+        }
+        painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
     }
-    points.push(end);
-    let width = width_px(camera, rect, arc.width_nm).max(1.);
-    for leg in points.windows(2) {
-        labels.cover_track([leg[0], leg[1]], width);
+    for endpoint in [start, end].into_iter().filter(|&point| visible.contains(point)) {
+        painter.circle_filled(endpoint, width / 2., color);
     }
-    painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
-    painter.circle_filled(start, width / 2., color);
-    painter.circle_filled(end, width / 2., color);
 }
 
 /// Paint visible tracks with round ends at their physical width and draw the active layer above
@@ -1757,6 +1813,20 @@ pub(super) fn paint_draft(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn large_arc_clips_to_visible_sweep_in_both_directions() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let rect = Rect::from_min_max(egui::pos2(-2., 0.), egui::pos2(400., 400.));
+        let center = egui::pos2(-1_000_000., 200.);
+        for direction in [1., -1.] {
+            let ranges = visible_arc_ranges(center, 1_000_000., -direction * FRAC_PI_2, direction * PI, rect);
+            let [[start, end]] = ranges.as_slice() else { panic!("expected one visible arc interval") };
+            assert!(start < &FRAC_PI_2 && end > &FRAC_PI_2);
+            assert!(end - start < 0.001);
+        }
+        assert!(visible_arc_ranges(center, 1_000_000., FRAC_PI_2, PI, rect).is_empty());
+    }
 
     /// The frame keeper must not probe a disabled kind or scan an enabled kind's sorted slice.
     #[test]

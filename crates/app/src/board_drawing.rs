@@ -568,10 +568,12 @@ pub(super) fn paint(
         if state.zone {
             pcbcraft_chrome::board::zone_hatch(painter, &screen, color);
         }
+        let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
         let mut filled = false;
         if drawing.filled {
             visible_fills.insert(drawing.id);
-            if rect.intersects(Rect::from_points(&screen)) {
+            let bounds = Rect::from_points(&screen);
+            if rect.intersects(bounds) {
                 use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
                 let cache = state.filled_meshes.entry(drawing.id).or_insert_with(|| FilledMesh { points: Vec::new(), faces: Vec::new() });
                 if cache.points != drawing.points {
@@ -589,20 +591,12 @@ pub(super) fn paint(
                     painter.add(egui::Shape::mesh(mesh));
                     filled = true;
                 }
-            } else {
+            } else if !stroke.is_some_and(|width| rect.intersects(bounds.expand(width.max(1.) / 2. + 2.))) {
                 continue;
             }
         }
-        if !filled || drawing.stroke_nm.is_some() {
-            pcbcraft_chrome::board::drawing(
-                painter,
-                screen,
-                drawing.closed,
-                drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
-                selected,
-                false,
-                color,
-            );
+        if !filled || stroke.is_some() {
+            pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
         } else if selected {
             pcbcraft_chrome::board::drawing_vertices(painter, screen);
         }

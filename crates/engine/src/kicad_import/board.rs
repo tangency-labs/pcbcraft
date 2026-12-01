@@ -520,6 +520,7 @@ mod tests {
     fn routed_copper_refuses_conflicts_and_invalid_records() {
         let fresh = || super::super::import(SCHEMATIC, "Routed divider").unwrap();
         for (source, diagnostic) in [
+            (ROUTED_BOARD.replace("(at 0 -4)", "(at 0 0)"), "net membership"),
             (ROUTED_BOARD.replace("(layer \"B.Cu\") (net \"joined\")", "(layer \"B.Cu\") (net \"other\")"), "net membership"),
             (ROUTED_BOARD.replace("(mid 11 9)", "(mid 11 10)"), "non-collinear"),
             (ROUTED_BOARD.replace("(layers \"F.Cu\" \"B.Cu\") (net \"joined\")", "(layers \"F.Cu\" \"In1.Cu\") (net \"joined\")"), "must span"),
@@ -531,6 +532,19 @@ mod tests {
         let loose = ROUTED_BOARD.replace("(layer \"In1.Cu\") (net 0)", "(layer \"In1.Cu\") (net 3)");
         let result = import(fresh(), &loose).unwrap();
         assert!(result.report.notes().any(|(note, count)| note.contains("without recoverable net intent") && count == 1));
+    }
+
+    #[test]
+    fn routed_arc_uses_a_nearby_integer_center_when_rounding_misses() {
+        let source = format!(
+            r#"{} (arc (start 5 5) (mid -4.999999 5) (end -4.999999 -4.999999)
+            (width 0.2) (layer "In2.Cu") (net 0)))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let converted = import(super::super::import(SCHEMATIC, "Rounded arc center").unwrap(), &source).unwrap();
+        let view = converted.project.boards().next().unwrap();
+        let arc = view.arc_tracks().iter().find(|arc| arc.start.x_nm == 5_000_000).unwrap();
+        assert!(matches!((arc.center.x_nm, arc.center.y_nm), (0, 1) | (1, 0)));
     }
 
     /// An island that relies on a detached via can carry its verified schematic net after save.

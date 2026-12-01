@@ -218,10 +218,10 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
             }
             _ if let Some(bottom) = silkscreen::face(&item) => match item.head() {
                 Some("gr_poly") => {
-                    if silk_polygons.len() == 512 {
-                        return Err(Error::TooLarge("the board has more than 512 supported silkscreen polygons".into()));
-                    }
                     if let Some(polygon) = silkscreen::polygon(&item, bottom) {
+                        if silk_polygons.len() == 512 {
+                            return Err(Error::TooLarge("the board has more than 512 supported silkscreen polygons".into()));
+                        }
                         silk_polygons.push(polygon);
                     } else {
                         notes.add("board silkscreen polygon uses unsupported source geometry or style");
