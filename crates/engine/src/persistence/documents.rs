@@ -2747,7 +2747,8 @@ impl DocumentsEncoder {
                     }
                 }
                 BOARD_RELATIONS => {
-                    if let Some(relation) = self.project.board.relations.as_ref().and_then(|relations| relations.relations.get(self.cursor as usize)) {
+                    if let Some(relation) = self.project.board.relations.as_ref().and_then(|relations| relations.relations.get(self.cursor as usize))
+                    {
                         record(&mut self.bytes, &mut self.first, relation)?;
                         self.cursor += 1;
                     } else {
@@ -3596,5 +3597,90 @@ mod tests {
             true
         });
         assert!(checked, "the empty baseline must start emitting within the step bound");
+    }
+
+    /// Each board relation consumes one encoder step and counts against the board limit before phase 34.
+    #[test]
+    fn incomplete_relations_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for x in [0_i64, 10_000_000] {
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let id = *session.project().unwrap().components.keys().next_back().unwrap();
+            let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    crate::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "library": def.library,
+                        "definition": def.id,
+                        "definition_revision": def.revision,
+                        "mapping": {"1": "1", "2": "2"},
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "x_nm": x + 3_000_000,
+                        "y_nm": 2_000_000 + x / 2,
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+        }
+        let fp = |session: &mut Session, index| {
+            let id = session.project().unwrap().board.footprints()[index].id;
+            let features = session.execute(crate::board::relations::commands::FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
+            features["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| (item["reference"]["tag"] == "fp.origin").then(|| item["reference"].clone()))
+                .unwrap()
+        };
+        let first_fp = fp(&mut session, 0);
+        let second_fp = fp(&mut session, 1);
+        for kind in ["horizontal", "vertical"] {
+            session
+                .execute(
+                    crate::board::relations::commands::ADD,
+                    &json!({"expected_revision": session.revision(), "relation": {"kind": kind, "refs": [first_fp, second_fp]}}),
+                )
+                .unwrap();
+        }
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.board.relations.as_ref().unwrap().relations.len(), 2);
+
+        let at_relations = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == super::BOARD_RELATIONS {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, super::BOARD_RELATIONS);
+            encoder
+        };
+        let mut reference = at_relations();
+        let mut fits = at_relations();
+        let mut too_large = at_relations();
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS, "second relation must still be pending");
+        let written = reference.bytes.len();
+        assert!(fits.step_records(1, written).unwrap().is_none());
+        assert_eq!(fits.bytes, reference.bytes);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        assert!(too_large.size_limit_exceeded);
+        assert_eq!(too_large.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, 34);
     }
 }
