@@ -501,7 +501,7 @@ fn app_settings_save_retains_palette_without_writing_engineering_data() {
 
 /// Body and reference selection lighten each configured layer, including fixed silk and generated letters.
 #[test]
-fn footprint_selection_preserves_custom_copper_and_silkscreen_colors() {
+fn footprint_and_reference_selection_preserve_custom_copper_and_silkscreen_colors() {
     let mut h = board();
     let view = h.state().views.active.id();
     let copper = egui::Color32::from_rgb(160, 32, 48);
