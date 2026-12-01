@@ -1067,9 +1067,17 @@ fn named_board_actions_refill_zones() {
                 click_handle(&mut h, "toolbar:Board:Pour copper");
             }
 
-            let project = h.state().session.project().unwrap();
-            let (new_generation, fill) = project.board_view(target).unwrap().completed_zone_fill().unwrap();
-            assert_ne!(generation, new_generation);
+            // The input job retires before the background fill is necessarily published.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let fill = loop {
+                let project = h.state().session.project().unwrap();
+                if let Some((_, fill)) = project.board_view(target).unwrap().completed_zone_fill().filter(|(current, _)| *current != generation) {
+                    break fill;
+                }
+                assert!(Instant::now() < deadline, "Pour copper did not publish a new fill generation");
+                tick(&mut h);
+                std::thread::sleep(Duration::from_millis(2));
+            };
             assert!(fill.zones.iter().any(|zone| zone.islands.iter().any(|island| !island.mesh.triangles.is_empty())));
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -1985,12 +1993,23 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
         if !compact && width == 1600. {
             let component = h.state().session.project().unwrap().components().find(|component| component.part.is_some()).unwrap().id().to_owned();
-            let scope = format!("native_part_properties:{view}:{component}:requirement:pcbcraft:resistance");
+            let scope = format!("native_part_properties:{view}:{component}");
             h.state_mut().begin_native_part_properties(component);
             h.run();
-            click_handle(&mut h, &format!("{scope}:operator"));
-            click_handle(&mut h, &format!("{scope}:operator:exact"));
-            click_handle(&mut h, &format!("{scope}:value:0"));
+            let package = format!("{scope}:package");
+            click_handle(&mut h, &package);
+            click_handle(&mut h, &format!("{package}:unassigned"));
+            click_handle(&mut h, &package);
+            click_handle(&mut h, &format!("{package}:{}", json!("0603")));
+            let manufacturer = format!("{scope}:manufacturer");
+            click_handle(&mut h, &manufacturer);
+            click_handle(&mut h, &format!("{manufacturer}:generic"));
+            click_handle(&mut h, &manufacturer);
+            click_handle(&mut h, &format!("{manufacturer}:{}", json!(["parts-demo", "test-resistor-100m", 1])));
+            let resistance = format!("{scope}:requirement:pcbcraft:resistance");
+            click_handle(&mut h, &format!("{resistance}:operator"));
+            click_handle(&mut h, &format!("{resistance}:operator:exact"));
+            click_handle(&mut h, &format!("{resistance}:value:0"));
             click_handle(&mut h, "native_part_selection:cancel");
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
         }
