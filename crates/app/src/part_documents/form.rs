@@ -124,8 +124,8 @@ impl PcbApp {
                         }
                     }
                     Record::Orderable(part) => {
-                        // Never show a published observation beside an edited manufacturer or MPN.
-                        if !doc.session.dirty() {
+                        // Never show a published observation beside an edited manufacturer, MPN or unapplied field.
+                        if !doc.dirty() {
                             crate::properties::supply_snapshot::show(ui, &self.session, Some(&part.reference()));
                         }
                         properties::text(ui, "Name", &mut part.name);

@@ -135,20 +135,34 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
 
     app.session.set_supply_fixtures(Some(BTreeMap::new())).unwrap();
     let observation = Snapshot::new("2026-11-12", "Illustrative stockroom", Some("USD 0.25"), Some(0), Some("Active")).unwrap();
+    let partial = Snapshot::new("2026-11-12", "Illustrative stockroom", None, Some(0), None).unwrap();
     let expected = ["USD 0.25", "0", "Active"].map(|row| format!("{row} · 2026-11-12 · Illustrative stockroom (synthetic fixture)"));
-    let mut h =
-        Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    // The form renders outside `app.frame`, so install the interface fonts the frame would.
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200., 900.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
     h.run();
     assert!(h.query_all_by_label("No supply data").next().is_none());
     crate::tests::click(&mut h, "Supply snapshot");
     h.get_by_label("No supply data");
-    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact, observation)]))).unwrap();
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), partial)]))).unwrap();
+    h.run();
+    h.get_by_label(&expected[1]);
+    assert_eq!(h.query_all_by_label("Unknown").count(), 2);
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), observation.clone())]))).unwrap();
     h.run();
     for label in &expected {
         h.get_by_label(label);
     }
     assert_eq!(h.state().library_editors.parts[&orderable].session.revision(), doc_revision);
     assert!(!h.state().library_editors.parts[&orderable].dirty());
+    h.state_mut().library_editors.parts.get_mut(&orderable).unwrap().pending.insert("spec:temp".into(), "pending".into());
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
+    h.state_mut().library_editors.parts.get_mut(&orderable).unwrap().pending.clear();
+    h.run();
+    h.get_by_label("Supply snapshot");
 
     let app = std::mem::take(h.state_mut());
     let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
@@ -170,6 +184,28 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(!h.state().files.dirty(&h.state().session));
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+    assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+    for (path, bytes) in &files {
+        assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    }
+    h.state_mut().session.set_supply_fixtures(None).unwrap();
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
+    assert!(h.state().session.inspect()["project"]["components"][0].get("supply_snapshot").is_none());
+
+    // An edited orderable draft hides the published observation without rewriting files.
+    let mut app = std::mem::take(h.state_mut());
+    app.session.set_supply_fixtures(Some(BTreeMap::from([(exact, observation)]))).unwrap();
+    let mut edited = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut edited else { panic!() };
+    m.mpn = "FIXTURE-002".into();
+    app.replace_part_document(orderable, doc_revision, edited).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200., 900.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
     assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
     for (path, bytes) in files {
         assert_eq!(std::fs::read(path).unwrap(), bytes);

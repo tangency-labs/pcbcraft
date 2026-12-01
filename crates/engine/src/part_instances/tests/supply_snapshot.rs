@@ -18,6 +18,12 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
     let components = |session: &Session| session.inspect()["project"]["components"].clone();
     assert!(components(&session)[0].get("supply_snapshot").is_none());
     let newer = Reference { revision: exact.revision + 1, ..exact.clone() };
+    let partial = Snapshot::new("2026-11-12", "Test supplier", None, Some(0), None).unwrap();
+    session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), partial)]))).unwrap();
+    assert_eq!(
+        components(&session)[0]["supply_snapshot"],
+        json!({"date":"2026-11-12","source":"Test supplier","price":null,"stock":0,"lifecycle":null})
+    );
     let data = Snapshot::new("2026-11-12", "Test supplier", Some("USD 0.25"), Some(0), Some("Active")).unwrap();
     session.set_supply_fixtures(Some(BTreeMap::from([(newer, data.clone())]))).unwrap();
     assert!(components(&session)[0].get("supply_snapshot").unwrap().is_null());
@@ -46,10 +52,29 @@ fn fixture_observations_do_not_change_authored_bytes_or_history() {
 /// Missing provenance and impossible dates cannot reach either inspection or properties.
 #[test]
 fn undated_and_unattributed_observations_are_refused() {
-    for date in ["", "2026-2-03", "2026-02-29", "2028-04-31", "0000-03-01", "２０-12-01"] {
+    for date in ["", "2026-2-03", "2026-02-29", "1900-02-29", "2028-04-31", "0000-03-01", "2026-00-10", "2026-13-01", "2026-01-00", "２０-12-01"] {
         assert_eq!(Snapshot::new(date, "Fixture", None, Some(0), None).unwrap_err(), "Supply fixtures require a date in YYYY-MM-DD form.");
     }
     assert!(Snapshot::new("2028-02-29", "Fixture", None, Some(0), None).is_ok());
-    assert_eq!(Snapshot::new("2028-02-29", "  ", None, Some(0), None).unwrap_err(), "Supply fixture text must contain 1–120 printable characters.");
+    assert!(Snapshot::new("2000-02-29", "Fixture", None, Some(0), None).is_ok());
+    let limit = "x".repeat(120);
+    let over = "x".repeat(121);
+    assert!(Snapshot::new("2028-02-29", &limit, Some(&limit), Some(0), Some(&limit)).is_ok());
+    for bad in [
+        Snapshot::new("2028-02-29", "  ", None, Some(0), None),
+        Snapshot::new("2028-02-29", &over, None, Some(0), None),
+        Snapshot::new("2028-02-29", "Fixture\nline", None, Some(0), None),
+        Snapshot::new("2028-02-29", "Fixture", Some("  "), Some(0), None),
+        Snapshot::new("2028-02-29", "Fixture", Some(&over), Some(0), None),
+        Snapshot::new("2028-02-29", "Fixture", Some("USD\0 0.25"), Some(0), None),
+        Snapshot::new("2028-02-29", "Fixture", None, Some(0), Some("\t")),
+        Snapshot::new("2028-02-29", "Fixture", None, Some(0), Some(&over)),
+    ] {
+        assert_eq!(bad.unwrap_err(), "Supply fixture text must contain 1–120 printable characters.");
+    }
+    let trimmed = Snapshot::new("2028-02-29", "  Fixture  ", Some(" USD 1.00 "), Some(0), Some(" Active ")).unwrap();
+    assert_eq!(trimmed.source(), "Fixture");
+    assert_eq!(trimmed.price(), Some("USD 1.00"));
+    assert_eq!(trimmed.lifecycle(), Some("Active"));
     assert_eq!(Snapshot::new("2028-02-29", "Fixture", None, None, None).unwrap_err(), "A supply fixture needs at least one observation.");
 }
