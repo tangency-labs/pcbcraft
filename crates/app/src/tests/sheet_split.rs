@@ -521,3 +521,72 @@ fn merge_form_lists_local_label_conflict_and_disables_apply() {
     }
     assert_ne!(graph.net_index_for_endpoint(fixtures[0].4), graph.net_index_for_endpoint(fixtures[1].4));
 }
+
+/// The merge form shows moved no-connect markers and omits a wire-end no-connect on a
+/// child port stub that merge prunes, while preserving the pin no-connect after apply.
+#[test]
+fn merge_form_shows_no_connect_markers_and_omits_pruned_port_end() {
+    let mut h = split_harness();
+    open(&mut h);
+    click(&mut h, "Move to Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let child = h.state().session.project().unwrap().sheets().find(|sheet| sheet.name == "Sheet 2").unwrap().target;
+    let part = h.state().session.project().unwrap().for_sheet(child).unwrap().symbols()[0].component_id();
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::hierarchy::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"STUB","direction":"input","x_nm":20 * GRID_NM,"y_nm":20 * GRID_NM,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let port_id =
+        h.state().session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels().iter().find(|label| label.name == "STUB").unwrap().id;
+    let before_junctions: std::collections::BTreeSet<u64> =
+        h.state().session.project().unwrap().for_sheet(child).unwrap().junctions().map(|(id, _)| id).collect();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({"sheet":child.id(),"from":WireEndpoint::Label(port_id).inspect(),"to":{"x_nm":30 * GRID_NM,"y_nm":20 * GRID_NM},"bends":[],"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let stub_junction = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(child)
+        .unwrap()
+        .junctions()
+        .map(|(id, _)| id)
+        .find(|id| !before_junctions.contains(id))
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::no_connect::SET,
+        &json!({"target":{"junction":format!("junction-{stub_junction}")},"marked":true,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.open_sheet", &json!({"view":view.0,"sheet":child.id()})).unwrap();
+    h.run();
+
+    click_tab(&mut h, "Sheets");
+    click(&mut h, "Sheets menu");
+    click(&mut h, "Merge into Parent Sheet…");
+    assert!(matches!(h.state().dialog, Dialog::MergeSheet(_)));
+    assert!(h.query_by_label_contains("1 no-connect marker").is_some(), "expected 1 no-connect marker in merge preview");
+    assert!(h.query_by_label_contains("2 no-connect markers").is_none(), "pruned port-stub wire-end marker must not appear");
+
+    click(&mut h, "Merge Sheet");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let report = h.state().session.project().unwrap().check_no_connects(h.state().session.revision());
+    assert_eq!(report.markers.len(), 1);
+    assert!(report.wire_markers.is_empty());
+}

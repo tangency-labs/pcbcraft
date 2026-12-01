@@ -24,7 +24,7 @@ use crate::{
     schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint},
 };
 
-use super::{MovedSymbol, forget_connectivity, unreached};
+use super::{EndpointNets, MovedSymbol, SheetEndpoints, forget_connectivity, unreached};
 
 /// Preview merging a child sheet back into its parent sheet without editing.
 pub const PREVIEW_MERGE: &str = "schematic.preview_merge_sheet";
@@ -192,7 +192,7 @@ fn merge_name_participants<'a>(sheet: &'a Project, keep_ports: bool, graph: &Con
     let mut add = |name: &'a str, id: String, end| {
         let (ids, nets) = by_name.entry(name).or_default();
         ids.push(id);
-        nets.insert(graph.net_index_for_endpoint(end));
+        nets.insert(graph.overview_net_index(end));
     };
     for label in sheet.hierarchical_labels().iter().filter(|_| keep_ports) {
         add(&label.name, format!("label-{}", label.id), WireEndpoint::Label(label.id));
@@ -284,13 +284,13 @@ fn renamed_port_only_nets(project: &Project, child_index: usize) -> Vec<RenamedN
     let mut named_elsewhere = BTreeSet::new();
     for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
         for label in sheet.net_labels.iter() {
-            if let Some(net) = graph.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)) {
+            if let Some(net) = graph.overview_net_index(WireEndpoint::NetLabel(label.id)) {
                 named_elsewhere.insert(net);
             }
         }
         if sheet_idx != child_index {
             for label in sheet.labels.iter() {
-                if let Some(net) = graph.net_index_for_endpoint(WireEndpoint::Label(label.id)) {
+                if let Some(net) = graph.overview_net_index(WireEndpoint::Label(label.id)) {
                     named_elsewhere.insert(net);
                 }
             }
@@ -309,7 +309,7 @@ fn renamed_port_only_nets(project: &Project, child_index: usize) -> Vec<RenamedN
     let mut renamed = Vec::new();
     for label in child.labels.iter() {
         let Some(net) =
-            graph.net_index_for_endpoint(WireEndpoint::Label(label.id)).or_else(|| graph.net_index_for_endpoint(WireEndpoint::SheetPin(label.id)))
+            graph.overview_net_index(WireEndpoint::Label(label.id)).or_else(|| graph.overview_net_index(WireEndpoint::SheetPin(label.id)))
         else {
             continue;
         };
@@ -461,7 +461,7 @@ fn same_merged_netlist(
                     .net_names(index)
                     .iter()
                     .filter(|name| !allowed_dropped.is_some_and(|dropped| dropped.contains(name.as_str())))
-                    .all(|name| after.net_names(other).contains(name))
+                    .all(|name| after.net_names(other).binary_search(name).is_ok())
         })
 }
 
@@ -482,19 +482,26 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     let Some(child_before) = project.sheets.get(plan.child_index) else {
         return Err(CommandError::NotFound("unknown sheet ID".into()));
     };
+    if parent_before.symbols.len() + child_before.symbols.len() > crate::schematic::MAX_SYMBOLS {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} symbols", crate::schematic::MAX_SYMBOLS)));
+    }
+    if parent_before.net_labels.len() + child_before.net_labels.len() > crate::net_labels::MAX_LABELS {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} net labels", crate::net_labels::MAX_LABELS)));
+    }
     if parent_before.texts.len() + child_before.texts.len() > crate::sheet_text::MAX_TEXTS {
         return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} text notes", crate::sheet_text::MAX_TEXTS)));
     }
 
     let before_graph = project.borrowed_electrical_connectivity();
+    let before_nets = EndpointNets::new(before_graph);
     let child_label_ids: BTreeSet<u64> = child_before.labels.iter().map(|label| label.id).collect();
     let is_removed_port = |end: WireEndpoint| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if child_label_ids.contains(&id));
 
     let mut removed_ports_by_net: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for label in child_before.labels.iter() {
         if let Some(net) = before_graph
-            .net_index_for_endpoint(WireEndpoint::Label(label.id))
-            .or_else(|| before_graph.net_index_for_endpoint(WireEndpoint::SheetPin(label.id)))
+            .overview_net_index(WireEndpoint::Label(label.id))
+            .or_else(|| before_graph.overview_net_index(WireEndpoint::SheetPin(label.id)))
         {
             removed_ports_by_net.entry(net).or_default().insert(label.name.clone());
         }
@@ -515,7 +522,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
             removed_parent_wires.insert(wire.ordinal);
             for end in wire.endpoints {
                 if !is_removed_port(end)
-                    && let Some(net) = before_graph.net_index_for_endpoint(end)
+                    && let Some(net) = before_nets.net_index(end)
                 {
                     push_rejoin(&mut rejoin_by_net, net, end);
                 }
@@ -528,7 +535,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
             removed_child_wires.insert(wire.ordinal);
             for end in wire.endpoints {
                 if !is_removed_port(end)
-                    && let Some(net) = before_graph.net_index_for_endpoint(end)
+                    && let Some(net) = before_nets.net_index(end)
                 {
                     push_rejoin(&mut rejoin_by_net, net, end);
                 }
@@ -547,7 +554,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     }
     for label in parent_before.net_labels.iter().chain(child_before.net_labels.iter()) {
         let end = WireEndpoint::NetLabel(label.id);
-        if let Some(net) = before_graph.net_index_for_endpoint(end)
+        if let Some(net) = before_graph.overview_net_index(end)
             && removed_ports_by_net.contains_key(&net)
         {
             push_rejoin(&mut rejoin_by_net, net, end);
@@ -654,15 +661,17 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
 
     // Rejoin any separated branches of nets that previously crossed the removed ports.
     let partial = next.electrical_connectivity();
+    let partial_nets = EndpointNets::new(&partial);
+    let parent_ends = SheetEndpoints::new(&next, new_parent_index);
     let mut joins = Vec::new();
     for (ends, _) in rejoin_by_net.values() {
-        let Some(&hub) = ends.iter().find(|end| super::on_sheet(&next, new_parent_index, **end)) else {
+        let Some(&hub) = ends.iter().find(|end| parent_ends.contains(**end)) else {
             continue;
         };
         // The hub never needs a wire to itself: when every wire it had ran to a removed port it
         // is on no net yet, and `unreached` would otherwise return it as its own group.
         let members: Vec<_> = ends.iter().copied().filter(|end| *end != hub).collect();
-        for end in unreached(&next, &partial, new_parent_index, hub, &members) {
+        for end in unreached(&parent_ends, &partial_nets, hub, &members) {
             joins.push((hub, end));
         }
     }
@@ -676,8 +685,14 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         }
         wires.sort_by_key(|wire| wire.ordinal);
     }
+    if next.sheets.get(new_parent_index).is_some_and(|sheet| sheet.wires.len() > crate::schematic::wiring::MAX_WIRES) {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} wires", crate::schematic::wiring::MAX_WIRES)));
+    }
 
     next.prune_junctions();
+    if next.sheets.get(new_parent_index).is_some_and(|sheet| sheet.junctions.len() > crate::schematic::wiring::MAX_WIRES * 2) {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} junctions", crate::schematic::wiring::MAX_WIRES * 2)));
+    }
     // Canonical session snapshots always project the root sheet, even after a nested merge.
     next.sheet_index = 0;
     forget_connectivity(&mut next);
@@ -708,6 +723,10 @@ impl Session {
                             id.strip_prefix("junction-")
                                 .and_then(|raw| raw.parse::<u64>().ok())
                                 .is_some_and(|jid| parent_after.junctions.contains_key(&jid))
+                        });
+                        preview.no_connects.retain(|marker| match marker {
+                            Attachment::Pin(_) => true,
+                            Attachment::WireEnd(target) => target.ordinal().is_some_and(|jid| parent_after.no_connect_ends.contains(&jid)),
                         });
                     }
                 }

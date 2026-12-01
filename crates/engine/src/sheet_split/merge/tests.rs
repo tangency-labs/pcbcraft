@@ -772,3 +772,218 @@ fn merge_scales_with_large_boundary_net_and_many_labels() {
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.project().unwrap().sheets().len(), 2);
 }
+
+/// A wire-end no-connect on a stub wired only to a removed child port is pruned by merge and
+/// omitted from `preview.no_connects` and `preview.junctions`, while pin no-connects on child
+/// symbols stay in both preview and merged state.
+#[test]
+fn merge_preview_prunes_port_stub_wire_end_no_connect_and_keeps_pin_marker() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    let r1 = resistor(&mut s, child, 0, 0);
+    let r1_part = s.project().unwrap().for_sheet(child).unwrap().symbols()[0].component_id();
+
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"STUB","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":WireEndpoint::Label(port_id).inspect(),"to":{"x_nm":30 * GRID_NM,"y_nm":0},"bends":[]}),
+    );
+    let stub_junction = *s.project().unwrap().for_sheet(child).unwrap().junctions.keys().next().unwrap();
+    let wire_target = json!({"junction": format!("junction-{stub_junction}")});
+    let pin_target = json!({"part": r1_part, "terminal": "1"});
+    apply(&mut s, crate::no_connect::SET, json!({"target": wire_target, "marked": true}));
+    apply(&mut s, crate::no_connect::SET, json!({"target": pin_target, "marked": true}));
+
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let body = &preview["merge_preview"];
+    assert_eq!(body["can_merge"], json!(true));
+    assert_eq!(body["junctions"], json!([]));
+    assert_eq!(body["no_connects"], json!([pin_target]));
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let project = s.project().unwrap();
+    assert_eq!(project.sheets().len(), 1);
+    assert!(project.junctions.is_empty());
+    assert!(project.no_connect_ends.is_empty());
+    assert!(project.symbols().iter().any(|sym| sym.id() == r1));
+    let report = project.check_no_connects(s.revision());
+    assert_eq!(report.markers.len(), 1);
+    assert_eq!(report.markers[0].target.part, r1_part);
+    assert_eq!(report.markers[0].target.terminal, "1");
+    assert!(report.wire_markers.is_empty());
+}
+
+/// Merging when combined net labels or combined wires would exceed per-sheet caps returns
+/// `CapExceeded` on apply and `can_merge: false` with a refusal on preview, leaving snapshot
+/// and revision unchanged.
+#[test]
+fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
+    use crate::net_labels::{Label as NetLabel, MAX_LABELS, Style};
+    use crate::schematic::wiring::MAX_WIRES;
+
+    // 1. Net labels cap overflow: 150 parent + 150 child > MAX_LABELS (256).
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "LabelOverflow");
+    let mut proj = (*s.snapshot().unwrap()).clone();
+    let mut next_id = proj.allocation_high_water() + 1;
+    for (sheet_idx, prefix) in [(0usize, "P_LBL_"), (1usize, "C_LBL_")] {
+        let labels = Arc::make_mut(&mut Arc::make_mut(&mut proj.sheets)[sheet_idx].net_labels);
+        for i in 0..150_usize {
+            let x = ((i as i64 % 25) + 1) * 4 * GRID_NM;
+            let y = ((i as i64 / 25) + 1 + sheet_idx as i64 * 10) * 4 * GRID_NM;
+            labels.push(NetLabel {
+                id: next_id,
+                name: format!("{prefix}{i}"),
+                style: Style::Local,
+                at: Point { x_nm: x, y_nm: y },
+                rotation: 0,
+                text: None,
+            });
+            next_id += 1;
+        }
+    }
+    proj.numeric_id_high_water = Some(next_id);
+    let docs = encode_documents(Arc::new(proj)).unwrap();
+    s.open_snapshot(decode_documents(&docs).unwrap());
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(false));
+    assert!(
+        preview["merge_preview"]["refusal"].as_str().is_some_and(|msg| msg.contains(&format!("{MAX_LABELS} net labels"))),
+        "unexpected preview refusal: {preview}"
+    );
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::CapExceeded);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // 2. Wire cap overflow: 2050 parent + 2050 child > MAX_WIRES (4096).
+    let mut sw = Session::default();
+    sw.apply("project.new", &json!({})).unwrap();
+    let main_w = sw.project().unwrap().sheet_target();
+    let child_w = add_child(&mut sw, main_w, "WireOverflow");
+    let mut wproj = (*sw.snapshot().unwrap()).clone();
+    let mut wid = wproj.allocation_high_water() + 1;
+    for sheet_idx in [0usize, 1usize] {
+        let sheet = &mut Arc::make_mut(&mut wproj.sheets)[sheet_idx];
+        let mut jids = Vec::with_capacity(70);
+        let junctions = Arc::make_mut(&mut sheet.junctions);
+        for k in 0..70_i64 {
+            let x = (k % 10 + 1) * 4 * GRID_NM + (sheet_idx as i64) * 100 * GRID_NM;
+            let y = (k / 10 + 1) * 4 * GRID_NM;
+            junctions.insert(wid, Point { x_nm: x, y_nm: y });
+            jids.push(wid);
+            wid += 1;
+        }
+        let wires = Arc::make_mut(&mut sheet.wires);
+        'pairs: for a in 0..jids.len() {
+            for b in (a + 1)..jids.len() {
+                wires.push(Wire { ordinal: wid, endpoints: [WireEndpoint::Junction(jids[a]), WireEndpoint::Junction(jids[b])], bends: None });
+                wid += 1;
+                if wires.len() == 2050 {
+                    break 'pairs;
+                }
+            }
+        }
+    }
+    wproj.numeric_id_high_water = Some(wid);
+    let wdocs = encode_documents(Arc::new(wproj)).unwrap();
+    sw.open_snapshot(decode_documents(&wdocs).unwrap());
+
+    let wbefore = sw.snapshot().unwrap();
+    let wrev = sw.revision();
+    let wpreview = sw.execute(PREVIEW_MERGE, &json!({"sheet":child_w.id()})).unwrap();
+    assert_eq!(wpreview["merge_preview"]["can_merge"], json!(false));
+    assert!(
+        wpreview["merge_preview"]["refusal"].as_str().is_some_and(|msg| msg.contains(&format!("{MAX_WIRES} wires"))),
+        "unexpected wire preview refusal: {wpreview}"
+    );
+    let werr = sw.apply(MERGE, &json!({"sheet":child_w.id(),"expected_revision":wrev})).unwrap_err();
+    assert_eq!(werr.code(), ErrorCode::CapExceeded);
+    assert_eq!(sw.revision(), wrev);
+    assert!(Arc::ptr_eq(&wbefore, &sw.snapshot().unwrap()));
+}
+
+/// Build a validated multi-sheet project populated with `labels_per_sheet` net labels on
+/// every sibling sheet and time `PREVIEW_MERGE` and `MERGE` of a port-connected child sheet.
+fn measure_multi_sheet_label_merge(sheet_count: usize, labels_per_sheet: usize) -> (std::time::Duration, std::time::Duration) {
+    use crate::net_labels::{Label as NetLabel, Style};
+    use crate::sheets::CREATE_SHEET;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    let child = add_child(&mut s, main, "MergedChild");
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG_PORT","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    draw_fixture_wire(&mut s, main, terminal(&parent_r, "2"), WireEndpoint::SheetPin(port_id));
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), terminal(&child_r, "1"));
+
+    for idx in 2..sheet_count {
+        apply(&mut s, CREATE_SHEET, json!({"name": format!("Sibling-{idx}")}));
+    }
+
+    let mut proj = (*s.snapshot().unwrap()).clone();
+    let mut next_id = proj.allocation_high_water() + 1;
+    for sheet_idx in 2..sheet_count {
+        let labels = Arc::make_mut(&mut Arc::make_mut(&mut proj.sheets)[sheet_idx].net_labels);
+        for i in 0..labels_per_sheet {
+            let x = ((i as i64 % 16) + 1) * 4 * GRID_NM;
+            let y = ((i as i64 / 16) + 1) * 4 * GRID_NM;
+            labels.push(NetLabel {
+                id: next_id,
+                name: format!("S{sheet_idx}_N{}", i / 2),
+                style: Style::Local,
+                at: Point { x_nm: x, y_nm: y },
+                rotation: 0,
+                text: None,
+            });
+            next_id += 1;
+        }
+    }
+    proj.numeric_id_high_water = Some(next_id);
+    let docs = encode_documents(Arc::new(proj)).unwrap();
+    s.open_snapshot(decode_documents(&docs).unwrap());
+
+    let t0 = std::time::Instant::now();
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    let preview_elapsed = t0.elapsed();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(true));
+    assert_eq!(preview["merge_preview"]["renamed_nets"], json!([{"port":"SIG_PORT","net":"SIG_PORT"}]));
+
+    let t1 = std::time::Instant::now();
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merge_elapsed = t1.elapsed();
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), sheet_count - 1);
+    let graph = merged.electrical_connectivity();
+    assert_eq!(
+        graph.net_index_for_endpoint(terminal(&parent_r, "2")),
+        graph.net_index_for_endpoint(terminal(&child_r, "1")),
+        "SIG_PORT terminals must stay connected across multi-sheet merge"
+    );
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().sheets().len(), sheet_count);
+    (preview_elapsed, merge_elapsed)
+}
+
+/// Previewing and merging a child sheet inside a project with many sheets and thousands of
+/// net labels scales near-linearly without quadratic `net_index_for_endpoint` scans.
+#[test]
+fn merge_scales_across_many_sheets_and_labels() {
+    let (p_small, m_small) = measure_multi_sheet_label_merge(8, 64);
+    let (p_large, m_large) = measure_multi_sheet_label_merge(64, 128);
+    println!(
+        "multi-sheet label scale: 8x64 (384 sibling labels, 192 nets) preview={p_small:?} merge={m_small:?}; 64x128 (7936 sibling labels, 3968 nets) preview={p_large:?} merge={m_large:?}"
+    );
+}

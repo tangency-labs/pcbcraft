@@ -288,6 +288,7 @@ impl PcbApp {
                         (plan.wires.len(), "wire", "wires"),
                         (plan.junctions.len(), "junction", "junctions"),
                         (plan.net_labels.len(), "net label", "net labels"),
+                        (plan.no_connects.len(), "no-connect marker", "no-connect markers"),
                         (plan.texts.len(), "text note", "text notes"),
                     ]
                     .into_iter()
@@ -388,6 +389,8 @@ struct MergePlan {
     wires: Vec<Value>,
     junctions: Vec<Value>,
     net_labels: Vec<Value>,
+    #[serde(default)]
+    no_connects: Vec<Value>,
     #[serde(default)]
     texts: Vec<Value>,
     removed_ports: Vec<RemovedPortRow>,
