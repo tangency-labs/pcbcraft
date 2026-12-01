@@ -23,6 +23,8 @@ jobs:
       CARGO_DENY_VERSION: '0.20.2'
       SCCACHE_DIR: ${{ github.workspace }}\.sccache
       SCCACHE_CACHE_SIZE: 2G
+      # Keep the counters through linking and test execution.
+      SCCACHE_IDLE_TIMEOUT: '4800'
     steps:
       - name: Use Git for Windows checkout line endings
         run: git config --global core.autocrlf true
