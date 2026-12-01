@@ -2,7 +2,7 @@ post_install() {
     echo ""
     echo "==> pcbcraft installed."
     echo "    pcbcraft          start the editor"
-    echo "    pcbcraft-cli      run the MCP server without a window"
+    echo "    pcbcraft-cli mcp  run the MCP server without a window"
     echo ""
     echo "==> Needs a working Vulkan or GL driver (vulkan-radeon, vulkan-intel or nvidia-utils)."
     echo "    Uninstall: sudo pacman -R pcbcraft   (project files are not touched)"

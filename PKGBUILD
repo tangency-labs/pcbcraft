@@ -37,7 +37,14 @@ pkgver() {
         version="${base:-$pkgver}"
         meta+=("g$(git rev-parse --short HEAD)")
     fi
-    [ -n "$(git status --porcelain --untracked-files=no)" ] && meta+=(dirty)
+    # makepkg writes the computed pkgver back to this file. Ignore only that
+    # unstaged version change and still detect staged changes or other edits.
+    if ! git diff --cached --quiet ||
+        ! git diff --quiet -- . ':(top,exclude)PKGBUILD' ||
+        ! git diff --quiet -I '^pkgver=[[:alnum:].+_]+$' -- PKGBUILD ||
+        [[ $(grep -Ec '^pkgver=[[:alnum:].+_]+$' PKGBUILD) != 1 ]]; then
+        meta+=(dirty)
+    fi
 
     if (( ${#meta[@]} )); then
         local IFS=.
