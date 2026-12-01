@@ -22,8 +22,8 @@ mod cuts;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
-pub(crate) use cache::Cache;
 pub use cache::FillJob;
+pub(crate) use cache::{Cache, CapturedZoneFill};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 

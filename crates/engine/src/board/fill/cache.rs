@@ -68,7 +68,25 @@ impl Project {
         self.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slot(self, refresh)
     }
 }
+/// Derived copper-pour state frozen at one instant so a captured run cannot observe
+/// subsequent live repours, completions or removals on the shared session cache.
+#[derive(Clone, Debug)]
+pub(crate) enum CapturedZoneFill {
+    Disabled,
+    Enabled(Option<Result<Arc<Fill>, String>>),
+}
+
 impl BoardView<'_> {
+    /// Snapshot derived pour state under one lock acquisition for immutable consumers.
+    pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed {
+            CapturedZoneFill::Disabled
+        } else {
+            CapturedZoneFill::Enabled(cache.matches(self.project()).then(|| cache.slot.get().cloned()).flatten())
+        }
+    }
+
     /// Whether this board permits derived pouring. Explicit removal suppresses all automatic
     /// and checker-driven fill until Pour copper; zone records and native bytes are untouched.
     pub fn zone_fill_enabled(self) -> bool {

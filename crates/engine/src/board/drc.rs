@@ -1020,7 +1020,7 @@ pub(crate) mod short_tests;
 mod courtyard;
 
 mod job;
-pub use job::{CheckJob, CheckProgress, CheckSource};
+pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

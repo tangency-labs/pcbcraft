@@ -99,6 +99,8 @@ pub enum Source {
     Board { origin: Uuid },
     /// An explicit origin chosen for one fabrication run.
     OutputSetup,
+    /// The override saved in the captured output recipe.
+    Recipe { recipe: Uuid },
 }
 
 /// The origin an output used: what it is attached to, where that is, and the axis convention.

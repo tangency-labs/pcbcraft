@@ -76,6 +76,18 @@ impl Session {
     }
 }
 
+/// Source of a finished DRC, including the rule inputs it used. A pending or cancelled
+/// check cannot make this record, and a completed check need not have passed.
+#[derive(Clone, Debug)]
+pub struct CompletedCheck(CheckSource);
+
+impl CompletedCheck {
+    /// Return the captured authority, not the state of any subsequently edited board.
+    pub(crate) fn source(&self) -> &CheckSource {
+        &self.0
+    }
+}
+
 impl CheckJob {
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
@@ -91,6 +103,12 @@ impl CheckJob {
         self.zone_fill = fill;
         self.zone_problems = Some(problems);
         Ok(())
+    }
+
+    /// Keep the source of a finished check after consuming its report, without keeping the
+    /// job or its scratch geometry. Returns `None` until the whole report has been produced.
+    pub fn completed_source(&self) -> Option<CompletedCheck> {
+        (self.phase == 10).then(|| CompletedCheck(self.source.clone()))
     }
 
     /// Captured source authority; a host must additionally validate its view/request generation.

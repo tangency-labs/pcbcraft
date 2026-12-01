@@ -132,8 +132,10 @@ by implementing another board folder.
 Authored board data, associated documents and generated results need different
 save behavior. Board settings and [output recipes](../formats/native-project-storage.md#authored-output-recipes)
 are authored design inputs. Output Setup can use a board recipe for metric
-Gerber and drill generation. Drawings, notes and other imported documents
-are associated files. CAM, drill,
+Gerber, drill and optional Gerber X3 assembly-layer generation, and the engine
+can also [generate a captured recipe run](#captured-fabrication-recipe-runs) in
+memory without publishing or authorizing a synchronized release. Drawings, notes and
+other imported documents are associated files. CAM, drill,
 placement, BOM, schematic PDF and report files are export results tied to a
 particular design state and configuration. Neither normal saving nor an unrelated
 board edit should overwrite or delete associated files or old export runs.
@@ -281,6 +283,54 @@ is never mistaken for an old-format project archive. The binary package format
 must register included associated files and selected output artifacts. Current
 readers reject unknown managed files and unrelated archive members, so the
 illustrated layout requires a format change before it can be used.
+
+### Captured fabrication recipe runs
+
+The engine captures a saved recipe by UUID at an expected editor revision. The
+capture retains the immutable project and derived copper-pour state in memory,
+including unsaved edits at that revision. It records the editor revision and one
+UTC wall-clock reading at whole-second precision when the recipe is captured,
+not when it is run. A clock outside the supported date range is refused.
+Generation uses only that capture: a later board edit, recipe edit, pour removal
+or repour cannot change the files or their record. Neither step adds an undo
+entry or marks the design dirty. This capture API does not write a destination,
+add a saved format, or alter the default fabrication ZIP or Output Setup.
+
+The run shares the millimeter Gerber, Excellon and optional Gerber X3
+assembly-layer selection writer with Output Setup. It writes the selected layers
+with the recipe's file stem and origin (or the board origin when omitted),
+qualifying a recipe origin with its recipe UUID. If drilling is selected, it
+writes a plated drill file and, when the board has circular non-plated holes, a
+separate non-plated drill file. When `assembly_layers` is true, it appends one
+Gerber X3 component layer per populated side in the same coordinate frame and
+verifies the package through the Manufacturing reader before returning any
+files, matching Output Setup. Copper keeps its physical stack order and layer
+number, and copper zone pours use the pour state frozen at capture. Board
+artwork on mask, paste, silkscreen and outline layers is filtered to the
+selected source layer IDs. Unavailable or unsupported layers, inches and
+assembly profile selections are refused rather than ignored. No BOM, placement
+file or new Gerber format is added.
+
+The in-memory record carries the saved project UUID and board ID, capture ID and
+UTC time, editor revision, and SHA-256 of the logical native documents (lexically
+ordered, length-framed paths and bytes). The source revision token is the first
+24 lowercase hex digits of that digest: identical project content has the same
+source revision across openings and capture dates. The capture ID combines the
+full digest and the opening-local editor revision, not the wall-clock time.
+Neither hash identifies a disk ZIP or a Git commit, or promises stability across
+native encoder changes. Capture encodes and hashes the logical documents in
+memory once, before generation; keep capture off latency-sensitive input paths.
+Generation adds the typed recipe digest, origin, generator version,
+`selected_outputs` marker and each member's name, length and SHA-256.
+
+A supplied completed DRC is current only if its existing board, opening,
+revision and fill authority matches the capture. The record names the checked
+revision and reports stale for an older check of the same board, including after
+an undo, pour removal or repour. A check for a different board or a missing
+completed check is not recorded. A later edit cannot change what was current
+when an earlier run was captured. Diagnostic rule overrides are identified
+separately. Freshness is not a pass verdict; this scope does not record ERC or
+accepted findings. Publication and its on-disk record format are separate work.
 
 ### Archive projects and export publication
 

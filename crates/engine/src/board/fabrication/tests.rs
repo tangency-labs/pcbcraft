@@ -3566,3 +3566,33 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     // The default export is the legacy archive, byte for byte.
     assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
 }
+
+/// Recipe selection must keep the current drill pair together, in the recipe's output frame.
+#[test]
+fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
+    let mut session =
+        drill_fixture(&[crate::board::definition::CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }]);
+    let board = view(&session);
+    let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let recipe = Uuid::from_u128(0x123);
+    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+        "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
+    let run = |session: &mut Session, content: &serde_json::Value| {
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+        session.capture_fabrication_run(recipe, session.revision(), None).unwrap().generate().unwrap()
+    };
+    let with_drill = run(&mut session, &content);
+    assert_eq!(
+        with_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["captured-Outline.gbr", "captured-PTH.drl", "captured-NPTH.drl"]
+    );
+    let frame_id = same_coordinates_id(with_drill.record().origin);
+    for file in with_drill.files() {
+        assert!(file.contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    }
+    content["drill"] = json!(false);
+    let without_drill = run(&mut session, &content);
+    assert_eq!(without_drill.files(), &with_drill.files()[..1]);
+}
