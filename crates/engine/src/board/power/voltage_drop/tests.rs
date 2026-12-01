@@ -31,22 +31,35 @@ fn resistance_scales_with_the_requested_rise() {
     assert!(close(copper_rho_ohm_m(10.), 1.7917e-8));
 }
 
-/// A 0.3 mm drill, 1.6 mm tall barrel with 25 µm plating resists about 1.28 mΩ.
+/// A 0.3 mm drill, 1.6 mm tall barrel is bounded between the two plating walls:
+/// about 1.57 mΩ thin and 0.95 mΩ thick, with a 25 µm midpoint near 1.28 mΩ.
 #[test]
-fn via_barrel_resistance() {
-    let resistance = via_barrel_ohm(300_000, 25_000, 1_600_000, 0.);
-    assert!(close(resistance, 0.0012771), "resistance was {resistance}");
+fn via_barrel_bounds() {
+    let Barrel::Range { pessimistic_ohm, optimistic_ohm } = via_barrel_bounds_ohm(300_000, 1_600_000, 0.) else {
+        panic!("a 0.3 mm drill must support the plating range");
+    };
+    assert!(close(pessimistic_ohm, 0.0015678), "pessimistic was {pessimistic_ohm}");
+    assert!(close(optimistic_ohm, 0.00094653), "optimistic was {optimistic_ohm}");
+    assert!(optimistic_ohm < pessimistic_ohm);
 }
 
-/// The published plating range bounds the barrel from both sides, thin wall high.
+/// Drills at or below twice the plating ceiling cannot carry that wall: the model's
+/// minimum 50 µm drill would be plugged solid, so its barrel reports unknown rather
+/// than a bound computed for a barrel that cannot exist.
 #[test]
-fn plating_range_bounds_the_barrel() {
-    let (thin, thick) = VIA_PLATING_RANGE_NM;
-    let pessimistic = via_barrel_ohm(300_000, thin, 1_600_000, 0.);
-    let optimistic = via_barrel_ohm(300_000, thick, 1_600_000, 0.);
-    assert!(close(pessimistic, 0.0015678), "pessimistic was {pessimistic}");
-    assert!(close(optimistic, 0.00094653), "optimistic was {optimistic}");
-    assert!(optimistic < pessimistic);
+fn small_drills_report_an_unsupported_barrel() {
+    for drill in [50_000, 70_000] {
+        assert_eq!(via_barrel_bounds_ohm(drill, 1_600_000, 0.), Barrel::Unsupported, "drill {drill}");
+    }
+    assert!(matches!(via_barrel_bounds_ohm(70_001, 1_600_000, 0.), Barrel::Range { .. }));
+}
+
+/// Several loads at one node draw their sum through the feeding edge.
+#[test]
+fn loads_at_one_node_sum() {
+    let flow = accumulate(2, &[edge(0, 1, 2.0)], 0, &[load(1, 0.5), load(1, 1.5)]).unwrap();
+    assert_eq!(flow.edge_currents_a, vec![2.0]);
+    assert_eq!(flow.load_drops_v, vec![4.0, 4.0]);
 }
 
 fn arc(center: (i64, i64), start: (i64, i64), end: (i64, i64), direction: super::super::super::arc::Direction) -> ArcTrack {

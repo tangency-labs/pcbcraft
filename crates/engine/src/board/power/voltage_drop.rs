@@ -24,8 +24,10 @@ const COPPER_ALPHA_PER_K: f64 = 0.00393;
 /// guidance targets 25–30 µm typically; sources are named in the guide page.
 pub(crate) const VIA_PLATING_RANGE_NM: (i64, i64) = (20_000, 35_000);
 
-/// Copper resistivity at the given rise above 20 °C. The voltage-drop analysis reports
-/// the drop at the operating temperature the caller asked about, not a 20 °C basis.
+/// Copper resistivity at the given rise above 20 °C, as the standard linear model
+/// `ρ20 · (1 + α·ΔT)`; the coefficient is accurate well past any rise a board's
+/// copper is asked to survive. The voltage-drop analysis reports the drop at the
+/// operating temperature the caller asked about, not a 20 °C basis.
 pub(crate) fn copper_rho_ohm_m(rise_k: f64) -> f64 {
     COPPER_RHO_20C_OHM_M * (1.0 + COPPER_ALPHA_PER_K * rise_k)
 }
@@ -49,18 +51,40 @@ pub(crate) fn arc_length_nm(arc: &ArcTrack) -> Result<f64, CommandError> {
     Ok(geometry.radius() * geometry.sweep())
 }
 
-/// Resistance of one plated through-via barrel for an assumed wall plating.
+/// The barrel-resistance bounds of one plated through via.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Barrel {
+    /// Both plating bounds apply: the pessimistic (thin wall) and optimistic (thick
+    /// wall) resistance in ohms.
+    Range { pessimistic_ohm: f64, optimistic_ohm: f64 },
+    /// The published plating range does not cover this drill — at or below twice its
+    /// ceiling the wall would close the hole — so the barrel is reported unknown
+    /// rather than guessed in either direction.
+    Unsupported,
+}
+
+/// The barrel resistance of one plated through via, bounded by the published wall
+/// plating range.
 ///
 /// The barrel is a hollow cylinder: `R = ρ·h / (π·t·(d−t))` with drill `d`, plating `t`
 /// and span `h`, the exact annulus behind the thin-wall approximation `π·d·t` published
-/// in public via-resistance references. Callers evaluate both ends of
-/// [`VIA_PLATING_RANGE_NM`] and report the pair.
-pub(crate) fn via_barrel_ohm(drill_nm: i64, plating_nm: i64, height_nm: i64, rise_k: f64) -> f64 {
-    let metres = 1e-9;
-    let drill = drill_nm as f64 * metres;
-    let plating = plating_nm as f64 * metres;
-    let height = height_nm as f64 * metres;
-    copper_rho_ohm_m(rise_k) * height / (std::f64::consts::PI * plating * (drill - plating))
+/// in public via-resistance references. Drills at or below twice the plating ceiling
+/// cannot carry the ceiling as a wall, so they report [`Barrel::Unsupported`] instead of
+/// a bound computed for a barrel that cannot exist. The model ignores the annular rings
+/// as parallel copper, which raises both bounds; the method block names that.
+pub(crate) fn via_barrel_bounds_ohm(drill_nm: i64, height_nm: i64, rise_k: f64) -> Barrel {
+    let (thin, thick) = VIA_PLATING_RANGE_NM;
+    if drill_nm <= 2 * thick {
+        return Barrel::Unsupported;
+    }
+    let barrel = |plating_nm: i64| {
+        let metres = 1e-9;
+        let drill = drill_nm as f64 * metres;
+        let plating = plating_nm as f64 * metres;
+        let height = height_nm as f64 * metres;
+        copper_rho_ohm_m(rise_k) * height / (std::f64::consts::PI * plating * (drill - plating))
+    };
+    Barrel::Range { pessimistic_ohm: barrel(thin), optimistic_ohm: barrel(thick) }
 }
 
 /// One resistive connection between two nodes of a routed net's graph. Zone islands
@@ -99,8 +123,10 @@ pub(crate) enum FlowError {
 
 /// Accumulate branch currents and per-load drops over a tree-shaped resistor graph.
 ///
-/// `node_count` bounds every node index; `source` and every load node must be below it.
-/// The source-reachable graph must be a tree: reaching an already-visited node over a
+/// `node_count` bounds every node index; `source` and every load node must be below
+/// it, and load currents are nonnegative — the command adapter validates quantities,
+/// and a negative load would silently model a second source. The source-reachable
+/// graph must be a tree: reaching an already-visited node over a
 /// non-parent edge reports [`FlowError::ParallelPaths`] instead of approximating, and a
 /// load outside the source's component reports [`FlowError::UnreachableLoad`]. Copper
 /// outside the source's component that carries no load is ignored, like an unrouted
