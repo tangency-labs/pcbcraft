@@ -13,6 +13,9 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod package;
+
 /// How an export request ended. `Saved` means desktop publication completed. A browser
 /// request gets no completion or cancellation signal, and UI tests inject the outcome.
 #[derive(Debug)]

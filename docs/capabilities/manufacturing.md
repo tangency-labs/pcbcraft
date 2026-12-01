@@ -63,4 +63,6 @@ inspected and undone through the shared command set. Output Setup can generate a
 Gerber and drill package from those settings, and the engine can also
 [generate a captured fabrication recipe run](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
 in memory with provenance and DRC freshness metadata. The Manufacturing reviewer recognizes
-packages with selected outputs and checks the files they include.
+packages with selected outputs and checks the files they include. The native app can also
+[publish a captured run as a folder](../design/multiboard-assembly-and-outputs.md#publishing-a-captured-run-as-a-folder)
+on supported local Linux filesystems. This file-worker API does not change Output Setup or ZIP export.

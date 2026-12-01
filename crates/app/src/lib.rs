@@ -115,6 +115,8 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use board_outputs::package::{PackageMode, PackagePublication, publish_package_folder};
 pub use editor_windows::{APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};

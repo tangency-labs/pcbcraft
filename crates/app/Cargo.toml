@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-performance-harness = ["dep:sha2", "dep:web-sys"]
+performance-harness = ["dep:web-sys"]
 
 [[example]]
 name = "board_perf"
@@ -40,7 +40,7 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "=1.29.0", features = ["serde"] }
-sha2 = { version = "=0.10.9", optional = true }
+sha2 = "=0.10.9"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pcbcraft-board-solid = { path = "../board-solid" }
@@ -69,6 +69,9 @@ pcbcraft-storage = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["process"] }
 
 [dev-dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
