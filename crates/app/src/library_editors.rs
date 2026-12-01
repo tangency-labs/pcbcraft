@@ -1128,16 +1128,22 @@ impl PcbApp {
         }
     }
     /// Expanded and compact properties operate on the same revision-bound field draft.
+    /// A committed edit replaces the previous shell message and library notice.
     pub(super) fn library_properties_dialog(&mut self, ctx: &Context, id: u64, view: crate::ViewId) {
         if self.bind_library_view(view) != Some(id) {
             return;
         }
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        let revision = doc.session.revision();
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, &format!("library_details_{id}"), "Library Properties", 760.0, |ui| {
             doc.properties(ui, true);
             close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
         });
+        if doc.session.revision() != revision {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
         if !(close || dismissed) {
             self.dialog = Dialog::LibraryProperties(id, view);
         }

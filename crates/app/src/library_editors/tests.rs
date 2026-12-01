@@ -2226,3 +2226,45 @@ fn refused_open_is_reported_and_newer_library_results_replace_it() {
     assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
     assert_eq!(app.library_editors.notice(), Some("Exported library item"));
 }
+
+/// The expanded dialog commits after the canvas pass. It preserves previous status on a
+/// refused Apply and clears that status once the valid edit changes the document.
+#[test]
+fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Pad 1 · 1");
+    crate::tests::click(&mut h, "More properties…");
+    assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
+    h.state_mut().message = Some("Old library error".into());
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    let revision = h.state().library_editors.documents[&id].session.revision();
+
+    let apply_width = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().type_text(value);
+        h.run();
+        h.query_all_by_label("Apply").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+    };
+
+    apply_width(&mut h, "bad length");
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some("Old library error"));
+    assert_eq!(h.state().library_editors.notice(), Some("Old library notice"));
+
+    apply_width(&mut h, "0.7");
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    crate::tests::click(&mut h, "Close");
+    assert!(h.query_by_label("Old library error").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
+}

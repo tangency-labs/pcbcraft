@@ -37,22 +37,15 @@ impl PcbApp {
     }
 
     /// Resolve a presentation index through its stable key before invoking shared navigation.
-    /// A successful switch is the user's next action, so it also clears the previous library
-    /// notice; otherwise an old library error would follow into the new workspace and look
-    /// current there. A refused switch keeps the notice and shows its own error.
     pub(super) fn pick_workspace(&mut self, ctx: &egui::Context, pick: workspace::WorkspacePick) {
         if let Some(entry) = WORKSPACES.entries.get(pick.index) {
-            let result = self.enter_workspace(ctx, entry.id, pick.placement);
-            if result.is_ok() {
-                self.library_editors.notice = None;
-            }
-            self.message = result.err();
+            self.message = self.enter_workspace(ctx, entry.id, pick.placement).err();
         }
     }
 
     /// GUI and live MCP switch through this boundary. Entering an authoring workspace resumes
-    /// its last document, creating one only on first entry. Rejected navigation retains focus.
-    /// Both document kinds use the same view/window lifecycle without sharing edit histories.
+    /// its last document, creating one only on first entry. Successful navigation clears an old
+    /// library notice. Refused navigation retains the notice and focus.
     pub(super) fn enter_workspace(&mut self, ctx: &egui::Context, key: &str, placement: Placement) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before switching workspaces.".into());
@@ -84,6 +77,7 @@ impl PcbApp {
             }
             _ => return Err("Unknown workspace.".into()),
         }
+        self.library_editors.notice = None;
         ctx.request_repaint();
         Ok(())
     }

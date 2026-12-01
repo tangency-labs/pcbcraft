@@ -1125,3 +1125,21 @@ fn delete_part_tooltip_names_the_refusal() {
     app.views.active.library.as_mut().unwrap().selected = None;
     assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
 }
+
+/// Sources and catalog shortcuts use the same successful navigation boundary as the
+/// workspace picker, so an older notice from the editor does not follow them.
+#[test]
+fn direct_library_navigation_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    h.run();
+    assert!(h.query_by_label("Old library notice").is_some());
+
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.library.is_some());
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library notice").is_none());
+}
