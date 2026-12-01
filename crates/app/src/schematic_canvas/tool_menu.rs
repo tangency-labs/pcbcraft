@@ -20,6 +20,7 @@ pub(crate) enum Action {
     SelectAll,
     UnselectAll,
     Fit,
+    ZoomToSelection,
     Grid(i64),
 }
 
@@ -97,6 +98,10 @@ pub(super) fn clipboard(ui: &mut Ui, selected: bool) -> Option<Action> {
 }
 
 /// Moving selected symbols or wires to a new child sheet opens a form; nothing changes until Move.
-pub(super) fn split(ui: &mut Ui, selected: bool) -> Option<Action> {
-    MenuItem::new("Move to New Sheet…").enabled(selected).show(ui).then_some(Action::MoveToNewSheet)
+/// Zoom to Selection frames the selected objects and changes the view only.
+pub(super) fn split(ui: &mut Ui, selected: bool, any: bool) -> Option<Action> {
+    if MenuItem::new("Move to New Sheet…").enabled(selected).show(ui) {
+        return Some(Action::MoveToNewSheet);
+    }
+    MenuItem::new("Zoom to Selection").enabled(any).show(ui).then_some(Action::ZoomToSelection)
 }

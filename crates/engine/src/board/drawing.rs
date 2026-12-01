@@ -111,6 +111,18 @@ impl BoardView<'_> {
         self.legacy_outline_drawing().into_iter().collect()
     }
 
+    /// Copy only the drawings whose IDs are in `ids`, in board order, including the retained
+    /// rectangle's compatibility ID. Unknown IDs are omitted; other drawings are not cloned.
+    pub fn drawings_for_ids(self, ids: &BTreeSet<Uuid>) -> Vec<Drawing> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        match &self.project().board.drawings {
+            Some(data) => data.items.iter().filter(|drawing| ids.contains(&drawing.id)).cloned().collect(),
+            None => self.legacy_outline_drawing().into_iter().filter(|drawing| ids.contains(&drawing.id)).collect(),
+        }
+    }
+
     /// Project the retained rectangle, if not yet materialized, as the exact drawing an edit
     /// would capture. Does not copy the authored drawings or change the board.
     pub(super) fn legacy_outline_drawing(self) -> Option<Drawing> {

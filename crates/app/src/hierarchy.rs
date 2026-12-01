@@ -254,6 +254,32 @@ fn paint_bounded_text(painter: &Painter, at: Pos2, text: &str, font: FontId, col
     }
 }
 
+/// The extent of a selected sheet symbol or hierarchical label with its text: the symbol's box
+/// and title, or the label's marker and name. Text is hidden below a zoom threshold, so it is
+/// measured where it is drawn and scaled back; the extent therefore grows with the zoom and a
+/// view framed on it holds the text it shows. Nothing when the object is no longer on this sheet.
+pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, kind: Kind, id: u64) -> Rect {
+    let step = camera.unit_step();
+    let shown = step.max(theme::SCHEMATIC_MIN_GRID_SPACING);
+    let scaled = |bounds: Rect, about: Pos2, by: f32| Rect::from_min_max(about + (bounds.min - about) * by, about + (bounds.max - about) * by);
+    let color = egui::Color32::PLACEHOLDER;
+    match kind {
+        Kind::Sheet => project.sheet_symbols().iter().find(|block| block.id == id).map(|block| {
+            let outline = block_rect(project, block, camera, rect);
+            let corner = outline.left_top();
+            let title = title_layout(painter, scaled(outline, corner, shown / step), project.child_name(block), shown, color).0;
+            outline.union(scaled(title, corner, step / shown))
+        }),
+        Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
+            let pos = camera.screen(label.at, rect);
+            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), shown, color);
+            let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
+            scaled(drawn, pos, step / shown)
+        }),
+    }
+    .unwrap_or(Rect::NOTHING)
+}
+
 /// Derive the same screen rectangle for outlines, selection, title hit tests and handles.
 fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
     let size = project.sheet_symbol_size(block);

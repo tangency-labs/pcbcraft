@@ -17974,6 +17974,22 @@
       },
       "scope": "window"
     },
+    "view.zoom_to_selection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "window.close": {
       "params": {
         "additionalProperties": false,

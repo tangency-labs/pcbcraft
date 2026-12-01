@@ -204,3 +204,31 @@ fn technical_graphics_reach_their_fabrication_layers() {
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     }
 }
+
+/// Selected-ID lookup returns only the addressed authored drawings, and nothing for empty or
+/// unknown selections.
+#[test]
+fn drawings_for_ids_returns_only_selected_drawings() {
+    let mut s = session(false, false);
+    let layer = edge(&s);
+    for closed in [false, true] {
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points(),"closed":closed,"expected_revision":s.revision()})).unwrap();
+    }
+    let view = s.project().unwrap().boards().next().unwrap();
+    let all = view.drawings();
+    assert_eq!(all.len(), 2);
+    assert_eq!(view.drawings_for_ids(&BTreeSet::from([all[1].id, Uuid::from_u128(1)])), vec![all[1].clone()]);
+    assert!(view.drawings_for_ids(&BTreeSet::new()).is_empty());
+    assert!(view.drawings_for_ids(&BTreeSet::from([Uuid::from_u128(1)])).is_empty());
+
+    // A retained rectangle from an older file is found by its compatibility ID before any edit.
+    let mut legacy = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut legacy.board);
+    board.drawings = None;
+    let corner = |at: i64| Point { x_nm: at, y_nm: at };
+    board.outline = Some(super::super::outline::Outline::rectangle(corner(-5_000_000), corner(5_000_000)).unwrap());
+    let view = legacy.boards().next().unwrap();
+    let outline = view.drawings();
+    assert_eq!(outline.len(), 1);
+    assert_eq!(view.drawings_for_ids(&BTreeSet::from([outline[0].id])), outline);
+}

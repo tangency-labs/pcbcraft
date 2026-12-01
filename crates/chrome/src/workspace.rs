@@ -83,6 +83,10 @@ pub enum ToolIcon {
     Delete,
     Nets,
     Fit,
+    /// Original magnifier glyphs: a plus, a minus, or the framed object for Zoom to selection.
+    ZoomIn,
+    ZoomOut,
+    ZoomSelection,
     /// Dots for the drawing-grid visibility control.
     Grid,
     Browser,
@@ -1745,6 +1749,18 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             for y in [17.0, 32.0, 47.0] {
                 p.circle_filled(at(13.0, y), 4.0 * size / 64.0, accent);
                 line(&[(25.0, y), (54.0, y)], stroke(4.0, ink));
+            }
+        }
+        ToolIcon::ZoomIn | ToolIcon::ZoomOut | ToolIcon::ZoomSelection => {
+            p.circle_stroke(at(27.0, 27.0), 17.0 * size / 64.0, stroke(4.5, ink));
+            line(&[(40.0, 40.0), (55.0, 55.0)], stroke(5.6, ink));
+            if icon == ToolIcon::ZoomSelection {
+                p.rect_filled(Rect::from_min_max(at(20.0, 20.0), at(34.0, 34.0)), (2.0 * size / 64.0) as u8, accent);
+            } else {
+                line(&[(19.0, 27.0), (35.0, 27.0)], stroke(4.0, accent));
+                if icon == ToolIcon::ZoomIn {
+                    line(&[(27.0, 19.0), (27.0, 35.0)], stroke(4.0, accent));
+                }
             }
         }
         ToolIcon::Fit => {
