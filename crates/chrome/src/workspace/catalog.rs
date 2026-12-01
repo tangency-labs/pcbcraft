@@ -230,14 +230,21 @@ impl Panel {
                         self.drag(&response, rect, canvas);
                         response.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to float. Release at the left or right edge to dock.");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            action.close = icon_button(ui, "Close Parts Catalog", HeaderIcon::Close).clicked();
-                            action.expand = icon_button(ui, "Expand Parts Catalog", HeaderIcon::Full).clicked();
+                            let close = icon_button(ui, "Close Parts Catalog", HeaderIcon::Close);
+                            crate::automation::publish(ui, &close, "catalog:close");
+                            action.close = close.clicked();
+                            let expand = icon_button(ui, "Expand Parts Catalog", HeaderIcon::Full);
+                            crate::automation::publish(ui, &expand, "catalog:expand");
+                            action.expand = expand.clicked();
                             let label = if self.collapsed { "Expand catalog panel" } else { "Collapse catalog panel" };
-                            if icon_button(ui, label, HeaderIcon::Collapse(self.collapsed)).clicked() {
+                            let collapse = icon_button(ui, label, HeaderIcon::Collapse(self.collapsed));
+                            crate::automation::publish(ui, &collapse, "catalog:collapse");
+                            if collapse.clicked() {
                                 self.collapsed = !self.collapsed;
                                 ui.ctx().request_repaint();
                             }
                             let more = icon_button(ui, "Parts Catalog position", HeaderIcon::More);
+                            crate::automation::publish(ui, &more, "catalog:position");
                             egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
                                 ui.set_width(180.0);
                                 ui.label(crate::shell::dim("PANEL POSITION"));
@@ -352,7 +359,9 @@ pub fn source(ui: &mut Ui, label: &str, count: usize) {
 
 /// Shared full-width parts search. The caller manages query changes, focus and Enter.
 pub fn search(ui: &mut Ui, query: &mut String) -> Response {
-    solidcraft_ui_kit::search_field(ui, ui.make_persistent_id("parts_search"), query, "Search parts")
+    let response = solidcraft_ui_kit::search_field(ui, ui.make_persistent_id("parts_search"), query, "Search parts");
+    crate::automation::publish(ui, &response, "catalog:search");
+    response
 }
 
 /// Shared equal-width density segments. Short panes use List while retaining the saved choice.

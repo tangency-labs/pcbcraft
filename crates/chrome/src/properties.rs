@@ -79,16 +79,46 @@ pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -
 /// supplies an accessible name even when the selected value contains no field identity.
 /// The shared dropdown resolves the supplied salt within its UI scope.
 pub fn choice(ui: &mut Ui, label: &str, id: impl egui::AsIdSalt, value: &mut String, options: &[(&str, String)]) -> egui::Response {
+    choice_control(ui, label, id, value, options, None)
+}
+
+/// Name a choice trigger and its open options using a caller-owned feature scope and stable keys.
+pub fn named_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    value: &mut String,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
+    choice_control(ui, label, id, value, options, Some(handle))
+}
+
+/// Keep ordinary and named choices on the same accessible control and popup path.
+fn choice_control(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    value: &mut String,
+    options: &[(&str, String)],
+    handle: Option<&str>,
+) -> egui::Response {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
         let response = solidcraft_ui_kit::dropdown_menu(ui, id, &selected, |ui| {
             for (key, text) in options {
-                ui.selectable_value(value, (*key).into(), text);
+                let option = ui.selectable_value(value, (*key).into(), text);
+                if let Some(handle) = handle {
+                    crate::automation::publish(ui, &option, format!("{handle}:{key}"));
+                }
             }
         });
         crate::shell::keep_dropdown_above(ui, &response);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, handle);
+        }
         response.labelled_by(label.id)
     })
     .inner

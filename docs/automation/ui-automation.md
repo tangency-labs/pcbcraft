@@ -62,6 +62,29 @@ Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup` and, when available, `board_layers:VIEW_ID:ratsnest`.
 
+The Parts Catalog uses `catalog:search` in both presentations. A result
+uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
+`KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,
+`catalog:item:part:["parts-demo","resistor",1]` selects that exact revision.
+Rows outside the visible results are absent.
+
+Open `catalog:package` or `catalog:manufacturer` before discovering their
+choices. Package rows use `catalog:package:JSON_KEY`, with the package key
+encoded as a JSON string. Manufacturer rows use
+`catalog:manufacturer:[LIBRARY,ID,REVISION]`. The respective default choices
+are `catalog:package:unassigned` and `catalog:manufacturer:generic`, when
+available. `catalog:place` arms placement, and `ui.project` locates the
+schematic point for the final click. The expanded catalog also exposes
+`catalog:dock`, `catalog:cancel`, and `catalog:libraries`.
+
+Choose the library filter with `catalog:library:all` or
+`catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
+open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+`catalog:expand`, `catalog:close`, and `catalog:position`. Use
+`catalog:filters` for the filter form. Where a pinned project part has an
+unplaced unit, open `catalog:existing_unit` and select
+`catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
+
 See the [editor-control coverage checklist](editor-control-coverage.md) for
 the areas tracked in [#413](https://github.com/tangency-labs/pcbcraft/issues/413).
 

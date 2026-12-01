@@ -824,3 +824,101 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
         }
     }
 }
+
+/// Wait for a named click's accepted UI pass before inspecting or sending more input.
+fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+    assert_eq!(finish(h)["state"], "completed");
+    h.run();
+}
+
+/// A registered native library part reaches the canvas through ordinary catalog controls,
+/// retaining package/MPN identity, one-step Undo/Redo and normal native persistence.
+#[test]
+fn named_catalog_controls_place_library_parts_through_the_ui() {
+    use pcbcraft_engine::persistence::{decode_documents, encode_documents};
+    for (compact, width, theme) in [
+        (false, 1600., crate::ThemeChoice::Dark),
+        (false, 960., crate::ThemeChoice::Light),
+        (true, 1600., crate::ThemeChoice::Light),
+        (true, 960., crate::ThemeChoice::Dark),
+    ] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 960.));
+        h.state_mut().preferences.theme = theme;
+        let library =
+            pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+        h.state_mut().session.install_library_source("automation-native-parts", std::sync::Arc::new(library)).unwrap();
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        command(&mut h, "ui.key", json!({"window":0,"key":"A"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        if compact {
+            click_handle(&mut h, "catalog:dock");
+            click_handle(&mut h, "catalog:collapse");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"catalog:search"})).is_err());
+            click_handle(&mut h, "catalog:collapse");
+        }
+        let library = "catalog:library:library:parts-demo";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":library})).is_err() {
+            click_handle(&mut h, "catalog:library");
+        }
+        click_handle(&mut h, library);
+        click_handle(&mut h, "catalog:search");
+        command(&mut h, "ui.text", json!({"window":0,"text":"Generic resistor"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &format!("catalog:item:part:{}", json!(["parts-demo", "resistor", 1])));
+        click_handle(&mut h, "catalog:package");
+        click_handle(&mut h, "catalog:package:unassigned");
+        click_handle(&mut h, "catalog:package");
+        click_handle(&mut h, &format!("catalog:package:{}", json!("0603")));
+        click_handle(&mut h, "catalog:manufacturer");
+        click_handle(&mut h, &format!("catalog:manufacturer:{}", json!(["parts-demo", "test-resistor-100m", 1])));
+        click_handle(&mut h, "catalog:place");
+        let view = h.state().views.active.id().0;
+        let at = project(&mut h, view, 5_080_000, 0).unwrap();
+        assert_eq!(at["uncovered"], true, "{at}");
+        command(&mut h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let project = h.state().session.project().unwrap();
+        let component = project.components().find(|component| component.part.is_some()).unwrap();
+        let selection = component.part.as_ref().unwrap();
+        assert_eq!(selection.resolved.definition.library, "parts-demo");
+        assert_eq!(selection.resolved.definition.id, "resistor");
+        assert_eq!(selection.package.as_deref(), Some("0603"));
+        assert_eq!(selection.manufacturer.as_ref().unwrap().mpn, "TEST-R100M-0603");
+        assert_eq!(component.value(), "0.1 Ohm");
+        assert_eq!(project.footprint_assignments().len(), before.footprint_assignments().len() + 1);
+        let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        command(&mut h, "ui.key", json!({"window":0,"key":"Z","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
+        command(&mut h, "ui.key", json!({"window":0,"key":"Y","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
+    }
+}
+
+/// A failed catalog search leaves the placement action visibly disabled and cannot edit data.
+#[test]
+fn named_catalog_refuses_unavailable_parts_without_changing_history() {
+    let mut h = ready();
+    let before = h.state().session.snapshot().unwrap();
+    command(&mut h, "ui.key", json!({"window":0,"key":"A"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, "catalog:search");
+    command(&mut h, "ui.text", json!({"window":0,"text":"unavailable-automation-part"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert!(command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"catalog:place"}})).unwrap_err().contains("disabled"));
+    assert!(h.state().automation.job.is_none());
+    click_handle(&mut h, "catalog:cancel");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
