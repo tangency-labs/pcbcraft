@@ -78,12 +78,86 @@ fn a_header_line_then_one_record_per_line_frames_line_by_line() {
     assert_eq!(records[3].value("LABEL"), Some(&b"three words here"[..]));
 }
 
+/// Verbatim 1-based lines 1-5 (997 bytes, CR LF) of
+/// `samples/Altium Designer/Sample Schematic Sheet.SchDoc` from `github-linguist/linguist`
+/// at commit `4e8c36402612d0a9bb83f42fdd5da2c9764fad06`:
+/// <https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc>
+///
+/// Authored by Jeremy Blum (`@sciguy14`, PR `#4538`) in Altium Designer 19.
+/// Licensed under the MIT License (`Copyright (c) 2017 GitHub, Inc.`); see `ATTRIBUTION.md`
+/// for the full MIT notice. Only lines 1-5 are included; nothing else from that file is used.
+const LINGUIST_AD19_SCHEMATIC_EXCERPT: &[u8] = b"\
+|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0|WEIGHT=120|MINORVERSION=2|UNIQUEID=VUNWLVBI\r\n\
+|RECORD=31|FONTIDCOUNT=4|SIZE1=10|FONTNAME1=Times New Roman|SIZE2=12|FONTNAME2=Times New Roman\
+|SIZE3=10|ITALIC3=T|FONTNAME3=Times New Roman|SIZE4=15|ITALIC4=T|BOLD4=T|FONTNAME4=Times New Roman\
+|USEMBCS=T|ISBOC=T|HOTSPOTGRIDON=T|HOTSPOTGRIDSIZE=4|SHEETSTYLE=10|SYSTEMFONT=1|BORDERON=T\
+|SHEETNUMBERSPACESIZE=12|AREACOLOR=16317695|SNAPGRIDON=T|SNAPGRIDSIZE=10|VISIBLEGRIDON=T\
+|VISIBLEGRIDSIZE=10|CUSTOMX=1000|CUSTOMY=800|SHOWTEMPLATEGRAPHICS=T\
+|TEMPLATEFILENAME=C:\\Users\\Public\\Documents\\Altium\\AD19\\Templates\\Letter.SchDot|DISPLAY_UNIT=0\r\n\
+|RECORD=39|ISNOTACCESIBLE=T|OWNERPARTID=-1|FILENAME=C:\\Users\\Public\\Documents\\Altium\\AD19\\Templates\\Letter.SchDot\r\n\
+|RECORD=4|OWNERINDEX=1|OWNERPARTID=-1|LOCATION.X=806|LOCATION.Y=30|COLOR=8388608|FONTID=1|TEXT==sheetnumber\r\n\
+|RECORD=4|OWNERINDEX=1|INDEXINSHEET=1|OWNERPARTID=-1|LOCATION.X=875|LOCATION.Y=70|COLOR=8388608|FONTID=3|TEXT==organization\r\n";
+
+/// Checks the header and the first four record boundaries on the 5-line MIT-licensed
+/// `Advanced Schematic ascii` excerpt from `github-linguist/linguist`
+/// (`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`, `samples/Altium Designer/Sample Schematic Sheet.SchDoc`,
+/// lines 1-5, authored by Jeremy Blum `@sciguy14`, PR `#4538`, `Copyright (c) 2017 GitHub, Inc.`).
+#[test]
+fn real_advanced_schematic_ascii_excerpt_frames_header_and_record_boundaries() {
+    assert_eq!(LINGUIST_AD19_SCHEMATIC_EXCERPT.len(), 997);
+    let schematic_dialect = Dialect::new().with_kind_property("RECORD").with_multi_line_property("TEXT");
+    let mut records = Vec::new();
+    let mut error = None;
+    for item in Records::new(LINGUIST_AD19_SCHEMATIC_EXCERPT, schematic_dialect, Limits::default()) {
+        match item {
+            Ok(record) => records.push(record),
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    assert!(error.is_none(), "{error:?}");
+    let summary: Vec<_> = records.iter().map(|record| (record.offset(), record.line(), record.kind(), record.properties().len())).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (0, 1, None, 4),
+            (115, 2, Some(&b"31"[..]), 31),
+            (648, 3, Some(&b"39"[..]), 4),
+            (763, 4, Some(&b"4"[..]), 8),
+            (872, 5, Some(&b"4"[..]), 9),
+        ]
+    );
+    assert_eq!(records[0].value("HEADER"), Some(&b"Protel for Windows - Schematic Capture Ascii File Version 5.0"[..]));
+    assert_eq!(records[0].value("WEIGHT"), Some(&b"120"[..]));
+    assert_eq!(records[0].value("MINORVERSION"), Some(&b"2"[..]));
+    assert_eq!(records[0].value("UNIQUEID"), Some(&b"VUNWLVBI"[..]));
+    assert_eq!(records[1].value("FONTIDCOUNT"), Some(&b"4"[..]));
+    assert_eq!(records[1].value("FONTNAME1"), Some(&b"Times New Roman"[..]));
+    assert_eq!(records[1].value("TEMPLATEFILENAME"), Some(&br"C:\Users\Public\Documents\Altium\AD19\Templates\Letter.SchDot"[..]));
+    assert_eq!(records[1].value("DISPLAY_UNIT"), Some(&b"0"[..]));
+    assert_eq!(records[2].value("ISNOTACCESIBLE"), Some(&b"T"[..]));
+    assert_eq!(records[2].value("OWNERPARTID"), Some(&b"-1"[..]));
+    assert_eq!(records[2].value("FILENAME"), Some(&br"C:\Users\Public\Documents\Altium\AD19\Templates\Letter.SchDot"[..]));
+    assert_eq!(records[3].value("OWNERINDEX"), Some(&b"1"[..]));
+    assert_eq!(records[3].value("TEXT"), Some(&b"=sheetnumber"[..]));
+    assert_eq!(records[4].value("OWNERINDEX"), Some(&b"1"[..]));
+    assert_eq!(records[4].value("INDEXINSHEET"), Some(&b"1"[..]));
+    assert_eq!(records[4].value("TEXT"), Some(&b"=organization"[..]));
+}
+
 /// A record continued on a line that holds `|` but no `NAME=VALUE` property is not framed yet:
-/// framing stops with an error at that line, after the complete records before it.
+/// the reader yields the complete preceding record and the first physical line (initial fragment)
+/// of the continued record, then stops with `PropertyWithoutValue` on the continuation line.
 #[test]
 fn a_continuation_line_without_a_property_stops_framing_at_that_line() {
     let (records, error) = frame(b"|KIND=Part|NAME=R1\r\n|KIND=Data|SIZE=4|DATA=ab\r\ncdef|g\r\n");
     assert_eq!(records.len(), 2);
+    assert_eq!((records[0].offset(), records[0].line()), (0, 1));
+    assert_eq!(pairs(&records[0]), owned(&[("KIND", "Part"), ("NAME", "R1")]));
+    assert_eq!((records[1].offset(), records[1].line()), (20, 2));
+    assert_eq!(pairs(&records[1]), owned(&[("KIND", "Data"), ("SIZE", "4"), ("DATA", "ab")]));
     match error {
         Some(FrameError::PropertyWithoutValue { offset, line }) => assert_eq!((offset, line), (47, 3)),
         other => panic!("expected a property without value, got {other:?}"),

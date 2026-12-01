@@ -15,8 +15,10 @@ layer; converting records into a project is later work on that shared path.
 ## Supported input
 
 Schematic sheets saved by Altium Designer 25.7.1.20 with File > Save As and the
-"Advanced Schematic ascii" save type. Board (`.PcbDoc`) ASCII saves are a
-follow-up in #567 and are not claimed here.
+"Advanced Schematic ascii" save type. The unit tests also exercise a 5-line
+excerpt from a public MIT-licensed Altium Designer 19 "Advanced Schematic ascii"
+sample (see [Sources](#sources)). Board (`.PcbDoc`) ASCII saves are a follow-up
+in #567 and are not claimed here.
 
 ## Records and properties
 
@@ -45,8 +47,13 @@ skipped. Values stay raw bytes at this level.
 
 Not supported yet: some sheets hold records that continue over several physical
 lines whose continuation lines contain `|` but no `NAME=VALUE` property. The
-framer does not split these records; it stops with an error at the first such
-line. Supporting them is follow-up work.
+framer does not merge those continuation lines into the preceding record.
+Because the first physical line of such a record is syntactically valid on its
+own (and its last property is not marked multi-line), `Records` can yield that
+initial fragment as a record before reporting `FrameError::PropertyWithoutValue`
+on the continuation line (the next line). Callers that require all-or-nothing
+framing must discard partial results once an error is returned. Supporting
+these continued records is follow-up work.
 
 ## Limits and errors
 
@@ -60,9 +67,13 @@ lookahead to recognize a line break or the next kind prefix.
 A record cut off at the end of the file, a property without `=`, an empty
 property name and a record over a limit are reported as errors carrying the byte
 offset and line where the record or property starts. Completed records are
-yielded before errors in later records. Parsing stops at the first error.
+yielded before errors in later records; for an unsupported continuation record,
+its first physical line can also be yielded as a record fragment before the
+error is reported on the next line. Parsing stops at the first error.
 
 ## Sources
+
+### Private black-box observations (Altium Designer 25.7.1.20)
 
 The framing rules were worked out by black-box inspection of ASCII saves we made
 ourselves with Altium Designer 25.7.1.20: first a board save, then, for the
@@ -74,7 +85,24 @@ format description of these saves was used.
 The reader was written from those observations and its own tests. It was not
 written from Altium implementation material (SDK, scripting interfaces or
 program internals), nor from the source code or developer documentation of other
-programs' Altium importers, including GPL EDA tools.
+programs' Altium importers, including GPL EDA tools. None of the saves exported
+by us is in the repository.
 
-The tests use small hand-written inputs. No file written by Altium is in the
-repository.
+### Public test excerpt (Altium Designer 19, MIT)
+
+Most unit tests in `crates/altium-ascii/src/framing/tests.rs` use small
+hand-written synthetic inputs. One test checks the header and the first four
+record boundaries against a verbatim 5-line (997-byte, CR LF) excerpt — 1-based
+lines 1–5 only — of
+[`samples/Altium Designer/Sample Schematic Sheet.SchDoc`](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc)
+from `github-linguist/linguist` at commit
+`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`
+([PR #4538](https://github.com/github-linguist/linguist/pull/4538), authored by
+Jeremy Blum `@sciguy14` in Altium Designer 19,
+[MIT License](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/LICENSE),
+`Copyright (c) 2017 GitHub, Inc.`; see [ATTRIBUTION.md](../../ATTRIBUTION.md) for
+the full MIT notice).
+
+This 5-line excerpt is the only Altium-written content in the repository;
+nothing was exported by us, and nothing else from that file was copied or
+imported.
