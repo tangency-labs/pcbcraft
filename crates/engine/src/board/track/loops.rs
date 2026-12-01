@@ -10,6 +10,8 @@
 use super::*;
 use crate::board::work::yield_unit;
 use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, btree_map::Entry},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -221,9 +223,11 @@ struct CompEdge {
     v: usize,
     is_added: bool,
     removed: bool,
-    edge_indices: Vec<usize>,
-    internal_verts: Vec<usize>,
-    track_locals: BTreeSet<usize>,
+    in_tree: bool,
+    /// Map from local track index to the count of sub-edges of that track in this chain.
+    track_counts: BTreeMap<usize, usize>,
+    /// Number of tracks in `track_counts` missing at least one sub-edge (`count != sub_edge_count`).
+    incomplete_tracks: usize,
     via_locals: BTreeSet<usize>,
     max_width_nm: i64,
     length_nm: u128,
@@ -232,6 +236,43 @@ struct CompEdge {
     atomic: bool,
     all_old_bridges: bool,
     eligible: bool,
+}
+
+impl CompEdge {
+    /// Empty removed placeholder used to move a chain's owned collections in O(1) without cloning.
+    fn tombstone() -> Self {
+        Self {
+            u: 0,
+            v: 0,
+            is_added: false,
+            removed: true,
+            in_tree: false,
+            track_counts: BTreeMap::new(),
+            incomplete_tracks: 0,
+            via_locals: BTreeSet::new(),
+            max_width_nm: 0,
+            length_nm: 0,
+            min_id: Uuid::from_u128(u128::MAX),
+            locked_ids: Vec::new(),
+            atomic: false,
+            all_old_bridges: false,
+            eligible: false,
+        }
+    }
+}
+
+/// Priority key ordering removable chains longest-first, breaking ties by smallest `min_id`.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct RemoveKey {
+    length_nm: u128,
+    min_id: Reverse<Uuid>,
+    ci: Reverse<usize>,
+}
+
+impl RemoveKey {
+    fn of(ci: usize, ce: &CompEdge) -> Self {
+        Self { length_nm: ce.length_nm, min_id: Reverse(ce.min_id), ci: Reverse(ci) }
+    }
 }
 
 /// Disjoint-set union over port or compact vertex indices.
@@ -361,6 +402,9 @@ impl IslandContext<'_> {
         // matching `IslandBuilder::join_plated_lands`.
         let mut pad_key_port: BTreeMap<&(String, String), usize> = BTreeMap::new();
         for (local_pi, &li) in island_lands.iter().enumerate() {
+            if local_pi > 0 && local_pi % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             if let Some(land) = lands.get(li) {
                 if let Some(&first_port) = pad_key_port.get(&land.key) {
                     uf.union(first_port, local_pi);
@@ -498,12 +542,18 @@ impl IslandContext<'_> {
         };
 
         for p in 0..n_pads {
+            if p > 0 && p % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             let v = vert_of(p, &mut uf, &mut verts);
             if let Some(vert) = verts.get_mut(v) {
                 vert.has_pad = true;
             }
         }
         for (local_vi, &vi) in island_vias.iter().enumerate() {
+            if local_vi > 0 && local_vi % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             let v = vert_of(n_pads + local_vi, &mut uf, &mut verts);
             if let (Some(vert), Some(via)) = (verts.get_mut(v), vias.get(vi)) {
                 if added_vias.contains(&via.id) {
@@ -545,6 +595,9 @@ impl IslandContext<'_> {
                 slot.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 for &(_, port) in slot.iter() {
                     let vm = vert_of(port, &mut uf, &mut verts);
+                    if is_added && let Some(vert) = verts.get_mut(vm) {
+                        vert.has_added = true;
+                    }
                     if seq.last().copied() != Some(vm) {
                         seq.push(vm);
                     }
@@ -665,9 +718,9 @@ impl IslandContext<'_> {
                     v,
                     is_added: true,
                     removed: false,
-                    edge_indices: vec![start_ei],
-                    internal_verts: Vec::new(),
-                    track_locals: BTreeSet::new(),
+                    in_tree: false,
+                    track_counts: BTreeMap::new(),
+                    incomplete_tracks: 0,
                     via_locals: BTreeSet::new(),
                     max_width_nm: 0,
                     length_nm: 0,
@@ -703,19 +756,61 @@ impl IslandContext<'_> {
 
             let end_u = walk(start_edge.u, start_ei);
             let end_v = walk(start_edge.v, start_ei);
+            drop(walk);
             let u = cv_of(end_u, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
             let v = cv_of(end_v, &mut orig_to_cv, &mut orig_v, &mut cv_pinned);
-            comp_edges.push(self.build_comp_edge(u, v, chain_edges, internal_verts, verts, edges, sub_edge_count, is_old_bridge));
+            comp_edges.push(self.build_comp_edge_async(u, v, &chain_edges, &internal_verts, verts, edges, sub_edge_count, is_old_bridge).await);
         }
 
         let n_cv = orig_v.len();
+        let mut cv_to_local = vec![usize::MAX; n_cv];
         loop {
             yield_unit().await;
+
+            // Compact tombstoned chains before rebuilding adjacency so `comp_edges` never grows
+            // across passes.
+            comp_edges.retain(|ce| !ce.removed);
 
             // Build adjacency over remaining edges in the compressed graph.
             let mut cadj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_cv];
             for (ci, ce) in comp_edges.iter().enumerate() {
-                if !ce.removed {
+                if ci > 0 && ci % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
+                if let Some(list) = cadj.get_mut(ce.u) {
+                    list.push((ci, ce.v));
+                }
+                if let Some(list) = cadj.get_mut(ce.v) {
+                    list.push((ci, ce.u));
+                }
+            }
+
+            // Re-merge any unpinned vertices that dropped to degree 2 after prior removals.
+            let mut needs_merge = false;
+            for cv in 0..n_cv {
+                if cv > 0 && cv % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
+                if !cv_pinned.get(cv).copied().unwrap_or(true)
+                    && cadj.get(cv).is_some_and(|list| {
+                        list.len() == 2
+                            && list.first().zip(list.get(1)).is_some_and(|(&(c1, _), &(c2, _))| {
+                                c1 != c2 && comp_edges.get(c1).is_some_and(|e| !e.is_added) && comp_edges.get(c2).is_some_and(|e| !e.is_added)
+                            })
+                    })
+                {
+                    needs_merge = true;
+                    break;
+                }
+            }
+            if needs_merge {
+                self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, sub_edge_count).await;
+                comp_edges.retain(|ce| !ce.removed);
+                cadj.iter_mut().for_each(Vec::clear);
+                for (ci, ce) in comp_edges.iter().enumerate() {
+                    if ci > 0 && ci % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
                     if let Some(list) = cadj.get_mut(ce.u) {
                         list.push((ci, ce.v));
                     }
@@ -725,41 +820,25 @@ impl IslandContext<'_> {
                 }
             }
 
-            // Re-merge any unpinned vertices that dropped to degree 2 after prior removals.
-            let needs_merge = (0..n_cv).any(|cv| {
-                !cv_pinned.get(cv).copied().unwrap_or(true)
-                    && cadj.get(cv).is_some_and(|list| {
-                        list.len() == 2
-                            && list.first().zip(list.get(1)).is_some_and(|(&(c1, _), &(c2, _))| {
-                                c1 != c2 && comp_edges.get(c1).is_some_and(|e| !e.is_added) && comp_edges.get(c2).is_some_and(|e| !e.is_added)
-                            })
-                    })
-            });
-            if needs_merge {
-                self.merge_deg2_comp_edges(&mut comp_edges, &cadj, &cv_pinned, &orig_v, verts, edges, sub_edge_count, is_old_bridge).await;
-                cadj.iter_mut().for_each(Vec::clear);
-                for (ci, ce) in comp_edges.iter().enumerate() {
-                    if !ce.removed {
-                        if let Some(list) = cadj.get_mut(ce.u) {
-                            list.push((ci, ce.v));
-                        }
-                        if let Some(list) = cadj.get_mut(ce.v) {
-                            list.push((ci, ce.u));
-                        }
-                    }
-                }
-            }
-
             let cblocks = biconnected_blocks_async(n_cv, &cadj).await;
             let mut added_blocks: Vec<Vec<usize>> = Vec::new();
             let mut in_added_block = vec![false; comp_edges.len()];
             let mut kept_deg = vec![0usize; n_cv];
+            let mut cblock_steps = 0usize;
 
             for cblock in cblocks {
+                cblock_steps += 1;
+                if cblock_steps % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
                 if !cblock.iter().any(|&ci| comp_edges.get(ci).is_some_and(|e| e.is_added)) {
                     continue;
                 }
                 for &ci in &cblock {
+                    cblock_steps += 1;
+                    if cblock_steps % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
                     if let Some(slot) = in_added_block.get_mut(ci) {
                         *slot = true;
                     }
@@ -782,6 +861,9 @@ impl IslandContext<'_> {
             // Vertices with incident edges outside the kept `added` blocks stay permanently pinned,
             // and edges outside `added` blocks are pruned from subsequent compressed passes.
             for cv in 0..n_cv {
+                if cv > 0 && cv % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
                 if cadj.get(cv).map_or(0, Vec::len) > kept_deg.get(cv).copied().unwrap_or(0)
                     && let Some(slot) = cv_pinned.get_mut(cv)
                 {
@@ -789,6 +871,9 @@ impl IslandContext<'_> {
                 }
             }
             for (ci, ce) in comp_edges.iter_mut().enumerate() {
+                if ci > 0 && ci % WORK_CHUNK == 0 {
+                    yield_unit().await;
+                }
                 if !in_added_block.get(ci).copied().unwrap_or(false) {
                     ce.removed = true;
                 }
@@ -799,83 +884,128 @@ impl IslandContext<'_> {
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
 
             for cblock in added_blocks {
-                let mut local_deg: BTreeMap<usize, usize> = BTreeMap::new();
-                for &ci in &cblock {
-                    if let Some(ce) = comp_edges.get(ci) {
-                        *local_deg.entry(ce.u).or_default() += 1;
-                        *local_deg.entry(ce.v).or_default() += 1;
+                let mut local_verts: Vec<usize> = Vec::new();
+                let mut local_deg: Vec<usize> = Vec::new();
+                let mut local_adj: Vec<Vec<usize>> = Vec::new();
+
+                for (step, &ci) in cblock.iter().enumerate() {
+                    if step > 0 && step % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
+                    let Some(ce) = comp_edges.get(ci) else { continue };
+                    for end_cv in [ce.u, ce.v] {
+                        let l_end = if let Some(&existing) = cv_to_local.get(end_cv)
+                            && existing != usize::MAX
+                        {
+                            existing
+                        } else {
+                            let idx = local_verts.len();
+                            local_verts.push(end_cv);
+                            local_deg.push(0);
+                            local_adj.push(Vec::new());
+                            if let Some(slot) = cv_to_local.get_mut(end_cv) {
+                                *slot = idx;
+                            }
+                            idx
+                        };
+                        if let Some(d) = local_deg.get_mut(l_end) {
+                            *d += 1;
+                        }
+                        if let Some(list) = local_adj.get_mut(l_end) {
+                            list.push(ci);
+                        }
                     }
                 }
-                let block_pinned: BTreeSet<usize> = local_deg
-                    .iter()
-                    .filter(|&(&cv, &deg)| cv_pinned.get(cv).copied().unwrap_or(true) || deg < kept_deg.get(cv).copied().unwrap_or(0))
-                    .map(|(&cv, _)| cv)
-                    .collect();
+
+                let local_n = local_verts.len();
+                let mut local_pinned = vec![false; local_n];
+                for (l_idx, &cv) in local_verts.iter().enumerate() {
+                    if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
+                    let deg = local_deg.get(l_idx).copied().unwrap_or(0);
+                    let pinned = cv_pinned.get(cv).copied().unwrap_or(true) || deg < kept_deg.get(cv).copied().unwrap_or(0);
+                    if let Some(slot) = local_pinned.get_mut(l_idx) {
+                        *slot = pinned;
+                    }
+                }
+
+                // Build `added_uf` once per block: shared by both the fast linear pass and the
+                // inline tree-swap check.
+                let mut added_uf = UnionFind::new(local_n);
+                let mut all_old_eligible = true;
+                let mut has_old = false;
+                for (step, &ci) in cblock.iter().enumerate() {
+                    if step > 0 && step % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
+                    let Some(ce) = comp_edges.get(ci) else { continue };
+                    if ce.is_added {
+                        if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, ce.u), local_idx(&cv_to_local, ce.v)) {
+                            added_uf.union(lu, lv);
+                        }
+                    } else {
+                        has_old = true;
+                        if !ce.eligible {
+                            all_old_eligible = false;
+                        }
+                    }
+                }
 
                 // Fast linear pass: when every old chain in this block is eligible, no unpinned
                 // vertex carries a protected via, and the `added` edges already connect every
                 // pinned vertex in the block, every old chain and unpinned internal via is
                 // provably redundant in one O(|cblock|) pass.
-                let mut all_old_eligible = true;
-                let mut has_old = false;
-                for &ci in &cblock {
-                    if let Some(ce) = comp_edges.get(ci)
-                        && !ce.is_added
-                    {
-                        has_old = true;
-                        if !ce.eligible {
-                            all_old_eligible = false;
+                let mut can_remove_all = has_old && all_old_eligible;
+                if can_remove_all {
+                    let mut pinned_root: Option<usize> = None;
+                    for (l_idx, &cv) in local_verts.iter().enumerate() {
+                        if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                            yield_unit().await;
+                        }
+                        if local_pinned.get(l_idx).copied().unwrap_or(true) {
+                            let root = added_uf.find(l_idx);
+                            match pinned_root {
+                                None => pinned_root = Some(root),
+                                Some(first) if root != first => {
+                                    can_remove_all = false;
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        } else if orig_v
+                            .get(cv)
+                            .and_then(|&ov| verts.get(ov))
+                            .is_some_and(|vert| vert.old_vias.iter().any(|&lv| self.is_protected_via(lv)))
+                        {
+                            can_remove_all = false;
                             break;
                         }
                     }
                 }
-                let can_remove_all = has_old && all_old_eligible && {
-                    let unpinned_vias_clear = local_deg.keys().all(|&cv| {
-                        block_pinned.contains(&cv)
-                            || orig_v
-                                .get(cv)
-                                .and_then(|&ov| verts.get(ov))
-                                .is_none_or(|vert| vert.old_vias.iter().all(|&lv| !self.is_protected_via(lv)))
-                    });
-                    if unpinned_vias_clear {
-                        let mut added_uf = UnionFind::new(n_cv);
-                        for &ci in &cblock {
-                            if let Some(ce) = comp_edges.get(ci)
-                                && ce.is_added
-                            {
-                                added_uf.union(ce.u, ce.v);
-                            }
-                        }
-                        let mut pinned_root: Option<usize> = None;
-                        block_pinned.iter().all(|&cv| {
-                            let root = added_uf.find(cv);
-                            match pinned_root {
-                                None => {
-                                    pinned_root = Some(root);
-                                    true
-                                }
-                                Some(first) => root == first,
-                            }
-                        })
-                    } else {
-                        false
-                    }
-                };
 
                 if can_remove_all {
                     for (step, &ci) in cblock.iter().enumerate() {
                         if step > 0 && step % WORK_CHUNK == 0 {
                             yield_unit().await;
                         }
-                        if let Some(ce) = comp_edges.get_mut(ci)
+                        let remove = if let Some(ce) = comp_edges.get_mut(ci)
                             && !ce.is_added
                         {
                             ce.removed = true;
-                            self.record_removed_edge(ce, outcome);
+                            true
+                        } else {
+                            false
+                        };
+                        if remove && let Some(ce) = comp_edges.get(ci) {
+                            self.record_removed_edge_async(ce, outcome).await;
                         }
                     }
-                    for &cv in local_deg.keys() {
-                        if !block_pinned.contains(&cv)
+                    for (l_idx, &cv) in local_verts.iter().enumerate() {
+                        if l_idx > 0 && l_idx % WORK_CHUNK == 0 {
+                            yield_unit().await;
+                        }
+                        if !local_pinned.get(l_idx).copied().unwrap_or(true)
                             && let Some(vert) = orig_v.get(cv).and_then(|&ov| verts.get(ov))
                         {
                             for &lv in &vert.old_vias {
@@ -886,43 +1016,82 @@ impl IslandContext<'_> {
                         }
                     }
                     any_removed = true;
+                    clear_local_map(&mut cv_to_local, &local_verts);
                     continue;
                 }
 
-                // General exact pass: build a Union-Find seeded with `added` and non-eligible
-                // edges, then keep shortest eligible chains (Kruskal). Every cycle formed by an
-                // `all_old_bridges` chain must contain an `added` edge, so batching removals
-                // longest-first until any unpinned vertex drops to degree 2 matches iterative
-                // single-chain removal identically.
-                let mut keep_uf = UnionFind::new(n_cv);
+                // General exact pass: seed a minimum spanning forest `T` with `added` and
+                // non-eligible edges, then keep shortest eligible chains (Kruskal). Redundant
+                // eligible chains are peeled longest-first with incremental small-to-large
+                // contraction of unpinned degree-2 vertices so unpinned comb/tree spines peel
+                // in O(|cblock| log |cblock|) without rescanning the block per rung.
+                let mut keep_uf = UnionFind::new(local_n);
+                let mut tree_deg = vec![0usize; local_n];
                 let mut elig: Vec<usize> = Vec::new();
 
-                for &ci in &cblock {
-                    let Some(ce) = comp_edges.get(ci) else { continue };
-                    if ce.is_added {
-                        keep_uf.union(ce.u, ce.v);
+                for (step, &ci) in cblock.iter().enumerate() {
+                    if step > 0 && step % WORK_CHUNK == 0 {
+                        yield_unit().await;
+                    }
+                    let Some((u, v, is_added, eligible, atomic, all_old_bridges, max_width_nm)) = comp_edges.get_mut(ci).map(|ce| {
+                        ce.in_tree = false;
+                        (ce.u, ce.v, ce.is_added, ce.eligible, ce.atomic, ce.all_old_bridges, ce.max_width_nm)
+                    }) else {
+                        continue;
+                    };
+                    if is_added {
+                        if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
+                            && keep_uf.find(lu) != keep_uf.find(lv)
+                        {
+                            keep_uf.union(lu, lv);
+                            if let Some(ce) = comp_edges.get_mut(ci) {
+                                ce.in_tree = true;
+                            }
+                            if let Some(d) = tree_deg.get_mut(lu) {
+                                *d += 1;
+                            }
+                            if let Some(d) = tree_deg.get_mut(lv) {
+                                *d += 1;
+                            }
+                        }
                         continue;
                     }
-                    if ce.eligible {
+                    if eligible {
                         elig.push(ci);
                         continue;
                     }
-                    keep_uf.union(ce.u, ce.v);
-                    if !ce.atomic || ce.u == ce.v || !ce.all_old_bridges {
+                    if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
+                        && keep_uf.find(lu) != keep_uf.find(lv)
+                    {
+                        keep_uf.union(lu, lv);
+                        if let Some(ce) = comp_edges.get_mut(ci) {
+                            ce.in_tree = true;
+                        }
+                        if let Some(d) = tree_deg.get_mut(lu) {
+                            *d += 1;
+                        }
+                        if let Some(d) = tree_deg.get_mut(lv) {
+                            *d += 1;
+                        }
+                    }
+                    if !atomic || u == v || !all_old_bridges {
                         continue;
                     }
-                    if !ce.locked_ids.is_empty() {
-                        blocked_locked.extend(ce.locked_ids.iter().copied());
-                    } else if self.new_width_nm < ce.max_width_nm {
-                        for &lt in &ce.track_locals {
-                            if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                                blocked_narrower.push(track.id);
+                    if let Some(ce) = comp_edges.get(ci) {
+                        if !ce.locked_ids.is_empty() {
+                            blocked_locked.extend(ce.locked_ids.iter().copied());
+                        } else if self.new_width_nm < max_width_nm {
+                            for &lt in ce.track_counts.keys() {
+                                if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
+                                    blocked_narrower.push(track.id);
+                                }
                             }
                         }
                     }
                 }
 
                 if elig.is_empty() {
+                    clear_local_map(&mut cv_to_local, &local_verts);
                     continue;
                 }
 
@@ -937,52 +1106,267 @@ impl IslandContext<'_> {
                     }
                 });
 
-                let mut to_remove: Vec<usize> = Vec::new();
+                let mut non_tree_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
+                let mut dirty_tree_heap: BinaryHeap<RemoveKey> = BinaryHeap::new();
                 for (step, &ci) in elig.iter().enumerate() {
                     if step > 0 && step % WORK_CHUNK == 0 {
                         yield_unit().await;
                     }
-                    let Some(ce) = comp_edges.get(ci) else { continue };
-                    if keep_uf.find(ce.u) != keep_uf.find(ce.v) {
-                        keep_uf.union(ce.u, ce.v);
+                    let Some((u, v, key)) = comp_edges.get(ci).map(|ce| (ce.u, ce.v, RemoveKey::of(ci, ce))) else {
+                        continue;
+                    };
+                    if let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, u), local_idx(&cv_to_local, v))
+                        && keep_uf.find(lu) != keep_uf.find(lv)
+                    {
+                        keep_uf.union(lu, lv);
+                        if let Some(ce) = comp_edges.get_mut(ci) {
+                            ce.in_tree = true;
+                        }
+                        if let Some(d) = tree_deg.get_mut(lu) {
+                            *d += 1;
+                        }
+                        if let Some(d) = tree_deg.get_mut(lv) {
+                            *d += 1;
+                        }
                     } else {
-                        to_remove.push(ci);
+                        non_tree_heap.push(key);
                     }
                 }
 
-                // Apply redundant removals in strict removal priority order (longest first,
-                // smallest `min_id` first), stopping the batch as soon as an unpinned vertex
-                // drops to degree 2 so the next pass re-merges its two remaining chains.
-                to_remove.reverse();
-                for (step, ci) in to_remove.into_iter().enumerate() {
-                    if step > 0 && step % WORK_CHUNK == 0 {
+                let mut peel_steps = 0usize;
+                let mut need_recheck = false;
+                while !need_recheck {
+                    peel_steps += 1;
+                    if peel_steps % WORK_CHUNK == 0 {
                         yield_unit().await;
                     }
-                    let (u, v) = if let Some(ce) = comp_edges.get_mut(ci) {
+
+                    let top_nt = loop {
+                        match non_tree_heap.peek().copied() {
+                            Some(key) if comp_edges.get(key.ci.0).is_some_and(|ce| !ce.removed && !ce.in_tree && ce.eligible) => {
+                                break Some(key);
+                            }
+                            Some(_) => {
+                                non_tree_heap.pop();
+                            }
+                            None => break None,
+                        }
+                    };
+                    let top_dt = loop {
+                        match dirty_tree_heap.peek().copied() {
+                            Some(key) if comp_edges.get(key.ci.0).is_some_and(|ce| !ce.removed && ce.in_tree && ce.eligible) => {
+                                break Some(key);
+                            }
+                            Some(_) => {
+                                dirty_tree_heap.pop();
+                            }
+                            None => break None,
+                        }
+                    };
+
+                    let remove_ci = match (top_nt, top_dt) {
+                        (None, None) => break,
+                        (Some(nt), None) => {
+                            non_tree_heap.pop();
+                            nt.ci.0
+                        }
+                        (Some(nt), Some(d)) if nt > d => {
+                            non_tree_heap.pop();
+                            nt.ci.0
+                        }
+                        (_, Some(dt)) => {
+                            // A tree edge whose length grew after degree-2 contraction is at least
+                            // as long as every non-tree edge. If either endpoint is a leaf of `T`,
+                            // its incident non-tree edges are the exact fundamental cut of `d_ci`,
+                            // so swapping in the globally lightest one preserves the exact MST;
+                            // otherwise re-run Kruskal in the next outer pass.
+                            dirty_tree_heap.pop();
+                            let d_ci = dt.ci.0;
+                            let Some((du, dv, d_keep)) = comp_edges.get(d_ci).map(|ce| (ce.u, ce.v, keep_key(ce))) else {
+                                continue;
+                            };
+                            let (Some(lu), Some(lv)) = (local_idx(&cv_to_local, du), local_idx(&cv_to_local, dv)) else {
+                                break;
+                            };
+                            let leaf_pair = if tree_deg.get(lu).copied() == Some(1) {
+                                Some((lu, lv))
+                            } else if tree_deg.get(lv).copied() == Some(1) {
+                                Some((lv, lu))
+                            } else {
+                                None
+                            };
+                            let Some((leaf_l, other_l)) = leaf_pair else {
+                                break;
+                            };
+                            match find_leaf_cut_replacement(leaf_l, d_ci, d_keep, &mut local_adj, &cv_to_local, &comp_edges) {
+                                LeafCut::Swap(f_ci, f_other_l) => {
+                                    if let Some(f) = comp_edges.get_mut(f_ci) {
+                                        f.in_tree = true;
+                                    }
+                                    if let Some(d) = comp_edges.get_mut(d_ci) {
+                                        d.in_tree = false;
+                                    }
+                                    if let Some(d) = tree_deg.get_mut(other_l) {
+                                        *d = d.saturating_sub(1);
+                                    }
+                                    if let Some(d) = tree_deg.get_mut(f_other_l) {
+                                        *d += 1;
+                                    }
+                                    d_ci
+                                }
+                                LeafCut::KeepInTree => continue,
+                                LeafCut::Overflow => break,
+                            }
+                        }
+                    };
+
+                    let Some((u, v)) = comp_edges.get_mut(remove_ci).map(|ce| {
                         ce.removed = true;
-                        self.record_removed_edge(ce, outcome);
                         (ce.u, ce.v)
-                    } else {
+                    }) else {
                         continue;
                     };
+                    if let Some(ce) = comp_edges.get(remove_ci) {
+                        self.record_removed_edge_async(ce, outcome).await;
+                    }
                     any_removed = true;
-                    let mut dropped_to_two = false;
-                    if let Some(d) = local_deg.get_mut(&u) {
-                        *d = d.saturating_sub(1);
-                        if !block_pinned.contains(&u) && *d == 2 {
-                            dropped_to_two = true;
+
+                    let mut pending_deg2 = Vec::new();
+                    for end_cv in [u, v] {
+                        if let Some(l_end) = local_idx(&cv_to_local, end_cv)
+                            && let Some(d) = local_deg.get_mut(l_end)
+                        {
+                            *d = d.saturating_sub(1);
+                            if *d == 2 && !local_pinned.get(l_end).copied().unwrap_or(true) {
+                                pending_deg2.push(end_cv);
+                            }
                         }
                     }
-                    if let Some(d) = local_deg.get_mut(&v) {
-                        *d = d.saturating_sub(1);
-                        if !block_pinned.contains(&v) && *d == 2 {
-                            dropped_to_two = true;
+
+                    while let Some(w_cv) = pending_deg2.pop() {
+                        let Some(lw) = local_idx(&cv_to_local, w_cv) else { continue };
+                        if local_pinned.get(lw).copied().unwrap_or(true) || local_deg.get(lw).copied().unwrap_or(0) != 2 {
+                            continue;
                         }
-                    }
-                    if dropped_to_two {
-                        break;
+                        let Some((c1, c2)) = live_two_edges(lw, &mut local_adj, &comp_edges) else {
+                            continue;
+                        };
+                        if c1 == c2 {
+                            continue;
+                        }
+                        let (Some(e1), Some(e2)) = (comp_edges.get(c1), comp_edges.get(c2)) else {
+                            continue;
+                        };
+                        if e1.is_added || e2.is_added {
+                            continue;
+                        }
+                        let x_cv = if e1.u == w_cv { e1.v } else { e1.u };
+                        let y_cv = if e2.u == w_cv { e2.v } else { e2.u };
+                        let (e1_in_tree, e2_in_tree) = (e1.in_tree, e2.in_tree);
+                        let (e1_elig, e2_elig) = (e1.eligible, e2.eligible);
+
+                        if x_cv == y_cv {
+                            if let Some(ce) = comp_edges.get_mut(c1) {
+                                ce.removed = true;
+                            }
+                            if let Some(ce) = comp_edges.get_mut(c2) {
+                                ce.removed = true;
+                            }
+                            if let Some(d) = local_deg.get_mut(lw) {
+                                *d = 0;
+                            }
+                            if let Some(d) = tree_deg.get_mut(lw) {
+                                *d = 0;
+                            }
+                            if let Some(lx) = local_idx(&cv_to_local, x_cv) {
+                                if let Some(d) = local_deg.get_mut(lx) {
+                                    *d = d.saturating_sub(2);
+                                }
+                                let dec = usize::from(e1_in_tree) + usize::from(e2_in_tree);
+                                if dec > 0
+                                    && let Some(d) = tree_deg.get_mut(lx)
+                                {
+                                    *d = d.saturating_sub(dec);
+                                }
+                                if let Some(p) = local_pinned.get_mut(lx) {
+                                    *p = true;
+                                }
+                            }
+                            if let Some(p) = cv_pinned.get_mut(x_cv) {
+                                *p = true;
+                            }
+                            if e1_in_tree && e2_in_tree {
+                                need_recheck = true;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let a = comp_edges.get_mut(c1).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
+                        let b = comp_edges.get_mut(c2).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
+                        let mid_ov = orig_v.get(w_cv).copied().unwrap_or(usize::MAX);
+                        let mut merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count).await;
+
+                        let new_ci = comp_edges.len();
+                        if let Some(d) = local_deg.get_mut(lw) {
+                            *d = 0;
+                        }
+                        if let Some(d) = tree_deg.get_mut(lw) {
+                            *d = 0;
+                        }
+                        if let Some(lx) = local_idx(&cv_to_local, x_cv)
+                            && let Some(list) = local_adj.get_mut(lx)
+                        {
+                            list.push(new_ci);
+                        }
+                        if let Some(ly) = local_idx(&cv_to_local, y_cv)
+                            && let Some(list) = local_adj.get_mut(ly)
+                        {
+                            list.push(new_ci);
+                        }
+
+                        match (e1_in_tree, e2_in_tree) {
+                            (true, false) | (false, true) => {
+                                // `w` was a leaf of `T`; removing `w` and its tree edge keeps `T`
+                                // an exact MST of `V \ {w}` with `merged` as a non-tree edge.
+                                let tree_end_cv = if e1_in_tree { x_cv } else { y_cv };
+                                if let Some(lt) = local_idx(&cv_to_local, tree_end_cv)
+                                    && let Some(d) = tree_deg.get_mut(lt)
+                                {
+                                    *d = d.saturating_sub(1);
+                                }
+                                merged.in_tree = false;
+                                let merged_elig = merged.eligible;
+                                let merged_key = RemoveKey::of(new_ci, &merged);
+                                comp_edges.push(merged);
+                                if e1_elig && e2_elig && merged_elig {
+                                    non_tree_heap.push(merged_key);
+                                } else {
+                                    need_recheck = true;
+                                    break;
+                                }
+                            }
+                            (true, true) => {
+                                // Both incident edges were in `T`; `merged` replaces them in `T`.
+                                merged.in_tree = true;
+                                let merged_elig = merged.eligible;
+                                let merged_key = RemoveKey::of(new_ci, &merged);
+                                comp_edges.push(merged);
+                                if merged_elig {
+                                    dirty_tree_heap.push(merged_key);
+                                }
+                            }
+                            (false, false) => {
+                                merged.in_tree = false;
+                                comp_edges.push(merged);
+                                need_recheck = true;
+                                break;
+                            }
+                        }
                     }
                 }
+
+                clear_local_map(&mut cv_to_local, &local_verts);
             }
 
             if !any_removed {
@@ -993,7 +1377,8 @@ impl IslandContext<'_> {
         }
     }
 
-    /// Merge maximal runs of old compressed edges across unpinned degree-2 vertices in one pass.
+    /// Merge maximal runs of old compressed edges across unpinned degree-2 vertices in one pass
+    /// using incremental small-to-large merges so repeated contractions stay O(N log^2 N).
     #[allow(clippy::too_many_arguments)]
     async fn merge_deg2_comp_edges(
         &self,
@@ -1002,21 +1387,24 @@ impl IslandContext<'_> {
         cv_pinned: &[bool],
         orig_v: &[usize],
         verts: &[Vertex],
-        edges: &[Edge],
         sub_edge_count: &[usize],
-        is_old_bridge: &[bool],
     ) {
-        let internal_cv: Vec<bool> = (0..cadj.len())
-            .map(|cv| {
-                !cv_pinned.get(cv).copied().unwrap_or(true)
-                    && cadj.get(cv).is_some_and(|list| {
-                        list.len() == 2
-                            && list.first().zip(list.get(1)).is_some_and(|(&(c1, _), &(c2, _))| {
-                                c1 != c2 && comp_edges.get(c1).is_some_and(|e| !e.is_added) && comp_edges.get(c2).is_some_and(|e| !e.is_added)
-                            })
-                    })
-            })
-            .collect();
+        let mut internal_cv = vec![false; cadj.len()];
+        for cv in 0..cadj.len() {
+            if cv > 0 && cv % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            let is_int = !cv_pinned.get(cv).copied().unwrap_or(true)
+                && cadj.get(cv).is_some_and(|list| {
+                    list.len() == 2
+                        && list.first().zip(list.get(1)).is_some_and(|(&(c1, _), &(c2, _))| {
+                            c1 != c2 && comp_edges.get(c1).is_some_and(|e| !e.is_added) && comp_edges.get(c2).is_some_and(|e| !e.is_added)
+                        })
+                });
+            if let Some(slot) = internal_cv.get_mut(cv) {
+                *slot = is_int;
+            }
+        }
 
         let n_ce = comp_edges.len();
         let mut visited = vec![false; n_ce];
@@ -1070,65 +1458,160 @@ impl IslandContext<'_> {
                 continue;
             }
 
-            let mut edge_indices = Vec::new();
-            let mut internal_verts = Vec::new();
-            for &ci in &run {
-                if let Some(ce) = comp_edges.get_mut(ci) {
-                    ce.removed = true;
-                    edge_indices.extend(ce.edge_indices.iter().copied());
-                    internal_verts.extend(ce.internal_verts.iter().copied());
-                }
+            let mut iter = run.into_iter();
+            let Some(first_ci) = iter.next() else { continue };
+            let mut acc = comp_edges.get_mut(first_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
+            let mut cv_iter = merged_internal_cvs.into_iter();
+            for next_ci in iter {
+                let next_ce = comp_edges.get_mut(next_ci).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
+                let mid_ov = cv_iter.next().and_then(|cv| orig_v.get(cv).copied()).unwrap_or(usize::MAX);
+                acc = self.merge_two_comp_edges_async(acc, next_ce, end_u, end_v, mid_ov, verts, sub_edge_count).await;
             }
-            for cv in merged_internal_cvs {
+            for cv in cv_iter {
                 if let Some(&ov) = orig_v.get(cv) {
-                    internal_verts.push(ov);
+                    self.absorb_vertex_vias(&mut acc, ov, verts);
                 }
             }
-            merged_additions.push(self.build_comp_edge(end_u, end_v, edge_indices, internal_verts, verts, edges, sub_edge_count, is_old_bridge));
+            acc.u = end_u;
+            acc.v = end_v;
+            acc.eligible = acc.atomic && end_u != end_v && acc.all_old_bridges && acc.locked_ids.is_empty() && self.new_width_nm >= acc.max_width_nm;
+            merged_additions.push(acc);
         }
 
         comp_edges.extend(merged_additions);
     }
 
+    /// Merge two old compressed chains across an eliminated vertex using small-to-large
+    /// container merging so repeated contractions never rebuild track/via sets from scratch.
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_two_comp_edges_async(
+        &self,
+        a: CompEdge,
+        b: CompEdge,
+        new_u: usize,
+        new_v: usize,
+        mid_ov: usize,
+        verts: &[Vertex],
+        sub_edge_count: &[usize],
+    ) -> CompEdge {
+        let (mut dst, src) = if a.track_counts.len() + a.via_locals.len() >= b.track_counts.len() + b.via_locals.len() { (a, b) } else { (b, a) };
+
+        let mut steps = 0usize;
+        for (lt, cnt) in src.track_counts {
+            steps += 1;
+            if steps % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            let total_sub = sub_edge_count.get(lt).copied().unwrap_or(0);
+            match dst.track_counts.entry(lt) {
+                Entry::Vacant(entry) => {
+                    entry.insert(cnt);
+                    if cnt != total_sub {
+                        dst.incomplete_tracks += 1;
+                    }
+                    if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
+                        dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
+                        dst.length_nm = dst.length_nm.saturating_add(track_length_nm(track));
+                        dst.min_id = dst.min_id.min(track.id);
+                        if track.locked {
+                            dst.locked_ids.push(track.id);
+                        }
+                    }
+                }
+                Entry::Occupied(mut entry) => {
+                    let old_cnt = *entry.get();
+                    if old_cnt != total_sub {
+                        dst.incomplete_tracks = dst.incomplete_tracks.saturating_sub(1);
+                    }
+                    let new_cnt = old_cnt.saturating_add(cnt);
+                    *entry.get_mut() = new_cnt;
+                    if new_cnt != total_sub {
+                        dst.incomplete_tracks += 1;
+                    }
+                }
+            }
+        }
+
+        for lv in src.via_locals {
+            steps += 1;
+            if steps % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            if dst.via_locals.insert(lv)
+                && self.is_protected_via(lv)
+                && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
+            {
+                dst.locked_ids.push(via.id);
+            }
+        }
+        if mid_ov != usize::MAX {
+            self.absorb_vertex_vias(&mut dst, mid_ov, verts);
+        }
+
+        dst.u = new_u;
+        dst.v = new_v;
+        dst.is_added = false;
+        dst.removed = false;
+        dst.in_tree = false;
+        dst.atomic = dst.incomplete_tracks == 0;
+        dst.all_old_bridges = dst.all_old_bridges && src.all_old_bridges;
+        dst.eligible = dst.atomic && new_u != new_v && dst.all_old_bridges && dst.locked_ids.is_empty() && self.new_width_nm >= dst.max_width_nm;
+        dst
+    }
+
+    /// Record any old vias at `orig_vert` into `ce.via_locals` and `ce.locked_ids`.
+    fn absorb_vertex_vias(&self, ce: &mut CompEdge, orig_vert: usize, verts: &[Vertex]) {
+        if let Some(vert) = verts.get(orig_vert) {
+            for &lv in &vert.old_vias {
+                if ce.via_locals.insert(lv)
+                    && self.is_protected_via(lv)
+                    && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
+                {
+                    ce.locked_ids.push(via.id);
+                }
+            }
+        }
+    }
+
     /// Compute cached eligibility, width, length, lock and via metadata for an old compressed chain.
     #[allow(clippy::too_many_arguments)]
-    fn build_comp_edge(
+    async fn build_comp_edge_async(
         &self,
         u: usize,
         v: usize,
-        edge_indices: Vec<usize>,
-        internal_verts: Vec<usize>,
+        edge_indices: &[usize],
+        internal_verts: &[usize],
         verts: &[Vertex],
         edges: &[Edge],
         sub_edge_count: &[usize],
         is_old_bridge: &[bool],
     ) -> CompEdge {
-        let mut track_locals = BTreeSet::new();
-        let mut counts_in_chain: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut track_counts: BTreeMap<usize, usize> = BTreeMap::new();
         let mut all_old_bridges = true;
-        for &ei in &edge_indices {
+        for (step, &ei) in edge_indices.iter().enumerate() {
+            if step > 0 && step % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             if !is_old_bridge.get(ei).copied().unwrap_or(false) {
                 all_old_bridges = false;
             }
             if let Some(edge) = edges.get(ei) {
-                track_locals.insert(edge.track_local);
-                *counts_in_chain.entry(edge.track_local).or_default() += 1;
-            }
-        }
-        let atomic = counts_in_chain.iter().all(|(&lt, &count)| sub_edge_count.get(lt).copied() == Some(count));
-
-        let mut via_locals = BTreeSet::new();
-        for &iv in &internal_verts {
-            if let Some(vert) = verts.get(iv) {
-                via_locals.extend(vert.old_vias.iter().copied());
+                *track_counts.entry(edge.track_local).or_default() += 1;
             }
         }
 
+        let mut incomplete_tracks = 0usize;
         let mut max_width_nm = 0i64;
         let mut length_nm = 0u128;
         let mut min_id = Uuid::from_u128(u128::MAX);
         let mut locked_ids = Vec::new();
-        for &lt in &track_locals {
+        for (step, (&lt, &count)) in track_counts.iter().enumerate() {
+            if step > 0 && step % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            if sub_edge_count.get(lt).copied() != Some(count) {
+                incomplete_tracks += 1;
+            }
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                 max_width_nm = max_width_nm.max(track.width_nm);
                 length_nm = length_nm.saturating_add(track_length_nm(track));
@@ -1138,23 +1621,34 @@ impl IslandContext<'_> {
                 }
             }
         }
-        for &lv in &via_locals {
-            if self.is_protected_via(lv)
-                && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
-            {
-                locked_ids.push(via.id);
+
+        let mut via_locals = BTreeSet::new();
+        for (step, &iv) in internal_verts.iter().enumerate() {
+            if step > 0 && step % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
+            if let Some(vert) = verts.get(iv) {
+                for &lv in &vert.old_vias {
+                    if via_locals.insert(lv)
+                        && self.is_protected_via(lv)
+                        && let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi))
+                    {
+                        locked_ids.push(via.id);
+                    }
+                }
             }
         }
 
+        let atomic = incomplete_tracks == 0;
         let eligible = atomic && u != v && all_old_bridges && locked_ids.is_empty() && self.new_width_nm >= max_width_nm;
         CompEdge {
             u,
             v,
             is_added: false,
             removed: false,
-            edge_indices,
-            internal_verts,
-            track_locals,
+            in_tree: false,
+            track_counts,
+            incomplete_tracks,
             via_locals,
             max_width_nm,
             length_nm,
@@ -1175,17 +1669,116 @@ impl IslandContext<'_> {
     }
 
     /// Record all tracks and internal vias of one removed old chain in `outcome`.
-    fn record_removed_edge(&self, ce: &CompEdge, outcome: &mut IslandOutcome) {
-        for &lt in &ce.track_locals {
+    async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome) {
+        for (step, &lt) in ce.track_counts.keys().enumerate() {
+            if step > 0 && step % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
                 outcome.removed_tracks.insert(track.id);
             }
         }
-        for &lv in &ce.via_locals {
+        for (step, &lv) in ce.via_locals.iter().enumerate() {
+            if step > 0 && step % WORK_CHUNK == 0 {
+                yield_unit().await;
+            }
             if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
                 outcome.removed_vias.insert(via.id);
             }
         }
+    }
+}
+
+/// Look up the compact block-local vertex index of compressed vertex `cv`.
+fn local_idx(cv_to_local: &[usize], cv: usize) -> Option<usize> {
+    cv_to_local.get(cv).copied().filter(|&idx| idx != usize::MAX)
+}
+
+/// Reset the reusable `cv_to_local` scratch map for the vertices touched by one `cblock`.
+fn clear_local_map(cv_to_local: &mut [usize], local_verts: &[usize]) {
+    for &cv in local_verts {
+        if let Some(slot) = cv_to_local.get_mut(cv) {
+            *slot = usize::MAX;
+        }
+    }
+}
+
+/// Compact tombstoned entries from `local_adj[lv]` and return its two live incident edges.
+fn live_two_edges(lv: usize, local_adj: &mut [Vec<usize>], comp_edges: &[CompEdge]) -> Option<(usize, usize)> {
+    let list = local_adj.get_mut(lv)?;
+    list.retain(|&ci| comp_edges.get(ci).is_some_and(|ce| !ce.removed));
+    let (&c1, &c2) = list.first().zip(list.get(1))?;
+    Some((c1, c2))
+}
+
+/// Result of inspecting the exact fundamental cut of a leaf-incident tree edge.
+enum LeafCut {
+    /// Replace the leaf edge in `T` with `(edge_idx, other_local_vertex)` and remove the leaf edge.
+    Swap(usize, usize),
+    /// No strictly lighter live edge leaves the leaf vertex, so the tree edge stays in `T`.
+    KeepInTree,
+    /// The leaf vertex had too many live incident edges for a bounded scan; re-run Kruskal.
+    Overflow,
+}
+
+/// Keep-priority key for Kruskal: non-eligible edges first, then shortest length, then largest `min_id`.
+fn keep_key(ce: &CompEdge) -> (bool, u128, Reverse<Uuid>) {
+    (ce.eligible, ce.length_nm, Reverse(ce.min_id))
+}
+
+/// Inspect all live incident edges of a leaf `leaf_l` of `T` (compacting tombstones on the fly)
+/// to find the globally lightest replacement edge across the fundamental cut of `d_ci`.
+fn find_leaf_cut_replacement(
+    leaf_l: usize,
+    d_ci: usize,
+    d_keep: (bool, u128, Reverse<Uuid>),
+    local_adj: &mut [Vec<usize>],
+    cv_to_local: &[usize],
+    comp_edges: &[CompEdge],
+) -> LeafCut {
+    const MAX_LIVE_SCAN: usize = 64;
+    let Some(list) = local_adj.get_mut(leaf_l) else {
+        return LeafCut::KeepInTree;
+    };
+    let mut best: Option<((bool, u128, Reverse<Uuid>), usize, usize)> = None;
+    let mut live_seen = 0usize;
+    let mut idx = 0usize;
+    while idx < list.len() {
+        let Some(&ci) = list.get(idx) else { break };
+        let Some(ce) = comp_edges.get(ci) else {
+            list.swap_remove(idx);
+            continue;
+        };
+        if ce.removed {
+            list.swap_remove(idx);
+            continue;
+        }
+        idx += 1;
+        if ci == d_ci {
+            continue;
+        }
+        live_seen += 1;
+        if live_seen > MAX_LIVE_SCAN {
+            return LeafCut::Overflow;
+        }
+        if ce.in_tree {
+            continue;
+        }
+        let (Some(lu), Some(lv)) = (local_idx(cv_to_local, ce.u), local_idx(cv_to_local, ce.v)) else {
+            continue;
+        };
+        if lu == lv {
+            continue;
+        }
+        let other = if lu == leaf_l { lv } else { lu };
+        let cand = (keep_key(ce), ci, other);
+        if best.is_none_or(|cur| cand.0 < cur.0) {
+            best = Some(cand);
+        }
+    }
+    match best {
+        Some((k, ci, other)) if k < d_keep => LeafCut::Swap(ci, other),
+        _ => LeafCut::KeepInTree,
     }
 }
 
@@ -1330,7 +1923,10 @@ async fn old_bridge_flags_async(n_verts: usize, edges: &[Edge]) -> Vec<bool> {
         }
     }
     let mut flags = vec![false; edges.len()];
-    for block in biconnected_blocks_async(n_verts, &old_adj).await {
+    for (step, block) in biconnected_blocks_async(n_verts, &old_adj).await.into_iter().enumerate() {
+        if step > 0 && step % WORK_CHUNK == 0 {
+            yield_unit().await;
+        }
         if block.len() == 1
             && let Some(&ei) = block.first()
             && let Some(slot) = flags.get_mut(ei)
