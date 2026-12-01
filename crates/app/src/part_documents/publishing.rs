@@ -198,7 +198,10 @@ impl PcbApp {
                 {
                     return Err("Destination changed; refresh before publishing.".into());
                 }
-                let prepared = session.prepare(&catalog, &disk, latest, allow_older, copy)?;
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = session
+                    .prepare(&catalog, &disk, latest, allow_older, copy)?
+                    .in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?);
                 let request = Request { document: id, source, path, generation, prepared: Capture::Part(std::sync::Arc::new(prepared)) };
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
                 match pcbcraft_storage::library::publishing::publish(std::path::Path::new(&request.path), &request.prepared) {
