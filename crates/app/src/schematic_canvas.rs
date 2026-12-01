@@ -1633,7 +1633,7 @@ fn paint_symbol(
 }
 
 /// Project current pin labels only when this placement passes the canvas's normal culling:
-/// its drawn bounds (body, pins and pin labels, turned and mirrored as placed, `step` points per
+/// its drawn bounds (body, pins and alternate pin labels, turned and mirrored as placed, `step` points per
 /// grid unit around the on-screen origin `center`) must reach `visible`. Testing the origin alone
 /// would hide a symbol taller than the view while only its far end is on screen. Each unit's
 /// bounds are measured once and kept in `ctx` while a frame uses them, so rejecting an off-screen
@@ -1653,6 +1653,33 @@ pub(super) fn visible_symbol_graphics(
     visible.intersects(drawn).then(|| project.symbol_graphics(symbol))
 }
 
+/// Extend the default ink bounds to cover all selectable pin names on this unit. Pin
+/// names use cardinal text angles. Include both sides of their baseline so readable
+/// lettering stays covered after a mirror or a turn that reverses the glyphs.
+fn unit_culling_bounds(unit: &pcbcraft_engine::schematic::SymbolUnit) -> Rect {
+    use pcbcraft_engine::library_graphics::Geometry;
+
+    let mut bounds = unturned_bounds(unit);
+    for pin in unit.pins() {
+        let Some(mut appearance) = pin.appearance.clone().filter(|appearance| appearance.show_name) else { continue };
+        appearance.show_number = false;
+        for alternate in &pin.alternates {
+            for graphic in appearance.graphics(pin.offset, &pin.number, Some(&alternate.name)) {
+                if let Geometry::Text { at, rotation, .. } = &graphic.geometry {
+                    let anchor = grid_pos(*at);
+                    for point in graphic.paths().iter().flatten() {
+                        let ink = grid_pos(*point);
+                        let reflected =
+                            if rotation.is_multiple_of(180) { pos2(ink.x, 2. * anchor.y - ink.y) } else { pos2(2. * anchor.x - ink.x, ink.y) };
+                        bounds = bounds.union(Rect::from_two_pos(ink, reflected));
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
 /// A symbol unit, identified by its address. [`UnitBounds`] holds its definition, so the address
 /// cannot pass to another definition while the cache keeps the entry.
 #[derive(Clone, Copy)]
@@ -1664,7 +1691,7 @@ impl std::hash::Hash for UnitKey<'_> {
     }
 }
 
-/// A unit's [`unturned_bounds`] and the definition that owns the unit.
+/// A unit's [`unit_culling_bounds`] and the definition that owns the unit.
 type UnitBounds = (Rect, Arc<SymbolDefinition>);
 
 #[derive(Default)]
@@ -1672,7 +1699,7 @@ struct UnitBoundsComputer;
 
 impl egui::cache::ComputerMut<UnitKey<'_>, UnitBounds> for UnitBoundsComputer {
     fn compute(&mut self, UnitKey(definition, unit): UnitKey<'_>) -> UnitBounds {
-        (unturned_bounds(unit), Arc::clone(definition))
+        (unit_culling_bounds(unit), Arc::clone(definition))
     }
 }
 
