@@ -1939,6 +1939,7 @@ impl PcbApp {
                             ui,
                             project,
                             self.session.revision(),
+                            self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
                             self.views.active.schematic.tool.clone(),

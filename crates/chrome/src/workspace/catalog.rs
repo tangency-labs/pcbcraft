@@ -248,10 +248,12 @@ impl Panel {
                             egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
                                 ui.set_width(180.0);
                                 ui.label(crate::shell::dim("PANEL POSITION"));
-                                for (position, label) in
-                                    [(Position::Floating, "Float"), (Position::Left, "Dock left"), (Position::Right, "Dock right")]
-                                {
-                                    if MenuItem::new(label).choice(self.position == position).show(ui) {
+                                for (position, label, key) in [
+                                    (Position::Floating, "Float", "float"),
+                                    (Position::Left, "Dock left", "left"),
+                                    (Position::Right, "Dock right", "right"),
+                                ] {
+                                    if MenuItem::new(label).named(&format!("catalog:position:{key}")).choice(self.position == position).show(ui) {
                                         self.position = position;
                                         self.at = None;
                                         self.dragging = None;
@@ -371,12 +373,18 @@ pub fn view_picker(ui: &mut Ui, view: &mut View, compact: bool) -> View {
     }
     let views = [View::Small, View::Medium, View::Large, View::List];
     let mut selected = views.iter().position(|candidate| candidate == view).unwrap_or_default();
+    let targets = ["catalog:density:small", "catalog:density:medium", "catalog:density:large", "catalog:density:list"];
     solidcraft_ui_kit::segmented(
         ui,
         &mut selected,
         &["Small", "Medium", "Large", "List"],
-        solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() },
+        solidcraft_ui_kit::Segments { small: true, compact: true, targets: &targets, ..Default::default() },
     );
+    for target in targets {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(target) {
+            crate::automation::region(ui, target, rect, true);
+        }
+    }
     *view = views[selected];
     *view
 }

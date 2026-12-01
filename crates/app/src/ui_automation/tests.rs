@@ -969,6 +969,55 @@ fn named_browser_context_actions_follow_the_sheet_that_opened_them() {
     }
 }
 
+/// Canvas menu aliases follow the real popup and dispatch ordinary editor actions.
+#[test]
+fn named_canvas_menus_reach_symbol_and_router_actions() {
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        h.run();
+        let view = h.state().views.active.id().0;
+        let symbol = h.state().session.project().unwrap().symbols()[0].id();
+        let rotate = format!("canvas_menu:{view}:schematic:symbol:{symbol}:Rotate");
+        let revision = h.state().session.revision();
+        let at = project(&mut h, view, 0, 0).unwrap();
+        command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &rotate);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":rotate})).is_err());
+
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        click_handle(&mut h, "tab:Layout");
+        let view = h.state().views.active.id().0;
+        command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("canvas_menu:{view}:board:Select all")})).is_ok());
+        command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, "toolbar:Route:Track");
+        let revision = h.state().session.revision();
+        command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        let finish_track = format!("canvas_menu:{view}:route:Finish track");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_track})).unwrap_err().contains("disabled"));
+        click_handle(&mut h, &format!("canvas_menu:{view}:route:Cancel"));
+        assert!(!h.state().views.active.board.tracks.tool);
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
 /// The named Board toolbar and its menu run the same derived fill without a project edit.
 #[test]
 fn named_board_actions_refill_zones() {
@@ -1177,6 +1226,71 @@ fn named_board_defaults_use_their_existing_validation() {
     click_handle(&mut h, "button:Cancel");
     h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
+#[test]
+fn named_net_classes_create_and_assign_a_class() {
+    for (width, compact) in [(1600., false), (700., true)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 950.));
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0,"expected_revision":revision}));
+        assert!(h.state().message.is_none());
+        h.run();
+        let revision = h.state().session.revision();
+        let view = h.state().views.active.id().0;
+        let scope = format!("net_classes:{view}");
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:net_classes");
+        click_handle(&mut h, &format!("{scope}:class:new"));
+        let draft = format!("{scope}:definition:new");
+        let value = format!("{draft}:clearance_nm:value");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":value})).unwrap_err().contains("disabled"));
+        replace_named_text(&mut h, &format!("{draft}:name"), "Ground");
+        click_handle(&mut h, &format!("{draft}:clearance_nm:enabled"));
+        replace_named_text(&mut h, &value, "0.35 mm");
+        click_handle(&mut h, "button:Save class");
+        let class = &h.state().session.project().unwrap().net_classes().definitions[0];
+        assert_eq!(class.name, "Ground");
+        let id = class.id;
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        click_handle(&mut h, &format!("{scope}:page:net"));
+        replace_named_text(&mut h, &format!("{scope}:net:search"), "GND");
+        click_handle(&mut h, &format!("{scope}:net"));
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:net:")})).unwrap();
+        let net = targets["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find(|name| !name.ends_with(":search") && !name.ends_with(":revert"))
+            .unwrap();
+        let key = net.strip_prefix(&format!("{scope}:net:")).unwrap();
+        click_handle(&mut h, net);
+        click_handle(&mut h, &format!("{scope}:assignment:{key}:{id}"));
+        click_handle(&mut h, "button:Assign classes");
+        assert_eq!(h.state().session.revision(), revision + 2);
+
+        click_handle(&mut h, &format!("{scope}:page:voltage"));
+        click_handle(&mut h, &format!("{scope}:voltage:owner"));
+        let owners = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:voltage:owner:")})).unwrap();
+        let owner =
+            owners["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.contains(&id.to_string())).unwrap();
+        let owner_key = owner.strip_prefix(&format!("{scope}:voltage:owner:")).unwrap();
+        click_handle(&mut h, owner);
+        assert!(
+            command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:voltage:requirement:{owner_key}:value")}))
+                .unwrap_err()
+                .contains("disabled")
+        );
+        click_handle(&mut h, "button:Cancel");
+    }
 }
 
 /// A stackup field is tied to its stratum and stays in the draft until validation succeeds.
@@ -1551,6 +1665,17 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
             click_handle(&mut h, "catalog:collapse");
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"catalog:search"})).is_err());
             click_handle(&mut h, "catalog:collapse");
+            click_handle(&mut h, "catalog:position");
+            click_handle(&mut h, "catalog:position:right");
+            let saved = serde_json::to_value(h.state().parts.saved_state()).unwrap();
+            assert_eq!(saved["panel"]["position"], "Right");
+            click_handle(&mut h, "catalog:position");
+            click_handle(&mut h, "catalog:position:left");
+        }
+        if command(&mut h, "ui.at", json!({"window":0,"handle":"catalog:density:large"})).is_ok() {
+            click_handle(&mut h, "catalog:density:large");
+            assert_eq!(serde_json::to_value(h.state().parts.saved_state()).unwrap()["view"], "Large");
+            click_handle(&mut h, "catalog:density:list");
         }
         let library = "catalog:library:library:parts-demo";
         if command(&mut h, "ui.at", json!({"window":0,"handle":library})).is_err() {

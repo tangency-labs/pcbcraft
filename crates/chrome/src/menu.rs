@@ -108,6 +108,22 @@ pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option
     })
 }
 
+const AUTOMATION_SCOPE: &str = "pcbcraft_menu_automation_scope";
+
+/// Open a context menu whose actions can be addressed within its owning view and mode.
+pub fn named_context<R>(response: &Response, scope: String, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
+    context(response, |ui| with_automation_scope(ui, scope, add))
+}
+
+fn automation_scope(ui: &Ui) -> Option<&String> {
+    ui.stack().iter().find_map(|stack| stack.tags().get_downcast::<String>(AUTOMATION_SCOPE))
+}
+
+fn with_automation_scope<R>(ui: &mut Ui, scope: String, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // Egui uses menu kinds to find the popup that owns submenu state.
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(AUTOMATION_SCOPE, scope)), add).inner
+}
+
 /// Draw a divider across the popup without expanding its provisional sizing-pass width.
 /// Once content is measured, dividers fill the same width as the menu rows.
 pub fn separator(ui: &mut Ui) {
@@ -148,6 +164,7 @@ impl<'a> MenuItem<'a> {
         if !self.enabled || !ui.is_enabled() {
             return None;
         }
+        let scope = automation_scope(ui).map(|scope| format!("{scope}:{}", self.label));
         ui.scope(|ui| {
             let surface = frame();
             let style = ui.style_mut();
@@ -156,7 +173,8 @@ impl<'a> MenuItem<'a> {
             style.visuals.popup_shadow = surface.shadow;
             style.visuals.window_fill = surface.fill;
             style.visuals.window_stroke = surface.stroke;
-            egui::containers::menu::SubMenu::default().show(ui, &response, add)
+            egui::containers::menu::SubMenu::default()
+                .show(ui, &response, |ui| if let Some(scope) = scope { with_automation_scope(ui, scope, add) } else { add(ui) })
         })
         .inner
     }
@@ -239,6 +257,8 @@ impl<'a> MenuItem<'a> {
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
         if let Some(handle) = self.handle {
             crate::automation::publish_enabled(ui, &response, handle, self.enabled);
+        } else if let Some(scope) = automation_scope(ui) {
+            crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", self.label), self.enabled);
         }
         response.widget_info(|| match self.checked {
             Some((CheckKind::Choice, selected)) => WidgetInfo::selected(Role::RadioButton, item.enabled, selected || response.clicked(), self.label),

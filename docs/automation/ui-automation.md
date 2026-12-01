@@ -100,6 +100,13 @@ the same property keys as the rule command, such as `clearance_nm`. The
 same prefix exposes `builtin` and `revert` when available. Built-in values
 remain visible as disabled fields.
 
+Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
+`net`, and `voltage` as page keys. If the page chooser is used, open
+`net_classes:VIEW_ID:page` first. Class definitions are scoped to their
+class ID or `new` while drafting. Net and voltage choices use their
+electrical identities. Discover the exact handles with `ui.handles` after
+opening each chooser.
+
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
@@ -122,6 +129,12 @@ as manual input.
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
 Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+
+Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
+menu with a right click on a projected point or the canvas. Contexts include
+`board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
+menus include the object ID, and wire menus also include the segment index.
+Use `ui.handles` to discover the current menu actions and their availability.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
@@ -185,9 +198,11 @@ schematic point for the final click. The expanded catalog also exposes
 Choose the library filter with `catalog:library:all` or
 `catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
 open `catalog:library` first. The docked panel exposes `catalog:collapse`,
-`catalog:expand`, `catalog:close`, and `catalog:position`. Use
-`catalog:filters` for the filter form. Where a pinned project part has an
-unplaced unit, open `catalog:existing_unit` and select
+`catalog:expand`, `catalog:close`, and `catalog:position`. After opening
+Position, choose `catalog:position:float`, `left`, or `right` under that
+prefix. When density choices are visible, use `catalog:density:small`,
+`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
 See the [editor-control coverage checklist](editor-control-coverage.md) for

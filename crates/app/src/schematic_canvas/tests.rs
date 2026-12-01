@@ -266,6 +266,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             ui,
             &project,
             session.revision(),
+            crate::editor_view::ViewId(1),
             &mut camera,
             &mut overlaps,
             Some(Tool::NoConnect { revision: session.revision() }),

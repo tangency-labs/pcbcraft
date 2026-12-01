@@ -455,6 +455,56 @@ pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &s
     ui.add_space(Tokens::get().space_8);
 }
 
+/// Expose form pages through shared segments, or a named dropdown when the labels cannot fit.
+pub fn named_tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str, &str)], scope: &str) {
+    let mut selected = options.iter().position(|(option, _, _)| option == current).unwrap_or(options.len());
+    let labels = options.iter().map(|(_, _, label)| *label).collect::<Vec<_>>();
+    let handles = options.iter().map(|(_, key, _)| format!("{scope}:{key}")).collect::<Vec<_>>();
+    let tokens = solidcraft_theme::Tokens::get();
+    let required: f32 = labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(
+                    solidcraft_ui_text::tr_label(label).to_owned(),
+                    solidcraft_ui_kit::type_face::semibold(tokens.font_label),
+                    tokens.form_ink,
+                )
+                .size()
+                .x
+                .ceil()
+                + tokens.space_16
+        })
+        .sum();
+    if ui.available_width() >= required {
+        let targets = handles.iter().map(String::as_str).collect::<Vec<_>>();
+        solidcraft_ui_kit::segmented(
+            ui,
+            &mut selected,
+            &labels,
+            solidcraft_ui_kit::Segments { dense: true, intrinsic: true, enabled: &vec![true; labels.len()], targets: &targets, ..Default::default() },
+        );
+        for handle in &handles {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(handle) {
+                crate::automation::region(ui, handle, rect, true);
+            }
+        }
+    } else {
+        let dropdown =
+            crate::controls::Choice::from_id_salt(scope).selected_text(labels.get(selected).copied().unwrap_or_default()).show_ui(ui, |ui| {
+                for (index, (label, handle)) in labels.iter().zip(&handles).enumerate() {
+                    let option = ui.selectable_value(&mut selected, index, *label);
+                    crate::automation::publish(ui, &option, handle);
+                }
+            });
+        crate::automation::publish(ui, &dropdown.response, scope);
+    }
+    if let Some((option, _, _)) = options.get(selected) {
+        *current = *option;
+    }
+    ui.add_space(Tokens::get().space_8);
+}
+
 /// Recognize absolute HTTP(S) field links with a nonempty authority. Whitespace, control
 /// characters and backslashes are rejected; opening stays a host action, separate from editing.
 pub fn web_link(value: &str) -> Option<&str> {
