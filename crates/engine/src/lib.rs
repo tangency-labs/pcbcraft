@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
 pub mod edits;
+pub mod erc;
 pub mod error_codes;
 pub mod hierarchy;
 #[cfg(test)]
@@ -1251,6 +1252,18 @@ const CATALOG: &[Command] = &[
         id: no_connect::CHECK,
         title: "Check No Connects",
         summary: "Read-only focused check for unmarked unconnected pins, dangling wire ends and connected, missing or incompatible no-connect intent. Full power/type ERC remains separate.",
+        params: &[],
+    },
+    Command {
+        id: erc::RUN,
+        title: "Run ERC",
+        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        params: &[],
+    },
+    Command {
+        id: erc::REPORT,
+        title: "ERC Report",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -3749,6 +3762,9 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
+    /// stale; never part of a document or history snapshot.
+    erc: Option<Arc<erc::Report>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -3772,6 +3788,7 @@ impl Default for Session {
             update_plan: None,
             setup_preview: None,
             annotation_preview: None,
+            erc: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -3811,6 +3828,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
         let project = self.retain_allocation_watermark(project);
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
@@ -3843,6 +3861,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
     }
 
     /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
@@ -3995,6 +4014,8 @@ impl Session {
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | net_classes::CREATE
             | net_classes::UPDATE
             | net_classes::REMOVE
@@ -4390,6 +4411,9 @@ impl Session {
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
+        if matches!(id, erc::RUN | erc::REPORT) {
+            return self.erc_reply();
+        }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));
         }
@@ -4455,6 +4479,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.erc = None;
         Ok(imported.report)
     }
 
@@ -4619,6 +4644,8 @@ impl Session {
                 | pin_functions::SET
                 | no_connect::SET
                 | no_connect::CHECK
+                | erc::RUN
+                | erc::REPORT
                 | net_classes::CREATE
                 | net_classes::UPDATE
                 | net_classes::REMOVE
@@ -4743,6 +4770,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.erc = None;
             }
             "project.rename" => {
                 let name = name_param(params)?;
@@ -4757,9 +4785,10 @@ impl Session {
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
-            no_connect::CHECK => {
+            no_connect::CHECK | erc::REPORT => {
                 self.open_project()?;
             }
+            erc::RUN => self.run_erc()?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
