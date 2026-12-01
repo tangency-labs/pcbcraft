@@ -513,6 +513,59 @@ fn kept_reports_yield_per_lock_for_both_unroute_commands() {
     }
 }
 
+/// A large part-side branch exercises both candidate construction and cutting. For the
+/// connection planner, keep that same amount of extra copper off the tiny locked island.
+#[test]
+fn locked_arm_planning_is_bounded_per_step() {
+    const SEGMENTS: usize = 512;
+    for command in [part::UNROUTE_PART, UNROUTE_CONNECTION] {
+        let Tee { mut session, mut args, tip, arm, front, .. } = tee();
+        let mut project = session.snapshot().unwrap().as_ref().clone();
+        let board = Arc::make_mut(&mut project.board);
+        board.vias.clear();
+        board.tracks.iter_mut().find(|track| track.id == arm).unwrap().locked = true;
+        let point =
+            |i: usize| Point { x_nm: tip.x_nm + if command == UNROUTE_CONNECTION { 80_000_000 } else { 0 }, y_nm: tip.y_nm + i as i64 * 1_000_000 };
+        for i in 0..SEGMENTS {
+            board.tracks.push(Track {
+                id: Uuid::from_u128(i as u128 + 1),
+                locked: false,
+                layer: front,
+                width_nm: 50_000,
+                start: point(i),
+                end: point(i + 1),
+            });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        session.open_snapshot(Arc::new(project));
+        if command == part::UNROUTE_PART {
+            args = json!({"board":args["board"],"footprint":args["from"]["footprint"]});
+        }
+        args["expected_revision"] = json!(session.revision());
+        args["dry_run"] = json!(true);
+        let counts = || [ARM_CANDIDATES.with(Cell::get), ARM_INSERTIONS.with(Cell::get), RESET_MARKS.with(Cell::get)];
+        let initial = counts();
+        let mut job = session.prepare_copper_edit(command, &args).unwrap();
+        loop {
+            let before: usize = counts().into_iter().sum();
+            let done = job.step(1);
+            assert!(counts().into_iter().sum::<usize>() - before <= 1, "{command} batched lock planning inside one step");
+            if done {
+                break;
+            }
+        }
+        let report = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap().1.unwrap();
+        assert_eq!(report["kept"], json!([{"id":arm,"reason":"locked"}]));
+        let [candidates, cut, resets] = counts();
+        if command == part::UNROUTE_PART {
+            assert!(candidates - initial[0] >= SEGMENTS && cut - initial[1] >= SEGMENTS);
+        } else {
+            // Only the two far pads and their shared trunk were reached before restoring the arm.
+            assert_eq!(resets - initial[2], 3);
+        }
+    }
+}
+
 /// Malformed, stale, wrong-net and ambiguous requests must fail before publishing any cut.
 #[test]
 fn invalid_endpoints_and_nonexclusive_arms_do_not_edit() {

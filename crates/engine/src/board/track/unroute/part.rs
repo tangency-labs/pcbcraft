@@ -235,7 +235,7 @@ async fn overlaps_pad(contacts: &Contacts, island: &[usize], pads: usize) -> boo
 /// Keep the union of stable shortest paths from the first retained contact to all
 /// others, as the pad-to-pad operation does. Returns false if a retained contact has
 /// no path to the root, so the caller leaves that island untouched. Scratch arrays
-/// are shared by board-wide node ID, but each call visits a disjoint island.
+/// use board-wide node IDs; the caller clears this island before a second pass.
 async fn reserve_paths(
     contacts: &Contacts,
     island: &[usize],
@@ -244,13 +244,23 @@ async fn reserve_paths(
     parent: &mut [Option<usize>],
     protected: &mut [bool],
 ) -> bool {
-    let mut anchors = island.iter().copied().filter(|&node| anchor(node));
-    let Some(root) = anchors.next() else { return true };
-    let Some(mark) = protected.get_mut(root) else { return false };
-    *mark = true;
-    let Some(first) = anchors.next() else { return true };
-    contacts.walk(root, no_removals, parent).await;
-    for mut node in std::iter::once(first).chain(anchors) {
+    let mut root = None;
+    let mut walked = false;
+    for mut node in island.iter().copied() {
+        yield_unit().await;
+        if !anchor(node) {
+            continue;
+        }
+        let Some(root_node) = root else {
+            let Some(mark) = protected.get_mut(node) else { return false };
+            *mark = true;
+            root = Some(node);
+            continue;
+        };
+        if !walked {
+            contacts.walk(root_node, no_removals, parent).await;
+            walked = true;
+        }
         loop {
             match protected.get(node) {
                 Some(true) => break,
@@ -283,25 +293,46 @@ async fn exclusive_arms(
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index));
-    let mut candidates: BTreeSet<_> = island.iter().copied().filter(|&node| protected.get(node) == Some(&false)).collect();
+    let mut candidates = BTreeSet::new();
+    for &node in island {
+        yield_unit().await;
+        if protected.get(node) == Some(&false) {
+            candidates.insert(node);
+            #[cfg(test)]
+            ARM_CANDIDATES.with(|items| items.set(items.get() + 1));
+        }
+    }
     let mut cut = BTreeSet::new();
     while let Some(root) = candidates.pop_first() {
         yield_unit().await;
         let mut boundary = BTreeMap::<_, Vec<_>>::new();
+        let mut touches_selected = selected(root);
         let branch = contacts
             .walk_from(vec![root], |node, neighbor| {
                 if protected.get(neighbor) == Some(&true) {
                     boundary.entry(neighbor).or_default().push(node);
+                    touches_selected |= selected(neighbor);
                 }
-                candidates.remove(&neighbor)
+                let discovered = candidates.remove(&neighbor);
+                if discovered {
+                    touches_selected |= selected(neighbor);
+                }
+                discovered
             })
             .await;
         let needs_junction = boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some());
         if needs_junction && !one_junction(lands, tracks, vias, &boundary).await {
             continue;
         }
-        if branch.iter().copied().any(&selected) || boundary.keys().copied().any(&selected) {
-            cut.extend(branch.into_iter().filter(|&node| node >= pads));
+        if touches_selected {
+            for node in branch {
+                yield_unit().await;
+                if node >= pads {
+                    cut.insert(node);
+                    #[cfg(test)]
+                    ARM_INSERTIONS.with(|items| items.set(items.get() + 1));
+                }
+            }
         }
     }
     // A via that still touches surviving copper, even through another via, is not in the cut.

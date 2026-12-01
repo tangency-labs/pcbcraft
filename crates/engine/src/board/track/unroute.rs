@@ -28,6 +28,9 @@ std::thread_local! {
     static CANDIDATE_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLAN_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DELTA_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ARM_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ARM_INSERTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESET_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_REPORT_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -412,7 +415,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         return Err(CommandError::InvalidParams("No exclusive routed arm leaves the first pad.".into()));
     }
     let mut after = vec![None; remove.len()];
-    contacts.walk(to, &remove, &mut after).await;
+    let retained_side = contacts.walk(to, &remove, &mut after).await;
     for pad in 0..lands.len() {
         yield_unit().await;
         let retained = if pad == from { after[pad].is_none() } else { before[pad].is_none() || after[pad].is_some() };
@@ -480,7 +483,12 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         }
     }
     if !kept.is_empty() {
-        after.fill(None);
+        for node in retained_side {
+            yield_unit().await;
+            after[node] = None;
+            #[cfg(test)]
+            RESET_MARKS.with(|items| items.set(items.get() + 1));
+        }
         contacts.walk(to, &remove, &mut after).await;
     }
     let separated = after.get(from).is_some_and(|parent| parent.is_none());
