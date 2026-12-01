@@ -56,6 +56,27 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
     })
 }
 
+/// Check the complete live reply frame for a prepared reusable block capture, preview or
+/// insertion against `MAX_REPLY_BYTES`, returning `cap_exceeded` before publication.
+pub fn check_block_reply_size(request: &Value, report: &Value, command: &str, effectful: bool) -> Result<(), Failure> {
+    check_block_reply_size_limit(request, report, command, effectful, MAX_REPLY_BYTES)
+}
+
+/// Same as [`check_block_reply_size`] with an explicit byte budget, counting both the
+/// `{"result":...}` envelope and any deprecation `warnings` emitted by [`success_reply`].
+pub fn check_block_reply_size_limit(request: &Value, report: &Value, command: &str, effectful: bool, max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size(request, report, max_bytes).map_err(|_| {
+        let message = if command == pcbcraft_engine::clipboard::blocks::CAPTURE {
+            "Reusable block capture exceeds the 16 MiB live reply limit; no edit was applied. Capture a smaller selection or use a headless session."
+        } else if effectful {
+            "Reusable block insertion reply exceeds the 16 MiB live reply limit; no edit was applied. Pass inspect: false or use a headless session."
+        } else {
+            "Reusable block insertion preview exceeds the 16 MiB live reply limit; no edit was applied. Use a smaller block or a headless session."
+        };
+        Failure::new(ErrorCode::CapExceeded, message)
+    })
+}
+
 /// Count the complete command reply, including transport warnings.
 fn check_execute_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), String> {
     let warnings_overhead = if request["method"] == "engine.execute" {
@@ -364,6 +385,21 @@ fn call_editor_with_commit_limit(
                 }
                 return editor.session().commit_package_completion(prepared).map_err(Failure::from);
             }
+            if matches!(id, pcbcraft_engine::clipboard::blocks::CAPTURE | pcbcraft_engine::clipboard::blocks::INSERT) {
+                check_deferred_version(id, params)?;
+                let inspect = params["inspect"].as_bool() != Some(false);
+                let prepared = if id == pcbcraft_engine::clipboard::blocks::CAPTURE {
+                    editor.session().prepare_capture_block(&params["params"])?.finish()?
+                } else {
+                    editor.session().prepare_insert_block(&params["params"])?.finish()?
+                };
+                let candidate_reply = prepared.reply(editor.session(), inspect);
+                check_block_reply_size_limit(request, &candidate_reply, id, prepared.is_effectful(), reply_limit)?;
+                if prepared.is_effectful() {
+                    authorize()?;
+                }
+                return editor.session().commit_block(prepared, inspect).map_err(Failure::from);
+            }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 check_deferred_version(id, params)?;
                 return editor.session().set_part_fields_with_commit(&params["params"], |reply, effectful| {
@@ -546,6 +582,61 @@ mod reply_size_tests {
         let result = json!("\"界\n".repeat(MAX_REPLY_BYTES / 4));
         assert!(serde_json::to_vec(&json!({"result":result})).unwrap().len() > MAX_REPLY_BYTES);
         assert!(check_reply_size(&result).unwrap_err().contains("reply byte limit"));
+    }
+
+    /// Size and host authority must both allow a reusable block capture, preview or insertion
+    /// before publication; a refused or oversized call never mutates the snapshot or history.
+    #[test]
+    fn reusable_block_reply_limit_and_authorization_refuse_before_commit() {
+        use pcbcraft_engine::{
+            PLACE_RESISTOR,
+            clipboard::blocks::{CAPTURE, INSERT},
+        };
+
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
+        let revision = editor.0.revision();
+        let before = editor.0.snapshot().unwrap();
+
+        let capture =
+            json!({"method":"engine.execute","params":{"command":CAPTURE,"params":{"name":"Res","expected_revision":revision},"inspect":false}});
+        let cap_err = call_editor_with_commit_limit(&mut editor, &capture, 32, || panic!("capture is read-only")).unwrap_err();
+        assert_eq!(cap_err.code(), ErrorCode::CapExceeded.as_str());
+        assert!(cap_err.message().contains("16 MiB"));
+        let captured = call_editor(&mut editor, &capture).unwrap();
+        let text = captured["block"].as_str().unwrap().to_owned();
+
+        let preview = json!({"method":"engine.execute","params":{"command":INSERT,"params":{"text":text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false}});
+        let prev_err = call_editor_with_commit_limit(&mut editor, &preview, 32, || panic!("dry_run is read-only")).unwrap_err();
+        assert_eq!(prev_err.code(), ErrorCode::CapExceeded.as_str());
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+
+        let insert = json!({"method":"engine.execute","params":{"command":INSERT,"params":{"text":text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":false},"inspect":true}});
+        let ins_err =
+            call_editor_with_commit_limit(&mut editor, &insert, 64, || panic!("reply limit must reject before commit authorization")).unwrap_err();
+        assert_eq!(ins_err.code(), ErrorCode::CapExceeded.as_str());
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
+
+        let auth_err =
+            call_editor_with_commit_limit(&mut editor, &insert, MAX_REPLY_BYTES, || Err(Failure::new(ErrorCode::Cancelled, "client disconnected")))
+                .unwrap_err();
+        assert_eq!(auth_err.code(), ErrorCode::Cancelled.as_str());
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
+
+        let mut authorized = false;
+        let applied = call_editor_with_commit_limit(&mut editor, &insert, MAX_REPLY_BYTES, || {
+            authorized = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(authorized);
+        assert_eq!(applied["revision"], editor.0.revision());
+        assert_eq!(editor.0.project().unwrap().symbols().len(), 2);
+        editor.0.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 
     /// Size and host authority must both allow a bulk Apply before it creates an undo step.

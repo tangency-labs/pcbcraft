@@ -3135,25 +3135,29 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
-/// Reusable block commands run in headless MCP (returning payload and dry-run previews even with
-/// `inspect: false`), while an open editor omits them from its catalog and refuses them before
-/// touching the session or any dialog refusal.
+/// Reusable block commands are exposed in both headless and live MCP catalogs, obey editor
+/// modal/dialog refusals before touching the session, and produce identical previews and
+/// single-undo-step schematic insertions in live and headless sessions.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn reusable_block_commands_are_headless_only() {
+fn reusable_block_commands_have_live_and_headless_parity() {
     use crate::{
         Backend, Failure,
         live::{Editor, call_editor},
     };
     use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
 
-    struct BusyNoSessionEditor;
-    impl Editor for BusyNoSessionEditor {
+    struct TestEditor {
+        session: Session,
+        refuse: Option<&'static str>,
+    }
+    impl Editor for TestEditor {
         fn session(&mut self) -> &mut Session {
-            panic!("block requests must never access the editor session")
+            assert!(self.refuse.is_none(), "refused block request must not access session");
+            &mut self.session
         }
         fn refusal(&self, _command: &str) -> Option<String> {
-            Some("Finish the current dialog".to_owned())
+            self.refuse.map(str::to_owned)
         }
         fn window_commands(&self) -> Vec<Value> {
             Vec::new()
@@ -3166,35 +3170,66 @@ fn reusable_block_commands_are_headless_only() {
         }
     }
 
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
-    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-    let mut headless = Headless::with_project(session.snapshot().unwrap());
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    base.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+    let initial = base.snapshot().unwrap();
+
+    let mut headless = Headless::with_project(initial.clone());
+    let mut live_session = Session::default();
+    live_session.open_snapshot(initial);
+    let mut live = TestEditor { session: live_session, refuse: None };
+
     let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
-    let mut live = BusyNoSessionEditor;
+    assert_eq!(live.session.revision(), revision);
+
     let live_commands = call_editor(&mut live, &json!({"method":"engine.commands"})).unwrap();
     let headless_commands = headless.call("engine.commands", json!({})).unwrap();
     for id in [CAPTURE, INSERT] {
         assert!(headless_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
-        assert!(!live_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
+        assert!(live_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
     }
+
     let capture = json!({"command":CAPTURE,"params":{"name":"Spare resistor","expected_revision":revision},"inspect":false});
-    let text = headless.call("engine.execute", capture.clone()).unwrap()["block"].clone();
-    let plan =
-        json!({"command":INSERT,"params":{"text":text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
-    let preview = headless.call("engine.execute", plan.clone()).unwrap();
-    assert_eq!(preview["block_preview"]["references"], json!(["R2"]));
-    assert_eq!(preview["block_preview"]["name"], json!("Spare resistor"));
-    assert_eq!(preview["revision"], revision);
-    let mut insert = plan.clone();
+    let headless_text = headless.call("engine.execute", capture.clone()).unwrap()["block"].clone();
+    let live_text = call_editor(&mut live, &json!({"method":"engine.execute","params":capture})).unwrap()["block"].clone();
+
+    let plan_headless = json!({"command":INSERT,"params":{"text":headless_text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
+    let plan_live =
+        json!({"command":INSERT,"params":{"text":live_text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
+
+    let headless_preview = headless.call("engine.execute", plan_headless.clone()).unwrap();
+    let live_preview = call_editor(&mut live, &json!({"method":"engine.execute","params":plan_live})).unwrap();
+    assert_eq!(headless_preview["block_preview"]["references"], json!(["R2"]));
+    assert_eq!(live_preview["block_preview"]["references"], headless_preview["block_preview"]["references"]);
+    assert_eq!(live_preview["block_preview"]["labels"], headless_preview["block_preview"]["labels"]);
+    assert_eq!(live_preview["block_preview"]["counts"], headless_preview["block_preview"]["counts"]);
+    assert_eq!(live_preview["block_preview"]["name"], json!("Spare resistor"));
+    assert_eq!(live_preview["revision"], revision);
+
+    // An open dialog refuses all block operations before touching session state.
+    live.refuse = Some("Finish the current dialog");
+    let mut insert = plan_headless.clone();
     insert["params"]["dry_run"] = json!(false);
-    let applied = headless.call("engine.execute", insert.clone()).unwrap();
-    assert_ne!(applied["revision"], revision);
-    for params in [capture, plan, insert] {
+    for params in [capture, plan_headless.clone(), insert.clone()] {
         let error = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap_err();
         assert_eq!(error.code(), "unavailable");
-        assert!(error.message().contains("headless"), "{}", error.message());
+        assert!(error.message().contains("Finish the current dialog"), "{}", error.message());
     }
+    live.refuse = None;
+    assert_eq!(live.session.revision(), revision);
+
+    // Inserting the same .pcblock in live and headless produces matching schematics and single-step undo.
+    let applied_headless = headless.call("engine.execute", insert.clone()).unwrap();
+    let applied_live = call_editor(&mut live, &json!({"method":"engine.execute","params":insert})).unwrap();
+    assert_eq!(applied_live["revision"], applied_headless["revision"]);
+    assert_ne!(applied_live["revision"], revision);
+    let h_inspected = headless.call("project.inspect", json!({})).unwrap();
+    let l_inspected = live.session.inspect();
+    assert_eq!(l_inspected["project"]["components"].as_array().unwrap().len(), h_inspected["project"]["components"].as_array().unwrap().len());
+    assert_eq!(l_inspected["project"]["sheets"].as_array().unwrap().len(), h_inspected["project"]["sheets"].as_array().unwrap().len());
+    live.session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(live.session.project().unwrap().components().count(), 1);
 }
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
