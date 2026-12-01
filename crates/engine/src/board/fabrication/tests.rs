@@ -3250,3 +3250,199 @@ fn configured_fabrication_captures_only_selected_files_from_the_requested_origin
     assert_eq!(session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &before));
 }
+
+/// A metric recipe selecting every supported Gerber layer and the drill files of one board.
+fn full_recipe(s: &Session, stem: &str) -> Value {
+    json!({"board": s.project().unwrap().board_target().unwrap().board, "name":"Kit", "file_stem": stem, "units":"mm",
+        "gerber_layers": view(s).layers().iter().filter(|layer| supports_gerber_layer(layer)).map(|layer| layer.id).collect::<Vec<_>>(),
+        "drill": true})
+}
+
+/// A recipe that selects assembly layers adds one Gerber X3 file per populated side after the
+/// drill files. They take the recipe's stem and origin, so the main flash, pin flashes and
+/// outlines read back in the frame of the copper and drill files, and the manifest lists them.
+#[test]
+fn configured_fabrication_appends_registered_x3_assembly_layers() {
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        (0, true),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            for (purpose, geometry) in [
+                (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
+                (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
+            ] {
+                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let fitted = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let fields = |s: &mut Session, symbol: &str, reference: &str, do_not_populate: bool| {
+        use crate::schematic::fields::{Attributes, Metadata};
+        let metadata = Metadata { attributes: Attributes { do_not_populate, ..Attributes::default() }, ..Metadata::default() };
+        s.apply(
+            crate::SET_SYMBOL_FIELDS,
+            &json!({"symbol":symbol,"reference":reference,"value":"R","metadata":metadata,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    };
+    fields(&mut s, &fitted, "R2", false);
+    fields(&mut s, &optional, "R3", true);
+    let copper: Vec<_> = view(&s).layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["gerber_layers"] = json!(copper);
+    configuration["origin"] = json!({"kind":"point","x_nm":8_000_000,"y_nm":10_000_001});
+    let bare = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(bare.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["kit-Top.gbr", "kit-Bottom.gbr", "kit-PTH.drl"]);
+
+    let mut selected = json!({"configuration": configuration});
+    selected["configuration"]["assembly_layers"] = json!(true);
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let capture = s.export_fabrication_archive(&selected).unwrap();
+    let files = s.export_fabrication(&selected).unwrap();
+    let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["kit-Top.gbr", "kit-Bottom.gbr", "kit-PTH.drl", "kit-Assembly_Top.gbr", "kit-Assembly_Bottom.gbr"]);
+    assert_eq!(&files[..3], bare.as_slice(), "assembly layers leave the bare-board members unchanged");
+    let id = files[0].contents.lines().find_map(|line| line.strip_prefix("%TF.SameCoordinates,")).unwrap().trim_end_matches("*%");
+    assert!(files.iter().filter(|file| file.name.ends_with(".gbr")).all(|file| file.contents.contains(&format!("%TF.SameCoordinates,{id}*%"))));
+    assert!(files[2].contents.contains(&format!("TF.SameCoordinates,{id}")));
+    let [.., top, bottom] = files.as_slice() else { panic!("Expected two assembly layers") };
+    assert!(top.contents.contains("%TF.FileFunction,Component,L1,Top*%"));
+    assert!(bottom.contents.contains("%TF.FileFunction,Component,L2,Bot*%"));
+    // Board (7, 9) is written as (-1, 1.000001) from the recipe origin, and the DNP part is absent.
+    assert!(top.contents.contains("%TO.C,R2*%\n") && top.contents.contains("X-1000000Y1000001D03*"));
+    assert!(!top.contents.contains("R3"));
+    // Pin 1 of the bottom part flashes where its land flashes in the bottom copper file.
+    assert!(bottom.contents.contains("%TO.P,R1,1*%\nX23000001Y31000004D03*"));
+    assert!(bottom.contents.contains("G75*\nG03*\n"), "the circular courtyard stays one arc");
+    let manifest = embedded_manifest(&capture);
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 5);
+    assert_eq!(manifest["selected_outputs"], true);
+    let package = review::Package::read(capture.bytes()).unwrap();
+    let roles = |package: &review::Package| {
+        package.layers.iter().map(|layer| serde_json::to_value(layer.role).unwrap().as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(roles(&package), ["top_copper", "bottom_copper", "plated_drill", "top_assembly", "bottom_assembly"]);
+    let at = p(23_000_001, 31_000_004);
+    let flash = |layer: &review::Layer, at: Point, diameter_nm: i64| {
+        layer
+            .marks
+            .iter()
+            .any(|mark| matches!(mark, review::Mark::Stroke { ends, diameter_nm: d } if *d == diameter_nm && ends[0] == at && ends[1] == at))
+    };
+    let (copper, assembly) = (&package.layers[1], &package.layers[4]);
+    assert!(flash(copper, at, 800_000), "the land flashes in the assembly frame");
+    // Pin 1 is the key-pin diamond on that land; pin 2 is an ordinary flash on its own land.
+    let key = assembly.marks.iter().find_map(|mark| match mark {
+        review::Mark::Polygon(vertices) if vertices.len() == 4 => Some(mark.bounds()),
+        _ => None,
+    });
+    assert_eq!(key, Some([p(at.x_nm - 180_000, at.y_nm - 180_000), p(at.x_nm + 180_000, at.y_nm + 180_000)]));
+    assert!(flash(assembly, p(at.x_nm - 2_000_000, at.y_nm), 100_000));
+    let chords: Vec<_> = assembly
+        .marks
+        .iter()
+        .filter_map(|mark| match mark {
+            review::Mark::Stroke { ends, diameter_nm: 100_000 } if ends[0] != ends[1] => Some(*ends),
+            _ => None,
+        })
+        .collect();
+    let on_circle = |end: Point| (((end.x_nm - at.x_nm) as f64).hypot((end.y_nm - at.y_nm) as f64) - 1_000_000.).abs() < 2_000.;
+    assert!(chords.iter().filter(|ends| on_circle(ends[0]) && on_circle(ends[1])).count() > 20, "the circular courtyard becomes chords");
+    assert!(chords.iter().flatten().any(|end| *end == p(at.x_nm - 600_000, at.y_nm - 400_000)), "the body outline keeps its corners");
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Empty sides have no file and a board without placed parts adds nothing; the bare-board
+/// members stay byte-identical either way.
+#[test]
+fn configured_assembly_layers_omit_empty_sides() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["assembly_layers"] = json!(true);
+    let bare = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(!bare.is_empty() && bare.iter().all(|file| !file.name.contains("Assembly")));
+    let package = review::Package::read(s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap().bytes()).unwrap();
+    assert!(package.layers.iter().all(|layer| !layer.name.contains("Assembly")));
+    add_assembly_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, 0);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    configuration.as_object_mut().unwrap().remove("assembly_layers");
+    let plain = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(files.len(), plain.len() + 1);
+    assert_eq!(files.last().unwrap().name, "kit-Assembly_Top.gbr");
+    assert_eq!(files[..plain.len()], plain[..]);
+}
+
+/// Without the switch, or with it off, a configured export is byte-identical and carries no
+/// assembly file; the switch adds files and changes nothing else.
+#[test]
+fn assembly_layers_change_only_the_package_that_selects_them() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let configuration = full_recipe(&s, "kit");
+    let plain = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    let mut off = configuration.clone();
+    off["assembly_layers"] = json!(false);
+    assert_eq!(plain, s.export_fabrication(&json!({"configuration": off})).unwrap());
+    assert!(s.export_fabrication(&json!({})).unwrap().iter().all(|file| !file.name.contains("Assembly")));
+    let mut on = configuration;
+    on["assembly_layers"] = json!(true);
+    let with = s.export_fabrication(&json!({"configuration": on})).unwrap();
+    assert!(with.len() > plain.len());
+    let kept: Vec<_> = with.iter().filter(|file| !file.name.contains("Assembly")).cloned().collect();
+    assert_eq!(kept, plain);
+}
+
+/// Assembly layers that cannot be generated fail the configured package before it is
+/// published, while the same recipe without the switch still exports the bare-board files.
+#[test]
+fn unresolvable_assembly_layers_fail_the_whole_configured_package() {
+    use crate::schematic::fields::Metadata;
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let project = s.project().unwrap();
+    let [first, second, ..] = &project.symbols[..] else { panic!("Expected at least two symbols") };
+    let (first, second) = (first.id(), second.id());
+    let placed_parts: Vec<_> = view(&s).footprints().collect();
+    let [retained, ..] = placed_parts.as_slice() else { panic!("Expected a footprint") };
+    let at = retained.position;
+    let retained = retained.id.clone();
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":retained,"x_nm":at.x_nm,"y_nm":at.y_nm,
+            "rotation":0,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":first,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"symbol":second,"reference":"R1","value":"R","metadata":Metadata::default(),"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains("Duplicate Gerber reference"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}

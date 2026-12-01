@@ -5246,6 +5246,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -9797,6 +9800,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {

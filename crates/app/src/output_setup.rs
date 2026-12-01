@@ -169,7 +169,11 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
         changed |= controls::checkbox(ui, &mut draft.content.drill, "Excellon drill files").changed();
         ui.label(shell::dim("Plated and any non-plated holes"));
     });
-    ui.label(shell::dim("Gerber X2 and Excellon · millimeters"));
+    ui.horizontal_wrapped(|ui| {
+        changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
+        ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
+    });
+    ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
     if changed {
         draft.feedback = None;
     }
@@ -278,6 +282,7 @@ impl PcbApp {
             file_stem: output_recipe::default_file_stem(self.files.project_file_name(&self.session).unwrap_or(&project.name)),
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
+            assembly_layers: false,
             origin: None,
             assembly_profile: None,
         };

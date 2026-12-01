@@ -132,10 +132,12 @@ connection in this example.
 ### Export and review fabrication files
 
 After checking the board, open **Manufacture → Fabrication → Output Setup**.
-Choose which Gerber layers and drill files to include, then select **Generate ZIP**
+Choose which Gerber layers and drill files to include, and tick **Gerber X3
+assembly layers** to add the component outlines and pin flashes of each side to
+the same package. Select **Generate ZIP**
 and save the package. Open the **Manufacturing** workspace and choose **Open ZIP**
 to inspect the package you saved. Toggle layers separately to review copper,
-silkscreen, the board outline and drill hits.
+silkscreen, the board outline, drill hits and the assembly layers.
 
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 

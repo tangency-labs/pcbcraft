@@ -663,6 +663,11 @@ impl Selection<'_> {
     fn drill(self) -> bool {
         self.0.is_none_or(|content| content.drill)
     }
+
+    /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
+    fn assembly_layers(self) -> bool {
+        self.0.is_some_and(|content| content.assembly_layers)
+    }
 }
 
 impl BoardView<'_> {
@@ -691,6 +696,9 @@ impl BoardView<'_> {
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
+    /// A configuration that selects assembly layers appends one Gerber X3 component layer per
+    /// populated side, in this frame and under the configuration's file stem. When such a layer
+    /// cannot be generated, the whole set is refused and no file is returned.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -896,6 +904,11 @@ impl BoardView<'_> {
                     contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
                 });
             }
+        }
+        if selection.assembly_layers() {
+            // Same snapshot, origin and frame identity as the files above, so one package reads
+            // back registered; a refusal here discards the whole set.
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id))?.files);
         }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
