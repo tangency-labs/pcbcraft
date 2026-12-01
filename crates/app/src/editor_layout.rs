@@ -271,6 +271,8 @@ pub(super) struct ViewHost {
     pub(super) focused: ViewId,
     pub(super) parked: Vec<ViewId>,
     pub(super) collapsed: Option<Layout>,
+    /// The first reopen of a copied collapsed split uses the cameras already forked for it.
+    pub(super) keep_copied_cameras_on_reopen: bool,
     pub(super) rects: Vec<(ViewId, Rect)>,
     /// Focused workspace cards from the previous frame, in host coordinates.
     pub(super) workspace_cards: Vec<Rect>,
@@ -286,6 +288,7 @@ impl ViewHost {
             focused: id,
             parked: Vec::new(),
             collapsed: None,
+            keep_copied_cameras_on_reopen: false,
             rects: Vec::new(),
             workspace_cards: Vec::new(),
             render_window_cards: None,

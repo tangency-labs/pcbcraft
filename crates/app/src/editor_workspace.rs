@@ -169,6 +169,7 @@ impl EditorViews {
                         Some(layout) => Some(Layout::from_state(layout, &ids)?),
                         None => None,
                     },
+                    keep_copied_cameras_on_reopen: false,
                     rects: Vec::new(),
                     workspace_cards: Vec::new(),
                     render_window_cards: None,
@@ -321,8 +322,9 @@ impl EditorViews {
     /// documents, divider positions, parked panes and remembered collapsed split. The copy of a
     /// visible `source` takes focus; addressing a cached document focuses the copy of the source
     /// window's focused pane. Every pane is a fresh view forked as [`Self::open_window`] forks
-    /// one, with its own document, workspace and cameras, so later navigation in either window
-    /// leaves the other unchanged. The source window keeps every view and its focus; the startup
+    /// one, with its own document, workspace and cameras. The first reopen of a copied
+    /// collapsed split retains those cameras. Later navigation in either window leaves the
+    /// other unchanged. The source window keeps every view and its focus; the startup
     /// spare is a seeding slot, not a parked pane, and is not copied. An unknown view, a layout
     /// reference that cannot be copied or an exhausted view or host ID changes nothing. Returns
     /// the new host with each copy paired with its source view in stable screen order.
@@ -360,6 +362,7 @@ impl EditorViews {
                 None => None,
                 Some(tree) => Some(Layout::from_state(tree, &copies)?),
             },
+            keep_copied_cameras_on_reopen: collapsed.is_some(),
             ..ViewHost::new(first)
         };
         self.next_host = next_host;
@@ -1257,19 +1260,26 @@ impl EditorViews {
         }
     }
 
-    /// Toggle a split within this host only. Collapsing parks its other views; reopening seeds
-    /// the restored panes from the active camera, retaining their separate edit selections and grid snapping.
+    /// Toggle a split within this host only. Collapsing parks the other views. Reopening
+    /// normally seeds them from the active camera, while the first reopen of a copied split
+    /// uses its already copied cameras. Edit selections and grid snapping stay pane-local.
     fn set_split(&mut self, split: bool) {
         if split == self.is_split() {
             return;
         }
         let source = self.active.id();
         if split {
-            let collapsed = self.hosts.get_mut(&self.host).and_then(|host| host.collapsed.take());
+            let (collapsed, keep_copied_cameras) = self
+                .hosts
+                .get_mut(&self.host)
+                .map(|host| (host.collapsed.take(), std::mem::take(&mut host.keep_copied_cameras_on_reopen)))
+                .unwrap_or_default();
             if let Some(layout) = collapsed.filter(|layout| matches!(layout, Layout::Split { .. })) {
-                for id in layout.views().into_iter().filter(|id| *id != source) {
-                    let camera = self.active.camera.fork_navigation();
-                    self.seed_navigation(id, camera, self.active.workspace);
+                if !keep_copied_cameras {
+                    for id in layout.views().into_iter().filter(|id| *id != source) {
+                        let camera = self.active.camera.fork_navigation();
+                        self.seed_navigation(id, camera, self.active.workspace);
+                    }
                 }
                 if let Some(host) = self.hosts.get_mut(&self.host) {
                     host.layout = layout;
@@ -1308,6 +1318,7 @@ impl EditorViews {
             let remembered = host.collapsed.take().unwrap_or(layout);
             host.parked = remembered.views().into_iter().filter(|id| !retained.contains(id)).collect();
             host.collapsed = Some(remembered);
+            host.keep_copied_cameras_on_reopen = false;
         }
         if let Some(host) = self.hosts.get_mut(&self.host) {
             host.focused = source;

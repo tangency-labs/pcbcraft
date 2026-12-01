@@ -1377,7 +1377,9 @@ fn new_window_remembers_a_collapsed_split_like_its_source() {
     let (mut h, peers) = many_windows();
     let ctx = h.ctx.clone();
     h.state_mut().split_editors(&ctx, true);
-    h.state_mut().views.view_mut(ViewId(1)).unwrap().camera.set_zoom(3.0);
+    let parked_camera = &mut h.state_mut().views.view_mut(ViewId(1)).unwrap().camera;
+    parked_camera.set_zoom(3.0);
+    parked_camera.center_on(Point { x_nm: 25_400_000, y_nm: -12_700_000 });
     h.run();
     h.state_mut().split_editors(&ctx, false);
     h.run();
@@ -1385,6 +1387,9 @@ fn new_window_remembers_a_collapsed_split_like_its_source() {
     let remembered = saved_shape(&h.state().views.hosts[&HostId::ROOT], true);
     assert!(remembered.is_some(), "the source window remembers its split");
     let shown = presentation(&h, &[ViewId(0), ViewId(1)]);
+    assert_eq!(shown[0].1, shown[1].1, "both cameras belong to the same workspace");
+    assert_ne!(shown[0].2, shown[1].2, "the parked camera starts with a distinct zoom");
+    assert_ne!(shown[0].3, shown[1].3, "the parked camera starts with a distinct pan");
 
     h.state_mut().run_window_command(&ctx, "view.open_window", &json!({"view": 0})).unwrap();
     let child = &h.state().views.hosts[&HostId(1)];
@@ -1406,8 +1411,17 @@ fn new_window_remembers_a_collapsed_split_like_its_source() {
     assert!(child.parked.is_empty());
     assert!(child.collapsed.is_none());
     assert_eq!(saved_shape(child, false), remembered);
+    assert_eq!(presentation(&h, &members), shown, "reopening retains the copied pane cameras");
     assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views(), vec![ViewId(0)], "the source window stays collapsed");
     assert_eq!(h.state().views.hosts[&HostId::ROOT].parked, vec![ViewId(1)]);
+
+    for split in [false, true] {
+        h.state_mut().run_window_command(&ctx, "view.split", &json!({"view": members[0].0, "split": split})).unwrap();
+        h.run();
+    }
+    let reopened = presentation(&h, &members);
+    assert_eq!(reopened[0].2, reopened[1].2, "later splits still seed from the focused zoom");
+    assert_eq!(reopened[0].3, reopened[1].3, "later splits still seed from the focused pan");
 }
 
 /// The address chooses the new window's focus: a visible pane's own copy, or the copy of the
