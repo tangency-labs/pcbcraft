@@ -67,6 +67,19 @@ from another session or one with a smaller diagnostic clearance. Build a new del
 for a different query. Pad drill and plated slot edits that leave the land contour
 unchanged are not compared; only via drill sizes are.
 
+`board::drc::CopperCheck` retains the clearance and short findings from one open
+board. For straight-track and via edits with unchanged electrical and rule
+inputs, it looks at both old and new neighborhoods and expands them to whole
+contact islands. This lets it discard a vacated clearance or a split-island
+short even if the previous marker lies far from the edit. It recomputes indexed
+pairs and shorts only where findings can have changed. The snapshot still
+prepares complete contact geometry. If the old detail page was truncated or
+the check cannot reuse its findings (for example, after a rule change), it
+runs a full copper check. Boards with zones, circular copper or teardrops
+remain on the ordinary design-check path. The report is capped separately
+from other DRC checks; consumers must validate its snapshot authority before
+showing it as current. This engine API does not schedule jobs or add a command.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe

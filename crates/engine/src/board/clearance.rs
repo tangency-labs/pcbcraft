@@ -78,6 +78,10 @@ impl Authority {
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
     }
+    /// Check whether two captures address the same board in the same open session.
+    pub(super) fn same_open_board(&self, other: &Self) -> bool {
+        self.target == other.target && self.opening == other.opening && Arc::ptr_eq(&self.session, &other.session)
+    }
     /// Reject another session, reopen, Undo/Redo, authored edits or explicit pour changes.
     /// Rule overrides are immutable inputs: a different override requires a new query.
     pub fn is_current(&self, session: &Session) -> bool {
@@ -334,6 +338,10 @@ impl ClearanceQuery {
             clearance_nm: authority.clearance_nm,
             rules: authority.rules.clone(),
         }
+    }
+    /// Borrow checking geometry and both connectivity projections from this exact capture.
+    pub(super) fn geometry(&self) -> &BoardGeometry {
+        &self.geometry
     }
     /// Stable pad/track/via order within this snapshot. Indices expire with this authority.
     pub fn objects(&self) -> &[Object] {

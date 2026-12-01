@@ -202,6 +202,18 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     }
 }
 
+/// Use the full check's item order for text and a canonical item key for the report.
+fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
+    if !decision.clearance_violation {
+        return None;
+    }
+    let (a, b) = (&items[decision.first?], &items[decision.second]);
+    let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    let mut names = vec![a.name.clone(), b.name.clone()];
+    names.sort();
+    Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })
+}
+
 /// Format a length for messages in millimeters, independent of the viewer's display units.
 fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
@@ -332,15 +344,8 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if !decision.clearance_violation {
-                continue;
-            }
-            if let Some(i) = decision.first {
-                let (a, b) = (&items[i], &items[decision.second]);
-                let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
-                let mut names = vec![a.name.clone(), b.name.clone()];
-                names.sort();
-                found.push(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() });
+            if let Some(finding) = clearance_finding(items, decision) {
+                found.push(finding);
             }
         }
 
@@ -515,10 +520,10 @@ impl BoardView<'_> {
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC.
-    fn collect_shorts(
+    fn collect_shorts<'a>(
         self,
         items: super::track::CopperItems<'_>,
-        members: &[Vec<usize>],
+        members: impl IntoIterator<Item = &'a Vec<usize>>,
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
     ) {
@@ -1024,3 +1029,6 @@ pub use job::{CheckJob, CheckProgress, CheckSource};
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
+
+mod incremental_copper;
+pub use incremental_copper::CopperCheck;
