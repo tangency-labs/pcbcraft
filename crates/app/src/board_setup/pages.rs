@@ -159,23 +159,25 @@ impl Edit {
         properties::section(ui, "Add technical layer");
         let mut added = None;
         form::card(ui, |ui| {
-            form::text(ui, "Layer name", &mut self.new_name);
+            form::named_text(ui, "Layer name", &mut self.new_name, "board_setup:new_layer:name");
             form::field(ui, "Purpose", |ui| {
-                pcbcraft_chrome::controls::Choice::from_id_salt("new_purpose")
+                let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("new_purpose")
                     .selected_text(purpose_name(self.new_purpose))
                     .show_ui(ui, |ui| {
-                        for purpose in [
-                            LayerPurpose::User,
-                            LayerPurpose::Mechanical,
-                            LayerPurpose::Outline,
-                            LayerPurpose::Silkscreen,
-                            LayerPurpose::Fabrication,
-                            LayerPurpose::Courtyard,
-                            LayerPurpose::Mask,
-                            LayerPurpose::Paste,
-                            LayerPurpose::Adhesive,
+                        for (key, purpose) in [
+                            ("user", LayerPurpose::User),
+                            ("mechanical", LayerPurpose::Mechanical),
+                            ("outline", LayerPurpose::Outline),
+                            ("silkscreen", LayerPurpose::Silkscreen),
+                            ("fabrication", LayerPurpose::Fabrication),
+                            ("courtyard", LayerPurpose::Courtyard),
+                            ("mask", LayerPurpose::Mask),
+                            ("paste", LayerPurpose::Paste),
+                            ("adhesive", LayerPurpose::Adhesive),
                         ] {
-                            if ui.selectable_value(&mut self.new_purpose, purpose, purpose_name(purpose)).changed() {
+                            let option = ui.selectable_value(&mut self.new_purpose, purpose, purpose_name(purpose));
+                            automation::publish(ui, &option, format!("board_setup:new_layer:purpose:{key}"));
+                            if option.changed() {
                                 self.new_side = if matches!(purpose, LayerPurpose::User | LayerPurpose::Mechanical | LayerPurpose::Outline) {
                                     None
                                 } else {
@@ -186,10 +188,11 @@ impl Edit {
                     })
                     .response
                     .accessible_name("Technical layer purpose");
+                automation::publish(ui, &trigger, "board_setup:new_layer:purpose");
             });
             if self.new_purpose != LayerPurpose::Outline {
                 form::field(ui, "Side", |ui| {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("new_side")
+                    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("new_side")
                         .selected_text(match self.new_side {
                             Some(Side::Front) => "Front",
                             Some(Side::Back) => "Back",
@@ -197,16 +200,22 @@ impl Edit {
                         })
                         .show_ui(ui, |ui| {
                             if matches!(self.new_purpose, LayerPurpose::User | LayerPurpose::Mechanical) {
-                                ui.selectable_value(&mut self.new_side, None, "Neither");
+                                let option = ui.selectable_value(&mut self.new_side, None, "Neither");
+                                automation::publish(ui, &option, "board_setup:new_layer:side:neither");
                             }
-                            ui.selectable_value(&mut self.new_side, Some(Side::Front), "Front");
-                            ui.selectable_value(&mut self.new_side, Some(Side::Back), "Back");
+                            for (key, side, label) in [("front", Side::Front, "Front"), ("back", Side::Back, "Back")] {
+                                let option = ui.selectable_value(&mut self.new_side, Some(side), label);
+                                automation::publish(ui, &option, format!("board_setup:new_layer:side:{key}"));
+                            }
                         })
                         .response
                         .accessible_name("Technical layer side");
+                    automation::publish(ui, &trigger, "board_setup:new_layer:side");
                 });
             }
-            if pcbcraft_chrome::controls::button(ui, "Add layer").clicked() {
+            let add_layer = pcbcraft_chrome::controls::button(ui, "Add layer");
+            automation::publish(ui, &add_layer, "board_setup:new_layer:add");
+            if add_layer.clicked() {
                 let result = candidate
                     .value(self.unit)
                     .and_then(|s| s.with_added_technical_layer(self.new_name.clone(), self.new_purpose, self.new_side).map_err(|e| e.to_string()));

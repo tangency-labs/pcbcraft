@@ -240,13 +240,12 @@ pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: boo
 }
 
 /// A compact material choice exposes its family without a characterization form.
-pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> bool {
+pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> egui::Response {
     let t = Tokens::get();
     ui.add_sized(
         vec2(ui.available_width(), t.control_height + t.space_8),
         crate::catalog::button(&format!("{} {name}", if assign { "Use" } else { "Add" }), false),
     )
-    .clicked()
 }
 
 /// Align summary labels independently of their text width. Dropdowns use the available field

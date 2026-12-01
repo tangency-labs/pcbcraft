@@ -82,6 +82,24 @@ its available detail fields. Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
 `board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
 
+The technical layer form uses `board_setup:new_layer:name`, `purpose`,
+`side`, and `add` under the same prefix. Open the choosers for keys such as
+`purpose:mechanical` and `side:back`. Profiles publishes
+`board_setup:profiles:name`, `import`, and `export`. These handles reach
+the profile controls in PCBcraft. The file picker belongs to the OS.
+
+On Materials, use `board_setup:materials:add` or choose a named starter
+family such as `board_setup:materials:starter:fr4`. Saved material actions
+are scoped to `board_setup:materials:MATERIAL_ID:REVISION`, and a material
+draft uses `board_setup:materials:edit:MATERIAL_ID:REVISION`. Open
+`technical` and then `conditions` to discover their draft fields. Use
+`button:Save material to draft` before applying the board setup.
+
+Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with
+the same property keys as the rule command, such as `clearance_nm`. The
+same prefix exposes `builtin` and `revert` when available. Built-in values
+remain visible as disabled fields.
+
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.

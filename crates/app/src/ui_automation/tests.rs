@@ -1055,6 +1055,130 @@ fn named_board_setup_pages_stage_and_apply_copper_layers() {
     }
 }
 
+/// Replace a named text field through ordinary input, preserving the form's validation.
+fn replace_named_text(h: &mut Harness<'_, PcbApp>, handle: &str, text: &str) {
+    click_handle(h, handle);
+    command(h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+    assert_eq!(finish(h)["state"], "completed");
+    command(h, "ui.text", json!({"window":0,"text":text})).unwrap();
+    assert_eq!(finish(h)["state"], "completed");
+    h.run();
+}
+
+/// Technical layer and material controls stage changes together for one Board Setup transaction.
+#[test]
+fn named_board_setup_stages_layers_and_materials_until_apply() {
+    use pcbcraft_engine::{
+        INITIALIZE_BOARD_SETUP,
+        board::setup::{LayerPurpose, Side},
+        persistence::encode_documents,
+    };
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let revision = session.revision();
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+        h.run();
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        let layer_name = "board_setup:new_layer:name";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":layer_name})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"board_setup:copper_count"},"delta_x":0,"delta_y":-640})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        replace_named_text(&mut h, layer_name, "Assembly notes");
+        click_handle(&mut h, "board_setup:new_layer:purpose");
+        click_handle(&mut h, "board_setup:new_layer:purpose:mechanical");
+        click_handle(&mut h, "board_setup:new_layer:side");
+        click_handle(&mut h, "board_setup:new_layer:side:back");
+        click_handle(&mut h, "board_setup:new_layer:add");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        let open_page = |h: &mut Harness<'_, PcbApp>, key: &str| {
+            if compact {
+                click_handle(h, "board_setup:page");
+            }
+            click_handle(h, &format!("board_setup:page:{key}"));
+        };
+        open_page(&mut h, "profiles");
+        replace_named_text(&mut h, "board_setup:profiles:name", "Assembly stackup");
+        for action in ["import", "export"] {
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("board_setup:profiles:{action}")})).is_ok());
+        }
+
+        open_page(&mut h, "materials");
+        click_handle(&mut h, "board_setup:materials:add");
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:materials:edit:"})).unwrap();
+        let name = targets["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":name")).unwrap();
+        let scope = name.strip_suffix(":name").unwrap();
+        let tg = format!("{scope}:tg");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":tg})).is_err());
+        click_handle(&mut h, &format!("{scope}:technical"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":tg})).is_ok());
+        click_handle(&mut h, &format!("{scope}:technical"));
+        replace_named_text(&mut h, name, "Test laminate");
+        click_handle(&mut h, "button:Save material to draft");
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        click_handle(&mut h, "button:Apply board setup");
+
+        let setup = h.state().session.project().unwrap().board_setup().unwrap();
+        assert!(
+            setup
+                .layers()
+                .iter()
+                .any(|layer| layer.name == "Assembly notes" && layer.purpose == LayerPurpose::Mechanical && layer.side == Some(Side::Back))
+        );
+        assert!(setup.materials().iter().any(|material| material.name == "Test laminate"));
+        assert_eq!(h.state().session.revision(), revision + 1);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Named board defaults respect the built-in lock and reject invalid input before publication.
+#[test]
+fn named_board_defaults_use_their_existing_validation() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let clearance = format!("{scope}:clearance_nm");
+    let apply = "button:Apply board defaults";
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":clearance})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{scope}:builtin"));
+    replace_named_text(&mut h, &clearance, "bad");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    replace_named_text(&mut h, &clearance, "0.35 mm");
+    click_handle(&mut h, apply);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().values.clearance_nm, 350_000);
+    click_handle(&mut h, "button:Cancel");
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A stackup field is tied to its stratum and stays in the draft until validation succeeds.
 #[test]
 fn named_stackup_fields_validate_before_applying() {
