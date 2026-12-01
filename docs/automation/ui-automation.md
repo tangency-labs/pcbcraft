@@ -58,10 +58,21 @@ from `inspect_editor` and a key such as `tracks`, `symbols`, `all` or
 disabled. Collapsing the card removes its controls from the target list.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
-and `board_layer:VIEW_ID:LAYER_ID:visibility` toggles that layer’s visibility.
+`board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
+`board_layer:VIEW_ID:LAYER_ID:color` opens its color editor.
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
-`board_layers:VIEW_ID:setup` and, when available, `board_layers:VIEW_ID:ratsnest`.
+`board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
+`isolate_active`, and `ratsnest` when accepted connectivity is available.
+Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
+
+In Board Setup, use `board_setup:page:KEY` to open a page. Open
+`board_setup:page` first when the compact chooser is present. On Layers or
+Physical stackup, open `board_setup:copper_count` and choose a number with
+`board_setup:copper_count:4`, for example. Catalog rows use
+`board_setup:layer:LAYER_ID:name` and `board_setup:layer:LAYER_ID:use`.
+The footer exposes `button:Apply board setup` and `button:Cancel`. Other
+pages can have a different primary action, such as `button:Apply board defaults`.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `menu:Pour copper`.

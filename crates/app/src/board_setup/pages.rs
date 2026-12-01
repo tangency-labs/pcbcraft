@@ -5,15 +5,17 @@ use super::*;
 fn copper_count(ui: &mut Ui, count: &mut u64) -> bool {
     let previous = *count;
     form::field(ui, "Copper layers", |ui| {
-        pcbcraft_chrome::controls::Choice::from_id_salt("copper_count")
+        let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("copper_count")
             .selected_text(count.to_string())
             .show_ui(ui, |ui| {
                 for n in (2..=64).step_by(2) {
-                    ui.selectable_value(count, n, n.to_string());
+                    let option = ui.selectable_value(count, n, n.to_string());
+                    pcbcraft_chrome::automation::publish(ui, &option, format!("board_setup:copper_count:{n}"));
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper layers"));
+            .response;
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper layers"));
+        pcbcraft_chrome::automation::publish(ui, &trigger, "board_setup:copper_count");
     });
     *count != previous
 }
@@ -114,12 +116,19 @@ impl Edit {
                     let Some(index) = candidate.setup.layers().iter().position(|l| l.id == layer.id) else { continue };
                     let required = matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Outline | LayerPurpose::Courtyard);
                     ui.add_enabled_ui(!required, |ui| {
-                        pcbcraft_chrome::controls::checkbox(ui, &mut candidate.enabled[index], "")
-                            .on_hover_text(if required { "Required layer" } else { "Remove this layer from the board catalog" })
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, !required, format!("Use layer {}", layer.name)))
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut candidate.enabled[index],
+                            "",
+                            format!("board_setup:layer:{}:use", layer.id),
+                        )
+                        .on_hover_text(if required { "Required layer" } else { "Remove this layer from the board catalog" })
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, !required, format!("Use layer {}", layer.name)))
                     });
-                    ui.add_sized(egui::vec2(widths[1], t.control_height), properties::input(&mut candidate.names[index]).id_salt(layer.id))
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("Layer name {}", layer.name)));
+                    let name =
+                        ui.add_sized(egui::vec2(widths[1], t.control_height), properties::input(&mut candidate.names[index]).id_salt(layer.id));
+                    name.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("Layer name {}", layer.name)));
+                    pcbcraft_chrome::automation::publish(ui, &name, format!("board_setup:layer:{}:name", layer.id));
                     form::table_label(ui, purpose_name(layer.purpose), widths[2]);
                     form::table_label(
                         ui,

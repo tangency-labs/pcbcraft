@@ -145,6 +145,7 @@ pub struct TreeResponse {
     pub response: Response,
     pub clicked: bool,
     /// An editable layer swatch has a separate button; this never activates the row.
+    pub icon: Option<Response>,
     pub icon_clicked: bool,
     pub fold: bool,
 }
@@ -920,10 +921,8 @@ fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option
     let fold_clicked = fold.is_some_and(|fold| fold.clicked());
     let response = if row.tip.is_empty() { response } else { response.on_hover_text(row.tip) };
     let icon_clicked = icon_response.as_ref().is_some_and(|response| response.clicked());
-    if let Some(icon) = icon_response {
-        icon.on_hover_text(format!("Change color for layer {}", row.label));
-    }
-    TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon_clicked, fold: fold_clicked, response }
+    let icon = icon_response.map(|icon| icon.on_hover_text(format!("Change color for layer {}", row.label)));
+    TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon, icon_clicked, fold: fold_clicked, response }
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.

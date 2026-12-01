@@ -8,14 +8,14 @@ tokens where the control’s presentation can change.
 
 | Editor area | Current coverage and remaining checks |
 | --- | --- |
-| File actions | Shared menu targets exist. Audit File actions across project states and verify navigation through the menu by name. |
+| File actions | Named File and Rename Project open the rename form and commit one edit. Rename and Close Project report disabled on Home without a project. Audit remaining file actions and arrangement submenus. |
 | Ribbon, overflow, and context menus | Ribbon tools, group menu triggers, and tabs have shared targets. The refill regression uses both the Board toolbar and its menu. Audit overflow and context rows, including repeated actions and disabled entries. |
 | Browser rows | Named rows and disclosures cover project, sheet, board, and selectable object rows. The regression tests folding and symbol selection. Audit row context menus and panel header actions. |
 | Parts Catalog | Named search, library filters, rows, package and manufacturer choices, and Place are exercised in both presentations. Named dock controls and existing-unit entries are available. Verify density, popup position choices, and the filter form. |
 | Properties | The footprint modal exposes pose fields and Apply. The regression verifies a draft side change and commit. Pad modal actions are named. Audit remaining fields and inspectors, including track, via, and zone properties. |
-| Layers | Named targets cover physical-layer activation and visibility, Board setup, and the ratsnest toggle. Group disclosures, swatches, and the rest of the toolbar still need verification. |
+| Layers | Named targets cover physical-layer activation, visibility and color, group disclosures, and toolbar actions. The regression folds a group, opens a swatch, and restores visibility. |
 | Selection filters | Category, All items, and Reset targets are scoped to the current view. The board regression exercises category changes, an unavailable category, and a collapsed card. |
-| App-owned editing dialogs | Audit app-owned dialog fields and actions, including board setup, track/via, and zone editing. |
+| App-owned editing dialogs | Board Setup page navigation, copper count, layer names and use toggles, and footer actions have handles. The regression verifies draft cancellation, disabled layer toggles, and Apply. Audit the remaining Board Setup fields, track/via dialogs, and zone editing. |
 
 The board layer and selection-filter regression covers normal and compact
 window widths in light and dark themes. The existing automation suite covers

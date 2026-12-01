@@ -86,12 +86,26 @@ impl PcbApp {
                     let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
                     pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
                     setup_open = setup.clicked();
-                    pcbcraft_chrome::controls::checkbox(ui, &mut net_names_visible, "Net names");
-                    pcbcraft_chrome::controls::checkbox(ui, &mut net_colors_visible, "Net colors");
+                    pcbcraft_chrome::controls::named_checkbox(
+                        ui,
+                        &mut net_names_visible,
+                        "Net names",
+                        format!("board_layers:{}:net_names", view_id.0),
+                    );
+                    pcbcraft_chrome::controls::named_checkbox(
+                        ui,
+                        &mut net_colors_visible,
+                        "Net colors",
+                        format!("board_layers:{}:net_colors", view_id.0),
+                    );
                 });
                 ui.horizontal(|ui| {
-                    show_all = pcbcraft_chrome::controls::small_button(ui, "Show all").clicked();
-                    isolate = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner.clicked();
+                    let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                    let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                    pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                    pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                    show_all = show.clicked();
+                    isolate = isolate_layer.clicked();
                     if target.has_accepted_connectivity() {
                         let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
                         pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
@@ -454,24 +468,33 @@ fn layer_groups(
         reveal
     });
     let layers = ordered_layers(board);
-    for (index, title) in ["Copper", "Board", "Part details", "Manufacturing", "User"].into_iter().enumerate() {
+    let groups = [("copper", "Copper"), ("board", "Board"), ("part_details", "Part details"), ("manufacturing", "Manufacturing"), ("user", "User")];
+    for (index, (key, title)) in groups.into_iter().enumerate() {
         let items: Vec<_> = layers.iter().filter(|layer| group(layer.purpose) == index).collect();
         if items.is_empty() {
             continue;
         }
         let contains_active = items.iter().any(|layer| state.active_layer.as_deref() == Some(layer.id.to_string().as_str()));
-        pcbcraft_chrome::controls::collapsing(ui, id.with(index), title, index <= 1, (reveal && contains_active).then_some(true), |ui| {
-            for layer in items {
-                let reveal_active = reveal && state.active_layer.as_deref() == Some(layer.id.to_string().as_str());
-                let row = layer_row(ui, layer, &layers, state, board, appearance, view);
-                if reveal_active {
-                    row.response.scroll_to_me(Some(egui::Align::Center));
+        pcbcraft_chrome::controls::named_collapsing(
+            ui,
+            id.with(index),
+            title,
+            index <= 1,
+            (reveal && contains_active).then_some(true),
+            format!("board_layers:{}:group:{key}", view.0),
+            |ui| {
+                for layer in items {
+                    let reveal_active = reveal && state.active_layer.as_deref() == Some(layer.id.to_string().as_str());
+                    let row = layer_row(ui, layer, &layers, state, board, appearance, view);
+                    if reveal_active {
+                        row.response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.icon_clicked {
+                        *pick = Some(layer.id.to_string());
+                    }
                 }
-                if row.icon_clicked {
-                    *pick = Some(layer.id.to_string());
-                }
-            }
-        });
+            },
+        );
     }
 }
 
@@ -512,6 +535,9 @@ fn layer_row(
                     },
                 );
                 pcbcraft_chrome::automation::publish(ui, &row.response, format!("board_layer:{}:{id}:activate", view.0));
+                if let Some(color) = &row.icon {
+                    pcbcraft_chrome::automation::publish(ui, color, format!("board_layer:{}:{id}:color", view.0));
+                }
                 if row.clicked {
                     state.set_layer(&id, true, None);
                 }

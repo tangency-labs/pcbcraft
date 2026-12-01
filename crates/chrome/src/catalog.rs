@@ -258,7 +258,13 @@ pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary
             content.set_style(field_style);
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default())
+            let action = kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default());
+            for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
+                if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                    crate::automation::region(ui, format!("button:{label}"), rect, enabled);
+                }
+            }
+            action
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));

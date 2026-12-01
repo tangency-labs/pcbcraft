@@ -116,19 +116,35 @@ fn pointer_drag_commits_one_normal_edit_and_undo_restores_the_symbol() {
 }
 
 #[test]
-fn text_and_command_modifier_edit_the_real_modal_field() {
-    let mut h = ready();
-    h.state_mut().dialog = crate::Dialog::Name { command: "project.rename", text: "Old".into(), error: None, focused: false };
-    h.run();
-    let revision = h.state().session.revision();
-    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
-    command(&mut h, "ui.text", json!({"window":0,"text":"Recorded circuit"})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
-    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"button:OK"}})).unwrap();
-    assert_eq!(finish(&mut h)["state"], "completed");
-    assert_eq!(h.state().session.project().unwrap().name, "Recorded circuit");
-    assert_eq!(h.state().session.revision(), revision + 1);
+fn named_file_menu_opens_rename_and_edits_the_project() {
+    for width in [1600., 700.] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready();
+            h.set_size(egui::vec2(width, 850.));
+            h.state_mut().preferences.theme = theme;
+            h.run();
+            let revision = h.state().session.revision();
+            let rename = "menu:Rename Project…";
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":rename})).is_err());
+            click_handle(&mut h, "menu:File");
+            click_handle(&mut h, rename);
+            assert!(matches!(h.state().dialog, crate::Dialog::Name { .. }));
+            command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            command(&mut h, "ui.text", json!({"window":0,"text":"Recorded circuit"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            click_handle(&mut h, "button:OK");
+            assert_eq!(h.state().session.project().unwrap().name, "Recorded circuit");
+            assert_eq!(h.state().session.revision(), revision + 1);
+
+            h.state_mut().session.close_project();
+            h.state_mut().show_home();
+            h.run();
+            click_handle(&mut h, "menu:File");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":rename})).unwrap_err().contains("disabled"));
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"menu:Close Project"})).unwrap_err().contains("disabled"));
+        }
+    }
 }
 
 #[test]
@@ -815,6 +831,19 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             assert!(!h.state().views.active.filters.tracks);
             assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
             assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+
+            let copper = format!("board_layers:{view}:group:copper");
+            let color = format!("board_layer:{view}:{bottom}:color");
+            click_handle(&mut h, &copper);
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":color})).is_err());
+            click_handle(&mut h, &copper);
+            click_handle(&mut h, &color);
+            assert!(matches!(h.state().dialog, crate::Dialog::BoardColor(_)));
+            command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            click_handle(&mut h, &format!("board_layers:{view}:show_all"));
+            assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
             assert_eq!(h.state().session.inspect(), before);
 
             h.state_mut().views.active.filters_collapsed = true;
@@ -897,6 +926,50 @@ fn named_board_actions_refill_zones() {
             assert!(fill.zones.iter().any(|zone| zone.islands.iter().any(|island| !island.mesh.triangles.is_empty())));
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+}
+
+/// The same page and draft actions work through the rail and compact Board Setup chooser.
+#[test]
+fn named_board_setup_pages_stage_and_apply_copper_layers() {
+    for (width, compact) in [(1600., false), (700., true)] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 850.));
+            h.state_mut().preferences.theme = theme;
+            h.run();
+            let view = h.state().views.active.id().0;
+            let setup = format!("board_layers:{view}:setup");
+            let before = h.state().session.inspect();
+            click_handle(&mut h, &setup);
+            if compact {
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:page:stackup"})).is_err());
+                click_handle(&mut h, "board_setup:page");
+            }
+            click_handle(&mut h, "board_setup:page:stackup");
+            click_handle(&mut h, "button:Cancel");
+            assert_eq!(h.state().session.inspect(), before);
+
+            let revision = h.state().session.revision();
+            click_handle(&mut h, &setup);
+            let layers = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:layer:"})).unwrap();
+            let required = layers["handles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|target| target["enabled"] == false && target["name"].as_str().is_some_and(|name| name.ends_with(":use")))
+                .expect("required layer toggle should be discoverable");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":required["name"]})).unwrap_err().contains("disabled"));
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:copper_count:4"})).is_err());
+            click_handle(&mut h, "board_setup:copper_count");
+            click_handle(&mut h, "board_setup:copper_count:4");
+            assert_eq!(h.state().session.revision(), revision);
+            click_handle(&mut h, "button:Apply board setup");
+            assert_eq!(h.state().session.revision(), revision + 1);
+            let setup = h.state().session.project().unwrap().board_setup().unwrap();
+            assert_eq!(setup.stackup().strata.len().div_ceil(2), 4);
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:copper_count"})).is_err());
         }
     }
 }
