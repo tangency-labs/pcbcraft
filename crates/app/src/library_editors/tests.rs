@@ -1016,7 +1016,11 @@ fn authoring_basics_ribbon_arrays_and_pin_properties() {
         h.get_by_label(label).type_text(value);
         h.run();
     }
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     crate::tests::click(&mut h, "Create");
+    assert!(h.state().message.is_none());
+    assert!(h.state().library_editors.notice.is_none());
     let changed = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(changed.objects.len(), before.objects.len() + 3);
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
@@ -1051,11 +1055,15 @@ fn library_group_selection_and_stale_array_do_not_overwrite_edits() {
     let draft = editing::ArrayDraft::new(id, view, doc);
     h.state_mut().library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
     h.state_mut().dialog = Dialog::LibraryArray(Box::new(draft));
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     h.run();
     crate::tests::click(&mut h, "Create");
     assert!(matches!(h.state().dialog, Dialog::LibraryArray(..)));
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().objects.len(), 2);
+    assert_eq!(h.state().message.as_deref(), Some("Previous array error"));
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Previous array notice"));
     crate::tests::click(&mut h, "Cancel");
 }
 

@@ -268,6 +268,19 @@ impl PcbApp {
         self.library_editors.documents.get_mut(&id)?.bind_view(view, simultaneous);
         Some(id)
     }
+    /// Commit a dialog edit to its originating pane and retire status messages on a revision change.
+    pub(super) fn apply_library_pane_edit(&mut self, view: ViewId, document: u64, revision: u64, action: Action) -> Result<(), String> {
+        if self.bind_library_view(view) != Some(document) {
+            return Err("The source definition pane is no longer open.".into());
+        }
+        self.library_editors.edit(document, revision, action)?;
+        if self.library_editors.documents.get(&document).is_some_and(|doc| doc.session.revision() != revision) {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
+        Ok(())
+    }
+
     /// Keep the bound host's focused presentation current without changing its document or selection.
     pub(crate) fn sync_library_focus(&mut self) {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
