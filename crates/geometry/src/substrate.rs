@@ -64,6 +64,11 @@ pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm:
     Ok(mesh)
 }
 
+/// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
+pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
+    crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
+}
+
 /// Share contour nesting and drill validation between display and solid construction.
 fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<(Vec<Region>, BTreeSet<RoundDrill>)> {
     if !(1..=MAX_LENGTH_NM).contains(&thickness_nm) {

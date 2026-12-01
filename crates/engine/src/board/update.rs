@@ -236,6 +236,12 @@ fn primary_quantity_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Value::deserialize(deserializer).map(Some)
 }
 
+/// Board updates retain groups with multiple physical terminals or a singleton which
+/// has an authored net name or multiple mapped lands.
+pub(crate) fn includes_schematic_net(terminal_count: usize, named: bool, multiple_lands: impl FnOnce() -> bool) -> bool {
+    terminal_count >= 2 || (terminal_count == 1 && (named || multiple_lands()))
+}
+
 /// The accepted origin of a board net, distinct from its name or current schematic match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,10 +358,14 @@ impl Baseline {
             let mut terminals: Vec<_> = terminals.iter().filter_map(|pin| terminal_keys.get(pin).cloned()).collect();
             terminals.sort();
             terminals.dedup();
-            let multiple_lands = terminals.iter().any(|terminal| {
-                desired.get(&terminal.component).and_then(|package| package.mapping.get(&terminal.terminal)).is_some_and(|pads| pads.pads().len() > 1)
-            });
-            if terminals.len() >= 2 || (!terminals.is_empty() && (!graph.net_names(index).is_empty() || multiple_lands)) {
+            if includes_schematic_net(terminals.len(), !graph.net_names(index).is_empty(), || {
+                terminals.first().is_some_and(|terminal| {
+                    desired
+                        .get(&terminal.component)
+                        .and_then(|package| package.mapping.get(&terminal.terminal))
+                        .is_some_and(|pads| pads.pads().len() > 1)
+                })
+            }) {
                 let names = graph.net_names(index).to_vec();
                 let origin = (terminals.len() == 1 && names.is_empty()).then_some(NetOrigin::Schematic);
                 nets.push(NetState { terminals, names, display_name: Some(graph.net_name(index)), origin });
@@ -710,7 +720,7 @@ impl crate::Session {
         }
         let source = capture_source(project)?;
         let mut choices = Baseline::current_choices(project);
-        for footprint in project.board.footprints().iter().filter(|footprint| !project.component_is_board_eligible(footprint.component)) {
+        for footprint in project.board.footprints().iter().filter(|footprint| footprint.pending_removal(project)) {
             // Adoption describes actual physical state, not an excluded component's
             // independently retained desired package choice.
             choices.insert(footprint.component, Package::from_footprint(footprint));
@@ -856,7 +866,9 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         return Err("board update no longer matches the current schematic".into());
     }
     if project.board.footprints().iter().any(|footprint| {
-        accepted.components.get(&footprint.component).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        footprint.schematic_owner().is_some_and(|owner| {
+            accepted.components.get(&owner).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        })
     }) {
         return Err("existing footprint differs from its accepted source package".into());
     }
@@ -872,13 +884,16 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
-    board.footprints.retain(|footprint| proposed.components.contains_key(&footprint.component));
-    board.by_component = board.footprints.iter().enumerate().map(|(index, footprint)| (footprint.component, index)).collect();
+    board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
+    board.reindex_footprints();
     for footprint in &mut board.footprints {
-        let package =
-            proposed.components.get(&footprint.component).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
+        let Some(owner) = footprint.schematic_owner() else { continue };
+        let package = proposed.components.get(&owner).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
         // A different physical definition must be marked again; matching pad labels are not proof of equal probe access.
         if footprint.library != package.library || footprint.definition != package.definition || footprint.definition_revision != package.revision {
+            if !footprint.pad_overrides.is_empty() {
+                return Err(format!("Reset board-local pad overrides on footprint {} before applying a different package.", footprint.id));
+            }
             footprint.test_points.clear();
         }
         footprint.library = package.library.clone();

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod annotation_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.
@@ -61,9 +62,11 @@ mod selection_filters;
 mod selection_move;
 mod sheet_parameters;
 mod sheet_split;
+mod sheet_text;
 mod split_editors;
 mod symbol_overlap;
 mod tool_modes;
+mod wire_cleanup;
 mod zoom;
 
 /// Compare restored authored state while preserving the allocation metadata retained by Undo.

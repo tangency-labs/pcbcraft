@@ -10,6 +10,11 @@ use pcbcraft_engine::{
     schematic::{ElectricalType, Point, TextAlign},
 };
 
+/// Resolve local copper while keeping the separately drawn drill centered on the pad anchor.
+fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::PadLand> {
+    pad.mounting_land()?.place(pad.center, &|point| point)
+}
+
 mod paths;
 use paths::DefinitionPath;
 
@@ -80,6 +85,13 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
+/// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
+/// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
+pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
+    let t = Tokens::get();
+    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+}
+
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
 pub(super) fn browser_icon(primitive: &Primitive) -> pcbcraft_chrome::workspace::ToolIcon {
     use pcbcraft_chrome::workspace::ToolIcon;
@@ -169,7 +181,14 @@ fn points(primitive: &Primitive) -> Vec<Point> {
             Point { x_nm: center.x_nm + radius_nm, y_nm: center.y_nm + radius_nm },
         ],
         Primitive::Polyline { points } => points.clone(),
-        Primitive::Pad { pad } => rectangle(pad.center, pad.width_nm, pad.height_nm, pad.rotation),
+        Primitive::Pad { pad } => {
+            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec());
+            if let Some(diameter) = pad.drill_nm {
+                let radius = (diameter + 1) / 2;
+                points.extend([-radius, radius].map(|delta| Point { x_nm: pad.center.x_nm + delta, y_nm: pad.center.y_nm + delta }));
+            }
+            points
+        }
         Primitive::NonPlatedHole { hole } => rectangle(hole.center, hole.diameter_nm, hole.diameter_nm, 0),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation),
         Primitive::Silkscreen { path } => path.points.clone(),
@@ -633,11 +652,7 @@ impl Document {
             )
         });
         let unused_number = |seed: &str| {
-            if item.objects.values().any(|p| match p {
-                Primitive::Pin { number, .. } => number == seed,
-                Primitive::Pad { pad } => pad.number == seed,
-                _ => false,
-            }) {
+            if pcbcraft_engine::authoring::number_in_use(item, seed) {
                 pcbcraft_engine::authoring::next_number(item, seed)
             } else {
                 Ok(seed.to_owned())
@@ -708,7 +723,8 @@ impl Document {
 
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
-    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, active: bool) {
+    /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
+    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item);
@@ -734,7 +750,9 @@ impl Document {
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
-        grid::paint(&painter, area, origin, self.camera.snap_step(), authoring::GRID_OPACITY);
+        if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
+            grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
+        }
         let path_cancelled = matches!(self.tool, Tool::EditPath { revision, .. } if revision != self.session.revision()
             || !active || !ui.is_enabled()
             || ui.input(|input| input.key_pressed(egui::Key::Escape) || input.pointer.secondary_pressed()));
@@ -1257,21 +1275,15 @@ impl Document {
         authoring::origin(&painter, origin);
     }
 }
-/// Allocate the next unused electrical number; object allocation remains inside the engine.
+/// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
+/// the Pin and Pad tools refuse only where paste, duplicate and arrays would; object allocation
+/// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
         return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000 } });
     }
-    let number = (1..=513)
-        .map(|n| n.to_string())
-        .find(|number| {
-            !item.objects.values().any(|p| match p {
-                Primitive::Pin { number: n, .. } => n == number,
-                Primitive::Pad { pad } => &pad.number == number,
-                _ => false,
-            })
-        })
-        .ok_or("Electrical number limit reached.")?;
+    // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
+    let number = pcbcraft_engine::authoring::next_number(item, "0")?;
     let min = Point { x_nm: start.x_nm.min(end.x_nm), y_nm: start.y_nm.min(end.y_nm) };
     let max = Point { x_nm: start.x_nm.max(end.x_nm), y_nm: start.y_nm.max(end.y_nm) };
     Ok(match kind {
@@ -1295,6 +1307,8 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                opposite_copper: None,
+                pad_stack: None,
             },
         },
         Place::Arc | Place::Polyline | Place::NonPlatedHole | Place::Courtyard => {
@@ -1380,40 +1394,41 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             painter.add(egui::Shape::line(points.iter().map(|p| at(*p)).collect(), stroke));
         }
         Primitive::NonPlatedHole { hole } => board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2., selected),
-        Primitive::Pad { pad } => board::footprint(
-            painter,
-            &[board::PadDrawing {
-                color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
-                number: pad.number.clone(),
-                center: at(pad.center),
-                copper: Some(if pad.plated_slot.is_some() {
-                    pad.local_corners().map(at)
-                } else {
-                    corners(pad.center, pad.width_nm, pad.height_nm, pad.rotation)
-                }),
-                contour: match pad.shape {
-                    PadShape::Rectangle => board::PadContour::Rectangle,
-                    PadShape::Circle => board::PadContour::Circle,
-                    PadShape::Oval => board::PadContour::Oval,
-                    PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: pad.corner_radius_nm as f32 * scale },
-                },
-                drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
-                plated_slot: pad
-                    .plated_slot
-                    .and_then(|slot| slot.resolve(pad.center, 0, false))
-                    .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
-                through_hole: pad.copper == CopperBinding::AllCopper,
-                net: None,
-            }],
-            &[],
-            "",
-            at(pad.center),
-            board::copper_color(Some(true)),
-            selected,
-            false,
-            false,
-            egui::Vec2::ZERO,
-        ),
+        Primitive::Pad { pad } => {
+            let land = mounting_land(pad);
+            board::footprint(
+                painter,
+                &[board::PadDrawing {
+                    color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
+                    number: pad.number.clone(),
+                    center: at(pad.center),
+                    copper: land.map(|land| land.corners.map(at)),
+                    contour: match land.map_or(pad.shape, |land| land.shape) {
+                        PadShape::Rectangle => board::PadContour::Rectangle,
+                        PadShape::Circle => board::PadContour::Circle,
+                        PadShape::Oval => board::PadContour::Oval,
+                        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
+                            radius: land.map_or(pad.corner_radius_nm, |land| land.corner_radius_nm) as f32 * scale,
+                        },
+                    },
+                    drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
+                    plated_slot: pad
+                        .plated_slot
+                        .and_then(|slot| slot.resolve(pad.center, 0, false))
+                        .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
+                    through_hole: pad.copper == CopperBinding::AllCopper,
+                    net: None,
+                }],
+                &[],
+                "",
+                at(pad.center),
+                board::copper_color(Some(true)),
+                selected,
+                false,
+                false,
+                egui::Vec2::ZERO,
+            );
+        }
         Primitive::Outline { graphic } => board::footprint(
             painter,
             &[],
@@ -1512,7 +1527,15 @@ fn hit(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect,
         }
         Primitive::Circle { center, radius_nm } => (pointer.distance(at(*center)) - *radius_nm as f32 * scale).abs() <= authoring::PICK_PADDING,
         Primitive::Polyline { points } => points.windows(2).any(|pair| near(at(pair[0]), at(pair[1]))),
-        Primitive::Pad { pad } => rectangle(pad.center, pad.width_nm, pad.height_nm, pad.rotation, true),
+        Primitive::Pad { pad } => {
+            let drill = pad.drill_nm.unwrap_or(0) as f32 * scale / 2.;
+            let near_drill = pointer.distance(at(pad.center)) <= drill.max(authoring::PICK_PADDING);
+            let on_land = pad.mounting_land().and_then(|land| {
+                let center = land.place(pad.center, &|point| point)?.center;
+                Some(rectangle(center, land.geometry.width_nm, land.geometry.height_nm, land.geometry.rotation, true))
+            });
+            near_drill || on_land.unwrap_or(false)
+        }
         Primitive::NonPlatedHole { hole } => pointer.distance(at(hole.center)) <= (hole.diameter_nm as f32 * scale / 2.).max(authoring::PICK_PADDING),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation, false),
         Primitive::Silkscreen { path } => {
@@ -1538,6 +1561,25 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
+    #[test]
+    fn pad_stack_bounds_include_drill_without_mounting_copper() {
+        use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+        let item = Item::new(Kind::Footprint).unwrap();
+        let Primitive::Pad { mut pad } = item.objects[&1].clone() else { panic!("expected pad") };
+        pad.copper = CopperBinding::AllCopper;
+        pad.drill_nm = Some(400_000);
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        let center = pad.center;
+        let samples = points(&Primitive::Pad { pad });
+        for offset in [-200_000, 200_000] {
+            assert!(samples.contains(&Point { x_nm: center.x_nm + offset, y_nm: center.y_nm + offset }));
+        }
+    }
+
     /// Rotating an uncommitted pin preview must not consume or skip an electrical number.
     #[test]
     fn placement_rotation_keeps_the_next_number_and_selected_defaults() {
@@ -1557,6 +1599,60 @@ mod tests {
         assert_eq!(doc.session.revision(), 0);
         doc.execute(0, Action::Insert { primitive }).unwrap();
         assert_eq!(doc.session.snapshot().symbol().unwrap().pins().len(), 3);
+    }
+    /// Repeat placement in an added unit skips numbers that inactive units already use.
+    #[test]
+    fn repeat_pin_placement_in_an_added_unit_skips_numbers_of_other_units() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        doc.prototype = Some(doc.session.snapshot().objects[&1].clone());
+        doc.execute(0, Action::AddUnit { unit: "aux".into() }).unwrap();
+        let item = doc.session.snapshot();
+        let at = Point { x_nm: 0, y_nm: 0 };
+        for primitive in [doc.placement_primitive(&item, Place::Pin, at, at).unwrap(), primitive(&item, Place::Pin, at, at).unwrap()] {
+            let Primitive::Pin { number, .. } = primitive else { panic!("pin expected") };
+            assert_eq!(number, "3");
+        }
+    }
+    /// Pins 1-513 spread over two units still leave 514 for the Pin tool in an empty third unit:
+    /// the tool shares the engine's allocator rather than a private number search limit.
+    #[test]
+    fn pin_tool_numbers_past_513_when_lower_numbers_fill_other_units() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        let template = doc.session.snapshot().objects[&1].clone();
+        // Distinct 1.27 mm grid points within 12.7 mm of the center, skipping the row of the
+        // two template pins; `k` restarts in each unit.
+        let pin = |n: u32, k: u32| match template.clone() {
+            Primitive::Pin { electrical_type, alternates, appearance, .. } => {
+                let row = i64::from(k / 21);
+                Primitive::Pin {
+                    number: n.to_string(),
+                    name: None,
+                    electrical_type,
+                    alternates,
+                    at: Point { x_nm: (i64::from(k % 21) - 10) * 1_270_000, y_nm: (if row < 10 { row - 10 } else { row - 9 }) * 1_270_000 },
+                    appearance,
+                }
+            }
+            other => other,
+        };
+        for n in 3..=513 {
+            if n == 258 {
+                doc.execute(doc.session.revision(), Action::AddUnit { unit: "b".into() }).unwrap();
+            }
+            doc.execute(doc.session.revision(), Action::Insert { primitive: pin(n, if n < 258 { n } else { n - 258 }) }).unwrap();
+        }
+        doc.execute(doc.session.revision(), Action::AddUnit { unit: "c".into() }).unwrap();
+        let item = doc.session.snapshot();
+        assert_eq!(item.other_units.len(), 2);
+        let at = Point { x_nm: 0, y_nm: 0 };
+        let primitive = primitive(&item, Place::Pin, at, at).unwrap();
+        let Primitive::Pin { number, .. } = &primitive else { panic!("pin expected") };
+        assert_eq!(number, "514");
+        doc.execute(doc.session.revision(), Action::Insert { primitive }).unwrap();
     }
     /// Selecting a drawing cannot turn the Text tool into a rectangle repetition tool.
     #[test]

@@ -30,6 +30,30 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
+To import the matching board's embedded packages at the same time, use
+`pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
+converted footprints in the project, including front and back placements,
+supported per-layer copper and process openings, plated slots and round
+non-plated holes. The converter compares board and schematic connections by
+terminal identity before writing the destination. Footprints explicitly marked
+**Not in schematic** in KiCad, such as mounting holes and fiducials, stay on
+the PCB without creating schematic parts or being removed by Update PCB.
+Unsupported pad geometry, a board-only pad with an explicit net, or an
+unmatched footprint without that designation stops the import with a source
+reference.
+
+Board-only logos can carry supported stroke artwork. A footprint with no
+supported pads, holes or artwork reports an error with its reference.
+
+The project library shows pinned items under **Schematic symbols** and **Board
+footprints**. The footprint rows use source package names and list the
+placements that use them. The project carries the definitions for offline use.
+
+The report names footprints whose artwork was left out and lists omitted
+manufacturing settings.
+This stage uses the source copper layer order with a native stackup preset.
+It leaves board outlines, tracks, vias and zones for later import stages.
+
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
 would block the window while it runs, and a request can expire before it
@@ -54,7 +78,7 @@ file, sheet occurrence, and contact coordinates.
 | Placed symbols, rotated by quarter turns and mirrored | Placed parts and units in the same pose |
 | References and units from the instance records (KiCad 7 and later) or `symbol_instances` (KiCad 6) | Part references; units of one reference share a part. A unit placed twice under one reference (a copy) becomes a second part with a new reference, as do unannotated (`R?`) and invalid references; each is reported |
 | Value, Datasheet, Description and other fields; DNP, in-BOM, on-board, exclude-from-simulation and in-position-files flags (each as the placed symbol says) | Value, standard and custom fields, and the part's fitting attributes. Reference and Value retain their visibility, position, size, horizontal alignment, and supported rotation; *in position files: no* becomes *exclude from position files*. The Footprint field is kept as a `KiCad footprint` field; assigning footprints is separate work |
-| Power symbols | Parts whose power terminal joins the global net their Value names. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
+| Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |

@@ -2,6 +2,49 @@ use super::*;
 use pcbcraft_engine::Session;
 use serde_json::json;
 
+#[test]
+fn symbol_body_fill_is_painted_behind_earlier_strokes() {
+    use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let ink = Shape::Graphic(Graphic {
+        geometry: Geometry::Line { from: point(-500_000, 0), to: point(500_000, 0) },
+        stroke_nm: 100_000,
+        fill: Fill::None,
+    });
+    let body = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-1_270_000, -1_270_000), max: point(1_270_000, 1_270_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Background,
+    });
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    paint_symbol(
+        &ctx.layer_painter(egui::LayerId::background()),
+        vec![ink, body],
+        pos2(100., 100.),
+        20.,
+        0,
+        false,
+        Stroke::new(1., egui::Color32::WHITE),
+        egui::Color32::BLACK,
+    );
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    let paths: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    let [body, ink] = paths.as_slice() else { panic!("expected symbol body and ink") };
+    let expected_fill = egui::Color32::BLACK.lerp_to_gamma(Tokens::get().text, 0.18);
+    assert_ne!(expected_fill, egui::Color32::BLACK);
+    assert_eq!(body.fill, expected_fill);
+    assert!(!ink.closed);
+}
+
 /// The rendered LED labels stay outside its strokes at every quarter turn and at
 /// several detail zoom levels, including when the arrows point down after a half turn.
 #[test]
@@ -144,6 +187,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             false,
             None,
             &Selection::default(),
+            None,
             &[],
             Default::default(),
             false,

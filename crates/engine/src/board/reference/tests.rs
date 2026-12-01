@@ -32,7 +32,7 @@ fn local_stroke_keeps_the_automatic_anchor_above_the_actual_body() {
     let original = bottom(definition.reference_paths("R1", style, super::super::DEFAULT_REFERENCE_OFFSET), style.stroke_width_nm);
     for stroke in [50_000, 150_000] {
         let text = Text { size: Some(Size { height_nm: 1_500_000, stroke_width_nm: stroke }), ..Default::default() };
-        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text));
+        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text), definition.pads.iter());
         assert_eq!(bottom(paths, stroke), original);
     }
 }

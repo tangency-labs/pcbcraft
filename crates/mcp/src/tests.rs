@@ -377,6 +377,34 @@ fn split_sheet_applies_through_mcp_as_one_undo_step() {
     assert_eq!(session.project().unwrap().symbols().len(), 2);
 }
 
+/// Sheet text commands run through MCP like the canvas: inspection shows the note, an edit and
+/// a delete are single undo steps, and invalid text comes back as invalid_params.
+#[test]
+fn sheet_text_commands_are_shared_with_mcp() {
+    use pcbcraft_engine::sheet_text::{ADD, DELETE, SET};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let place =
+        json!({"command":ADD,"params":{"sheet":sheet,"text":"Test point","x_nm":0,"y_nm":0,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &place).unwrap();
+    let text = session.project().unwrap().inspect_schematic()["texts"][0].clone();
+    assert_eq!(text["text"], "Test point");
+    let id = text["id"].as_str().unwrap().to_owned();
+    let edit = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":"TP1","x_nm":0,"y_nm":0,"rotation":90,"expected_revision":session.revision()},"inspect":false});
+    let done = crate::backend::call_session(&mut session, "engine.execute", &edit).unwrap();
+    assert_eq!(done["revision"], json!(session.revision()));
+    assert_eq!(session.project().unwrap().texts()[0].rotation, 90);
+    let empty = json!({"command":SET,"params":{"sheet":sheet,"id":id,"text":" ","x_nm":0,"y_nm":0,"expected_revision":session.revision()}});
+    assert_eq!(crate::backend::call_session(&mut session, "engine.execute", &empty).unwrap_err().code(), "invalid_params");
+    let delete = json!({"command":DELETE,"params":{"sheet":sheet,"id":id,"expected_revision":session.revision()},"inspect":false});
+    crate::backend::call_session(&mut session, "engine.execute", &delete).unwrap();
+    assert!(session.project().unwrap().texts().is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().texts()[0].text, "TP1");
+}
+
 /// Shared MCP dispatch preserves focused query data with inspect:false and uses the same edit.
 #[test]
 fn no_connect_commands_and_focused_check_are_shared_with_mcp() {
@@ -1923,6 +1951,31 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
     assert_eq!(healed["project"]["schematic"]["wires"][0]["bends"], json!([p(6, 0), p(6, 12)]));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], looped["project"]);
+}
+
+/// MCP previews a wire cleanup without editing, applies the same routes and undoes them in
+/// one step.
+#[test]
+fn mcp_previews_and_applies_wire_cleanup() {
+    let mut server = server();
+    let (preview, clean) = (pcbcraft_engine::wire::cleanup::PREVIEW, pcbcraft_engine::wire::cleanup::CLEAN_UP);
+    assert_eq!(body(&call(&mut server, "describe_command", json!({"command":preview})))["params"]["required"], json!(["items"]));
+    assert_eq!(body(&call(&mut server, "describe_command", json!({"command":clean})))["params"]["required"], json!(["items", "expected_revision"]));
+    let start = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Cleanup"}})));
+    let p = |x: i64, y: i64| json!({"x_nm":x*1_270_000,"y_nm":y*1_270_000});
+    let params = json!({"from":p(0,0),"to":p(10,0),"bends":[p(4,0),p(4,2),p(6,2),p(6,0)],"auto_heal":false,"expected_revision":start["revision"]});
+    let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+    let items = json!({"symbols":[],"wires":[drawn["project"]["schematic"]["wires"][0]["id"]]});
+    let report = body(&call(&mut server, "execute", json!({"command":preview,"params":{"items":items},"inspect":false})));
+    assert_eq!(report["revision"], drawn["revision"]);
+    assert_eq!(report["wire_cleanup"]["before"]["bends"], 4);
+    assert_eq!(report["wire_cleanup"]["after"], json!({"bends":0,"crossings":0,"length_nm":12_700_000}));
+    assert_eq!(report["wire_cleanup"]["wires"][0]["after"], json!([p(0, 0), p(10, 0)]));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
+    let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
+    assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], drawn["project"]);
 }
 
 /// MCP discovers the wire slice, break and segment deletion through the shared catalog and runs

@@ -202,6 +202,10 @@ fn zero_area_turned_body_uses_centered_field_fallback() {
     let centered = [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)];
     assert_eq!(body_bounds(&symbol, &[horizontal]), centered);
     assert_eq!(body_bounds(&symbol, &[vertical]), centered);
+    // The extent itself keeps the whole stroke, for callers that need the drawn ink.
+    let [low, high] = body_extent(&symbol, &[Shape::Line(Point { x_nm: -4 * GRID_NM, y_nm: 0 }, Point { x_nm: 4 * GRID_NM, y_nm: 0 })]).unwrap();
+    assert_eq!((high.x_nm - low.x_nm) + (high.y_nm - low.y_nm), 8 * GRID_NM);
+    assert_eq!(body_extent(&symbol, &[]), None);
 }
 
 /// A saved net-name offset follows the contact's quarter-turn without turning the text itself.
@@ -781,4 +785,43 @@ fn link_rectangles_are_clipped_to_paper() {
     let objects = objects(&bytes);
     let pages = kids(&objects);
     assert_eq!(annotations(&objects, pages[0]), [(pages[1], [0., 20., 30., 60.])]);
+}
+
+/// Free sheet text is drawn on its own page at its saved anchor, height and quarter turn, and
+/// stays off the pages of other sheets.
+#[test]
+fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Fit before power-up","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned note","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90,"height_nm":2_540_000}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let bytes = export(&project, target).unwrap();
+    let objects = objects(&bytes);
+    let runs = text_runs(&objects, 3);
+    let (_, flat) = runs.iter().find(|(text, _)| text == "Fit before power-up").expect("upright note is drawn");
+    let (_, turned) = runs.iter().find(|(text, _)| text == "Turned note").expect("turned note is drawn");
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    // Upright: an unrotated matrix; X starts at the anchor.
+    assert!((flat[0] - 1.).abs() < 1e-6 && flat[1].abs() < 1e-6, "{flat:?}");
+    assert!((mm(flat[4]) - 30. * 1.27).abs() < 0.1, "{flat:?}");
+    // A quarter turn counterclockwise on the sheet.
+    assert!(turned[0].abs() < 1e-6 && (turned[1] - 1.).abs() < 1e-6, "{turned:?}");
+    // Font sizes in points: the 1.27 mm default and the 2.54 mm turned note.
+    let content = objects.iter().find(|object| object.contains("Tf")).unwrap();
+    for size in [1.27, 2.54] {
+        assert!(content.contains(&format!(" {:.5} Tf", size * 72. / 25.4)), "missing {size} mm text: {content}");
+    }
+    let first = session.project().unwrap().sheets().next().unwrap().target;
+    let other = objects_text(&export(&project, first).unwrap());
+    assert!(!other.contains("Fit before power-up"));
+}
+
+/// The extracted text of the one page an export of a single sheet writes.
+fn objects_text(bytes: &[u8]) -> String {
+    extract(&objects(bytes), 3)
 }

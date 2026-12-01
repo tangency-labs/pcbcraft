@@ -13,6 +13,7 @@
 //! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
 //! appearance the native model doesn't hold are left out and listed in the [`Report`].
 
+pub mod board;
 pub mod hierarchy;
 mod symbols;
 mod wiring;
@@ -26,7 +27,7 @@ use crate::schematic::{MAX_CENTER_NM, SymbolPlacement, Terminal, TextAlign, Wire
 use crate::sheets::page::{Orientation, Page, Paper, SET_PAGE};
 use crate::{CommandError, PLACE_SYMBOL, PLACE_UNIT, Project, Session, SheetTarget};
 use pcbcraft_kicad::Point;
-use pcbcraft_kicad::schematic::{LabelKind, Mirror, PlacedSymbol, Schematic};
+use pcbcraft_kicad::schematic::{Justify, LabelKind, Mirror, PlacedSymbol, Schematic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -923,7 +924,7 @@ impl Builder {
                 }
             }
             if existing.is_none() {
-                self.set_fields(symbol, ordinal, annotated, placement, report)?;
+                self.set_fields(symbol, ordinal, annotated, c.power_terminal.is_some(), placement, report)?;
             } else {
                 let project = self.project()?;
                 let id = crate::schematic::symbol_id(ordinal);
@@ -950,6 +951,7 @@ impl Builder {
         symbol: &PlacedSymbol,
         ordinal: u64,
         annotated: bool,
+        power: bool,
         placement: &mut PlacementState,
         report: &mut Report,
     ) -> Result<(), CommandError> {
@@ -978,7 +980,7 @@ impl Builder {
                 .ok_or_else(|| CommandError::CapExceeded("no unreserved automatic reference number is available".into()))?;
         }
         let value = part.value().to_owned();
-        let metadata = metadata(symbol, report)?;
+        let metadata = metadata(symbol, power, report)?;
         let field_layout = field_layouts(symbol, native, report);
         let params = json!({"symbol": crate::schematic::symbol_id(ordinal), "reference": reference, "value": value,
             "metadata": metadata, "field_layout": field_layout});
@@ -1117,7 +1119,7 @@ impl Builder {
 
         for label in &schematic.labels {
             let rotation = match label.rotation_mdeg {
-                r if r % 90_000 == 0 => r / 1000,
+                r if r % 90_000 == 0 => (r.rem_euclid(360_000) / 1000) as u16,
                 _ => {
                     report.note("labels at other than a quarter turn placed level");
                     0
@@ -1127,7 +1129,7 @@ impl Builder {
                 report.note("global label shapes left out");
             }
             let style = if label.kind == LabelKind::Global { "global" } else { "local" };
-            let text = label_layout(label, rotation as u16);
+            let text = label_layout(label, rotation);
             let params =
                 json!({"name": label.name, "style": style, "x_nm": label.at.x_nm, "y_nm": label.at.y_nm, "rotation": rotation, "text": text});
             self.apply(crate::net_labels::ADD, params, &format!("placing label {}", label.name))?;
@@ -1264,8 +1266,8 @@ fn pins_of(symbol: &PlacedSymbol, pins: &LibraryPins) -> Result<Vec<(String, Poi
 /// identities, the footprint link as an ordinary `KiCad footprint` field (assigning a footprint
 /// is separate work), the other fields by new identities, and the fitting attributes. A kept
 /// value holds at most 2,048 characters and no control characters; one changed to fit is noted
-/// in `report`.
-fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, CommandError> {
+/// in `report`. Power symbols remain schematic net markers and are excluded from the board and BOM.
+fn metadata(symbol: &PlacedSymbol, power: bool, report: &mut Report) -> Result<Value, CommandError> {
     let mut fields = serde_json::Map::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     for property in &symbol.properties {
@@ -1300,8 +1302,8 @@ fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, Command
     }
     Ok(json!({"fields": fields, "attributes": {
         "do_not_populate": symbol.dnp,
-        "exclude_from_bom": !symbol.in_bom,
-        "exclude_from_board": !symbol.on_board,
+        "exclude_from_bom": power || !symbol.in_bom,
+        "exclude_from_board": power || !symbol.on_board,
         "exclude_from_simulation": symbol.exclude_from_sim,
         "exclude_from_position_files": !symbol.in_pos_files,
     }}))
@@ -1362,14 +1364,24 @@ fn field_layouts(symbol: &PlacedSymbol, native: &SymbolPlacement, report: &mut R
 
 /// Keep an imported net label's authored text size on its existing electrical anchor.
 fn label_layout(label: &pcbcraft_kicad::schematic::Label, rotation: u16) -> Layout {
-    let align = if label.kind == LabelKind::Global {
-        TextAlign::Middle
-    } else if rotation == 180 {
-        TextAlign::End
-    } else {
-        TextAlign::Start
+    let mut layout = Layout { rotation: rotation % 180, height_nm: label.size_nm.clamp(100_000, 10_000_000), ..Layout::default() };
+    if label.kind != LabelKind::Local {
+        return layout;
+    }
+    let flipped = rotation >= 180;
+    layout.align = match label.justify {
+        Justify::Left => TextAlign::Start,
+        Justify::Right => TextAlign::End,
+        Justify::Center if flipped => TextAlign::End,
+        Justify::Center => TextAlign::Start,
     };
-    Layout { rotation: rotation % 180, align, height_nm: label.size_nm.clamp(100_000, 10_000_000), ..Layout::default() }
+    let gap = crate::schematic::GRID_NM / 5;
+    let x = if layout.align == TextAlign::End { -gap } else { gap };
+    let y = if label.justify_top { 1 } else { -1 } * (layout.height_nm / 2 + gap);
+    // Offsets are stored in the anchor's rotated frame. The text itself stays upright.
+    let direction = if flipped { -1 } else { 1 };
+    layout.offset = Some(crate::schematic::Point { x_nm: x * direction, y_nm: y * direction });
+    layout
 }
 
 /// Check that the native project connects exactly the pins KiCad does. Both sides are grouped by
