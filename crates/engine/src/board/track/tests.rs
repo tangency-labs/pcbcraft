@@ -38,7 +38,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
 /// candidate set when rows are separated in Y. Adjacent segments touch exactly at their radii.
 #[test]
 fn indexed_compare_visits_only_sparse_neighbors() {
-    // Exercise the contact kernel beyond today's native board limit, not the saved format.
+    // Exercise the contact kernel directly, without timing the fixture's construction.
     let count = 65_536;
     let tracks: Vec<_> = (0..count)
         .map(|i| {
@@ -54,10 +54,14 @@ fn indexed_compare_visits_only_sparse_neighbors() {
             }
         })
         .collect();
-    let (members, candidates) = comparison_islands(&[], &tracks, &[]);
-    assert_eq!(candidates, count / 2);
-    assert_eq!(members.len(), count / 2);
-    assert!(members.iter().enumerate().all(|(i, nodes)| nodes == &[2 * i, 2 * i + 1]));
+    for size in [1_024, 8_192, count] {
+        let start = std::time::Instant::now();
+        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[]);
+        eprintln!("{size} straight segments: {candidates} candidate pairs in {:?}", start.elapsed());
+        assert_eq!(candidates, size / 2);
+        assert_eq!(members.len(), size / 2);
+        assert!(members.iter().enumerate().all(|(i, nodes)| nodes == &[2 * i, 2 * i + 1]));
+    }
 }
 
 /// A board authored through route commands at the native limit has one candidate per
