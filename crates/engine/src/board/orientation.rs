@@ -92,7 +92,11 @@ impl Frame {
 fn clipped(paths: Vec<Vec<Point>>, pads: &[RectPad], style: Settings, stroke_nm: i64) -> (Vec<(Doubled, Doubled)>, bool) {
     let whole: Vec<_> = paths.iter().flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec)).collect();
     let style = Settings { stroke_width_nm: 2 * stroke_nm, pad_clearance_nm: 2 * style.pad_clearance_nm, ..style };
-    let visible = silkscreen::clipped(paths, pads, style);
+    // Clipping returns visible polylines; compare and report them as nonzero segments.
+    let visible: Vec<_> = silkscreen::clipped(paths, pads, style)
+        .iter()
+        .flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec).collect::<Vec<_>>())
+        .collect();
     let changed = visible != whole;
     let doubled = |point: Point| (i128::from(point.x_nm), i128::from(point.y_nm));
     (visible.into_iter().map(|pair| (doubled(pair[0]), doubled(pair[1]))).collect(), changed)

@@ -528,12 +528,7 @@ impl PcbApp {
             });
         });
         if apply {
-            let result = draft.parse_action().and_then(|action| {
-                if self.bind_library_view(draft.view) != Some(draft.document) {
-                    return Err("The source definition pane is no longer open.".into());
-                }
-                self.library_editors.edit(draft.document, draft.revision, action)
-            });
+            let result = draft.parse_action().and_then(|action| self.apply_library_pane_edit(draft.view, draft.document, draft.revision, action));
             if let Err(error) = result {
                 if let Some(doc) = self.library_editors.documents.get(&draft.document)
                     && doc.session.revision() != draft.revision
@@ -772,6 +767,9 @@ mod tests {
         crate::tests::click(&mut h, "Generate courtyard…");
         assert!(matches!(h.state().dialog, Dialog::LibraryCourtyard(..)));
 
+        h.state_mut().message = Some("Previous courtyard error".into());
+        h.state_mut().library_editors.notice = Some("Previous courtyard notice".into());
+
         // Reject invalid clearance without mutating the document.
         h.get_by_label("Clearance (mm)").click();
         h.run();
@@ -781,6 +779,8 @@ mod tests {
         crate::tests::click(&mut h, "Generate");
         assert!(matches!(h.state().dialog, Dialog::LibraryCourtyard(..)));
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), before_rev);
+        assert_eq!(h.state().message.as_deref(), Some("Previous courtyard error"));
+        assert_eq!(h.state().library_editors.notice.as_deref(), Some("Previous courtyard notice"));
 
         // Editing the field clears the stale error and restores the live size preview.
         h.get_by_label("Clearance (mm)").click();
@@ -796,6 +796,8 @@ mod tests {
 
         crate::tests::click(&mut h, "Generate");
         assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().message.is_none());
+        assert!(h.state().library_editors.notice.is_none());
 
         let snap = h.state().library_editors.documents[&id].session.snapshot();
         let selected = h.state().library_editors.documents[&id].selected.unwrap();

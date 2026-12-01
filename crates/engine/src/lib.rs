@@ -361,7 +361,7 @@ impl ParamKind {
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
-            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part"]}),
+            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
@@ -669,7 +669,9 @@ impl ParamKind {
             Self::PartDraft => Err("must contain a bounded native part or manufacturer record"),
             Self::AuthoringItem if serde_json::to_vec(value).is_ok_and(|bytes| authoring::Item::decode(&bytes).is_ok()) => Ok(()),
             Self::LibraryQuery if value.as_str().is_some_and(|s| s.len() <= 128) => Ok(()),
-            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part")) => Ok(()),
+            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model")) => {
+                Ok(())
+            }
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
             Self::LibraryDocuments => Err("must contain bounded native path-to-text entries"),
@@ -685,7 +687,7 @@ impl ParamKind {
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
-            Self::LibraryKind => Err("must be symbol, footprint, category or part"),
+            Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
             Self::LibraryQuantity => Err("must name a supported physical quantity"),
             Self::DrawingPoints
                 if value.as_array().is_some_and(|v| (2..=256).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())) =>
@@ -1856,6 +1858,18 @@ const CATALOG: &[Command] = &[
         id: HEAL_WIRES,
         title: "Heal Wires",
         summary: "Heal selected wire routes, compatible overlaps and redundant junctions; connect exact pin contacts. Crossings stay separate. Undoable.",
+        params: &[ITEMS, EXPECTED_REVISION],
+    },
+    Command {
+        id: wire::cleanup::PREVIEW,
+        title: "Preview Wire Cleanup",
+        summary: "Review rerouting the selected wires without editing: each rerouted wire with its route before and after, and the bend, crossing and length totals before and after. Endpoints, junctions and unselected wires stay fixed.",
+        params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: wire::cleanup::CLEAN_UP,
+        title: "Clean Up Selected Wires",
+        summary: "Reroute the selected wires between their unchanged endpoints as the preview reports: clear of symbols, labels and other wires' contacts, then the lowest weighted cost of crossings, bends and length. The netlist and unselected wires are unchanged. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
@@ -4020,6 +4034,8 @@ impl Session {
             | annotation::APPLY
             | sheet_split::PREVIEW
             | sheet_split::SPLIT
+            | wire::cleanup::PREVIEW
+            | wire::cleanup::CLEAN_UP
             | PLACE_FOOTPRINT
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
@@ -4242,6 +4258,10 @@ impl Session {
         if id == sheet_split::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_split(params);
+        }
+        if id == wire::cleanup::PREVIEW {
+            self.validate_project_command(id, params)?;
+            return self.preview_wire_cleanup(params);
         }
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -4643,6 +4663,8 @@ impl Session {
                 | annotation::APPLY
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
+                | wire::cleanup::PREVIEW
+                | wire::cleanup::CLEAN_UP
                 | PLACE_FOOTPRINT
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
@@ -4880,6 +4902,10 @@ impl Session {
                 self.preview_split(params)?;
             }
             sheet_split::SPLIT => self.split_sheet(params)?,
+            wire::cleanup::PREVIEW => {
+                self.preview_wire_cleanup(params)?;
+            }
+            wire::cleanup::CLEAN_UP => self.clean_up_wires(params)?,
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,

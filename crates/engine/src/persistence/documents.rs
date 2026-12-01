@@ -2142,10 +2142,16 @@ impl DocumentsEncoder {
         (self.phase == SHEET_TEXTS).then_some(self.cursor as usize)
     }
 
+    /// Whether phase 31 is mid-way through checking pinned footprint definitions for pad stacks.
+    #[cfg(test)]
+    pub(crate) fn checking_board_definitions(&self) -> bool {
+        self.phase == 31 && self.board_checks.phase == 7 && self.board_checks.definition_cursor.is_some()
+    }
+
     /// Number of board footprints checked for pad stacks and write-format selection in phase 31.
     #[cfg(test)]
     pub(crate) fn board_footprint_checks_progress(&self) -> Option<usize> {
-        (self.phase == 31 && self.board_checks.phase == 7).then_some(self.board_checks.index)
+        (self.phase == 31 && self.board_checks.phase == 8).then_some(self.board_checks.index)
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -3390,6 +3396,8 @@ struct BoardChecks {
     /// The caller already validated and derived every teardrop intent.
     skip_teardrops: bool,
     copper_order: Option<Vec<uuid::Uuid>>,
+    definition_cursor: Option<crate::board::definition::Key>,
+    padstack_definitions: BTreeSet<crate::board::definition::Key>,
     has_board_only: bool,
     has_pad_overrides: bool,
 }
@@ -3503,12 +3511,36 @@ impl BoardChecks {
                 }
             }
             7 => {
+                let next = self.definition_cursor.as_ref().map_or_else(
+                    || board.definitions.first_key_value(),
+                    |key| board.definitions.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((key, definition)) = next {
+                    if definition.has_padstacks() {
+                        self.padstack_definitions.insert(key.clone());
+                    }
+                    self.definition_cursor = Some(key.clone());
+                } else {
+                    self.definition_cursor = None;
+                    self.advance();
+                }
+            }
+            8 => {
                 if let Some(footprint) = board.footprints().get(self.index) {
-                    crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref())?;
+                    let has_padstacks =
+                        !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
+                    crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
                     self.has_board_only |= footprint.board_reference.is_some();
                     self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
                     self.index += 1;
+                } else if self.padstack_definitions.is_empty() {
+                    return Ok(true);
                 } else {
+                    self.advance();
+                }
+            }
+            9 => {
+                if self.padstack_definitions.pop_first().is_none() {
                     return Ok(true);
                 }
             }
