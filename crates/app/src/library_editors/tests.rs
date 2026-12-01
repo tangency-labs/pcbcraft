@@ -104,6 +104,33 @@ fn footprint_definition_properties_save_a_default_reference_offset() {
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().reference_offset, None);
 }
 
+/// The generated reference warns below its offset fields while the default pad clearance trims
+/// it, here at the +0.1 mm Y offset from #613, and clears once it moves back out.
+#[test]
+fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Generate silkscreen reference");
+    crate::tests::click(&mut h, "Apply");
+    let warning = super::form::REFERENCE_CLIPPED;
+    assert!(h.query_by_label(warning).is_none(), "the default offset clears the pads");
+    let set_y = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        let field = "Reference Y offset (mm)";
+        h.get_by_label(field).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label(field).type_text(value);
+        h.run();
+        crate::tests::click(h, "Apply");
+    };
+    set_y(&mut h, "0.1");
+    assert!(h.query_by_label(warning).is_some(), "+0.1 mm Y enters the clearance");
+    set_y(&mut h, "0");
+    assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
+}
+
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]

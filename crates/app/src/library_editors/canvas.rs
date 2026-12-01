@@ -718,21 +718,23 @@ impl Document {
         }
         primitive(item, kind, start, end)
     }
-    /// Preview the library's generated reference using default physical silkscreen settings.
-    /// Authoring revisions invalidate the paths, while zoom and pan only reproject them.
-    fn reference_preview(&mut self, item: &Item) -> Option<std::sync::Arc<[Vec<Point>]>> {
+    /// Preview the library's generated reference using default physical silkscreen settings:
+    /// the whole text, unclipped, so it is easy to position, and whether the default pad
+    /// clearance would trim it (#613). Authoring revisions invalidate the result, while zoom and
+    /// pan only reproject it. `None` when the item generates no reference.
+    pub(super) fn reference_preview(&mut self, item: &Item) -> Option<(std::sync::Arc<[Vec<Point>]>, bool)> {
         item.reference_font.as_ref()?;
         let revision = self.session.revision();
-        if let Some((cached, paths)) = &self.reference_preview
+        if let Some((cached, paths, trimmed)) = &self.reference_preview
             && *cached == revision
         {
-            return Some(paths.clone());
+            return Some((paths.clone(), *trimmed));
         }
         let definition = item.footprint().ok()?;
-        let paths: std::sync::Arc<[_]> =
-            definition.reference_paths("REF", Default::default(), pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET).into();
-        self.reference_preview = Some((revision, paths.clone()));
-        Some(paths)
+        let (paths, trimmed) = definition.reference_preview("REF", Default::default(), pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET);
+        let paths: std::sync::Arc<[_]> = paths.into();
+        self.reference_preview = Some((revision, paths.clone(), trimmed));
+        Some((paths, trimmed))
     }
 
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
@@ -741,7 +743,7 @@ impl Document {
     pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let item = self.session.snapshot();
-        let reference = self.reference_preview(&item);
+        let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let t = Tokens::get();
         let response = ui.interact(area, ui.scope_id().with("library_canvas"), egui::Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Library canvas"));
