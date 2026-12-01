@@ -150,6 +150,17 @@ pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) 
     ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
 }
 
+/// A command button sized to its label and drawn with the toolkit's form styling, so it reads as
+/// a button in a modal body as it does in forms and panels. Disabled buttons stay visible.
+/// `handle` is its stable live MCP target, like [`named_button`]'s.
+pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<String>) -> Response {
+    let t = crate::Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let response = bounded_button(ui, label, label, text.ceil() + 2.0 * t.space_12, enabled);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Width-bounded command field with full accessible text; long labels truncate visually.
 pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: f32, enabled: bool) -> Response {
     ui.push_id(id, |ui| {

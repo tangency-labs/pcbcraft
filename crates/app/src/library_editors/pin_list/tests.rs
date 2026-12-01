@@ -162,6 +162,24 @@ fn pin_table_cell_edits_a_name_in_place() {
     crate::tests::click(&mut h, "OK");
     assert_eq!(pins(h.state(), id)[0].1.as_deref(), Some("INV"));
 }
+/// One click on a choice value opens its list, and one click on an option changes the pin.
+#[test]
+fn pin_table_choice_cell_opens_its_list_on_the_first_click() {
+    let (app, _) = open_table();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.query_all_by_label("Passive").next().unwrap().click();
+    h.run();
+    h.get_by_label("Input").click();
+    h.run();
+    let Dialog::LibraryPinList(draft) = &h.state().dialog else { panic!("pin table expected") };
+    assert_eq!(TYPE_LABELS[draft.rows[0].electrical_type], "Input");
+    assert_eq!(draft.editing, None, "the pick ends the edit");
+}
+
 /// The Library menu's Pin table opens the table; Add pin and OK apply through the dialog.
 #[test]
 fn pin_table_opens_from_the_ribbon_and_applies_an_added_pin() {

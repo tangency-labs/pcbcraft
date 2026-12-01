@@ -457,15 +457,17 @@ pub fn edit_table(
     output
 }
 
-/// A cell's value as plain text, as in the library tables. Returns true when it was clicked.
-pub fn cell_value(ui: &mut Ui, text: &str, error: bool) -> bool {
-    let text = if error { RichText::new(text).color(Tokens::get().error) } else { RichText::new(text) };
-    let size = vec2(ui.available_width(), Tokens::get().control_height);
-    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(size);
-        ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click())).clicked() || ui.response().clicked()
-    })
-    .inner
+/// A cell's value as plain text, as in the library tables. The whole cell takes the click, not
+/// only its text, and is announced by its value, or by `empty` while it has none. Returns true
+/// when it was clicked.
+pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool) -> bool {
+    let t = Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), egui::Sense::click());
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    kit::paint_text(ui, rect, text, font, if error { t.error } else { t.text }, false);
+    let name = if text.is_empty() { empty } else { text };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    response.clicked()
 }
 
 /// The single-line field of the Properties panel in a cell, focused when it opens. Returns the
@@ -478,8 +480,20 @@ pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool) -> egui::Response
     response
 }
 
-/// The dropdown of the Properties panel in a cell. Returns true when another option was picked.
-pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[&str]) -> bool {
+/// What happened to a [`cell_choice`] this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceCell {
+    /// The list is open or the dropdown is waiting.
+    Open,
+    /// An option was picked.
+    Picked,
+    /// The list closed without a pick, such as a click outside it.
+    Dismissed,
+}
+
+/// The dropdown of the Properties panel in a cell. With `open`, its list opens at once, so one
+/// click on a value both starts the edit and shows the options.
+pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[&str], open: bool) -> ChoiceCell {
     let before = *selected;
     let current = options.get(*selected).copied().unwrap_or_default();
     let response = kit::dropdown_menu(ui, id, current, |ui| {
@@ -488,7 +502,16 @@ pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, o
         }
     });
     crate::shell::keep_dropdown_above(ui, &response);
-    *selected != before
+    if open {
+        egui::Popup::open_id(ui.ctx(), response.id.with("popup"));
+    }
+    if *selected != before {
+        ChoiceCell::Picked
+    } else if open || egui::ComboBox::is_open(ui.ctx(), response.id) {
+        ChoiceCell::Open
+    } else {
+        ChoiceCell::Dismissed
+    }
 }
 
 /// Compare two cell texts in the natural order the sortable headers use, so `2` comes before `10`.

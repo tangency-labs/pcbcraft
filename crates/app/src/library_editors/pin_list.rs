@@ -437,16 +437,20 @@ impl Row {
 
     /// Draw one cell: plain text, or the editor while it is the cell being edited.
     ///
-    /// A click on a value starts editing it; a text field ends the edit when it loses focus, a
-    /// dropdown when an option is picked. The unit column is never edited here. Returns the new
+    /// A click anywhere in a cell starts editing it; a dropdown opens its list at once. A text
+    /// field ends the edit when it loses focus, a dropdown when an option is picked or its list
+    /// closes. The unit column is never edited here. Returns the new
     /// edit state for the table.
     fn draw_cell(&mut self, ui: &mut Ui, column: usize, editing: bool, opened: bool) -> Option<bool> {
         if !editing {
-            let clicked = library_workspace::cell_value(ui, self.cell(column), self.invalid(column));
+            let clicked = library_workspace::cell_value(ui, self.cell(column), HEADERS[column], self.invalid(column));
             return (clicked && column != 0).then_some(true);
         }
         let id = ("library_pin_list_cell", self.key, column);
-        let choice = |ui: &mut Ui, value: &mut usize, labels: &[&str]| library_workspace::cell_choice(ui, id, value, labels).then_some(false);
+        let choice = |ui: &mut Ui, value: &mut usize, labels: &[&str]| match library_workspace::cell_choice(ui, id, value, labels, opened) {
+            library_workspace::ChoiceCell::Open => None,
+            library_workspace::ChoiceCell::Picked | library_workspace::ChoiceCell::Dismissed => Some(false),
+        };
         match column {
             3 => choice(ui, &mut self.electrical_type, &TYPE_LABELS),
             4 => choice(ui, &mut self.style, &STYLE_LABELS),
