@@ -3,6 +3,16 @@ use crate::schematic::{Point, TextAlign};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
+#[cfg(test)]
+thread_local! {
+    static PADSTACK_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_padstack_scan_visits() -> usize {
+    PADSTACK_SCAN_VISITS.replace(0)
+}
+
 /// Stable identity of an immutable library item revision; paths and labels are only locators.
 pub(crate) type Key = (String, String, u32);
 pub(crate) const MAX_OFFSET_NM: i64 = 100_000_000;
@@ -439,7 +449,11 @@ impl FootprintDefinition {
 
     /// Whether any physical pad has a distinct opposite-face land.
     pub fn has_padstacks(&self) -> bool {
-        self.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.is_some())
+        self.pads.iter().any(|pad| {
+            #[cfg(test)]
+            PADSTACK_SCAN_VISITS.set(PADSTACK_SCAN_VISITS.get() + 1);
+            pad.opposite_copper.is_some() || pad.pad_stack.is_some()
+        })
     }
 
     /// Keep the historical feature requirements while allowing any supported mix in formats 6

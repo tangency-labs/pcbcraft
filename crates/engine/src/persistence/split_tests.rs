@@ -1310,3 +1310,310 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         "no_pairs_cold_save_step_256 scale=1 batches={batches_1} total_us={total_1} max_batch_us={max_1} | scale=4 batches={batches_4} total_us={total_4} max_batch_us={max_4}"
     );
 }
+
+#[test]
+fn shared_definition_padstack_scan_runs_once_per_board_pass() {
+    use crate::board::{
+        Footprint,
+        definition::{
+            CURRENT_FORMAT, CopperBinding, FootprintDefinition, LAYER_PADSTACK_FORMAT, MAX_PADS, PadShape, RectPad, Source, take_padstack_scan_visits,
+        },
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
+    };
+    use crate::schematic::Point;
+    use std::time::Instant;
+
+    const PLACEMENTS: usize = 512;
+
+    let ordinary_pads: Vec<RectPad> = (0..MAX_PADS)
+        .map(|i| RectPad {
+            number: (i + 1).to_string(),
+            center: Point { x_nm: (i % 32) as i64 * 1_000_000, y_nm: (i / 32) as i64 * 1_000_000 },
+            width_nm: 400_000,
+            height_nm: 400_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: if i == 0 { CopperBinding::AllCopper } else { CopperBinding::ComponentSide },
+            corner_radius_nm: 0,
+            drill_nm: (i == 0).then_some(200_000),
+            plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
+        })
+        .collect();
+    let ordinary_def = Arc::new(FootprintDefinition {
+        format: CURRENT_FORMAT.into(),
+        library: "custom".into(),
+        id: "bga-1024".into(),
+        revision: 1,
+        name: "Ordinary 1024-pad BGA".into(),
+        license: "CC0-1.0".into(),
+        source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "BGA1024".into() },
+        pads: ordinary_pads,
+        non_plated_holes: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+    });
+    ordinary_def.validate().unwrap();
+
+    let padstack_def = Arc::new(FootprintDefinition {
+        format: LAYER_PADSTACK_FORMAT.into(),
+        library: "custom".into(),
+        id: "th-padstack".into(),
+        revision: 1,
+        name: "Through-hole padstack".into(),
+        license: "CC0-1.0".into(),
+        source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "TH2".into() },
+        pads: vec![
+            RectPad {
+                number: "1".into(),
+                center: Point { x_nm: 0, y_nm: 0 },
+                width_nm: 1_200_000,
+                height_nm: 1_200_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                copper: CopperBinding::AllCopper,
+                corner_radius_nm: 0,
+                drill_nm: Some(600_000),
+                plated_slot: None,
+                opposite_copper: None,
+                pad_stack: Some(Box::new(PadStack {
+                    copper: vec![CopperOverride {
+                        layer: CopperSelector::Opposite,
+                        feature: LayerFeature::Shape {
+                            land: OffsetLand {
+                                geometry: LandGeometry {
+                                    width_nm: 1_400_000,
+                                    height_nm: 1_400_000,
+                                    rotation: 0,
+                                    shape: PadShape::Circle,
+                                    corner_radius_nm: 0,
+                                },
+                                offset: Point { x_nm: 0, y_nm: 0 },
+                            },
+                        },
+                    }],
+                    ..PadStack::default()
+                })),
+            },
+            RectPad {
+                number: "2".into(),
+                center: Point { x_nm: 2_540_000, y_nm: 0 },
+                width_nm: 1_200_000,
+                height_nm: 1_200_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                copper: CopperBinding::AllCopper,
+                corner_radius_nm: 0,
+                drill_nm: Some(600_000),
+                plated_slot: None,
+                opposite_copper: None,
+                pad_stack: None,
+            },
+        ],
+        non_plated_holes: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+    });
+    padstack_def.validate().unwrap();
+
+    let make_placement = |id: u64, reference: String, def: &FootprintDefinition, index: usize| -> Footprint {
+        let mut fp = Footprint::new(id, 0, 0, Point { x_nm: (index % 40) as i64 * 2_000_000, y_nm: (index / 40) as i64 * 2_000_000 });
+        fp.board_reference = Some(reference);
+        fp.library = Some(def.library.clone());
+        fp.definition = def.id.clone();
+        fp.definition_revision = def.revision;
+        fp.mapping = Some(BTreeMap::new());
+        fp.unconnected_pads = def.pads.iter().map(|pad| pad.number.clone()).collect();
+        assert!(fp.valid(), "constructed board-only placement must satisfy Footprint::valid()");
+        fp
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Shared padstack fast path","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0) + 1;
+    {
+        let board = Arc::make_mut(&mut project.board);
+        board.definitions.insert(ordinary_def.key(), ordinary_def.clone());
+        for i in 0..PLACEMENTS {
+            board.append_saved(make_placement(next_id, format!("U{}", i + 1), &ordinary_def, i)).unwrap();
+            next_id += 1;
+        }
+    }
+    project.numeric_id_high_water = Some(next_id - 1);
+    let ordinary_only = Arc::new(project);
+
+    let _ = take_padstack_scan_visits();
+    let step_start = Instant::now();
+    let mut encoder = DocumentsEncoder::new(ordinary_only.clone());
+    let stepped_docs = loop {
+        if let Some(docs) = encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    let save_step_256_us = step_start.elapsed().as_micros();
+    let step_visits = take_padstack_scan_visits();
+    assert_eq!(step_visits, MAX_PADS, "step(256) Save must scan the 1,024-pad definition once, not per placement");
+
+    let _ = take_padstack_scan_visits();
+    let encoded_docs = encode_documents(ordinary_only.clone()).unwrap();
+    let encode_visits = take_padstack_scan_visits();
+    assert_eq!(encode_visits, MAX_PADS);
+    assert_eq!(stepped_docs, encoded_docs);
+
+    let _ = take_padstack_scan_visits();
+    let size_start = Instant::now();
+    super::documents::check_board_document_size(&ordinary_only).unwrap();
+    let size_check_us = size_start.elapsed().as_micros();
+    let size_visits = take_padstack_scan_visits();
+    assert_eq!(size_visits, MAX_PADS, "check_board_document_size must scan the 1,024-pad definition once");
+
+    let _ = take_padstack_scan_visits();
+    let validate_start = Instant::now();
+    crate::board::padstack::validate_board(&ordinary_only.board).unwrap();
+    let validate_board_us = validate_start.elapsed().as_micros();
+    let validate_visits = take_padstack_scan_visits();
+    assert_eq!(validate_visits, MAX_PADS, "validate_board must scan the 1,024-pad definition once");
+
+    let round_tripped = decode_documents(&encoded_docs).unwrap();
+    assert_eq!(encode_documents(round_tripped).unwrap(), encoded_docs);
+
+    eprintln!(
+        "shared_definition_padstack_scan placements={PLACEMENTS} pads={MAX_PADS} save_step_256_us={save_step_256_us} size_check_us={size_check_us} validate_board_us={validate_board_us} visits={step_visits}/{size_visits}/{validate_visits}"
+    );
+
+    // Mixed board: 512 ordinary placements (one with a valid width override) plus one padstack placement.
+    let mut mixed_project = (*ordinary_only).clone();
+    let mut override_pad = ordinary_def.pads[0].clone();
+    override_pad.width_nm += 50_000;
+    {
+        let board = Arc::make_mut(&mut mixed_project.board);
+        board.definitions.insert(padstack_def.key(), padstack_def.clone());
+        board.footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), override_pad.clone());
+        board.append_saved(make_placement(next_id, "J1".into(), &padstack_def, PLACEMENTS)).unwrap();
+        next_id += 1;
+    }
+    mixed_project.numeric_id_high_water = Some(next_id - 1);
+    let mixed = Arc::new(mixed_project);
+
+    // Expected visits: 1,024 pads for the ordinary definition (no padstack) + 1 pad for th-padstack (first pad matches).
+    let expected_mixed_visits = MAX_PADS + 1;
+
+    let _ = take_padstack_scan_visits();
+    let mut mixed_encoder = DocumentsEncoder::new(mixed.clone());
+    let mixed_stepped = loop {
+        if let Some(docs) = mixed_encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    let _ = take_padstack_scan_visits();
+    let mixed_encoded = encode_documents(mixed.clone()).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert_eq!(mixed_stepped, mixed_encoded);
+
+    let _ = take_padstack_scan_visits();
+    super::documents::check_board_document_size(&mixed).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    let _ = take_padstack_scan_visits();
+    crate::board::padstack::validate_board(&mixed.board).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    assert_eq!(encode_documents(decode_documents(&mixed_encoded).unwrap()).unwrap(), mixed_encoded);
+
+    // Cancelling mid-definition-pass leaves the snapshot clean for a subsequent Save.
+    let mut cancelling = DocumentsEncoder::new(mixed.clone());
+    let mut paused_in_defs = false;
+    for _ in 0..2048 {
+        assert!(cancelling.step(1).unwrap().is_none());
+        if cancelling.checking_board_definitions() {
+            paused_in_defs = true;
+            break;
+        }
+    }
+    assert!(paused_in_defs, "encoder must yield between pinned footprint definitions in phase 31");
+    drop(cancelling);
+    assert_eq!(encode_documents(mixed.clone()).unwrap(), mixed_encoded);
+
+    // Missing stackup fails identically across validate_board, encode_documents and check_board_document_size.
+    let mut no_setup = (*mixed).clone();
+    Arc::make_mut(&mut no_setup.board).setup = None;
+    let no_setup = Arc::new(no_setup);
+    let _ = take_padstack_scan_visits();
+    let missing_setup_err = crate::board::padstack::validate_board(&no_setup.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert_eq!(missing_setup_err, "layer-specific pads require a configured copper stackup");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(no_setup.clone()).unwrap_err(), missing_setup_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&no_setup).unwrap_err(), missing_setup_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // An unplaced padstack definition without a configured stackup must not reject ordinary placements.
+    let mut unplaced_padstack = (*ordinary_only).clone();
+    {
+        let board = Arc::make_mut(&mut unplaced_padstack.board);
+        board.setup = None;
+        board.definitions.insert(padstack_def.key(), padstack_def.clone());
+    }
+    let unplaced_padstack = Arc::new(unplaced_padstack);
+    let _ = take_padstack_scan_visits();
+    crate::board::padstack::validate_board(&unplaced_padstack.board).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    super::documents::check_board_document_size(&unplaced_padstack).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    encode_documents(unplaced_padstack).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // Per-placement override referencing an inner layer on a 2-layer board still fails on an ordinary definition.
+    let mut bad_stack_override = (*mixed).clone();
+    let mut inner_override = ordinary_def.pads[0].clone();
+    inner_override.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Inner { index: 1 }, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    Arc::make_mut(&mut bad_stack_override.board).footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), inner_override);
+    let bad_stack_override = Arc::new(bad_stack_override);
+    let _ = take_padstack_scan_visits();
+    let stack_err = crate::board::padstack::validate_board(&bad_stack_override.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert!(stack_err.contains("needs a compatible copper stackup"), "unexpected error: {stack_err}");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(bad_stack_override.clone()).unwrap_err(), stack_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&bad_stack_override).unwrap_err(), stack_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // Invalid pad override on the last ordinary placement still fails identically across all three paths.
+    let mut bad_override = (*mixed).clone();
+    let mut invalid_pad = override_pad;
+    invalid_pad.number = "9999".into();
+    Arc::make_mut(&mut bad_override.board).footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), invalid_pad);
+    let bad_override = Arc::new(bad_override);
+    let _ = take_padstack_scan_visits();
+    let override_err = crate::board::padstack::validate_board(&bad_override.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert!(override_err.contains("has an invalid board override for pad 1"), "unexpected error: {override_err}");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(bad_override.clone()).unwrap_err(), override_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&bad_override).unwrap_err(), override_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+}

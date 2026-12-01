@@ -364,7 +364,7 @@ impl ParamKind {
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
-            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part"]}),
+            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
@@ -676,7 +676,9 @@ impl ParamKind {
             Self::PartDraft => Err("must contain a bounded native part or manufacturer record"),
             Self::AuthoringItem if serde_json::to_vec(value).is_ok_and(|bytes| authoring::Item::decode(&bytes).is_ok()) => Ok(()),
             Self::LibraryQuery if value.as_str().is_some_and(|s| s.len() <= 128) => Ok(()),
-            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part")) => Ok(()),
+            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model")) => {
+                Ok(())
+            }
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
             Self::LibraryDocuments => Err("must contain bounded native path-to-text entries"),
@@ -692,7 +694,7 @@ impl ParamKind {
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
-            Self::LibraryKind => Err("must be symbol, footprint, category or part"),
+            Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
             Self::LibraryQuantity => Err("must name a supported physical quantity"),
             Self::DrawingPoints
                 if value.as_array().is_some_and(|v| (2..=256).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())) =>

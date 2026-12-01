@@ -190,18 +190,17 @@ impl PcbApp {
                 loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
             sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
             sources.extend(self.library_sources.statuses.keys().cloned());
+            // Messages live in the painted status bar, as in the schematic and board; the band
+            // under the ribbon has no surface of its own.
+            let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
             shell::status_bar(
                 ui,
                 |ui| {
                     ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
+                    shell::status_message(ui, message, notice);
                 },
                 |_| {},
             );
-            if let Some(message) = self.message.as_ref() {
-                ui.label(egui::RichText::new(message).color(pcbcraft_chrome::Tokens::get().error));
-            } else if let Some(notice) = self.library_editors.notice() {
-                ui.label(notice);
-            }
             let area = ui.available_rect_before_wrap();
             self.editor_workspace(ui, area);
             #[cfg(not(target_arch = "wasm32"))]
@@ -394,6 +393,11 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        }
+        // A new action replaces the previous library notice, so an old result or error never
+        // looks current; the action sets its own notice or message when it has something to say.
+        if acquisition.is_some() || authoring_action.is_some() || action.is_some() {
+            self.library_editors.notice = None;
         }
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder).err();
@@ -780,12 +784,11 @@ impl PcbApp {
             target.library = Some(state);
         }
     }
-    /// Name a source row shows: the loaded library's name, else the name it was registered
-    /// with, else its source ID (a missing or failed folder without a name).
+    /// Name a source row shows, as [`crate::native_sources::Sources::display_name`] resolves it: the
+    /// loaded library's name, its registered name, the folder name of a failed first read, and
+    /// only then its source ID.
     fn source_tree_name<'a>(&'a self, id: &'a str, data: Option<&'a Value>) -> &'a str {
-        data.and_then(|s| s["name"].as_str())
-            .or_else(|| self.library_sources.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|s| !s.is_empty()))
-            .unwrap_or(id)
+        self.library_sources.display_name(id, data.and_then(|s| s["name"].as_str()))
     }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
     /// Within each group, sources are ordered by their shown name, case-insensitively.
@@ -932,10 +935,7 @@ impl PcbApp {
         };
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == source);
         let registration = self.library_sources.registered.iter().find(|r| r.source == source);
-        chrome::title(
-            ui,
-            data.and_then(|s| s["name"].as_str()).or_else(|| registration.map(|r| r.name.as_str()).filter(|s| !s.is_empty())).unwrap_or(source),
-        );
+        chrome::title(ui, self.library_sources.display_name(source, data.and_then(|s| s["name"].as_str())));
         let builtin = data.is_some_and(|s| s["builtin"] == true);
         let kind = if builtin {
             "Built-in"
@@ -1307,7 +1307,7 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category => 0,
+        Kind::Category | Kind::Model => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1318,6 +1318,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Part => "Generic part",
         Kind::ManufacturerPart => "Orderable part",
         Kind::Category => "Category",
+        Kind::Model => "3D model",
     }
 }
 /// Toggle an independent branch without coupling Browser and list expansion state.

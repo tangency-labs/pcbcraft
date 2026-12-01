@@ -1,7 +1,10 @@
 # 3D model records, bindings and frames
 
-**Status: proposed contract.** Nothing on this page is implemented yet. No
-command, panel, codec or saved project uses a model record. This page settles the
+**Status: proposed contract, partly implemented.** The engine reads, validates
+and canonically writes `pcbcraft-model/1` records, and native library folders and
+bundles load them from `models/*.json` as their own item kind (`model` in
+`library.search`). Nothing reads geometry bytes yet, and no part binding, project
+pin, panel or saved project uses a model record. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -357,9 +360,12 @@ height stands in for a missing model in a mechanical output.
 ## Delivery order
 
 1. This contract and the model record schema.
-2. Engine codecs for `pcbcraft-model/1` and `pcbcraft-part/7`, and native library
-   loading of `models/`.
+2. Engine codec for `pcbcraft-model/1` and native library loading of `models/`
+   (implemented).
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
-4. Model import through a shared command and the part form slot.
+4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
+   model control, so a binding can be set, saved and reopened. Parts without a
+   binding keep saving as format 6.
+5. Model import through a shared command.
 
 The 3D view, STEP export and `board/1` follow from these.

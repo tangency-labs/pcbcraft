@@ -183,12 +183,7 @@ impl PcbApp {
             });
         });
         if apply {
-            let result = draft.action().and_then(|action| {
-                if self.bind_library_view(draft.view) != Some(draft.document) {
-                    return Err("The source definition pane is no longer open.".into());
-                }
-                self.library_editors.edit(draft.document, draft.revision, action)
-            });
+            let result = draft.action().and_then(|action| self.apply_library_pane_edit(draft.view, draft.document, draft.revision, action));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::LibraryArray(draft);

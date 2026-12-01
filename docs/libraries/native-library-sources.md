@@ -35,7 +35,9 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/` and `manufacturer-parts/` directories. On desktop its
+`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`models/assets/` folder beside the [model records](../design/3d-model-records.md)
+holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
@@ -135,10 +137,13 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also detects content changes under an existing
-revision. Correct the source or give a changed definition a new revision.
-Removing a registration forgets its disposable source cache, but a project still
-refuses a new placement that conflicts with its already pinned revision.
+A registration remembers up to 8,192 distinct revisions during the session,
+including revisions omitted on a refresh, so changed content at the same address
+is still detected. A refresh that exceeds this limit reports the refusal and
+leaves the last accepted snapshot and its availability intact. Use a new
+revision for changed content. Removing and re-adding a source resets its revision
+history, while projects still refuse placements that conflict with an already
+pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.
