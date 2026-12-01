@@ -1005,6 +1005,42 @@ fn new_window_copies_each_definition_panes_own_camera() {
     assert_eq!(saved(&app, second), retained);
 }
 
+/// New Window cancels a retained definition pane's pending Fit or centering on the source as well
+/// as on the copy, as it does for the bound pane, and keeps the source's displayed transform, so
+/// a request made before the copy cannot move that pane when it is shown again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn new_window_cancels_pending_navigation_on_a_retained_definition_pane() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    app.bind_library_view(root);
+    app.bind_library_view(second);
+    app.bind_library_view(root);
+    {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(2.0);
+        camera.request_fit();
+    }
+    // The sibling keeps its own presentation, so binding it again parks the first pane with its
+    // request still pending.
+    app.bind_library_view(second);
+    let pending = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().navigation_pending();
+    let shown = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    assert!(pending(&app, root), "the retained pane still waits to fit");
+    let before = shown(&app, root);
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let copy = app.views.hosts[&host].layout.views()[0];
+    assert!(!pending(&app, root), "the source's pending Fit is cancelled");
+    assert!(!pending(&app, copy), "the copy does not start with it");
+    assert_eq!(shown(&app, root), before, "the source keeps its displayed transform");
+    assert_eq!(shown(&app, copy), before, "and the copy starts from it");
+}
+
 /// A live runtime view can have switched to another definition. Review must restore the
 /// requested document's pending fields, rather than trusting that old view ID alone.
 #[test]

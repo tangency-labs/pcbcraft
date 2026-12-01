@@ -56,9 +56,10 @@ impl Presentation {
         }
     }
     /// Start a copied pane from this pane's retained navigation and panel choices, as
-    /// [`Self::fresh`] does from the bound pane. Selection and unapplied fields stay with the
-    /// source, whose camera is only read.
-    fn copied(&self) -> Self {
+    /// [`Self::fresh`] does from the bound pane. Pending zoom, Fit and centering are cancelled on
+    /// this pane's camera, as on the bound pane, while its displayed transform, selection and
+    /// unapplied fields stay as they are.
+    fn copied(&mut self) -> Self {
         Self {
             selected: None,
             selection: Default::default(),
@@ -72,7 +73,7 @@ impl Presentation {
             show_courtyard: self.show_courtyard,
             selected_vertex: None,
             draft: None,
-            camera: self.camera.clone().fork_navigation(),
+            camera: self.camera.fork_navigation(),
             collapsed: self.collapsed,
             tool: canvas::Tool::Select,
             ribbon_tab: self.ribbon_tab,
@@ -296,7 +297,8 @@ impl PcbApp {
     /// Start each copied definition pane from its own source pane, so a window opened like
     /// another does not put every definition pane on whichever pane is bound when it first
     /// renders. A copy of the bound pane takes the bound camera, as any new view of the document
-    /// does; a copy of another pane takes that pane's retained navigation and panel choices.
+    /// does; a copy of another pane takes that pane's retained navigation and panel choices, and
+    /// that pane's pending zoom, Fit or centering is cancelled as it is on the bound pane.
     /// Selection and unapplied fields are not copied, and no source pane's presentation moves.
     pub(crate) fn seed_copied_library_views(&mut self, copies: &[(ViewId, ViewId)]) {
         for (copy, source) in copies {
@@ -304,7 +306,7 @@ impl PcbApp {
             let Some(doc) = self.library_editors.documents.get_mut(&definition) else { continue };
             let presentation = match doc.bound_view {
                 Some(bound) if bound == *source => Some(Presentation::fresh(doc)),
-                _ => doc.presentations.get(source).map(Presentation::copied),
+                _ => doc.presentations.get_mut(source).map(Presentation::copied),
             };
             if let Some(presentation) = presentation {
                 doc.presentations.insert(*copy, presentation);
