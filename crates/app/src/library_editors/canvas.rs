@@ -1019,19 +1019,8 @@ impl Document {
                         self.tool = Tool::Select;
                         result
                     }
-                    Tool::ResizeShape { object, handle, original, revision } => {
-                        // An invalid size keeps the original; the error says why. A refused edit
-                        // also drops this frame's preview, so the release paints the original.
-                        let result = shape_handles::resized(&original, handle, at)
-                            .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive }));
-                        if result.is_err() {
-                            preview.clear();
-                            replaced.remove(&object);
-                            resizing = None;
-                        }
-                        self.tool = Tool::Select;
-                        result
-                    }
+                    Tool::ResizeShape { object, handle, original, revision } => shape_handles::resized(&original, handle, at)
+                        .and_then(|primitive| self.execute(revision, Action::Replace { object, primitive })),
                     Tool::VertexMenu { .. } => Ok(()),
                     Tool::MoveGroup { objects, originals, anchor, revision } => originals
                         .into_iter()
@@ -1129,6 +1118,10 @@ impl Document {
                     }),
                 };
                 if let Err(error) = result {
+                    // A rejected replacement keeps the original, including in this release frame.
+                    if !replaced.is_empty() {
+                        preview.clear();
+                    }
                     self.error = Some(error);
                     self.tool = Tool::Select;
                 }
@@ -1268,9 +1261,6 @@ impl Document {
                 {
                     board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
                 }
-                if self.selected == Some(*id) && self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
-                    board::drawing_vertices(&painter, shape_handles::handles(p).into_iter().map(|(_, at)| self.camera.screen(at, area)));
-                }
             }
         }
         if self.show_courtyard {
@@ -1280,11 +1270,7 @@ impl Document {
                 }
             }
         }
-        for p in &preview {
-            if resized_in_place.is_some() {
-                board::drawing_vertices(&painter, shape_handles::handles(p).into_iter().map(|(_, at)| self.camera.screen(at, area)));
-                continue;
-            }
+        for p in preview.iter().filter(|_| resized_in_place.is_none()) {
             paint(&painter, p, &self.camera, area, true);
             if path_preview.is_some()
                 && let Some(path) = DefinitionPath::of(p)
@@ -1332,6 +1318,17 @@ impl Document {
             for path in paths.iter() {
                 painter.add(egui::Shape::line(path.iter().map(|point| self.camera.screen(*point, area)).collect(), stroke));
             }
+        }
+        // Keep both stationary and dragged resize handles above the artwork and reference.
+        let resize_handles = if resized_in_place.is_some() {
+            preview.first()
+        } else if self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
+            self.selected.filter(|id| preview.is_empty() || !replaced.contains(id)).and_then(|id| item.objects.get(&id))
+        } else {
+            None
+        };
+        if let Some(primitive) = resize_handles {
+            board::drawing_vertices(&painter, shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)));
         }
         if let Tool::Box { start, .. } = self.tool
             && let Some(point) = pointer
@@ -1818,6 +1815,122 @@ mod tests {
         h.step();
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
         assert_eq!(painted(&h).iter().filter(|s| ink_fill(s, ink)).count(), 1, "the release frame paints the body once");
+    }
+
+    /// A later filled graphic must not hide a selected rectangle's stationary resize handle.
+    #[test]
+    fn overlapping_fill_keeps_selected_resize_handle_visible() {
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let doc = app.library_editors.documents.get_mut(&id).unwrap();
+        let item = doc.session.snapshot();
+        let (body, min, max) = item
+            .objects
+            .iter()
+            .find_map(|(id, p)| match p {
+                Primitive::Rectangle { min, max } => Some((*id, *min, *max)),
+                _ => None,
+            })
+            .unwrap();
+        let filled =
+            |min, max| Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::Solid } };
+        doc.execute(doc.session.revision(), Action::Replace { object: body, primitive: filled(min, max) }).unwrap();
+        let start = Point { x_nm: max.x_nm - 1_270_000, y_nm: max.y_nm - 1_270_000 };
+        let end = Point { x_nm: max.x_nm + 1_270_000, y_nm: max.y_nm + 1_270_000 };
+        doc.execute(doc.session.revision(), Action::Insert { primitive: filled(start, end) }).unwrap();
+        doc.select(Some(body)).unwrap();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let area = h.get_by_label("Library canvas").rect();
+        let pos = h.state().library_editors.documents[&id].camera.screen(max, area);
+        let tokens = Tokens::get();
+        let shapes = painted(&h);
+        let handle = shapes
+            .iter()
+            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == tokens.accent && r.rect.center().distance(pos) < 0.1))
+            .expect("selected corner handle");
+        let cover = shapes.iter().rposition(|shape| ink_fill(shape, tokens.canvas_ink)).expect("covering fill");
+        assert!(handle > cover, "corner handle painted at {handle}, covering fill painted later at {cover}");
+    }
+
+    /// An out-of-bounds single or group move leaves the original drawing visible on release.
+    #[test]
+    fn refused_move_release_paints_original_geometry() {
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+        let min = Point { x_nm: 93_980_000, y_nm: 0 };
+        let max = Point { x_nm: 99_060_000, y_nm: 5_080_000 };
+        let center = Point { x_nm: 96_520_000, y_nm: 2_540_000 };
+        for group in [false, true] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            let id = app.library_editors.active.unwrap();
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let body = *doc.session.snapshot().objects.iter().find(|(_, p)| matches!(p, Primitive::Rectangle { .. })).unwrap().0;
+            let original =
+                Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::Solid } };
+            doc.execute(doc.session.revision(), Action::Replace { object: body, primitive: original.clone() }).unwrap();
+            if group {
+                let line = Primitive::Line { from: Point { x_nm: min.x_nm, y_nm: -2_540_000 }, to: Point { x_nm: center.x_nm, y_nm: -2_540_000 } };
+                doc.execute(doc.session.revision(), Action::Insert { primitive: line }).unwrap();
+                let other = *doc.session.snapshot().objects.last_key_value().unwrap().0;
+                doc.select_many([body, other].into_iter().collect()).unwrap();
+            } else {
+                doc.select(Some(body)).unwrap();
+            }
+            let revision = doc.session.revision();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1200.0, 800.0))
+                .build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.center_on(center);
+            h.run();
+            let area = h.get_by_label("Library canvas").rect();
+            let (from, to) = {
+                let camera = &h.state().library_editors.documents[&id].camera;
+                (camera.screen(center, area), camera.screen(Point { x_nm: 101_600_000, y_nm: center.y_nm }, area))
+            };
+            assert!(area.contains(to));
+            let ink = Tokens::get().canvas_ink;
+            let fill_right = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+                let fills: Vec<_> = painted(h).into_iter().filter(|s| ink_fill(s, ink)).map(|s| s.visual_bounding_rect().right()).collect();
+                assert_eq!(fills.len(), 1, "exactly one body in the frame");
+                fills[0]
+            };
+            let original_right = fill_right(&h);
+            h.hover_at(from);
+            h.run();
+            if !group {
+                h.key_press(egui::Key::M);
+                h.run();
+                h.hover_at(to);
+                h.run();
+            }
+            let press_at = if group { from } else { to };
+            h.event(egui::Event::PointerButton {
+                pos: press_at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+            h.hover_at(to);
+            h.run();
+            let tool = &h.state().library_editors.documents[&id].tool;
+            assert!(if group { matches!(tool, Tool::MoveGroup { .. }) } else { matches!(tool, Tool::Move { .. }) });
+            assert!(fill_right(&h) > original_right, "moving paints the preview");
+            h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+            let doc = &h.state().library_editors.documents[&id];
+            assert_eq!(doc.session.revision(), revision);
+            assert_eq!(doc.session.snapshot().objects[&body], original);
+            assert!(doc.error.is_some());
+            assert_eq!(fill_right(&h), original_right, "release paints the original body (group: {group})");
+        }
     }
 
     /// A resize past the ±100 mm drawing bound is flagged during the drag instead of being
