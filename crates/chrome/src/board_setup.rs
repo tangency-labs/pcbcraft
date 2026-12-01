@@ -171,12 +171,12 @@ pub fn silkscreen(ui: &mut Ui, values: [&mut String; 3]) {
     let [height, stroke, clearance] = values;
     crate::properties::section(ui, "Text and graphics");
     card(ui, |ui| {
-        text(ui, "Text height", height);
-        text(ui, "Stroke width", stroke);
+        named_text(ui, "Text height", height, "board_setup:silkscreen:text_height");
+        named_text(ui, "Stroke width", stroke, "board_setup:silkscreen:stroke_width");
     });
     crate::properties::section(ui, "Copper clearance");
     card(ui, |ui| {
-        text(ui, "Pad clearance", clearance);
+        named_text(ui, "Pad clearance", clearance, "board_setup:silkscreen:pad_clearance");
     });
 }
 
@@ -216,6 +216,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
         response
     })
+}
+
+/// Name a text field with its physical or draft owner in the Board Setup form.
+pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
+    let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
 }
 
 /// A material's routine card gives its family and usage before optional technical records.

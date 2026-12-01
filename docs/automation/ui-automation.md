@@ -74,6 +74,14 @@ Physical stackup, open `board_setup:copper_count` and choose a number with
 The footer exposes `button:Apply board setup` and `button:Cancel`. Other
 pages can have a different primary action, such as `button:Apply board defaults`.
 
+On Physical stackup, copper rows use
+`board_setup:stackup:copper:LAYER_ID` and dielectric rows use
+`board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
+details or `:thickness` to edit the thickness. The selected row exposes
+its available detail fields. Layer memberships use
+`board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
+`board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
+
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
@@ -124,8 +132,13 @@ The footprint Properties modal uses
 `footprint_properties:VIEW_ID:FOOTPRINT_ID:KEY`. Its keys include `x`, `y`,
 `rotation`, `side`, `apply`, and `cancel`. After opening `side`, choose
 `side:top` or `side:bottom`. The pad Properties modal uses
-`pad_properties:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER` for its `apply` and
-`cancel` actions. The inline footprint inspector uses
+`pad_properties:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER` and the inline pad inspector
+uses `pad_inspector:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER`. Both publish `apply`,
+default land dimensions such as `default:width`, and the `copper_layer`
+and `aperture` pickers. Layer-specific fields include the choice in the
+name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
+Custom dimensions appear after choosing Custom. The pad modal also exposes
+`cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
 `silkscreen`.
 

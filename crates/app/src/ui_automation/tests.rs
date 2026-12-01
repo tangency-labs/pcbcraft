@@ -1055,6 +1055,60 @@ fn named_board_setup_pages_stage_and_apply_copper_layers() {
     }
 }
 
+/// A stackup field is tied to its stratum and stays in the draft until validation succeeds.
+#[test]
+fn named_stackup_fields_validate_before_applying() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::setup::Stratum, persistence::encode_documents};
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let setup = session.project().unwrap().board_setup().unwrap();
+        let Stratum::Copper { layer, .. } = setup.stackup().strata[0] else { panic!("expected top copper") };
+        let Stratum::Dielectric { id, .. } = setup.stackup().strata[1] else { panic!("expected dielectric") };
+        let revision = session.revision();
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+        h.run();
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:stackup");
+        let copper = format!("board_setup:stackup:copper:{layer}");
+        let dielectric = format!("board_setup:stackup:dielectric:{id}");
+        click_handle(&mut h, &format!("{dielectric}:select"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{copper}:role")})).is_err());
+
+        let thickness = format!("{copper}:thickness");
+        for text in ["bad", "0.07 mm"] {
+            click_handle(&mut h, &thickness);
+            command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            command(&mut h, "ui.text", json!({"window":0,"text":text})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            assert_eq!(h.state().session.revision(), revision);
+            click_handle(&mut h, "button:Apply board setup");
+            if text == "bad" {
+                assert!(matches!(h.state().dialog, crate::Dialog::BoardSetup(_)));
+                assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+            }
+        }
+        assert!(matches!(h.state().dialog, crate::Dialog::None));
+        let setup = h.state().session.project().unwrap().board_setup().unwrap();
+        assert_eq!(setup.stackup().strata[0].thickness_nm(), Some(70_000));
+        assert_eq!(h.state().session.revision(), revision + 1);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// Numeric presets and custom sizes change the active view without editing the board.
 #[test]
 fn named_routing_sizes_use_presets_and_custom_dimensions() {
@@ -1285,6 +1339,63 @@ fn named_copper_properties_follow_the_current_selection() {
         click_handle(&mut h, &format!("{scope}:lock:locked"));
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).unwrap_err().contains("disabled"));
         assert_eq!(h.state().session.revision(), revision + 2);
+    }
+}
+
+/// Pad fields follow the selected aperture and keep changes in the draft until Apply.
+#[test]
+fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
+    use pcbcraft_engine::{
+        board::{Pad, padstack::LayerFeature},
+        persistence::encode_documents,
+    };
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (540., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let target = board.target;
+        let footprint = board.footprints().next().unwrap();
+        let number = footprint.pads[0].number.clone();
+        let footprint_id = footprint.id.clone();
+        let pad = Pad::parse(&footprint_id, &number).unwrap().on_board(target.board);
+        let view = h.state().views.active.id().0;
+        let scope = format!("pad_properties:{view}:{footprint_id}:{number}");
+        let apply = format!("{scope}:apply");
+        let aperture = format!("{scope}:aperture");
+        let mounting = format!("{scope}:opening:mounting_mask:mode");
+        let opposite = format!("{scope}:opening:opposite_mask:mode");
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+
+        h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(pad));
+        h.run();
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:default:width")})).is_ok());
+        click_handle(&mut h, &aperture);
+        click_handle(&mut h, &format!("{aperture}:opposite_mask"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":mounting})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":opposite})).is_ok());
+        click_handle(&mut h, &aperture);
+        click_handle(&mut h, &format!("{aperture}:mounting_mask"));
+        click_handle(&mut h, &mounting);
+        click_handle(&mut h, &format!("{mounting}:custom"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:opening:mounting_mask:width")})).is_ok());
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        click_handle(&mut h, &apply);
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        let stack = board.pad_properties(&footprint_id, &number).unwrap().effective.pad_stack.as_deref().unwrap();
+        assert!(matches!(stack.mounting_mask, Some(LayerFeature::Shape { .. })));
+        assert!(stack.opposite_mask.is_none());
+        assert_eq!(h.state().session.revision(), revision + 1);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
 }
 

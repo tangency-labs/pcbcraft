@@ -131,7 +131,7 @@ impl Draft {
         }
         if pad && let Some(mut authored) = self.pad_for_stack() {
             let before = (authored.pad_stack.clone(), authored.opposite_copper);
-            crate::pad_properties::stack_fields(ui, ui.make_persistent_id(("pad-stack", self.object)), &mut authored, Unit::Mm, None);
+            crate::pad_properties::stack_fields(ui, ui.make_persistent_id(("pad-stack", self.object)), &mut authored, Unit::Mm, None, None);
             if (&before.0, before.1) != (&authored.pad_stack, authored.opposite_copper)
                 && let Some(fields) = self.value["pad"].as_object_mut()
             {

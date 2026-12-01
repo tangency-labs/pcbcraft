@@ -136,11 +136,13 @@ impl PcbApp {
                         let fields = |ui: &mut Ui, pad: &mut RectPad| {
                             ui.add_enabled_ui(can_edit, |ui| {
                                 let id = ui.make_persistent_id("pad_form");
-                                if ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner.clicked() {
+                                let reset = ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner;
+                                pcbcraft_chrome::automation::publish(ui, &reset, format!("{handle}:reset"));
+                                if reset.clicked() {
                                     *pad = (**default).clone();
                                 }
-                                pad_properties::default_fields(ui, id, pad, unit);
-                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers))
+                                pad_properties::default_fields(ui, id, pad, unit, &handle);
+                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(&handle))
                             })
                             .inner
                         };
