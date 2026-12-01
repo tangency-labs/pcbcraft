@@ -55,6 +55,8 @@
 - V places a through via with an explicit diameter and drill and switches the routing layer.
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
+- MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
+  in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
   diagnostics and same-board clipboard preservation.

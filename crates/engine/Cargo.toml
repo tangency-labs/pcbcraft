@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Opt-in diagnostics for editor regression tests; not used by production builds.
+copper-test-diagnostics = []
+
 [dependencies]
 pcbcraft-kicad = { workspace = true }
 pcbcraft-units = { workspace = true }

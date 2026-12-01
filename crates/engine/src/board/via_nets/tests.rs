@@ -65,6 +65,48 @@ fn explicit_via_isolated_intent_persistence_and_history() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// Default inspection from prepared contacts preserves physical pad contact and explicit
+/// isolated intent, and cannot publish if preparation did not capture the requested inspection.
+#[test]
+fn prepared_array_inspection_matches_ordinary_via_intent_projection() {
+    for explicit in [false, true] {
+        let mut s = routed_fixture();
+        let explicit_id = if explicit {
+            let target = targets(&s).remove(0);
+            Some(via(&mut s, Some(&target), -30_000_000))
+        } else {
+            None
+        };
+        let board = view(&s);
+        let center = board.footprints().flat_map(|f| f.pads).find(|pad| pad.net.is_some()).unwrap().center;
+        let params = json!({"board":board.target.board,"origin":center,"step":{"x_nm":0,"y_nm":10_000_000},"count":2,
+            "via_diameter_nm":300_000,"via_drill_nm":150_000,"expected_revision":s.revision()});
+        let prepare = |s: &Session, inspect: bool| {
+            let job = s.prepare_copper_edit(crate::ADD_VIA_ARRAY, &params).unwrap();
+            let mut job = if inspect { job.with_via_inspection() } else { job };
+            while !job.step(32) {}
+            job.take_result().unwrap().unwrap()
+        };
+        let before = s.snapshot().unwrap();
+        let plain = prepare(&s, false);
+        let err = s.commit_copper_edit_with_via_inspection(plain).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+        assert!(err.to_string().contains("via inspection was not prepared"));
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        let prepared = prepare(&s, true);
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        let vias = result["project"]["boards"][0]["vias"].as_array().unwrap();
+        assert!(vias.iter().any(|via| via["assignment_mode"] == "automatic" && via["connected_to_pad"] == true && via["net"].is_string()));
+        if let Some(id) = explicit_id {
+            let via = vias.iter().find(|via| via["id"] == json!(id)).unwrap();
+            assert_eq!(via["net_state"], "active");
+            assert_eq!(via["connected_to_pad"], false);
+            assert!(via["net"].is_string());
+        }
+    }
+}
+
 /// Automatic mode stays unassigned in free space and clearing intent is one revision-checked edit.
 #[test]
 fn automatic_clear_noop_and_rejected_requests_are_atomic() {

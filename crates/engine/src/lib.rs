@@ -55,7 +55,7 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
@@ -214,6 +214,8 @@ enum ParamKind {
     JunctionId,
     /// A bounded point in nanometers.
     Point,
+    /// A displacement between any two bounded points in nanometers.
+    DisplacementPoint,
     Selection,
     BoardSetup,
     SilkscreenSettings,
@@ -274,6 +276,8 @@ enum ParamKind {
     NetPropertyChanges,
     ViaDiameter,
     ViaDrill,
+    ViaArrayCount,
+    ViaArrayRadius,
     Closed,
     Locked,
     BoardId,
@@ -475,6 +479,8 @@ impl ParamKind {
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
+            Self::ViaArrayCount => json!({"type":"integer","minimum":2,"maximum":board::track::MAX_VIAS}),
+            Self::ViaArrayRadius => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
@@ -559,6 +565,7 @@ impl ParamKind {
             }
             Self::WireBends => json!({"type": "array", "maxItems": wire::MAX_BENDS, "items": point_schema()}),
             Self::Point => point_schema(),
+            Self::DisplacementPoint => xy_schema(Self::Displacement),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
@@ -944,6 +951,10 @@ impl ParamKind {
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
+            Self::ViaArrayCount if value.as_u64().is_some_and(|n| (2..=board::track::MAX_VIAS as u64).contains(&n)) => Ok(()),
+            Self::ViaArrayCount => Err("must be a whole number from 2 through the board via limit"),
+            Self::ViaArrayRadius if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
@@ -1036,6 +1047,13 @@ impl ParamKind {
             Self::WireEndpoint if matches!(wire::Anchor::parse(value), Some(wire::Anchor::Existing(_) | wire::Anchor::Split { .. })) => Ok(()),
             Self::WireBends if wire::parse_bends(value).is_some() => Ok(()),
             Self::Point if serde_json::from_value::<schematic::Point>(value.clone()).ok().is_some_and(|point| wire::valid_point(&point)) => Ok(()),
+            Self::DisplacementPoint
+                if value.as_object().is_some_and(|v| v.len() == 2)
+                    && value.get("x_nm").is_some_and(|x| Self::Displacement.validate(x).is_ok())
+                    && value.get("y_nm").is_some_and(|y| Self::Displacement.validate(y).is_ok()) =>
+            {
+                Ok(())
+            }
             Self::Rotation if matches!(value.as_u64(), Some(0 | 90 | 180 | 270)) => Ok(()),
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
@@ -1086,6 +1104,7 @@ impl ParamKind {
             Self::WireEndpoint => Err("must identify an existing terminal, junction or point on a wire"),
             Self::WireBends => Err("must contain at most 64 bounded points"),
             Self::Point => Err("must be a point with whole-nanometer x_nm and y_nm within the schematic bounds"),
+            Self::DisplacementPoint => Err("must have whole-nanometer x_nm and y_nm within twice the coordinate bounds"),
             Self::Rotation => Err("must be 0, 90, 180 or 270 degrees"),
             Self::MirrorAxis => Err("must be horizontal or vertical"),
             Self::Terminal => Err("must identify a symbol and one of its terminal numbers"),
@@ -1100,7 +1119,12 @@ pub(crate) fn non_nil_uuid_schema() -> Value {
 
 /// Publish the strict bounded point representation used by free wire endpoints and bends.
 fn point_schema() -> Value {
-    json!({"type": "object", "properties": {"x_nm": ParamKind::Coordinate.schema(), "y_nm": ParamKind::Coordinate.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
+    xy_schema(ParamKind::Coordinate)
+}
+
+/// Give both nanometer axes the same scalar bounds and disallow extra keys.
+fn xy_schema(axis: ParamKind) -> Value {
+    json!({"type": "object", "properties": {"x_nm": axis.schema(), "y_nm": axis.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
 }
 
 /// Publish a strict fixed interface endpoint alongside ordinary terminals and junctions.
@@ -2676,6 +2700,41 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: ADD_VIA_ARRAY,
+        title: "Place Via Array",
+        summary: "Place standalone through vias in a straight line or evenly around a circle. The whole array is one undo step; a bad position or new short refuses the whole array.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "origin", required: true, summary: "First linear position or circular center in board nanometers", kind: ParamKind::Point },
+            Param { name: "count", required: true, summary: "Number of new vias, including the first", kind: ParamKind::ViaArrayCount },
+            Param {
+                name: "step",
+                required: false,
+                summary: "Nonzero linear displacement in nanometers; give either step or radius_nm",
+                kind: ParamKind::DisplacementPoint,
+            },
+            Param {
+                name: "radius_nm",
+                required: false,
+                summary: "Circle radius in nanometers; starts at +X, advancing toward +Y. Give either radius_nm or step",
+                kind: ParamKind::ViaArrayRadius,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: true,
+                summary: "Pad diameter of every via in integer nanometers",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: true,
+                summary: "Drill diameter of every via in integer nanometers, smaller than the pad",
+                kind: ParamKind::ViaDrill,
+            },
+        ],
+    },
+    Command {
         id: MOVE_TRACKS,
         title: "Move Tracks",
         summary: "Move addressed tracks and vias by one displacement, keeping sizes and layers, in one undo step. Refused if moved copper would join two different nets.",
@@ -4228,6 +4287,7 @@ impl Session {
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
+            | ADD_VIA_ARRAY
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | MERGE_TRACKS
@@ -4296,12 +4356,19 @@ impl Session {
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
     pub fn inspect(&self) -> Value {
+        self.inspect_with_prepared_vias(None)
+    }
+
+    /// Use already inspected vias only for their matching committed board; all other fields
+    /// still describe the current session, including revision, history and pending board updates.
+    fn inspect_with_prepared_vias(&self, prepared: Option<(board::view::BoardTarget, Vec<Value>)>) -> Value {
+        let mut prepared = prepared;
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_vias(), |(_, vias)| vias), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4760,6 +4827,7 @@ impl Session {
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
+                | ADD_VIA_ARRAY
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | MERGE_TRACKS
@@ -5167,7 +5235,7 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
+            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?
             }
             "edit.undo" => self.step(false),

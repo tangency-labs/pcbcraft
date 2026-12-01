@@ -174,6 +174,14 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+`pcb.add_via_array` places 2 to 16,384 standalone plated vias in one edit, within
+remaining board capacity, in either a headless session or the open editor. Set
+`origin` to the first linear center and supply a nonzero signed `step` vector,
+or set `origin` to the circle center and supply `radius_nm`.
+Supply `count`, `via_diameter_nm`, `via_drill_nm` and `expected_revision` in both
+cases. The new vias have independent IDs and no explicit net assignment; they
+follow contacted copper. See [via arrays](../pcb-layout-workflow.md#place-a-via-array).
+
 ## Route planning and connected drags
 
 `pcb.plan_route` reads the current board and returns points, a planning outcome,

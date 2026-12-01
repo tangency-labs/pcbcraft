@@ -79,7 +79,14 @@ impl BoardView<'_> {
         if self.vias().is_empty() {
             return Vec::new();
         }
-        let membership = self.copper_with_nets();
+        match self.copper_with_nets() {
+            Ok((copper, nets)) => self.inspect_vias_with_contacts(Ok((&copper, &nets))),
+            Err(error) => self.inspect_vias_with_contacts(Err(&error)),
+        }
+    }
+
+    /// Project vias from snapshot-local contacts, or preserve authored intent and the geometry error.
+    pub(super) fn inspect_vias_with_contacts(self, membership: Result<(&super::track::Copper, &BTreeMap<Uuid, String>), &str>) -> Vec<Value> {
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
         self.vias()
             .iter()

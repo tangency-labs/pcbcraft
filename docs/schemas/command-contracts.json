@@ -3407,6 +3407,89 @@
         "type": "object"
       }
     },
+    "pcb.add_via_array": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "count": {
+            "maximum": 16384,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "radius_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "step": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 1974600000,
+                "minimum": -1974600000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 1974600000,
+                "minimum": -1974600000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "origin",
+          "count",
+          "via_diameter_nm",
+          "via_drill_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.add_zone": {
       "params": {
         "additionalProperties": false,
