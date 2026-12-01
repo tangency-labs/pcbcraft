@@ -35,6 +35,7 @@ pub(crate) enum HoleContent {
     Npth,
     Slot,
 }
+pub mod blocks;
 mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
@@ -188,9 +189,17 @@ impl Fragment {
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
         let mut fragment = project.clone();
         fragment.net_registry = Arc::default();
+        fragment.net_classes = Arc::default();
+        fragment.parameters = Arc::default();
+        fragment.assembly_profiles = Arc::default();
+        fragment.lifecycle = Arc::default();
+        fragment.output_recipes = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
+        fragment.prefer_compact_part_groups = false;
         fragment.pin_functions = Arc::default();
+        fragment.layout = None;
+        fragment.upgraded_from = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));

@@ -25,7 +25,7 @@ pub(crate) fn hierarchy_objects(value: Option<&Value>) -> Option<BTreeSet<String
 
 /// Follow only the selected block roots. Unrelated root documents and siblings never enter a
 /// clipboard; the native single-parent/cycle rules remain authoritative.
-fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
     let mut todo: Vec<_> = blocks.iter().map(|b| b.child).collect();
     let mut included = BTreeSet::new();
     while let Some(id) = todo.pop() {

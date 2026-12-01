@@ -43,7 +43,7 @@ before treating an older plan as implemented behavior.
 | Net names, labels and power symbols | [Named nets and power symbols](schematic/net-labels.md) |
 | Sheet hierarchy and interfaces | [Hierarchical sheets](schematic/hierarchical-sheets.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
-| Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
+| Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md) |

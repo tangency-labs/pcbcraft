@@ -277,6 +277,19 @@ and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
 
+`schematic.capture_block` and `schematic.insert_block` are headless-only commands
+for standalone [reusable schematic blocks](../schematic/reusable-blocks.md)
+(`.pcblock`, `pcbcraft-block/1`). `schematic.capture_block` is read-only
+(available with `--read-only`) and returns `block` text with `revision` even
+when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
+supply `items` and optional `objects` to capture a selection.
+`schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
+optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
+the exact candidate without editing and retains `block_preview` even when
+`inspect: false`; committing inserts an independent copy with fresh references
+and isolated local nets in one undo step. Live editors omit both commands from
+their catalogs and refuse them with `unavailable`.
+
 Library authoring actions now include atomic `replace_many`, group `transform`,
 `duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
 existing insert/replace/delete/history operations. They all require the current

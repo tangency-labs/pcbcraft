@@ -117,6 +117,9 @@ formats for [symbols](../libraries/symbol-schema.md),
 Placing a version-5 symbol in an older project adopts the folder and occurrence
 metadata in the placement edit. Portable board setup exports use
 [`pcbcraft-setup-profile/6`](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles).
+Standalone reusable schematic blocks use `.pcblock` files with format
+[`pcbcraft-block/1`](../schematic/reusable-blocks.md), wrapping native
+schematic-only documents without altering the project or sheet write formats.
 
 ## Bundled library address migration
 
