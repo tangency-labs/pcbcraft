@@ -74,6 +74,12 @@ Physical stackup, open `board_setup:copper_count` and choose a number with
 The footer exposes `button:Apply board setup` and `button:Cancel`. Other
 pages can have a different primary action, such as `button:Apply board defaults`.
 
+Routing sizes use `routing_size:VIEW_ID:width` and
+`routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
+`preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
+The custom form exposes `value` for width, or `pad` and `drill` for a via.
+It also exposes `save_preset`, `use`, and `cancel` under the same prefix.
+
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `menu:Pour copper`.
 

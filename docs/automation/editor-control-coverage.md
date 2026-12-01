@@ -15,7 +15,7 @@ tokens where the control’s presentation can change.
 | Properties | The footprint modal exposes pose fields and Apply. The regression verifies a draft side change and commit. Pad modal actions are named. Audit remaining fields and inspectors, including track, via, and zone properties. |
 | Layers | Named targets cover physical-layer activation, visibility and color, group disclosures, and toolbar actions. The regression folds a group, opens a swatch, and restores visibility. |
 | Selection filters | Category, All items, and Reset targets are scoped to the current view. The board regression exercises category changes, an unavailable category, and a collapsed card. |
-| App-owned editing dialogs | Board Setup page navigation, copper count, layer names and use toggles, and footer actions have handles. The regression verifies draft cancellation, disabled layer toggles, and Apply. Audit the remaining Board Setup fields, track/via dialogs, and zone editing. |
+| App-owned editing dialogs | Board Setup page navigation, copper count, layer names and use toggles, and footer actions have handles. The regression verifies draft cancellation, disabled layer toggles, and Apply. Track and via size controls expose presets and custom dimensions. The regression checks a preset and a custom via size without changing the project. Audit the remaining Board Setup fields, via net choices, and zone editing. |
 
 The board layer and selection-filter regression covers normal and compact
 window widths in light and dark themes. The existing automation suite covers

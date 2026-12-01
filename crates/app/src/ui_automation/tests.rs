@@ -974,6 +974,46 @@ fn named_board_setup_pages_stage_and_apply_copper_layers() {
     }
 }
 
+/// Numeric presets and custom sizes change the active view without editing the board.
+#[test]
+fn named_routing_sizes_use_presets_and_custom_dimensions() {
+    for width in [1600., 700.] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 850.));
+            h.state_mut().preferences.theme = theme;
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            let view = h.state().views.active.id().0;
+            let width = format!("routing_size:{view}:width");
+            let via = format!("routing_size:{view}:via");
+            let before = h.state().session.inspect();
+
+            click_handle(&mut h, &width);
+            click_handle(&mut h, &format!("{width}:preset:400000"));
+            assert_eq!(h.state().views.active.board.tracks.width_nm, 400_000);
+
+            click_handle(&mut h, &via);
+            click_handle(&mut h, &format!("{via}:custom"));
+            click_handle(&mut h, &format!("{via}:save_preset"));
+            for (field, value) in [("pad", "0.9 mm"), ("drill", "0.35 mm")] {
+                click_handle(&mut h, &format!("{via}:{field}"));
+                command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+                assert_eq!(finish(&mut h)["state"], "completed");
+                command(&mut h, "ui.text", json!({"window":0,"text":value})).unwrap();
+                assert_eq!(finish(&mut h)["state"], "completed");
+                h.run();
+            }
+            click_handle(&mut h, &format!("{via}:use"));
+            let tracks = &h.state().views.active.board.tracks;
+            assert_eq!([tracks.via_diameter_nm, tracks.via_drill_nm], [900_000, 350_000]);
+            assert!(matches!(h.state().dialog, crate::Dialog::None));
+            assert_eq!(h.state().session.inspect(), before);
+            assert!(h.state().routing_presets.storage_text().is_some_and(|text| text.contains(r#""vias":[]"#)));
+        }
+    }
+}
+
 /// The footprint modal keeps side edits in its draft until the named Apply action.
 #[test]
 fn named_footprint_properties_apply_one_edit() {
