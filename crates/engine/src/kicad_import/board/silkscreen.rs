@@ -9,11 +9,11 @@ use crate::{
     },
     kicad_import::Report,
 };
+use pcbcraft_geometry::substrate::{BoardPoint, split_linked_polygon};
 use pcbcraft_kicad::board::SilkPolygon;
 use std::sync::Arc;
 
-/// Keep each simple polygon whole. Invalid paths (including linked contours with cut-ins)
-/// are reported as omissions and never converted into an inaccurate outline.
+/// Keep simple polygons whole and import each linked fill atomically as a set of simple pieces.
 pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &mut Report) -> Result<(), CommandError> {
     if polygons.is_empty() {
         return Ok(());
@@ -35,14 +35,36 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
             filled: polygon.filled,
             stroke_nm: polygon.stroke_nm,
         };
-        if drawing.validate().is_err() {
-            report.note("board silkscreen polygon left out because its contour or stroke is outside native limits");
-            continue;
+        let before = drawings.items.len();
+        let mut collapsed = false;
+        if drawing.validate().is_ok() {
+            drawings.items.push(drawing);
+        } else if drawing.filled && drawing.stroke_nm.is_none() {
+            let path: Vec<_> = drawing.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect();
+            if let Some((pieces, repaired)) = split_linked_polygon(&path) {
+                collapsed = repaired;
+                for piece in pieces {
+                    drawings.items.push(Drawing {
+                        id: crate::fresh_id()?,
+                        layer: layer.id,
+                        points: piece.into_iter().map(|BoardPoint([x_nm, y_nm])| crate::Point { x_nm, y_nm }).collect(),
+                        closed: true,
+                        filled: true,
+                        stroke_nm: None,
+                    });
+                }
+                if drawings.items[before..].iter().any(|piece| piece.validate().is_err()) {
+                    drawings.items.truncate(before);
+                }
+            }
         }
-        drawings.items.push(drawing);
-        if validate_limits(&drawings.items).is_err() {
-            drawings.items.pop();
+        if drawings.items.len() == before {
+            report.note("board silkscreen polygon left out because its contour or stroke is outside native limits");
+        } else if validate_limits(&drawings.items).is_err() {
+            drawings.items.truncate(before);
             report.note("board silkscreen polygon left out because the board drawing limit was reached");
+        } else if collapsed {
+            report.note("board silkscreen polygon repaired by collapsing contour edges up to 2 nm long");
         }
     }
     drawings.validate(project).map_err(CommandError::InvalidParams)?;

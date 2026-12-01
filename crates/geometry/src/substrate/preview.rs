@@ -1,5 +1,5 @@
 //! A bounded display triangulation for separated, interior through holes.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 
@@ -149,6 +149,40 @@ fn triangulate(outer: &[BoardPoint], holes: &[Vec<BoardPoint>]) -> Option<Triang
 pub(super) fn polygon_triangles(outer: &[BoardPoint]) -> Option<Vec<[u32; 3]>> {
     let result = triangulate(outer, &[])?;
     Some(result.caps.into_iter().map(|face| face.map(|index| index as u32)).collect())
+}
+
+/// Join adjacent triangles across a single edge while the boundary stays a simple loop.
+pub(super) fn split_region(region: &Region) -> Option<Vec<Vec<BoardPoint>>> {
+    let Triangulated { points, caps, .. } = triangulate(&region.outer, &region.holes)?;
+    let mut neighbours = BTreeMap::new();
+    for (index, &[a, b, c]) in caps.iter().enumerate() {
+        for (u, v, opposite) in [(a, b, c), (b, c, a), (c, a, b)] {
+            neighbours.insert((u, v), (index, opposite));
+        }
+    }
+    let mut used = vec![false; caps.len()];
+    let mut polygons = Vec::new();
+    for (index, triangle) in caps.into_iter().enumerate() {
+        if used[index] {
+            continue;
+        }
+        used[index] = true;
+        let mut boundary = triangle.to_vec();
+        let mut vertices = BTreeSet::from(triangle);
+        loop {
+            let neighbour = boundary.iter().enumerate().find_map(|(i, &a)| {
+                let b = boundary[(i + 1) % boundary.len()];
+                let &(index, opposite) = neighbours.get(&(b, a))?;
+                (!used[index] && !vertices.contains(&opposite)).then_some((i, index, opposite))
+            });
+            let Some((edge, index, opposite)) = neighbour else { break };
+            used[index] = true;
+            vertices.insert(opposite);
+            boundary.insert(edge + 1, opposite);
+        }
+        polygons.push(boundary.into_iter().map(|index| BoardPoint([points[index].x as i64, points[index].y as i64])).collect());
+    }
+    Some(polygons)
 }
 
 /// Extrude exactly the recovered cap boundary as side walls.

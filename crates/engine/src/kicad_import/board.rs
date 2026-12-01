@@ -580,6 +580,54 @@ mod tests {
         assert_eq!(logo.points[1], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
     }
 
+    /// A linked polygon encodes a QR-style finder ring with a clear interior.
+    #[test]
+    fn imports_linked_silkscreen_without_filling_holes() {
+        use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};
+
+        let source = format!(
+            r#"{} (gr_poly (pts
+                (xy 2 2) (xy 4 4) (xy 4 8) (xy 8 8) (xy 8 4) (xy 4 4)
+                (xy 2 2) (xy 10 2) (xy 10 10) (xy 2 10))
+                (width 0) (fill yes) (layer "F.SilkS")))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Finder ring").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("silkscreen polygon")));
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let pieces = view.drawings();
+        assert!(pieces.len() > 1);
+        let regions = pieces
+            .iter()
+            .map(|piece| {
+                assert!(piece.filled && piece.closed && piece.stroke_nm.is_none());
+                planar_outline(&[OutlinePath { closed: true, points: piece.points.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect() }]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let fill = pcbcraft_geometry::planar::Regions::union_all(&regions).unwrap();
+        assert_eq!(fill.contains([6_000_000, 6_000_000]).unwrap(), Some(false));
+        assert_eq!(fill.contains([9_000_000, 9_000_000]).unwrap(), Some(true));
+        let boundaries = fill.boundaries().unwrap();
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].holes.len(), 1);
+    }
+
+    #[test]
+    fn repairs_nanometre_spike_on_linked_silk_contour() {
+        let source = format!(
+            r#"{} (gr_poly (pts
+                (xy 2 2) (xy 4 4.01) (xy 6.000001 4) (xy 5.999999 4) (xy 8 4.01)
+                (xy 8 8) (xy 4 8) (xy 4 4.01) (xy 2 2) (xy 10 2) (xy 10 10) (xy 2 10))
+                (width 0) (fill yes) (layer "B.SilkS")))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Quantized ring").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, n)| n == 1 && note.contains("collapsing contour edges up to 2 nm")));
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("silkscreen polygon left out")));
+    }
+
     const STACKUP: &str = r#"
         (general (thickness 1.36))
         (setup (stackup

@@ -84,8 +84,11 @@ options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
 Simple board-level silkscreen polygons keep their coordinates, face, fill, and
-supported stroke. Polygons with linked cutouts or other contours the native
-format cannot hold appear in the import report. Board-level text, other
+supported stroke. A stroke-free polygon with cutouts linked by retraced edges
+becomes simple filled pieces that leave the cutouts clear. If rounding leaves
+a linked contour invalid, the importer can retry after collapsing edges up to
+2 nm long. Successful repairs and unsupported contours appear in the import
+report. Board-level text, other
 non-outline board graphics, and copper zones are deferred. The report also
 covers omitted via treatments and circular-track locks where present.
 
