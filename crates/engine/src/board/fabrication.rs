@@ -618,6 +618,12 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
         layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
     }) {
         let mut points = drawing.points;
+        if drawing.filled {
+            gerber.region(&points, ApertureFunction::Material);
+            if drawing.stroke_nm.is_none() {
+                continue;
+            }
+        }
         if drawing.closed
             && let Some(first) = points.first().copied()
         {

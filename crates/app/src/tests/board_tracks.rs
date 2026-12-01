@@ -194,11 +194,19 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
     h
 }
 
-/// Unsupported curved copper is visibly refused; opening and cancelling Board Setup still preserves the board.
+/// Curved copper and straight tracks remain visible while canvas editing is unavailable.
 #[test]
-fn circular_copper_keeps_native_bytes_and_explains_the_unavailable_canvas() {
+fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer":top,"width_nm":250000,"points":[{"x_nm":5080000,"y_nm":0},{"x_nm":7620000,"y_nm":0}],"expected_revision":revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
     let revision = h.state().session.revision();
     let board = h.state().session.project().unwrap().board_target().unwrap().board;
     h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[{
@@ -207,7 +215,25 @@ fn circular_copper_keeps_native_bytes_and_explains_the_unavailable_canvas() {
     assert_eq!(h.state().message, None);
     let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.run();
-    assert!(h.query_all_by_label(pcbcraft_engine::board::arc::UNSUPPORTED).next().is_some());
+    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+    let arc_start = at(&h, Point { x_nm: 5_000_000, y_nm: 0 });
+    let arc_end = at(&h, Point { x_nm: 0, y_nm: 5_000_000 });
+    let arc_visible = |h: &Harness<'_, PcbApp>| {
+        h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(path) if path.points.len() > 2
+            && path.points.first().is_some_and(|start| start.distance(arc_start) < 0.001)
+            && path.points.last().is_some_and(|end| end.distance(arc_end) < 0.001))
+        })
+    };
+    assert!(arc_visible(&h), "the arc is painted as a curve");
+    let tracks = tracks(&h);
+    let [track] = tracks.as_slice() else { panic!("expected one track") };
+    assert!(track_has_color(&h, [track.start, track.end], pcbcraft_chrome::board::copper_color(Some(true))));
+    h.state_mut().views.active.board.hidden_layers.insert(top.clone());
+    h.run();
+    assert!(!arc_visible(&h), "hiding the layer hides the arc");
+    h.state_mut().views.active.board.hidden_layers.remove(&top);
+    h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
     let revision = h.state().session.revision();
     click(&mut h, "Board setup…");
@@ -274,7 +300,7 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.get_by_label("PCB canvas");
 }
 
-/// Browser selection remains view-local on arc-bearing boards even though the canvas is unavailable.
+/// Browser selection remains view-local on arc-bearing boards while canvas picking is disabled.
 #[test]
 fn circular_copper_keeps_browser_footprint_picks_available() {
     for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
@@ -296,7 +322,7 @@ fn circular_copper_keeps_browser_footprint_picks_available() {
         for (label, footprint) in ["Footprint R1  R", "Footprint R2  R"].into_iter().zip(footprints) {
             click(&mut h, label);
             assert_eq!(h.state().views.active.board.selection, BTreeSet::from([footprint]));
-            assert!(h.query_all_by_label(pcbcraft_engine::board::arc::UNSUPPORTED).next().is_some());
+            assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
         }
@@ -349,7 +375,7 @@ fn arc_board_measure_does_not_replay_delete(zone: bool) {
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_all_by_label(pcbcraft_engine::board::arc::UNSUPPORTED).next().is_some());
+    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
     h.key_press(Key::Delete);
     h.run();
     assert!(h.state().views.active.board.measure.tool);
@@ -1172,7 +1198,7 @@ fn unsupported_copper_discards_pending_track_delete() {
         "id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":250000,
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
     h.run();
-    assert!(h.query_all_by_label(pcbcraft_engine::board::arc::UNSUPPORTED).next().is_some());
+    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
     let state = &mut h.state_mut().views.active.board.tracks;
     state.selected.insert(id);
     state.delete_requested = true; // Already queued by input dispatch, before canvas interaction.
@@ -4971,4 +4997,64 @@ fn net_highlight_reports_a_pending_counterpart_on_accepted_copper() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert!(inspect(&h).is_null());
+}
+
+/// Layout triangulates a concave filled drawing and removes its mesh when that layer is hidden.
+#[test]
+fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
+    let mut h = routable();
+    let layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| {
+            layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen && layer.side == Some(pcbcraft_engine::board::setup::Side::Front)
+        })
+        .unwrap();
+    let polygon = [[0, 0], [4_000_000, 0], [4_000_000, 1_000_000], [1_000_000, 1_000_000], [1_000_000, 4_000_000], [0, 4_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":layer.id,"points":polygon,"closed":true,"filled":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let has_mesh = |h: &Harness<'_, PcbApp>| {
+        let projected = polygon.map(|point| at(h, point));
+        let ink = at(h, Point { x_nm: 3_100_000, y_nm: 400_000 });
+        let notch = at(h, Point { x_nm: 1_700_000, y_nm: 1_300_000 });
+        h.output().shapes.iter().any(|shape| {
+            let egui::Shape::Mesh(mesh) = &shape.shape else { return false };
+            if mesh.indices.len() != 12
+                || mesh.vertices.len() != projected.len()
+                || !mesh.vertices.iter().zip(projected).all(|(vertex, point)| vertex.pos.distance(point) < 0.001)
+            {
+                return false;
+            }
+            let covers = |point| {
+                mesh.indices.chunks_exact(3).any(|triangle| {
+                    let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| mesh.vertices[i as usize].pos);
+                    let side = |p: egui::Pos2, q: egui::Pos2| {
+                        let edge = q - p;
+                        let offset: egui::Vec2 = point - p;
+                        edge.x * offset.y - edge.y * offset.x
+                    };
+                    let sides = [side(a, b), side(b, c), side(c, a)];
+                    sides.iter().all(|&s| s >= 0.) || sides.iter().all(|&s| s <= 0.)
+                })
+            };
+            assert!(covers(ink));
+            assert!(!covers(notch));
+            true
+        })
+    };
+    assert!(has_mesh(&h));
+    h.state_mut().views.active.board.hidden_layers.insert(layer.id.to_string());
+    h.run();
+    assert!(!has_mesh(&h));
 }

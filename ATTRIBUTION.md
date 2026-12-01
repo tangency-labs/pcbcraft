@@ -1993,6 +1993,23 @@ The board-only placement conversion uses the published [footprint attributes](ht
 to identify footprints kept outside the schematic. The mounting hole, fiducial
 and logo used in the regression are original PCBcraft fixtures.
 
+The routed copper reader uses the published [KiCad board track syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#tracks-section).
+The converter was checked against an original routed divider and the project
+owner’s private KiCad 10 board. The private board is used for local verification
+only.
+
+Board Outline conversion uses the published [KiCad graphical item syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-items).
+Its outline and cutout fixture is original. The project owner's private board
+was used locally to verify a rounded outline.
+
+Physical stackup conversion follows the published [KiCad stackup layer format](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#stack-up-layer-settings).
+The stack fixture was independently authored. The project owner's private
+four-layer board was used for local verification only.
+
+The board silkscreen converter uses the published [graphical polygon format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-polygon).
+The regression geometry is original. The private project board was used locally
+to verify filled artwork on both faces.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in

@@ -122,6 +122,8 @@ pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
 /// Board-only placements use a local reference instead of a schematic owner.
 pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
+/// Closed silkscreen paths can carry an authored fill.
+pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1118,7 +1120,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    let supports_filled = board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
+    if supports_filled != has_filled {
+        return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
+    }
+    let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
         return Err("board.json: board-only footprints require board format 61".into());
     }
@@ -1439,10 +1446,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT
+            | GROUP_BOARD_FORMAT,
             Some(value),
         ) => Some(decode_setup(&value, false)?),
-        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT,
+            None,
+        ) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1900,7 +1921,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
+    const NEWEST: &'static str = FILLED_DRAWING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3252,7 +3273,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if self.has_board_only {
+        if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+            FILLED_DRAWING_BOARD_FORMAT
+        } else if self.has_board_only {
             BOARD_ONLY_FORMAT
         } else if board.pad_override_format || self.has_pad_overrides {
             PAD_OVERRIDE_BOARD_FORMAT
