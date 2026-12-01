@@ -1998,6 +1998,10 @@ The converter was checked against an original routed divider and the project
 owner’s private KiCad 10 board. The private board is used for local verification
 only.
 
+Board Outline conversion uses the published [KiCad graphical item syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-items).
+Its outline and cutout fixture is original. The project owner's private board
+was used locally to verify a rounded outline.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in

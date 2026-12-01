@@ -176,7 +176,7 @@ fn verify_contacts<'a>(
 }
 
 /// Recover the circular center relative to the start while preserving the midpoint's sweep.
-fn circle(start: Point, mid: Point, end: Point) -> Result<(Point, Direction), &'static str> {
+pub(super) fn circle(start: Point, mid: Point, end: Point) -> Result<(Point, Direction), &'static str> {
     if [start, mid, end].iter().any(|point| !crate::wire::valid_point(point)) {
         return Err("arc coordinates are outside native bounds");
     }

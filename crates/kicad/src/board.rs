@@ -6,7 +6,9 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod outline;
 mod routing;
+pub use outline::Edge;
 pub use routing::{Route, RouteGeometry};
 
 const MAX_BYTES: usize = 32 << 20;
@@ -24,6 +26,7 @@ pub struct Board {
     pub net_names: BTreeMap<u32, String>,
     pub footprints: Vec<Footprint>,
     pub routes: Vec<Route>,
+    pub edges: Vec<Edge>,
     pub notes: Notes,
 }
 
@@ -145,6 +148,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
     let mut routes = routing::Routes::default();
+    let mut edges = Vec::new();
     let mut pad_count = 0;
     while let Some(item) = reader.next_item()? {
         match item.head() {
@@ -184,11 +188,17 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     return Err(Error::InvalidRecord(format!("board net table repeats code {code}")));
                 }
             }
+            _ if outline::is_edge(&item) => {
+                if edges.len() == 512 {
+                    return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
+                }
+                edges.push(outline::read(&item, edges.len() + 1)?);
+            }
             _ => {}
         }
     }
     let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
-    Ok(Board { version, copper_layers: copper_layers.unwrap_or_default(), net_names, footprints, routes: routes.items, notes })
+    Ok(Board { version, copper_layers: copper_layers.unwrap_or_default(), net_names, footprints, routes: routes.items, edges, notes })
 }
 
 /// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
@@ -209,6 +219,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         }
     };
     let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
+    if node.args().iter().any(outline::is_edge) {
+        return Err(Error::InvalidRecord(format!("KiCad footprint {reference}: footprint-local Edge.Cuts geometry is unsupported")));
+    }
     let bad = |field: &str| Error::InvalidRecord(format!("footprint {reference} has an invalid or missing {field}"));
     let library_id = match node.args().first() {
         Some(Node::Atom(name)) if matches!(name.as_ref(), "locked" | "placed") => None,

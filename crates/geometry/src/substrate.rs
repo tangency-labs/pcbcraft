@@ -69,6 +69,13 @@ pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
     crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
 }
 
+/// Assemble and validate outline centerlines, returning each exterior and cutout as a
+/// closed contour without a repeated endpoint. Contours must be closed and must not touch.
+pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
+    let regions = outline_regions(closed_loops(paths)?)?;
+    Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+}
+
 /// Share contour nesting and drill validation between display and solid construction.
 fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<(Vec<Region>, BTreeSet<RoundDrill>)> {
     if !(1..=MAX_LENGTH_NM).contains(&thickness_nm) {

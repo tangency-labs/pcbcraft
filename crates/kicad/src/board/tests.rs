@@ -191,3 +191,23 @@ fn refuses_invalid_routing_at_its_record() {
         assert!(error.contains("routing record 1") && error.contains(cause), "{error}");
     }
 }
+
+/// Select board-level outline records and reject unsupported shapes even on otherwise valid boards.
+#[test]
+fn parses_edge_cuts_by_layer() {
+    let board = r#"(kicad_pcb (version 20260206)
+      (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts"))
+      (gr_arc (start 10 0) (mid 11 1) (end 10 2) (layer "Edge.Cuts"))
+      (gr_poly (pts (xy 0 0) (xy 3 2) (xy 1 5)) (layer "Edge.Cuts"))
+      (gr_circle (center 2 2) (end 3 2) (layer "Edge.Cuts"))
+      (gr_rect (start 2 2) (end 3 4) (layer "Edge.Cuts"))
+      (gr_text "Legend" (at 3 4) (layer "F.SilkS")))"#;
+    let parsed = read_board(board).unwrap();
+    assert!(matches!(parsed.edges[..], [Edge::Line(..), Edge::Arc(..), Edge::Polygon(..), Edge::Circle(..), Edge::Rectangle(..)]));
+    let wrong_shape = board.replace("F.SilkS", "Edge.Cuts");
+    assert!(read_board(&wrong_shape).unwrap_err().to_string().contains("unsupported outline geometry"));
+    let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
+      (layer "F.Cu") (at 2 2) (property "Reference" "J1")
+      (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
+    assert!(read_board(footprint).unwrap_err().to_string().contains("footprint J1: footprint-local Edge.Cuts"));
+}

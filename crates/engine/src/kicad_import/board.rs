@@ -21,6 +21,7 @@ use std::{
     sync::Arc,
 };
 
+mod outline;
 mod routing;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
@@ -200,12 +201,13 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
+    outline::import(&mut project, &source.edges, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
     imported.report.note("board stack material and thickness replaced by the native layer-count preset");
-    imported.report.note("board outline, drawings and zones left out");
+    imported.report.note("non-outline board drawings and zones left out");
     imported.project = Arc::new(project);
     Ok(imported)
 }
@@ -552,6 +554,68 @@ mod tests {
         assert_eq!(copper.vias[&via.id], copper.tracks[&track.id]);
         assert_ne!(copper.tracks[&track.id], copper.tracks[&other.id]);
         assert_eq!(names[&track.id], names[&other.id]);
+    }
+
+    const OUTLINE: &str = r#"
+        (gr_line (start 2 1) (end 24 1) (layer "Edge.Cuts"))
+        (gr_arc (start 25 2) (mid 24.6 1.2) (end 24 1) (layer "Edge.Cuts"))
+        (gr_line (start 25 2) (end 25 18) (layer "Edge.Cuts"))
+        (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
+        (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
+        (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    /// The rounded exterior and separate circular cutout remain native Board Outline loops.
+    #[test]
+    fn routed_board_outline_and_cutout_reopen() {
+        use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};
+        let source = format!("{}{})", ROUTED_BOARD.strip_suffix(')').unwrap(), OUTLINE);
+        let imported = import(super::super::import(SCHEMATIC, "Rounded board").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, count)| note.contains("within 10 µm") && count == 2));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|layer| layer.purpose == board::setup::LayerPurpose::Outline).unwrap().id;
+        let drawings = view.drawings();
+        assert_eq!(drawings.len(), 2);
+        assert!(drawings.iter().all(|drawing| drawing.closed && drawing.layer == layer && drawing.points.len() > 4));
+        assert_eq!((view.tracks().len(), view.arc_tracks().len(), view.vias().len()), (2, 1, 1));
+        let paths: Vec<_> = drawings
+            .into_iter()
+            .map(|drawing| OutlinePath {
+                closed: true,
+                points: drawing.points.into_iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(),
+            })
+            .collect();
+        assert!(paths.iter().any(|path| path.points.contains(&BoardPoint([25_000_000, 2_000_000]))));
+        let material = planar_outline(&paths).unwrap();
+        assert_eq!(material.contains([10_000_000, 10_000_000]).unwrap(), Some(true));
+        assert_eq!(material.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
+    }
+
+    /// A unique sub-5 µm gap is repaired and reported, while a branch must fail.
+    #[test]
+    fn board_outline_repairs_only_unambiguous_joins() {
+        let near = OUTLINE.replace("(end 2 18)", "(end 2 17.998)");
+        let source = format!("{}{})", ROUTED_BOARD.strip_suffix(')').unwrap(), near);
+        let imported = import(super::super::import(SCHEMATIC, "Near outline").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, count)| note.contains("joins repaired") && count == 1));
+        let branched = format!(r#"{} (gr_line (start 2 17.999) (end 3 17) (layer "Edge.Cuts")))"#, source.strip_suffix(')').unwrap());
+        let error = import(super::super::import(SCHEMATIC, "Ambiguous outline").unwrap(), &branched).unwrap_err().to_string();
+        assert!(error.contains("closed, unbranched"), "{error}");
+    }
+
+    /// Refuse a gap or a crossing, since neither can identify a manufacturing boundary.
+    #[test]
+    fn board_outline_refuses_open_or_intersecting_contours() {
+        for (edge, diagnostic) in [
+            (OUTLINE.replace("(end 2 18)", "(end 2 17.99)"), "closed"),
+            (OUTLINE.replace("(center 20 5) (end 21 5)", "(center 25 5) (end 26 5)"), "cross or touch"),
+        ] {
+            let source = format!("{}{})", ROUTED_BOARD.strip_suffix(')').unwrap(), edge);
+            let error = import(super::super::import(SCHEMATIC, "Invalid board").unwrap(), &source).unwrap_err().to_string();
+            assert!(error.contains("Edge.Cuts") && error.contains(diagnostic), "{error}");
+        }
     }
 
     const MECHANICAL_SCHEMATIC: &str = r#"(kicad_sch (version 20231120)

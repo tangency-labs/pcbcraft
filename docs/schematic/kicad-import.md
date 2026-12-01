@@ -30,7 +30,7 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
-To import the matching board's embedded packages and routed copper at the same time, use
+To import the matching board's embedded packages, routed copper, and board outline at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
 converted footprints in the project, including front and back placements,
 supported per-layer copper and process openings, plated slots and round
@@ -65,9 +65,18 @@ Open the imported board in PCB Layout to inspect its tracks and vias, toggle
 layers, and use Fit. If the board contains circular tracks, the canvas supports
 navigation and display while picking and editing remain disabled.
 
+Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
+closed drawings on Board Outline. The importer joins paths at their written
+endpoints and keeps nested cutouts as separate contours. It reports when it
+joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
+other open, branched, touching, or crossing boundaries. Native outline drawings
+use straight segments, so curved edges become chords with a 10 µm tolerance
+before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
+with the source footprint reference.
+
 This stage uses the source copper layer order with a native stackup preset.
-It leaves board outlines, board drawings and zones for later stages. The report
-also covers omitted via treatments and circular-track locks where present.
+Non-outline board drawings and copper zones are deferred. The report also
+covers omitted via treatments and circular-track locks where present.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
