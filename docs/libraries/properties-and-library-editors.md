@@ -149,8 +149,9 @@ width; footprint fills are not supported. Text retains editable content, size,
 alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
-and set its default X/Y offset. The editor shows `REF` at that position, and the
-native definition retains the offset when exported or forked.
+and set its default X/Y offset. The editor shows the whole `REF` at that position
+and warns below the offset fields while the default pad clearance would clip it.
+The native definition retains the offset when exported or forked.
 The same properties can mark the footprint as requiring a courtyard, so the
 library check reports it while it has pads and no courtyard outline. A selected
 courtyard outline, including an existing courtyard rectangle, shows optional

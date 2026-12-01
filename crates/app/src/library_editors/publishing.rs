@@ -551,6 +551,8 @@ impl PcbApp {
                 } else {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
                 };
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?);
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
@@ -683,21 +685,20 @@ impl PcbApp {
                     }
                     self.confirm_part_publication(request.document, &request.prepared);
                     self.library_editors.publisher.recovery = None;
-                    let saved = match &request.prepared {
-                        Capture::Part(prepared) => format!("Published {} · r{}", prepared.record().name(), prepared.reference().revision),
-                        Capture::Drawing(_) => format!(
-                            "Published {}/{} r{}",
-                            request.prepared.reference().library,
-                            request.prepared.reference().id,
-                            request.prepared.reference().revision
-                        ),
-                    };
+                    // Confirm with the display name rather than the item ID and revision (#618).
+                    let saved = format!(
+                        "Saved {} to the library",
+                        match &request.prepared {
+                            Capture::Part(prepared) => prepared.record().name(),
+                            Capture::Drawing(prepared) => prepared.item().name.as_str(),
+                        }
+                    );
                     match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
                         Ok(()) => {
                             if let Capture::Drawing(prepared) = &request.prepared {
                                 self.queue_part_dependency_updates(prepared);
                             }
-                            saved
+                            format!("{saved}.")
                         }
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
                     }

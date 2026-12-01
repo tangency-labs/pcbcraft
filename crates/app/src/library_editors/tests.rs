@@ -104,6 +104,33 @@ fn footprint_definition_properties_save_a_default_reference_offset() {
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().reference_offset, None);
 }
 
+/// The generated reference warns below its offset fields while the default pad clearance trims
+/// it, here at the +0.1 mm Y offset from #613, and clears once it moves back out.
+#[test]
+fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Generate silkscreen reference");
+    crate::tests::click(&mut h, "Apply");
+    let warning = super::form::REFERENCE_CLIPPED;
+    assert!(h.query_by_label(warning).is_none(), "the default offset clears the pads");
+    let set_y = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        let field = "Reference Y offset (mm)";
+        h.get_by_label(field).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label(field).type_text(value);
+        h.run();
+        crate::tests::click(h, "Apply");
+    };
+    set_y(&mut h, "0.1");
+    assert!(h.query_by_label(warning).is_some(), "+0.1 mm Y enters the clearance");
+    set_y(&mut h, "0");
+    assert!(h.query_by_label(warning).is_none(), "moving back out clears the warning");
+}
+
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -964,6 +991,81 @@ fn unfocused_host_does_not_cancel_another_windows_definition_tool() {
     app.cancel_library_host_gestures();
     app.bind_library_view(child);
     assert!(matches!(app.library_editors.documents[&document].tool, canvas::Tool::Draw { start: Some(_), .. }));
+}
+
+/// New Window gives each copied definition pane its own source pane's camera. A pane that is not
+/// the bound one keeps its retained presentation instead of starting from the bound pane's
+/// camera, and both source panes are left as they were.
+#[test]
+fn new_window_copies_each_definition_panes_own_camera() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    let navigate = |app: &mut PcbApp, zoom: f32, at: pcbcraft_engine::schematic::Point| {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(zoom);
+        camera.center_on(at);
+    };
+    app.bind_library_view(root);
+    navigate(&mut app, 2.0, pcbcraft_engine::schematic::Point { x_nm: 2_540_000, y_nm: 0 });
+    app.bind_library_view(second);
+    navigate(&mut app, 4.0, pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 5_080_000 });
+    let saved = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    let (first, retained) = (saved(&app, root), saved(&app, second));
+    assert_ne!(first, retained, "the two panes start on different cameras");
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let mut panes = app.views.hosts[&crate::editor_layout::HostId::ROOT].layout.views();
+    panes.extend(app.views.hosts[&host].layout.views());
+    assert_eq!(panes.len(), 4, "the new window copies both panes");
+    // Every placed pane binds again on the next frame, in host order.
+    for view in &panes {
+        app.bind_library_view(*view);
+    }
+    let copies = &panes[2..];
+    assert_eq!(saved(&app, copies[0]), first, "the copy of the unbound pane keeps that pane's camera");
+    assert_eq!(saved(&app, copies[1]), retained, "the copy of the bound pane keeps the bound camera");
+    assert_eq!(saved(&app, root), first, "the source panes are unchanged");
+    assert_eq!(saved(&app, second), retained);
+}
+
+/// New Window cancels a retained definition pane's pending Fit or centering on the source as well
+/// as on the copy, as it does for the bound pane, and keeps the source's displayed transform, so
+/// a request made before the copy cannot move that pane when it is shown again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn new_window_cancels_pending_navigation_on_a_retained_definition_pane() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    app.bind_library_view(root);
+    app.bind_library_view(second);
+    app.bind_library_view(root);
+    {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(2.0);
+        camera.request_fit();
+    }
+    // The sibling keeps its own presentation, so binding it again parks the first pane with its
+    // request still pending.
+    app.bind_library_view(second);
+    let pending = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().navigation_pending();
+    let shown = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    assert!(pending(&app, root), "the retained pane still waits to fit");
+    let before = shown(&app, root);
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let copy = app.views.hosts[&host].layout.views()[0];
+    assert!(!pending(&app, root), "the source's pending Fit is cancelled");
+    assert!(!pending(&app, copy), "the copy does not start with it");
+    assert_eq!(shown(&app, root), before, "the source keeps its displayed transform");
+    assert_eq!(shown(&app, copy), before, "and the copy starts from it");
 }
 
 /// A live runtime view can have switched to another definition. Review must restore the

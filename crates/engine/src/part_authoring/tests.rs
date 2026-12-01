@@ -36,6 +36,9 @@ fn incomplete_mapping_stale_identity_and_publication_validation() {
     let mut session = Session::new(record.clone(), false).unwrap();
     let prepared = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
     assert_eq!(prepared.reference().revision, 1);
+    // #618: part files are named after the part, not its item ID.
+    let file = format!("parts/{}-r1.json", crate::library::file_names::slug(record.name()));
+    assert_eq!(prepared.documents().keys().collect::<Vec<_>>(), [&file]);
     let mut incomplete = record.clone();
     let Record::Part(part) = &mut incomplete else { panic!() };
     part.packages.get_mut("header").unwrap().mapping.remove("2");

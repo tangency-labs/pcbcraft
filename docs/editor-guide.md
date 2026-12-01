@@ -638,8 +638,10 @@ switching workspace changes that pane without adding document tabs.
 
 [![Workspace picker with actions to switch to PCB Layout, open it beside the schematic, or open it in another window.](book/images/workspace-picker.png)](book/images/workspace-picker.png)
 
-On the desktop, **View → New window** opens another view without moving an
-existing one. Multiple native windows and splits can coexist, and each detached
+On the desktop, **View → New window** opens another editor window laid out like
+this one, without moving an existing view: the same panes, split, focused pane
+and camera positions, each as an independent view that navigates on its own.
+Multiple native windows and splits can coexist, and each detached
 window can have its own split. **Detach** moves the active pane to a new window;
 when moving the only primary pane, another view remains at the same zoom and
 position. **Dock** in a detached window moves its focused pane beside the main
