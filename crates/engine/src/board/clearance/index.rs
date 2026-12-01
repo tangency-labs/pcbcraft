@@ -63,7 +63,7 @@ impl Tree {
                 // a branch index points to its first child, a leaf index to the source.
                 let mut stack: Vec<Range<usize>> = std::iter::once(boxes.len() - 4..boxes.len()).collect();
                 while let Some(range) = stack.last_mut() {
-                    if range.is_empty() {
+                    if Range::is_empty(range) {
                         stack.pop();
                         continue;
                     }

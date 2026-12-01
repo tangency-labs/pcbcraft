@@ -91,7 +91,7 @@ fn dense_warm_neck_down_probe_yields_and_can_be_superseded() {
 
     for count in [10_000, 65_536] {
         let mut s = Session::default();
-        add(&mut s, "project.new", json!({"create_board":true}));
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
         add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
         let layer = copper_layers(&s)[0];
         let mut project = s.project().unwrap().clone();
@@ -789,7 +789,7 @@ fn previous_route_goes_around_new_unconnected_copper() {
 /// Two command-placed 0805s; the facing pads leave 0.25 mm of unoccupied copper span.
 fn neck_down_board(min_track_width_nm: i64, clearance_nm: i64) -> Session {
     let mut s = Session::default();
-    add(&mut s, "project.new", json!({"create_board":true}));
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
     for (i, x) in [-1_575_000, 1_575_000].into_iter().enumerate() {
         add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0}));
         let symbol = s.project().unwrap().symbols().last().unwrap().id();
@@ -872,7 +872,7 @@ fn classed_neck_down_board(
     gap_pad_clearance_nm: Option<i64>,
 ) -> (Session, Point, Point) {
     let mut s = Session::default();
-    add(&mut s, "project.new", json!({"create_board":true}));
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut symbols = Vec::new();
     for (i, (x, y)) in [(-1_575_000, 0), (1_575_000, 0), (-975_000, -3_000_000), (-975_000, 3_000_000)].into_iter().enumerate() {
         add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":(i as i64) * 10_160_000}));
