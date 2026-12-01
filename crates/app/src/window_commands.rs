@@ -131,17 +131,29 @@ impl PcbApp {
         } else {
             let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
-            // Net label names are measured as drawn and appear only above a zoom threshold, so
-            // measure again at the framed zoom. Hierarchy extents already include their text.
-            (0..2).all(|_| {
-                let camera = &view.camera;
+            let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
-                let bounds = labels
+                labels
                     .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
                     .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
-                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union);
-                view.camera.frame_bounds(bounds)
-            })
+                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
+            };
+            // Label names appear only above a zoom threshold and label outlines keep a minimum
+            // size far out, so the drawn extent does not scale with the zoom. Frame twice, so a
+            // name shown at the framed zoom is measured, then reframe on the measured extent until
+            // it fits the usable canvas. Shrinking the zoom converges on the minimum-size outline;
+            // the pass limit ends an alternation at the name threshold and a selection that does
+            // not fit at the smallest zoom.
+            let mut passes = 0;
+            loop {
+                if !view.camera.frame_bounds(measure(&view.camera)) {
+                    break false;
+                }
+                passes += 1;
+                if passes >= 2 && view.camera.shows(measure(&view.camera)) || passes == 8 {
+                    break true;
+                }
+            }
         };
         framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
     }

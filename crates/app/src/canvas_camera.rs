@@ -322,7 +322,7 @@ impl Camera {
         board: pcbcraft_engine::board::view::BoardView<'_>,
         selection: &pcbcraft_engine::board::clipboard::BoardSelection,
     ) -> bool {
-        // Only the selected placements and drawings are resolved; unrelated ones cost nothing.
+        // Only the selected placements are resolved and only selected drawings are copied.
         let footprints = board.footprints_for_ids(&selection.footprints).flat_map(board_extent);
         let tracks = board
             .tracks()
@@ -402,6 +402,12 @@ impl Camera {
         self.zoom = zoom;
         self.offset = uncovered.center().to_vec2() - center * zoom;
         true
+    }
+
+    /// Whether canvas-relative bounds lie inside the usable region. False before the canvas
+    /// has geometry or for non-finite bounds.
+    pub(crate) fn shows(&self, bounds: Rect) -> bool {
+        self.uncovered.is_some_and(|uncovered| bounds.is_finite() && uncovered.contains_rect(bounds))
     }
 
     /// Center already projected bounds only when they are outside the usable region. Keep a

@@ -471,3 +471,86 @@ fn zoom_to_selection_keeps_a_long_hierarchical_label_name_in_view() {
         assert!(name.width() > canvas.width() / 4.0, "from {start}: the name fills the view: {name:?}");
     }
 }
+
+/// A short wire left of a global label with a long name stays in view together with the whole
+/// label from any starting zoom. Far out, the label's outline keeps a minimum size while the gap
+/// between the objects keeps shrinking, so a framing that assumes everything scales with the
+/// zoom overshoots and cuts off one side.
+#[test]
+fn zoom_to_selection_keeps_a_wire_and_a_long_global_label_in_view() {
+    use pcbcraft_engine::selection::Selection;
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"name":"Zoom"}));
+    let p = |x: i64| json!({"x_nm":x * 1_270_000,"y_nm":0});
+    app.run(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(-40),"to":p(-38),"bends":[],"auto_heal":false,"expected_revision":app.session.revision()}));
+    let name = "G".repeat(60);
+    app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(600.0, 700.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    let sheet = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let selection =
+        Selection { wires: [sheet.wires()[0].id()].into(), net_labels: [sheet.net_labels()[0].object_id()].into(), ..Selection::default() };
+    for start in [0.01, 0.1, 1.0, 8.0] {
+        h.state_mut().views.active.camera.set_zoom(start);
+        h.state_mut().select(selection.clone());
+        h.run();
+        h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap();
+        h.run();
+        // Canvas-relative, as the usable region clear of the cards is.
+        let camera = &h.state().views.active.camera;
+        let label = crate::net_labels::bounds(&h.ctx.debug_painter(), camera, egui::Rect::ZERO, &sheet.net_labels()[0]);
+        let path = sheet.wire_path(&sheet.wires()[0]);
+        let ends = [path[0], path[1]].map(|point| camera.screen(point, egui::Rect::ZERO));
+        assert!(camera.shows(label), "from {start}: label {label:?} clear of the cards");
+        assert!(camera.shows(egui::Rect::from_two_pos(ends[0], ends[1])), "from {start}: wire {ends:?} clear of the cards");
+    }
+}
+
+/// Zoom to selection frames a board track, a pair of vias and a board graphic with their drawn
+/// extent: the track's width and the via lands stay clear of the cards, and so does each graphic
+/// corner. Each selection is wide enough to be limited by the canvas, not by the zoom limit.
+#[test]
+fn zoom_to_selection_frames_board_objects_with_their_widths() {
+    use pcbcraft_engine::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, board::clipboard::BoardSelection, board::setup::LayerPurpose, schematic::Point};
+    let mut h = board_tracks::routable();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let (half, length) = (4_000_000, 40_000_000);
+    let [start, end] = [0, length].map(|x_nm| Point { x_nm, y_nm: 30_000_000 });
+    let session = &mut h.state_mut().session;
+    let target = session.project().unwrap().board_target().unwrap();
+    let outline =
+        session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":2 * half,"points":[start,end],"expected_revision":session.revision()})).unwrap();
+    for at in [start, end].map(|at| Point { y_nm: at.y_nm + 20_000_000, ..at }) {
+        session.apply(ADD_VIA, &json!({"at":at,"via_diameter_nm":2 * half,"via_drill_nm":1_000_000,"expected_revision":session.revision()})).unwrap();
+    }
+    let corners = [(0, -40_000_000), (length, -40_000_000), (length / 2, -10_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_view(target).unwrap();
+    let vias: Vec<_> = board.vias().iter().map(|via| (via.id, via.at)).collect();
+    let selections = [
+        (BoardSelection { tracks: [board.tracks()[0].id].into(), ..Default::default() }, vec![start, end], half),
+        (BoardSelection { vias: vias.iter().map(|via| via.0).collect(), ..Default::default() }, vias.iter().map(|via| via.1).collect(), half),
+        (BoardSelection { drawings: [board.drawings()[0].id].into(), ..Default::default() }, corners.to_vec(), 0),
+    ];
+    for (selection, points, half) in selections {
+        h.state_mut().select_board_items(selection);
+        h.run();
+        h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap();
+        h.run();
+        let camera = &h.state().views.active.camera;
+        assert!(camera.zoom() < 8.0, "limited by the canvas: {}", camera.zoom());
+        let drawn = points
+            .iter()
+            .flat_map(|at| [(-half, -half), (half, half)].map(|(dx, dy)| Point { x_nm: at.x_nm + dx, y_nm: at.y_nm + dy }))
+            .fold(egui::Rect::NOTHING, |rect, point| rect.union(egui::Rect::from_pos(camera.screen(point, egui::Rect::ZERO))));
+        assert!(camera.shows(drawn), "{drawn:?} clear of the cards");
+    }
+}
