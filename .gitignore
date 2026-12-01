@@ -11,3 +11,8 @@ vendor/*/target
 # Opt-in CPU performance diagnostic bundles and local evidence.
 /tools/performance/pkg/
 /tools/performance/*.json
+
+# makepkg output (PKGBUILD).
+/pkg/
+/src/
+/*.pkg.tar.*
