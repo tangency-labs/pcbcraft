@@ -1024,7 +1024,9 @@ impl PcbApp {
         }
     }
     /// Authoring uses the shared workspace picker and ribbon while keeping drawing state,
-    /// file operations and contextual panels owned by the active definition document.
+    /// file operations and contextual panels owned by the active definition document. A changed
+    /// display toggle (Pin types, Courtyard layer) repaints every editor window, since another
+    /// window may show the same document.
     fn library_ribbon(&mut self, ui: &mut Ui, can_save: bool) -> Option<pcbcraft_chrome::workspace::RibbonBackground> {
         use pcbcraft_chrome::workspace::{self, RibbonTool, ToolIcon};
         let entries = self.workspace_entries();
@@ -1057,6 +1059,8 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        // Other windows may show this document; they repaint when a display toggle changes.
+        let display_before = (doc.show_pin_types, doc.show_courtyard);
         let response = workspace::ribbon(
             ui,
             title,
@@ -1095,6 +1099,9 @@ impl PcbApp {
             },
         );
         doc.ribbon_tab = tab;
+        if (doc.show_pin_types, doc.show_courtyard) != display_before {
+            self.repaint_editors(ui.ctx());
+        }
         if let Some(index) = layout_action {
             match index {
                 0 => self.split_editors(ui.ctx(), !split),
