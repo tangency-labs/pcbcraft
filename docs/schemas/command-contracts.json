@@ -764,7 +764,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },
@@ -797,7 +798,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },

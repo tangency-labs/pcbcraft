@@ -4,13 +4,17 @@ use std::{fs, io::Read, path::Path};
 pub mod deletion;
 pub mod publishing;
 
+/// Folder of hash-named model geometry files inside `models/`; skipped by the document reader.
+const MODEL_ASSETS: &str = "models/assets";
+
 /// Shown when a chosen folder has no `library.json`, instead of the operating system's
 /// file-not-found text, so the reader learns what a library folder needs and how to make one.
 pub const NOT_A_LIBRARY: &str = "This folder is not a PCBcraft library: it has no library.json. Choose the folder that contains library.json, or create a library with New → Library.";
 
 /// Read only library.json and flat native item directories. Symlinks and special
-/// files are refused. Bad item files become individual diagnostics; a bad manifest or source
-/// exceeding aggregate bounds fails without returning a partial snapshot. No locks or writes occur.
+/// files are refused. A regular `models/assets/` directory is skipped. Bad item files become individual
+/// diagnostics; a bad manifest or source exceeding aggregate bounds fails without returning a
+/// partial snapshot. No locks or writes occur.
 pub fn load(root: &Path) -> Result<NativeSource, String> {
     let (documents, problems) = read_documents(root)?;
     let mut source = NativeSource::load(&documents)?;
@@ -34,7 +38,7 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
     let mut problems = recovery_problems(root)?;
     let mut total = documents["library.json"].len();
     let mut count = 1;
-    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts"] {
+    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models"] {
         let path = root.join(directory);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -60,6 +64,10 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
                 continue;
             };
             let relative = format!("{directory}/{name}");
+            // Model geometry bytes live beside the records; they are read by hash, not as documents.
+            if relative == MODEL_ASSETS && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                continue;
+            }
             if !is_document_path(&relative) {
                 problems.push(format!("{relative}: unsupported native item path"));
                 continue;
@@ -196,6 +204,30 @@ mod tests {
         assert_eq!(again.items()[0].key, loaded.items()[0].key);
         assert_eq!(bytes, fs::read(moved.join("symbols/resistor.json")).unwrap());
         assert!(load(&original).is_err());
+    }
+
+    /// Model records load from `models/`; the hash-named geometry folder beside them is not a
+    /// diagnostic, while any other stray entry in `models/` still is.
+    #[test]
+    fn model_records_load_and_the_geometry_folder_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let hash = "a".repeat(64);
+        fs::create_dir_all(root.path().join("models/assets")).unwrap();
+        fs::write(root.path().join(format!("models/assets/{hash}.step")), b"ISO-10303-21;").unwrap();
+        let record = serde_json::json!({"format":"pcbcraft-model/1","library":"local-demo","id":"sot-23","revision":1,"name":"SOT-23 body",
+            "license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+            "geometry":{"kind":"step","sha256":hash,"size_bytes":13}});
+        fs::write(root.path().join("models/sot-23.r1.json"), record.to_string()).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+        assert_eq!(loaded.items().len(), 2);
+        assert!(loaded.items().iter().any(|item| item.model().is_some_and(|model| model.geometry.size_bytes == 13)));
+        fs::create_dir(root.path().join("models/extra")).unwrap();
+        fs::write(root.path().join("models/readme.txt"), "notes").unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 2);
+        assert_eq!(loaded.problems().len(), 2, "{:?}", loaded.problems());
     }
 
     /// A symlink cannot make a source quietly ingest another folder's files.
