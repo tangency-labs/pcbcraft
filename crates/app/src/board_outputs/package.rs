@@ -333,10 +333,13 @@ mod native {
             Source::Board { origin } => !origin.is_nil(),
             Source::Recipe { recipe } => *recipe == record.recipe,
         };
+        let mut digest = [0; 32];
         if !record.selected_outputs
             || record.files.is_empty()
             || record.generator_version.trim().is_empty()
-            || ![&record.snapshot_id, &record.snapshot_sha256, &record.recipe_sha256].into_iter().all(|digest| sha256_hex(digest))
+            || !sha256_hex(&record.recipe_sha256)
+            || hex::decode_to_slice(&record.snapshot_sha256, &mut digest).is_err()
+            || record.snapshot_id != RunRecord::snapshot_fingerprint(record.revision, &digest)
             || !capture_timestamp(&record.captured_at_utc)
             || record.snapshot_sha256.get(..24) != Some(record.source_revision.as_str())
             || axes != "x_right_y_up"

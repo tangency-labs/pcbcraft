@@ -344,7 +344,7 @@ parent-directory lock coordinates package publishers; the caller must exclude ex
 writers. The app writes and syncs the package beside the destination, then verifies the
 record, exact member names, sizes and SHA-256 digests. Create uses exclusive rename.
 Explicit replace uses a single directory exchange and requires an intact package for
-the same project, board and recipe. Links, extra files and incomplete records are refused.
+the same project, board and recipe. Symbolic links, extra files and incomplete records are refused.
 
 The published directory is owner-only. On replacement, new files use only the owner
 read/write permissions common to all prior files, including the old manifest. ACLs,

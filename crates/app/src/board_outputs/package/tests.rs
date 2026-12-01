@@ -549,6 +549,11 @@ fn corrupt_prior_provenance_refuses_replacement() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     let base = serde_json::to_value(old.record()).unwrap();
+    let mut inconsistent_capture = base.clone();
+    let mut id = old.record().snapshot_id.clone();
+    let digit = if id.starts_with('0') { "1" } else { "0" };
+    id.replace_range(..1, digit);
+    inconsistent_capture["snapshot_id"] = json!(id);
     let mut unselected = base.clone();
     unselected["selected_outputs"] = json!(false);
     let mut array_origin = base.clone();
@@ -579,7 +584,8 @@ fn corrupt_prior_provenance_refuses_replacement() {
         base["files"],
         base["selected_outputs"],
     ]);
-    for bad in [unselected, whole_array, array_origin, array_member, array_source, array_drc, extra_builtin, extra_not_recorded] {
+    for bad in [inconsistent_capture, unselected, whole_array, array_origin, array_member, array_source, array_drc, extra_builtin, extra_not_recorded]
+    {
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&bad).unwrap()).unwrap();
         let before = read_package(&destination);
         let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
