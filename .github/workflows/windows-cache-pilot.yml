@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
-      CARGO_TERM_COLOR: never
+      CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
       SCCACHE_DIR: ${{ github.workspace }}\.sccache
       SCCACHE_CACHE_SIZE: 2G
