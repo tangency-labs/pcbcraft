@@ -35,6 +35,13 @@ fn lands(h: &Harness<'_, PcbApp>, color: egui::Color32) -> usize {
         .filter(|shape| shape.clip_rect == canvas && matches!(&shape.shape,egui::Shape::Path(path) if path.fill==color && path.points.len()>=4))
         .count()
 }
+fn silkscreen_segments<'a>(h: &'a Harness<'_, PcbApp>, color: egui::Color32) -> impl Iterator<Item = [egui::Pos2; 2]> + 'a {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    h.output().shapes.iter().filter(move |shape| shape.clip_rect == canvas).filter_map(move |shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if stroke.color == color && stroke.width > 0.0 => Some(*points),
+        _ => None,
+    })
+}
 fn hex_field(h: &mut Harness<'_, PcbApp>, value: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hex").click();
     h.run();
@@ -518,13 +525,17 @@ fn footprint_selection_preserves_custom_copper_and_silkscreen_colors() {
         h.run();
         assert_eq!(lands(&h, copper.lerp_to_gamma(egui::Color32::WHITE, 0.35)), 2);
         let expected = silk.lerp_to_gamma(egui::Color32::WHITE, 0.35);
-        let paths = h
-            .output()
-            .shapes
-            .iter()
-            .filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(expected)))
-            .count();
-        assert!(paths > 2, "Fixed silk and generated reference paths keep the silk hue");
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let camera = &h.state().views.active.camera;
+        for (reference, label) in [(false, "fixed artwork"), (true, "generated reference")] {
+            let graphic = footprint
+                .graphics
+                .iter()
+                .find(|graphic| graphic.purpose == pcbcraft_engine::board::definition::GraphicPurpose::Silkscreen && graphic.reference == reference)
+                .expect("fixture includes both kinds of silkscreen artwork");
+            let points = [graphic.points[0], graphic.points[1]].map(|point| camera.screen(point, canvas));
+            assert!(silkscreen_segments(&h, expected).any(|segment| segment == points), "Selected {label} keeps the silk hue");
+        }
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
 }
@@ -554,7 +565,7 @@ fn technical_layer_colors_reach_edges_silkscreen_and_ribbon_patches() {
             .any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(color)))
     };
     assert!(path_color(&h, egui::Color32::from_rgb(0xAE, 0x63, 0xD1)));
-    assert!(path_color(&h, egui::Color32::from_rgb(0x40, 0xC8, 0xD0)));
+    assert!(silkscreen_segments(&h, egui::Color32::from_rgb(0x40, 0xC8, 0xD0)).next().is_some());
     click(&mut h, "Layout");
     click(&mut h, "Active layer");
     click(&mut h, "Board Outline");

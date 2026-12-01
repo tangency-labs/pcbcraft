@@ -35,7 +35,9 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/` and `manufacturer-parts/` directories. On desktop its
+`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`models/assets/` folder beside the [model records](../design/3d-model-records.md)
+holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
@@ -88,14 +90,21 @@ removal. Libraries that are not loaded cannot be checked.
 
 The host captures the native files, rechecks them under the publisher lock, and
 stages the reviewed records as a small native library folder before sending that
-folder to system trash. A failed trash operation restores unused source names;
-if a newer file prevents restoration, the error identifies the retained recovery
-folder. Source loading also reports any pending recovery folder, including after
-an interrupted process, and blocks further publication/deletion until it is
-explicitly restored or moved out of the library. This reports recoverable state;
-it does not perform automatic crash recovery. There is no permanent-delete fallback. The library refreshes after the
-operation, including failure. This per-part path currently requires a Unix
-desktop; Windows and browser per-part deletion remain unavailable. A folder
+folder to system trash. If trash fails, the host restores the reviewed bytes to
+unused library paths and leaves the staged copies in the recovery folder. The
+error names the folder and any revisions it could not restore. It also names
+copies it detected had changed. Inspect the retained folder and move it out of
+the library before retrying. If restoration was incomplete, recover the missing
+revisions before moving the folder.
+
+Source loading reports pending recovery folders, including after an
+interrupted process, and blocks further publication and deletion until the
+folder is moved out of the library. The library refreshes after the operation,
+including failure. Per-part deletion works on the Linux, macOS and Windows
+desktop apps (#707). Windows binds the library root by volume serial number and
+file index, and a drive without a Recycle Bin reports an error and follows the
+same recovery process. The browser does not offer it. When the tool is disabled,
+its tooltip says why. A folder
 restored from trash contains the original manifest and deleted native records;
 there is no in-app undelete or project-Undo operation for library deletion.
 
@@ -128,10 +137,13 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also detects content changes under an existing
-revision. Correct the source or give a changed definition a new revision.
-Removing a registration forgets its disposable source cache, but a project still
-refuses a new placement that conflicts with its already pinned revision.
+A registration remembers up to 8,192 distinct revisions during the session,
+including revisions omitted on a refresh, so changed content at the same address
+is still detected. A refresh that exceeds this limit reports the refusal and
+leaves the last accepted snapshot and its availability intact. Use a new
+revision for changed content. Removing and re-adding a source resets its revision
+history, while projects still refuse placements that conflict with an already
+pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.

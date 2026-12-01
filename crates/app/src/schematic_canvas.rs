@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) mod fields;
 mod overlaps;
@@ -6,9 +6,7 @@ pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
-#[cfg(not(target_arch = "wasm32"))]
 mod thumbnail;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use thumbnail::Thumbnail;
 mod wires;
 pub(crate) use selection::BoxDrag;
@@ -246,6 +244,8 @@ pub(crate) fn paint_preview_transformed(
 pub(crate) enum WireAction {
     /// Normalize selected wire geometry and exact pin contacts.
     Heal,
+    /// Open the cleanup review for this wire.
+    CleanUp,
     /// Split the wire at the grid point under the click, keeping it connected (KiCad's Slice).
     Slice,
     /// Detach the leg under the click from neighboring legs, pins and shared junctions.
@@ -515,7 +515,7 @@ pub(crate) fn show(
     {
         let position = moved.as_ref().filter(|(moving, _)| moving.id() == symbol.id()).map_or(symbol.position, |(_, point)| *point);
         let center = screen(position);
-        if let Some(graphics) = visible_symbol_graphics(project, symbol, center, visible) {
+        if let Some(graphics) = visible_symbol_graphics(ui.ctx(), project, symbol, center, visible, unit_step) {
             let color = if selected.symbols.contains(&symbol.id()) {
                 tokens.accent
             } else if highlighted.symbols.contains(&symbol.id()) {
@@ -1237,6 +1237,7 @@ fn wire_menu(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, leg: w
         (MenuItem::new("Slice").enabled(leg.split.is_some()), WireAction::Slice),
         (MenuItem::new("Break").enabled(leg.breakable), WireAction::Break),
         (MenuItem::new("Heal Wire"), WireAction::Heal),
+        (MenuItem::new("Clean Up Wire…"), WireAction::CleanUp),
         (MenuItem::new("Delete Segment").shortcut("Del"), WireAction::DeleteSegment),
         (MenuItem::new("Delete Wire"), WireAction::Delete),
         (MenuItem::new("Select Wire"), WireAction::SelectWire),
@@ -1498,8 +1499,16 @@ pub(super) fn grid_bounds(definition: &pcbcraft_engine::schematic::SymbolUnit, t
 
 /// [`grid_bounds`] before rotation.
 fn unturned_bounds(definition: &pcbcraft_engine::schematic::SymbolUnit) -> Rect {
+    #[cfg(test)]
+    UNTURNED_BOUNDS.set(UNTURNED_BOUNDS.get() + 1);
     let pins = definition.pins().iter().map(|pin| Rect::from_pos(grid_pos(pin.offset)));
     pins.fold(shape_bounds(definition.graphics().iter()), Rect::union)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Count bounds measurements, each of which builds the unit's pin graphics.
+    pub(super) static UNTURNED_BOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bounds of a symbol's strokes alone, in grid steps before rotation, or nothing when it
@@ -1623,9 +1632,131 @@ fn paint_symbol(
     }
 }
 
-/// Project current pin labels only when this placement passes the canvas's normal culling.
-pub(super) fn visible_symbol_graphics(project: &Project, symbol: &SymbolPlacement, center: Pos2, visible: Rect) -> Option<Vec<Shape>> {
-    visible.contains(center).then(|| project.symbol_graphics(symbol))
+/// Project the placed symbol's graphics when either its native ink or its legacy canvas
+/// lettering reaches the expanded viewport. Off-screen placements reuse unit geometry and
+/// text measurements rather than regenerating their drawings.
+pub(super) fn visible_symbol_graphics(
+    ctx: &egui::Context,
+    project: &Project,
+    symbol: &SymbolPlacement,
+    center: Pos2,
+    visible: Rect,
+    step: f32,
+) -> Option<Vec<Shape>> {
+    let key = UnitKey(&symbol.definition, symbol.unit_definition());
+    let (unturned, legacy_text) = ctx.memory_mut(|memory| {
+        let bounds = memory.caches.cache::<egui::cache::FrameCache<UnitBounds, UnitBoundsComputer>>().get(key);
+        (bounds.0, bounds.1)
+    });
+    let bounds = turn_rect(unturned, symbol.turns(), symbol.is_mirrored());
+    let drawn = Rect::from_min_max(center + bounds.min.to_vec2() * step, center + bounds.max.to_vec2() * step);
+    let reaches_view = drawn.intersects(visible)
+        || legacy_text && drawing_text_font(step).is_some_and(|font| legacy_text_reaches(ctx, key, symbol, center, visible, step, font));
+    reaches_view.then(|| project.symbol_graphics(symbol))
+}
+
+/// Check legacy screen-font text with the same font, scale and alignment as the painter.
+/// The layout cache is keyed by unit, font size and DPI, which may differ across views.
+fn legacy_text_reaches(
+    ctx: &egui::Context,
+    key: UnitKey<'_>,
+    symbol: &SymbolPlacement,
+    center: Pos2,
+    visible: Rect,
+    step: f32,
+    font: FontId,
+) -> bool {
+    let pixels_per_point = ctx.pixels_per_point().to_bits();
+    let slot = ctx.memory_mut(|memory| {
+        Arc::clone(
+            &memory
+                .caches
+                .cache::<egui::cache::FrameCache<LegacyTextLayout, LegacyTextComputer>>()
+                .get((key, font.size.to_bits(), pixels_per_point))
+                .0,
+        )
+    });
+    // Layout uses the context's fonts, so initialize only after releasing the egui memory lock.
+    let labels = slot.get_or_init(|| {
+        let painter = ctx.debug_painter();
+        key.1
+            .drawing
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(at, text, align) = shape else { return None };
+                let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(&painter, text.clone(), font.clone(), egui::Color32::WHITE);
+                Some((grid_pos(*at), *align, galley.size()))
+            })
+            .collect()
+    });
+    labels.iter().any(|&(at, align, size)| {
+        let (turns, mirrored) = (symbol.turns(), symbol.is_mirrored());
+        let (x, y) = turn(at.x, at.y, turns, mirrored);
+        text_anchor(align, turns, mirrored).anchor_size(center + vec2(x, y) * step, size).intersects(visible)
+    })
+}
+
+/// Extend the default ink bounds to cover all selectable pin names on this unit. Pin
+/// names use cardinal text angles. Include both sides of their baseline so readable
+/// lettering stays covered after a mirror or a turn that reverses the glyphs.
+fn unit_culling_bounds(unit: &pcbcraft_engine::schematic::SymbolUnit) -> Rect {
+    use pcbcraft_engine::library_graphics::Geometry;
+
+    let mut bounds = unturned_bounds(unit);
+    for pin in unit.pins() {
+        let Some(mut appearance) = pin.appearance.clone().filter(|appearance| appearance.show_name) else { continue };
+        appearance.show_number = false;
+        for alternate in &pin.alternates {
+            for graphic in appearance.graphics(pin.offset, &pin.number, Some(&alternate.name)) {
+                if let Geometry::Text { at, rotation, .. } = &graphic.geometry {
+                    let anchor = grid_pos(*at);
+                    for point in graphic.paths().iter().flatten() {
+                        let ink = grid_pos(*point);
+                        let reflected =
+                            if rotation.is_multiple_of(180) { pos2(ink.x, 2. * anchor.y - ink.y) } else { pos2(2. * anchor.x - ink.x, ink.y) };
+                        bounds = bounds.union(Rect::from_two_pos(ink, reflected));
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// A symbol unit, identified by its address. [`UnitBounds`] holds its definition, so the address
+/// cannot pass to another definition while the cache keeps the entry.
+#[derive(Clone, Copy)]
+struct UnitKey<'a>(&'a Arc<SymbolDefinition>, &'a pcbcraft_engine::schematic::SymbolUnit);
+
+impl std::hash::Hash for UnitKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.1, state);
+    }
+}
+
+/// A unit's geometry, whether its drawing includes legacy text, and the owning definition.
+type UnitBounds = (Rect, bool, Arc<SymbolDefinition>);
+
+#[derive(Default)]
+struct UnitBoundsComputer;
+
+impl egui::cache::ComputerMut<UnitKey<'_>, UnitBounds> for UnitBoundsComputer {
+    fn compute(&mut self, UnitKey(definition, unit): UnitKey<'_>) -> UnitBounds {
+        (unit_culling_bounds(unit), unit.drawing.iter().any(|shape| matches!(shape, Shape::Text(..))), Arc::clone(definition))
+    }
+}
+
+/// Legacy text anchors, alignment and measured logical sizes, with the definition held alive
+/// for the lifetime of the cache entry.
+type LegacyTextLayout = (Arc<OnceLock<Vec<(Pos2, TextAlign, Vec2)>>>, Arc<SymbolDefinition>);
+
+#[derive(Default)]
+struct LegacyTextComputer;
+
+impl egui::cache::ComputerMut<(UnitKey<'_>, u32, u32), LegacyTextLayout> for LegacyTextComputer {
+    fn compute(&mut self, (UnitKey(definition, _), _, _): (UnitKey<'_>, u32, u32)) -> LegacyTextLayout {
+        (Arc::new(OnceLock::new()), Arc::clone(definition))
+    }
 }
 
 /// A part's correspondence preview uses the native symbol painter and the exact selected unit.

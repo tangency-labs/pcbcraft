@@ -41,6 +41,12 @@ pub(super) struct Editors {
     next_remap: u64,
     pending_document: Option<u64>,
     open_target: Option<crate::ViewId>,
+    /// Error of a picker open that failed, for the shell to show in whichever workspace is active.
+    failed_open: Option<String>,
+    /// The failed-open error the shell is currently showing, so the next library result can replace it.
+    shown_open_error: Option<String>,
+    /// Set when a completed save, export, open or publication writes a new notice that is not a failed open.
+    notice_written: bool,
 }
 #[derive(Debug)]
 struct Document {
@@ -148,6 +154,14 @@ impl Editors {
     /// Shared service notices remain visible when creation finishes in the Parts Library workspace.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+    /// Hand over, once, the error of the last picker open that failed.
+    pub(crate) fn take_failed_open(&mut self) -> Option<String> {
+        self.failed_open.take()
+    }
+    /// Report, once, whether a completed file operation wrote a notice other than a failed open.
+    pub(crate) fn take_notice_written(&mut self) -> bool {
+        std::mem::take(&mut self.notice_written)
     }
     /// An uncertain publication needs a close decision even when its separate draft file was saved.
     fn document_unsaved(&self, id: u64) -> bool {
@@ -352,11 +366,15 @@ impl Editors {
         Ok(())
     }
     /// File completion affects its captured document and snapshot only. Newer edits remain dirty.
+    /// A failed picker open, whether the file was unreadable or the editor refused the item
+    /// (already open, too many documents), is also kept for [`Self::take_failed_open`], because
+    /// the notice is shown only by library workspaces and the open may have started elsewhere.
+    /// The open target survives only for an admitted document still awaiting placement, so a
+    /// later save or export error is never mistaken for a failed open.
     pub(super) fn poll(&mut self) {
         let Some(result) = self.files.poll() else { return };
-        if !matches!(&result, Ok(io::Outcome::Opened(_))) {
-            self.open_target = None;
-        }
+        let picker_open = self.open_target.is_some();
+        let admitted = self.pending_document;
         let result = match result {
             Ok(io::Outcome::Opened(item)) => self.open(*item, true).map(|_| "Opened library item".into()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -367,9 +385,19 @@ impl Editors {
                 Ok("Saved library copy".into())
             }
             Ok(io::Outcome::Exported(notice)) => Ok(notice),
-            Ok(io::Outcome::Cancelled) => return,
+            Ok(io::Outcome::Cancelled) => {
+                self.open_target = None;
+                return;
+            }
             Err(error) => Err(error),
         };
+        if self.pending_document == admitted {
+            self.open_target = None;
+        }
+        match &result {
+            Err(error) if picker_open => self.failed_open = Some(error.clone()),
+            _ => self.notice_written = true,
+        }
         self.notice = Some(result.unwrap_or_else(|error| error));
     }
     /// Capture immutable authoring state; unapplied field input must be resolved before saving.
@@ -867,6 +895,9 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // Every intent is a user's menu choice or shortcut; it replaces older messages.
+            self.message = None;
+            self.library_editors.notice = None;
             let result = match intent {
                 Intent::Home => {
                     let _ = self.library_editors.focus(None);
@@ -912,18 +943,24 @@ impl PcbApp {
         let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         let ribbon = ui.add_enabled_ui(enabled, |ui| self.library_ribbon(ui, can_save)).inner;
         ui.spacing_mut().item_spacing.y = spacing;
-        if let Some(notice) = self.message.as_ref().or(self.library_editors.notice.as_ref()) {
-            ui.label(notice);
-        }
         ui.add_enabled_ui(enabled, |ui| {
-            if let Some((library, state)) = active.and_then(|id| self.library_publication_status(id)) {
+            // Messages live in the painted status bar, as in the schematic and board; the band
+            // under the ribbon has no surface of its own.
+            let publication = active.and_then(|id| self.library_publication_status(id));
+            let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
+            if publication.is_some() || message.is_some() || notice.is_some() {
                 shell::status_bar(
                     ui,
                     |ui| {
-                        ui.label(library);
+                        if let Some((library, _)) = &publication {
+                            ui.label(library.as_str());
+                        }
+                        shell::status_message(ui, message, notice);
                     },
                     |ui| {
-                        ui.label(state);
+                        if let Some((_, state)) = publication {
+                            ui.label(state);
+                        }
                     },
                 );
             }
@@ -1026,6 +1063,8 @@ impl PcbApp {
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         } else if let Some(action) = file_action {
+            // A new action replaces an older shell message as well as the library notice.
+            self.message = None;
             self.library_editors.notice = match action {
                 0 => {
                     self.new_library_item(kind);
@@ -1089,16 +1128,22 @@ impl PcbApp {
         }
     }
     /// Expanded and compact properties operate on the same revision-bound field draft.
+    /// A committed edit replaces the previous shell message and library notice.
     pub(super) fn library_properties_dialog(&mut self, ctx: &Context, id: u64, view: crate::ViewId) {
         if self.bind_library_view(view) != Some(id) {
             return;
         }
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        let revision = doc.session.revision();
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, &format!("library_details_{id}"), "Library Properties", 760.0, |ui| {
             doc.properties(ui, true);
             close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
         });
+        if doc.session.revision() != revision {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
         if !(close || dismissed) {
             self.dialog = Dialog::LibraryProperties(id, view);
         }

@@ -38,6 +38,27 @@ const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const HISTORY: usize = 64;
 
+/// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
+/// document's `format` names what was chosen instead: a library manifest, a published definition
+/// or another PCBcraft file each get a plain next step; other input keeps the decoder's detail.
+fn not_an_item(bytes: &[u8], error: &str) -> String {
+    let format = serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|value| value["format"].as_str().map(str::to_owned));
+    match format.as_deref() {
+        Some(format) if format.starts_with("pcbcraft-library-item/") => format!("This library item could not be read: {error}"),
+        Some(format) if format.starts_with("pcbcraft-library/") => {
+            "This is a library manifest (library.json), not a library item. Add its folder in Parts Library with Add library to browse its items.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-footprint/") => {
+            "This is a published footprint, not an editable library item. To edit it, add its library in Parts Library, select the footprint and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-symbol/") => {
+            "This is a published symbol, not an editable library item. To edit it, add its library in Parts Library, select the symbol and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-") && format.len() <= 64 && format.bytes().all(|b| b.is_ascii_graphic()) => format!("This is a {format} file, not an editable library item (.pcitem.json)."),
+        _ => format!("This file is not a PCBcraft library item (.pcitem.json): {error}"),
+    }
+}
+
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -918,6 +939,13 @@ impl Item {
         Ok(item)
     }
 
+    /// Decode a library item file a person chose to open. Failures say what kind of file was
+    /// chosen and how to continue (#615); [`Self::decode`] keeps the decoder's own text for
+    /// MCP and other callers that pass item data rather than a file.
+    pub fn decode_file(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode(bytes).map_err(|error| not_an_item(bytes, &error))
+    }
+
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
@@ -1485,6 +1513,34 @@ mod tests {
         let Primitive::Pad { pad: conflicting } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
         conflicting.pad_stack = Some(Box::new(stack));
         assert!(draft.native().is_err());
+    }
+
+    /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's
+    /// missing-field text (#615); unrelated or damaged input keeps the parser detail.
+    #[test]
+    fn decoding_another_file_kind_explains_what_was_chosen() {
+        let decode = |value: serde_json::Value| Item::decode_file(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        let manifest = decode(serde_json::json!({"format":"pcbcraft-library/1","id":"mcu","name":"MCU","license":"MIT"}));
+        assert!(manifest.starts_with("This is a library manifest (library.json)"), "{manifest}");
+        let published = footprint::basic_components("resistor-0402").unwrap();
+        let native = serde_json::to_value(&*published).unwrap();
+        assert!(native["format"].as_str().unwrap().starts_with("pcbcraft-footprint/"));
+        let footprint = decode(native);
+        assert!(footprint.starts_with("This is a published footprint"), "{footprint}");
+        // Read-only sources offer Edit copy instead of Edit, so both messages name it.
+        assert!(footprint.ends_with("choose Edit, or Edit copy if the library is read-only."), "{footprint}");
+        let symbol = decode(serde_json::json!({"format":"pcbcraft-symbol/8","id":"r"}));
+        assert!(symbol.starts_with("This is a published symbol"), "{symbol}");
+        assert!(symbol.ends_with("choose Edit, or Edit copy if the library is read-only."), "{symbol}");
+        assert_eq!(
+            decode(serde_json::json!({"format":"pcbcraft-part/2"})),
+            "This is a pcbcraft-part/2 file, not an editable library item (.pcitem.json)."
+        );
+        let long = format!("pcbcraft-{}", "x".repeat(100));
+        assert!(decode(serde_json::json!({ "format": long })).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        assert!(decode(serde_json::json!({"hello":1})).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        let damaged = decode(serde_json::json!({"format":"pcbcraft-library-item/8"}));
+        assert!(damaged.starts_with("This library item could not be read: missing field"), "{damaged}");
     }
 
     /// Stable IDs and source preservation survive geometry edits, undo, redo and reopening.

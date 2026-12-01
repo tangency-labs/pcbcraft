@@ -1,6 +1,8 @@
 //! In-memory schematic placement. Positions are nanometers in schematic space.
 
 #[cfg(test)]
+mod capacity_tests;
+#[cfg(test)]
 mod designator_tests;
 pub(crate) mod wiring;
 

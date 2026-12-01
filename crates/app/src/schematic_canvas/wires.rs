@@ -362,6 +362,18 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
     paint_stroke(painter, rect, camera, points, Stroke::new(ink_width, ink_color));
 }
 
+/// Count the wire ends on each junction. One end is a free point, two read as one continuous
+/// route and three or more are drawn as a junction dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+    let mut ends = std::collections::BTreeMap::new();
+    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
+        if let WireEndpoint::Junction(id) = endpoint {
+            *ends.entry(id).or_default() += 1;
+        }
+    }
+    ends
+}
+
 /// Paint resolved paths, including a disposable symbol move, and free-point markers. As in
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
@@ -428,12 +440,7 @@ pub(super) fn paint(
             paint_stroked_route(painter, rect, camera, route, color, width);
         }
     }
-    let mut ends = std::collections::BTreeMap::<u64, usize>::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
-        }
-    }
+    let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
         if !rect.contains(pos) {
@@ -626,7 +633,7 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
     match hovered {
         Some(super::WireAction::Delete) => paint_route(painter, rect, camera, target.route.clone(), tokens.error),
         Some(super::WireAction::SelectWire) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
-        Some(super::WireAction::Heal) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
+        Some(super::WireAction::Heal | super::WireAction::CleanUp) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
         Some(super::WireAction::DeleteSegment) => paint_route(painter, rect, camera, leg, tokens.error),
         Some(super::WireAction::Slice) => {
             if let Some(point) = target.split {
