@@ -276,20 +276,21 @@ mod tests {
         let mut session = Session::new(record, false).unwrap();
         // Prepare against the library on disk, as the app does, so file names never collide (#618).
         let on_disk = || super::super::load(&root).unwrap();
-        let first = session.prepare(&catalog, &manifest, 0, false, false).unwrap().in_library(&on_disk());
+        let first = session.prepare(&catalog, &manifest, 0, false, false).unwrap().in_library(&on_disk()).unwrap();
         super::super::publishing::publish(&root, &first).unwrap();
         session.confirm(&first);
         let mut record = session.record().clone();
         let Record::Part(part) = &mut record else { panic!() };
         part.name = "Reviewed physical part".into();
         session.replace(session.revision(), record).unwrap();
-        let second = session.prepare(&catalog, &manifest, 1, false, false).unwrap().in_library(&on_disk());
+        let second = session.prepare(&catalog, &manifest, 1, false, false).unwrap().in_library(&on_disk()).unwrap();
         super::super::publishing::publish(&root, &second).unwrap();
         let unrelated = Session::new(Record::new_part(None).unwrap(), false)
             .unwrap()
             .prepare(&catalog, &manifest, 0, false, false)
             .unwrap()
-            .in_library(&on_disk());
+            .in_library(&on_disk())
+            .unwrap();
         super::super::publishing::publish(&root, &unrelated).unwrap();
         let r = second.reference();
         (temp, root, Key { library: r.library, id: r.id, revision: r.revision, kind: pcbcraft_engine::library::sources::Kind::Part })

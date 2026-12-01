@@ -236,16 +236,16 @@ fn publication_uses_readable_file_names_and_its_own_revision_counter() {
     let mut documents = first.documents().clone();
     documents.insert("library.json".into(), manifest.clone());
     let library = crate::library::sources::NativeSource::load(&documents).unwrap();
-    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
     assert_eq!((next.item().revision, path(&next)), (2, "symbols/atmega8-r2.json".into()));
-    let other = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap().in_library(&library);
+    let other = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap().in_library(&library).unwrap();
     assert_eq!(path(&other), "symbols/atmega8-2-r1.json");
 
     let legacy = format!("symbols/{}-r1.json", first.item().id);
     let text = documents.remove("symbols/atmega8-r1.json").unwrap();
     documents.insert(legacy, text);
     let library = crate::library::sources::NativeSource::load(&documents).unwrap();
-    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
     assert_eq!(path(&next), format!("symbols/{}-r2.json", first.item().id), "existing items keep their stem");
 }
 
@@ -267,7 +267,7 @@ fn reused_stem_skips_a_file_name_held_by_another_item() {
         documents.insert("symbols/widget-r1.json".to_owned(), first.documents().values().next().unwrap().clone());
         documents.insert(held.to_owned(), other.documents().values().next().unwrap().clone());
         let library = crate::library::sources::NativeSource::load(&documents).unwrap();
-        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
         assert_eq!(next.documents().keys().next().unwrap(), "symbols/widget-2-r2.json", "{held}");
     }
 }
@@ -288,7 +288,7 @@ fn reused_stem_checks_the_actual_filename_length() {
     let next_file = |documents: &crate::library::sources::Documents| {
         let source = crate::library::sources::NativeSource::load(documents).unwrap();
         assert!(source.problems().is_empty(), "{:?}", source.problems());
-        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&source);
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&source).unwrap();
         let file = next.documents().keys().next().unwrap();
         assert!(crate::library::sources::is_document_path(file), "{file}");
         file.clone()

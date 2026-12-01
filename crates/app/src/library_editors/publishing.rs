@@ -555,7 +555,7 @@ impl PcbApp {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
                 };
                 // Name the file against disk contents and release the decoded source before writing.
-                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?);
+                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?)?;
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;

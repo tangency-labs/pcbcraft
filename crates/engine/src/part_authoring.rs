@@ -317,12 +317,12 @@ impl Prepared {
     /// Choose the record's file name against the destination's current contents: reuse the stem
     /// of an earlier revision of this record, or add a suffix when another record uses the name
     /// stem (#618). Contents, identity and validation are unchanged.
-    pub fn in_library(mut self, destination: &NativeSource) -> Self {
+    pub fn in_library(mut self, destination: &NativeSource) -> Result<Self, String> {
         let reference = self.published.reference();
         let path =
-            crate::library::file_names::path(Some(destination), self.published.kind(), &reference.id, self.published.name(), reference.revision);
+            crate::library::file_names::path(Some(destination), self.published.kind(), &reference.id, self.published.name(), reference.revision)?;
         self.documents = self.documents.into_values().map(|text| (path.clone(), text)).collect();
-        self
+        Ok(self)
     }
 }
 impl Publication for Prepared {
@@ -370,7 +370,7 @@ pub fn prepare_record(
         Record::Orderable(p) => p.encode()?,
     };
     let reference = published.reference();
-    let path = crate::library::file_names::path(None, published.kind(), &reference.id, published.name(), reference.revision);
+    let path = crate::library::file_names::path(None, published.kind(), &reference.id, published.name(), reference.revision)?;
     let documents = Documents::from([(path, text)]);
     let mut complete = documents.clone();
     complete.insert("library.json".into(), manifest.into());
