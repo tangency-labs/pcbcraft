@@ -3633,7 +3633,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let fp = |session: &mut Session, index| {
+        let fp = |session: &mut Session, index: usize| {
             let id = session.project().unwrap().board.footprints()[index].id;
             let features = session.execute(crate::board::relations::commands::FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
             features["features"]
