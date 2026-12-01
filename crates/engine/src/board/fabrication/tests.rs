@@ -3446,3 +3446,92 @@ fn unresolvable_assembly_layers_fail_the_whole_configured_package() {
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
+
+/// A populated placement without a resolved footprint definition, such as the legacy two-pad
+/// marker, would give its layer a main flash without pins or an outline. A configured package
+/// that selects assembly layers is refused and names the reference; the bare-board files of the
+/// same board and the standalone render are unchanged.
+#[test]
+fn configured_assembly_layers_refuse_a_placed_component_without_a_definition() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+            "pin_1_pad":1,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).gerber_part_layers().unwrap().files.len(), 1, "the standalone render still writes the main flash");
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Manufacturing parses a whole package under one shared mark budget. A configured package that
+/// selects assembly layers is read back through that reader before anything is returned, so one
+/// it could not open is refused; the bare-board files of the same board export as before.
+#[test]
+fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    // 250 courtyards of radius 11 mm flatten to about 233 chords each, about 58,000 marks a part.
+    let mut s = decorated_aperture_fixture(
+        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        (0, false),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            for index in 0..250_i64 {
+                // Centers stay inside the 100 mm artwork bound of a footprint.
+                let center = p((index % 17 - 8) * 9_000_000, (index / 17 - 7) * 9_000_000);
+                let artwork = Artwork {
+                    purpose: GraphicPurpose::Courtyard,
+                    graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
+                };
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let definition = s.project().unwrap().board.definition_for(s.project().unwrap().board.footprints().first().unwrap()).unwrap();
+    let (library, id, revision_id) = (definition.library.clone(), definition.id.clone(), definition.revision);
+    for index in 0..18 {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let part = s.project().unwrap().components().last().unwrap().id();
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":part,"library":library,"definition":id,"definition_revision":revision_id,
+                "mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let at = p(5_000_000 + (index % 6) * 3_000_000, 5_000_000 + (index / 6) * 10_000_000);
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
+    }
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains("exceeds the review limit"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}

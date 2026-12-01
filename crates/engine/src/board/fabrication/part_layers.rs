@@ -33,15 +33,24 @@ impl BoardView<'_> {
     /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
         let origin = self.placement_origin()?;
-        self.part_layers_in(origin, file_part(&self.project().name), None)
+        self.part_layers_in(origin, file_part(&self.project().name), None, false)
     }
 
     /// Render the assembly layers of this snapshot in one resolved export frame under one file
     /// stem, with the behavior [`Self::gerber_part_layers`] describes. A coordinated export
     /// passes the `.SameCoordinates` identity of its bare-board files so the package review reads
-    /// every member as registered; `None` writes a standalone render without one. Returns why one
-    /// file set cannot be written, such as a reused reference, and then generates nothing.
-    pub(super) fn part_layers_in(self, origin: Resolved, base: String, same_coordinates: Option<&str>) -> Result<Fabrication, String> {
+    /// every member as registered; `None` writes a standalone render without one. With
+    /// `require_definitions`, a placed, populated component without a resolved footprint
+    /// definition refuses the whole set by reference instead of getting a main flash alone.
+    /// Returns why one file set cannot be written, such as a reused reference, and then
+    /// generates nothing.
+    pub(super) fn part_layers_in(
+        self,
+        origin: Resolved,
+        base: String,
+        same_coordinates: Option<&str>,
+        require_definitions: bool,
+    ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
         let frame = origin.frame();
@@ -69,6 +78,11 @@ impl BoardView<'_> {
                 continue;
             }
             let definition = project.board.definition_for(placement);
+            if require_definitions && definition.is_none() {
+                return Err(format!(
+                    "Component {reference} is placed without a footprint definition, so its Gerber X3 assembly layer cannot be generated."
+                ));
+            }
             let (package, manufacturer) = package_metadata(placement, part.and_then(|part| part.part.as_ref()));
             let at = frame.to_output(self.assembly_centroid(placement));
             // Ucamco rev. 2026.05 §5.6.16 defines an IPC-7351B zero, not the library zero.

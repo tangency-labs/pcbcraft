@@ -56,8 +56,12 @@ body and courtyard contours, and omits parts marked do not populate; a side
 without such parts has no file. The switch is additive: the recipe still selects
 at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
 is refused as before. If an assembly layer cannot be generated, for example when
-two placements share a reference, the whole configured package is refused and no
-file is returned. Manufacturing lists the layers as **Top assembly** and
+two placements share a reference or a placed, populated component has no
+footprint definition, the whole configured package is refused and no file is
+returned. The package is also read back through the Manufacturing reader before
+it is returned, so one that reader cannot open, such as a package beyond its
+review budget, is refused the same way. Manufacturing lists the layers as
+**Top assembly** and
 **Bottom assembly** and draws them with the bare-board files.
 
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the

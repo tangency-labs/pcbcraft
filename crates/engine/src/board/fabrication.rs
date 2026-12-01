@@ -698,7 +698,8 @@ impl BoardView<'_> {
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
     /// A configuration that selects assembly layers appends one Gerber X3 component layer per
     /// populated side, in this frame and under the configuration's file stem. When such a layer
-    /// cannot be generated, the whole set is refused and no file is returned.
+    /// cannot be generated, or the Manufacturing reader could not open the package, the whole set
+    /// is refused and no file is returned.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -908,9 +909,16 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id))?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
+            unique_file_names(&mut files, copper_count);
+            // Manufacturing parses a whole package under one shared budget. Read this one back
+            // through that reader before anything is returned, so a package it could not open is
+            // refused here instead of published.
+            review::Package::check_publishable(&files)
+                .map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?;
+        } else {
+            unique_file_names(&mut files, copper_count);
         }
-        unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
