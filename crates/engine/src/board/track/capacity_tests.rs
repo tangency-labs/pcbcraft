@@ -78,6 +78,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
         .map(|k| Via {
             test_points: Default::default(),
             id: Uuid::from_u128(100_000 + k as u128),
+            stitch_group: None,
             locked: false,
             net_assignment: None,
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
@@ -192,6 +193,7 @@ fn board_validation_names_the_track_and_via_limits() {
     let via = |k: usize| Via {
         test_points: Default::default(),
         id: Uuid::from_u128(1 << 64 | k as u128),
+        stitch_group: None,
         locked: false,
         net_assignment: None,
         at: at(0, k as i64 * MM),
@@ -457,6 +459,7 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
     board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
         test_points: Default::default(),
         id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
+        stitch_group: None,
         locked: false,
         at: sparse_point(i, -500),
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,

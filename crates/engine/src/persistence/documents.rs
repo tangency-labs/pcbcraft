@@ -126,6 +126,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+/// Via stitch groups tag vias that belong together so they can be removed as one.
+pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/77";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1125,8 +1127,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_pour_keepouts = board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    if supports_pour_keepouts != board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty())
+    let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT;
+    if !supports_stitch_groups && board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some())) {
+        return Err(format!("board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT}."));
+    }
+    if board.setup.is_none() && board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some())) {
+        return Err("board.json: via stitch groups require a board setup.".into());
+    }
+    let supports_pour_keepouts = supports_stitch_groups || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    let has_pour_keepouts = board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty());
+    if (has_pour_keepouts && !supports_pour_keepouts)
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && !has_pour_keepouts)
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
         return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
@@ -1458,7 +1469,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            STITCH_GROUP_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1470,7 +1482,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            STITCH_GROUP_BOARD_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1953,7 +1966,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = POUR_KEEPOUT_BOARD_FORMAT;
+    const NEWEST: &'static str = STITCH_GROUP_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2215,6 +2228,12 @@ impl DocumentsEncoder {
     #[cfg(test)]
     pub(crate) fn checking_board_definitions(&self) -> bool {
         self.phase == 31 && self.board_checks.phase == 7 && self.board_checks.definition_cursor.is_some()
+    }
+
+    /// Number of board vias checked for copper identities and stitch groups in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_via_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 3).then_some(self.board_checks.index)
     }
 
     /// Number of board footprints checked for pad stacks and write-format selection in phase 31.
@@ -3176,6 +3195,7 @@ struct BoardChecks {
     copper_order: Option<Vec<uuid::Uuid>>,
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    has_stitch_groups: bool,
     has_board_only: bool,
     has_pad_overrides: bool,
 }
@@ -3201,9 +3221,9 @@ impl BoardChecks {
                     }
                     self.advance();
                     if board.arcs.is_empty() && board.teardrops.is_empty() {
-                        // Only arc and teardrop checks use copper identities; do not spend one
-                        // encoder record per track and via collecting none.
-                        self.phase = 7;
+                        // Only arc and teardrop checks use copper identities; skip tracks, and skip
+                        // vias too when none are present to carry stitch groups.
+                        self.phase = if board.vias.is_empty() { 7 } else { 3 };
                     }
                 }
             }
@@ -3218,11 +3238,27 @@ impl BoardChecks {
                 }
             }
             3 => {
+                let needs_copper_ids = !board.arcs.is_empty() || !board.teardrops.is_empty();
                 if let Some(via) = board.vias.get(self.index) {
-                    if !board.arcs.is_empty() || !board.teardrops.is_empty() {
+                    if needs_copper_ids {
                         self.copper_ids.insert(via.id);
                     }
+                    if via.stitch_group.is_some() {
+                        if board.setup.is_none() {
+                            return Err("board.json: via stitch groups require a board setup.".into());
+                        }
+                        self.has_stitch_groups = true;
+                        if !needs_copper_ids {
+                            // Copper identities are unused and the stitch-group format is decided.
+                            self.phase = 7;
+                            self.index = 0;
+                            return Ok(false);
+                        }
+                    }
                     self.index += 1;
+                } else if !needs_copper_ids {
+                    self.phase = 7;
+                    self.index = 0;
                 } else {
                     self.advance();
                 }
@@ -3304,9 +3340,11 @@ impl BoardChecks {
         Ok(false)
     }
 
-    /// Select the board write format from the metered footprint pass without rescanning placements.
+    /// Select the board write format from the metered via and footprint passes without rescanning.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.pour_keepouts.is_empty() {
+        if self.has_stitch_groups {
+            STITCH_GROUP_BOARD_FORMAT
+        } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
         } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT

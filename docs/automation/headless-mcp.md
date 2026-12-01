@@ -153,6 +153,17 @@ unchanged; otherwise the merge is one undo step. A report that would encode to m
 than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or not, so
 the reply always fits the live editor's limit; merge fewer tracks at a time.
 
+`pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
+and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
+UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,
+or takes them out of any group, in one undo step; an unchanged request is a no-op.
+`pcb.remove_stitch_group` takes `board`, `expected_revision` and `group`, and deletes
+every via carrying that group in one undo step, leaving other vias, tracks and
+footprints unchanged. A group no via carries is `not_found`. Locked vias refuse a
+group change and a removal that would delete them. `project.boards[].vias[]` reports
+`stitch_group` when a via has one. Copies and pastes leave the group behind. Both
+commands return `unavailable` while the board stores arcs or teardrops.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position or a pad
 that would join two nets. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and

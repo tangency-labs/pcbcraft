@@ -1,0 +1,11 @@
+# Stitch groups
+
+A stitch group records which vias were placed together, so they can be removed
+together later. `pcb.set_via_stitch_group` puts addressed vias into one group (a
+UUID the caller chooses) or takes them out with `clear: true`;
+`pcb.remove_stitch_group` deletes every via of one group in one undo step and leaves
+all other copper alone. The group is saved with each via in `pcbcraft-board/77`
+(boards without stitch groups keep their existing format). Copies and pastes leave
+it behind, and locked vias refuse group changes. While the board stores circular
+copper or teardrops, both commands are unavailable, as other via edits are. There
+is no editor control for stitch groups yet; use the commands.

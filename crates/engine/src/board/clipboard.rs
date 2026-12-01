@@ -379,7 +379,8 @@ impl BoardFragment {
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
-        let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
+        // Stitch groups name vias on their own board; a copy starts outside any group.
+        let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).map(|v| Via { stitch_group: None, ..v.clone() }).collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
@@ -450,7 +451,7 @@ impl BoardFragment {
 
     /// Decode untrusted bounded text, using native schematic codecs and the existing physical
     /// geometry validators before any destination is addressed or any identity is allocated.
-    /// Footprint lock intent has no clipboard envelope yet and is refused without adoption.
+    /// Refuse footprint lock intent and via stitch groups, which are not part of the clipboard format.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > crate::clipboard::MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -459,6 +460,9 @@ impl BoardFragment {
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft board fragment."))?;
         if envelope.footprints.iter().any(|footprint| footprint.locked) {
             return Err(invalid("footprint locks are not supported by the board clipboard format"));
+        }
+        if envelope.vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("via stitch groups are not supported by the board clipboard format"));
         }
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
@@ -876,6 +880,7 @@ impl BoardFragment {
             let mut copy = source.clone();
             copy.id = crate::fresh_id()?;
             copy.test_points = Default::default();
+            copy.stitch_group = None;
             copy.at = crate::clipboard::transformed(source.at, self.anchor, at, options.items.quarter_turns)?;
             selected.vias.insert(copy.id);
             Arc::make_mut(&mut next.board).vias.push(copy);

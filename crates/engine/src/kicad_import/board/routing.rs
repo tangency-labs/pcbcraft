@@ -95,6 +95,7 @@ pub(super) fn import<'a>(
                     drill_nm: *drill_nm,
                     net_assignment: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 };
                 via.validate().map_err(|why| bad(&why))?;
                 vias.push(via);
