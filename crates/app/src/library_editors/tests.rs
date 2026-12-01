@@ -966,6 +966,45 @@ fn unfocused_host_does_not_cancel_another_windows_definition_tool() {
     assert!(matches!(app.library_editors.documents[&document].tool, canvas::Tool::Draw { start: Some(_), .. }));
 }
 
+/// New Window gives each copied definition pane its own source pane's camera. A pane that is not
+/// the bound one keeps its retained presentation instead of starting from the bound pane's
+/// camera, and both source panes are left as they were.
+#[test]
+fn new_window_copies_each_definition_panes_own_camera() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let document = app.library_editors.active.unwrap();
+    let root = app.views.active.id();
+    let second = app.views.open_beside(root).unwrap();
+    let navigate = |app: &mut PcbApp, zoom: f32, at: pcbcraft_engine::schematic::Point| {
+        let camera = &mut app.library_editors.documents.get_mut(&document).unwrap().camera;
+        camera.set_zoom(zoom);
+        camera.center_on(at);
+    };
+    app.bind_library_view(root);
+    navigate(&mut app, 2.0, pcbcraft_engine::schematic::Point { x_nm: 2_540_000, y_nm: 0 });
+    app.bind_library_view(second);
+    navigate(&mut app, 4.0, pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 5_080_000 });
+    let saved = |app: &PcbApp, view: crate::ViewId| app.library_editors.view_camera(document, view).unwrap().saved_state();
+    let (first, retained) = (saved(&app, root), saved(&app, second));
+    assert_ne!(first, retained, "the two panes start on different cameras");
+
+    app.apply_view_action(&Context::default(), root, crate::editor_windows::ViewAction::NewWindow);
+    let host = app.views.hosts.keys().copied().max().unwrap();
+    let mut panes = app.views.hosts[&crate::editor_layout::HostId::ROOT].layout.views();
+    panes.extend(app.views.hosts[&host].layout.views());
+    assert_eq!(panes.len(), 4, "the new window copies both panes");
+    // Every placed pane binds again on the next frame, in host order.
+    for view in &panes {
+        app.bind_library_view(*view);
+    }
+    let copies = &panes[2..];
+    assert_eq!(saved(&app, copies[0]), first, "the copy of the unbound pane keeps that pane's camera");
+    assert_eq!(saved(&app, copies[1]), retained, "the copy of the bound pane keeps the bound camera");
+    assert_eq!(saved(&app, root), first, "the source panes are unchanged");
+    assert_eq!(saved(&app, second), retained);
+}
+
 /// A live runtime view can have switched to another definition. Review must restore the
 /// requested document's pending fields, rather than trusting that old view ID alone.
 #[test]

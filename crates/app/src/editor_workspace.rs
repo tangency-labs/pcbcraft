@@ -324,8 +324,9 @@ impl EditorViews {
     /// one, with its own document, workspace and cameras, so later navigation in either window
     /// leaves the other unchanged. The source window keeps every view and its focus; the startup
     /// spare is a seeding slot, not a parked pane, and is not copied. An unknown view, a layout
-    /// reference that cannot be copied or an exhausted view or host ID changes nothing.
-    pub(super) fn open_window_like(&mut self, source: ViewId) -> Option<HostId> {
+    /// reference that cannot be copied or an exhausted view or host ID changes nothing. Returns
+    /// the new host with each copy paired with its source view in stable screen order.
+    pub(super) fn open_window_like(&mut self, source: ViewId) -> Option<(HostId, Vec<(ViewId, ViewId)>)> {
         let owner = self.owner(source)?;
         let host = self.hosts.get(&owner)?;
         // Members in stable screen order, so each copy takes its source's index in the saved tree.
@@ -364,7 +365,7 @@ impl EditorViews {
         self.next_host = next_host;
         self.hosts.insert(new, host);
         self.suspend();
-        Some(new)
+        Some((new, copies.into_iter().zip(ids).collect()))
     }
 
     /// Remove a placement and collapse only its branch. The caller retains or removes the view.

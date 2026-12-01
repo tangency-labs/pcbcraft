@@ -55,6 +55,30 @@ impl Presentation {
             error: None,
         }
     }
+    /// Start a copied pane from this pane's retained navigation and panel choices, as
+    /// [`Self::fresh`] does from the bound pane. Selection and unapplied fields stay with the
+    /// source, whose camera is only read.
+    fn copied(&self) -> Self {
+        Self {
+            selected: None,
+            selection: Default::default(),
+            prototype: self.prototype.clone(),
+            drawing_purpose: self.drawing_purpose,
+            drawing_stroke_nm: self.drawing_stroke_nm,
+            drawing_fill: self.drawing_fill,
+            array_requested: false,
+            courtyard_requested: false,
+            details_requested: false,
+            show_courtyard: self.show_courtyard,
+            selected_vertex: None,
+            draft: None,
+            camera: self.camera.clone().fork_navigation(),
+            collapsed: self.collapsed,
+            tool: canvas::Tool::Select,
+            ribbon_tab: self.ribbon_tab,
+            error: None,
+        }
+    }
     /// Only presentation exchanges render slots; the definition's session/history never moves.
     fn swap(&mut self, doc: &mut Document) {
         std::mem::swap(&mut self.selected, &mut doc.selected);
@@ -267,6 +291,25 @@ impl PcbApp {
             .any(|other| other != view && self.views.view(other).is_some_and(|v| v.definition == Some(id)));
         self.library_editors.documents.get_mut(&id)?.bind_view(view, simultaneous);
         Some(id)
+    }
+
+    /// Start each copied definition pane from its own source pane, so a window opened like
+    /// another does not put every definition pane on whichever pane is bound when it first
+    /// renders. A copy of the bound pane takes the bound camera, as any new view of the document
+    /// does; a copy of another pane takes that pane's retained navigation and panel choices.
+    /// Selection and unapplied fields are not copied, and no source pane's presentation moves.
+    pub(crate) fn seed_copied_library_views(&mut self, copies: &[(ViewId, ViewId)]) {
+        for (copy, source) in copies {
+            let Some(definition) = self.views.view(*source).and_then(|view| view.definition) else { continue };
+            let Some(doc) = self.library_editors.documents.get_mut(&definition) else { continue };
+            let presentation = match doc.bound_view {
+                Some(bound) if bound == *source => Some(Presentation::fresh(doc)),
+                _ => doc.presentations.get(source).map(Presentation::copied),
+            };
+            if let Some(presentation) = presentation {
+                doc.presentations.insert(*copy, presentation);
+            }
+        }
     }
     /// Commit a dialog edit to its originating pane and retire status messages on a revision change.
     pub(super) fn apply_library_pane_edit(&mut self, view: ViewId, document: u64, revision: u64, action: Action) -> Result<(), String> {

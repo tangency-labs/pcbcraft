@@ -321,7 +321,9 @@ impl PcbApp {
             }
             ViewAction::Workspace { workspace, placement } => self.apply_workspace(id, workspace, placement),
             ViewAction::NewWindow => {
-                self.views.open_window_like(id);
+                if let Some((_, copies)) = self.views.open_window_like(id) {
+                    self.seed_copied_library_views(&copies);
+                }
             }
             ViewAction::OpenWindow => {
                 self.views.open_window(id);
