@@ -697,16 +697,19 @@ impl Document {
         navigation: Navigation,
         grid: (u8, pcbcraft_chrome::grid::Style),
         active: bool,
+        properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
             authoring::Region::Browser => self.browser(ui),
             authoring::Region::Properties => {
-                self.properties(ui, false);
-                let view = self.bound_view.map_or(0, |view| view.0);
-                expanded =
-                    pcbcraft_chrome::controls::named_button(ui, true, "More properties…", format!("definition_properties:{view}:more")).clicked();
+                let mut draw = |ui: &mut Ui| {
+                    self.properties(ui, false);
+                    let view = self.bound_view.map_or(0, |view| view.0);
+                    pcbcraft_chrome::controls::named_button(ui, true, "More properties…", format!("definition_properties:{view}:more")).clicked()
+                };
+                expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
             authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
         });

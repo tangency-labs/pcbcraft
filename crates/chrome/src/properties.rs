@@ -538,13 +538,13 @@ pub fn named_tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[
             }
         }
     } else {
-        let dropdown =
-            crate::controls::Choice::from_id_salt(scope).selected_text(labels.get(selected).copied().unwrap_or_default()).show_ui(ui, |ui| {
-                for (index, (label, handle)) in labels.iter().zip(&handles).enumerate() {
-                    let option = ui.selectable_value(&mut selected, index, *label);
-                    crate::automation::publish(ui, &option, handle);
-                }
-            });
+        let current_label = solidcraft_ui_text::tr_label(labels.get(selected).copied().unwrap_or_default());
+        let dropdown = crate::controls::Choice::from_id_salt(scope).selected_text(current_label).show_ui(ui, |ui| {
+            for (index, (label, handle)) in labels.iter().zip(&handles).enumerate() {
+                let option = ui.selectable_value(&mut selected, index, solidcraft_ui_text::tr_label(label));
+                crate::automation::publish(ui, &option, handle);
+            }
+        });
         crate::automation::publish(ui, &dropdown.response, scope);
     }
     if let Some((option, _, _)) = options.get(selected) {

@@ -195,7 +195,7 @@ impl Editor {
                         let scope = format!("catalog:filter:parameter:{}:{}", self.category, parameter.field);
                         settings::row(ui, name, |ui| {
                             ui.vertical(|ui| {
-                                draft.show_presence_controls(ui, name, "Present", Some(&scope));
+                                draft.show_presence_controls(ui, name, "Present", &scope);
                                 let response = controls::button(ui, "Remove parameter");
                                 automation::publish(ui, &response, format!("{scope}:remove"));
                                 if response.clicked() {

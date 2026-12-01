@@ -140,8 +140,10 @@ impl PcbApp {
                     if let Some(draft) = edit.drafts.get_mut(id) {
                         ui.push_id(id, |ui| {
                             let fixed = edit.selection.resolved.definition.fixed_parameters.contains_key(id);
+                            let scope = format!("native_part_properties:{}:{}:requirement:{id}", edit.source.view().0, edit.component);
                             ui.add_enabled_ui(!fixed, |ui| {
-                                draft.show(ui, &if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() })
+                                let label = if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() };
+                                draft.show(ui, &label, &scope);
                             });
                         });
                     }

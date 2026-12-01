@@ -1652,6 +1652,12 @@ fn named_definition_properties_edit_a_definition() {
         click_handle(&mut h, &apply);
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
         assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Named symbol"));
+        click_handle(&mut h, &format!("definition_properties:{view}:more"));
+        let name = format!("{base}:field:name");
+        let modal_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
+        assert_eq!(modal_targets["handles"].as_array().unwrap().len(), 1);
+        click_handle(&mut h, &name);
+        click_handle(&mut h, &format!("definition_properties:{view}:close"));
     }
 }
 
@@ -1977,6 +1983,17 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
         command(&mut h, "ui.key", json!({"window":0,"key":"Y","modifiers":{"command":true}})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
+        if !compact && width == 1600. {
+            let component = h.state().session.project().unwrap().components().find(|component| component.part.is_some()).unwrap().id().to_owned();
+            let scope = format!("native_part_properties:{view}:{component}:requirement:pcbcraft:resistance");
+            h.state_mut().begin_native_part_properties(component);
+            h.run();
+            click_handle(&mut h, &format!("{scope}:operator"));
+            click_handle(&mut h, &format!("{scope}:operator:exact"));
+            click_handle(&mut h, &format!("{scope}:value:0"));
+            click_handle(&mut h, "native_part_selection:cancel");
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
+        }
     }
 }
 

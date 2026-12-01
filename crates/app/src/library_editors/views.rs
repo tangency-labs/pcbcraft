@@ -387,12 +387,14 @@ impl PcbApp {
         let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.part_drawing_actions(ui, id);
         ui.spacing_mut().item_spacing.y = spacing;
+        let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
-        let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, panel)).inner;
+        let expanded =
+            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
         // A canvas or property edit that succeeded in this pane is the user's next action, so it
         // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
         let edited = doc.session.revision() != revision;

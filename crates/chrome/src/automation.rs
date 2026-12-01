@@ -42,6 +42,15 @@ pub fn begin(ctx: &Context, enabled: bool) {
     });
 }
 
+/// Draw a background surface whose controls are represented by an active modal.
+pub fn without_targets<R>(ctx: &Context, draw: impl FnOnce() -> R) -> R {
+    let key = collection_key(ctx);
+    let saved = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Option<Vec<Target>>>(key)));
+    let result = draw();
+    ctx.data_mut(|data| data.insert_temp(key, saved));
+    result
+}
+
 /// Publish an explicit interaction name through the shared registry. Invisible sizing passes
 /// and fully clipped controls have no target; duplicates are retained for ambiguity checks.
 pub fn publish(ui: &Ui, response: &Response, name: impl Into<String>) {

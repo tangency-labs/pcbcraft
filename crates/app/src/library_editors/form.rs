@@ -730,8 +730,9 @@ mod pad_type_tests {
         draft.numbers.insert(".pad.width_nm".into(), ("1".into(), "2.4 mm".into()));
         draft.numbers.insert(".pad.height_nm".into(), ("1".into(), "1.8 mm".into()));
         draft.numbers.insert(".pad.rotation".into(), ("0".into(), "invalid angle".into()));
-        let mut h =
-            Harness::builder().with_size(egui::vec2(900., 700.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 700.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
         h.get_by_role_and_label(egui::Role::ComboBox, "Copper land").click();
         h.run();
         h.get_by_label("Custom").click();

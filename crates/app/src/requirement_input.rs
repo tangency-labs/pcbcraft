@@ -48,16 +48,12 @@ impl Draft {
         Ok(Some(requirement))
     }
     /// Operators and values are independent controls, retaining incomplete ranges and allowed sets.
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, name: &str) {
-        self.show_presence(ui, name, "Unspecified");
-    }
-    /// Reuse the same typed controls with a caller-owned label for the absence of a comparison.
-    pub(crate) fn show_presence(&mut self, ui: &mut egui::Ui, name: &str, none_label: &str) {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, name: &str, scope: &str) {
         ui.label(name);
-        self.show_presence_controls(ui, name, none_label, None);
+        self.show_presence_controls(ui, name, "Unspecified", scope);
     }
     /// Draw comparison controls when the containing form already supplies the field label.
-    pub(crate) fn show_presence_controls(&mut self, ui: &mut egui::Ui, name: &str, none_label: &str, scope: Option<&str>) {
+    pub(crate) fn show_presence_controls(&mut self, ui: &mut egui::Ui, name: &str, none_label: &str, scope: &str) {
         let response = egui::ComboBox::from_id_salt("requirement_operator")
             .selected_text(match self.operator {
                 Operator::Unspecified => none_label,
@@ -77,17 +73,13 @@ impl Draft {
                     (Operator::OneOf, "one_of", "One of"),
                 ] {
                     let response = ui.selectable_value(&mut self.operator, operator, label);
-                    if let Some(scope) = scope {
-                        automation::publish(ui, &response, format!("{scope}:operator:{key}"));
-                    }
+                    automation::publish(ui, &response, format!("{scope}:operator:{key}"));
                 }
             })
             .response;
         pcbcraft_chrome::shell::keep_dropdown_above(ui, &response);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name));
-        if let Some(scope) = scope {
-            automation::publish(ui, &response, format!("{scope}:operator"));
-        }
+        automation::publish(ui, &response, format!("{scope}:operator"));
         let count = if self.operator == Operator::Range { 2 } else { 1 };
         while self.values.len() < count {
             self.values.push(String::new());
@@ -110,16 +102,14 @@ impl Draft {
                 _ => "value".into(),
             };
             let label = format!("{name} {suffix}");
-            let handle = scope.map(|scope| format!("{scope}:value:{index}"));
+            let handle = format!("{scope}:value:{index}");
             if self.operator == Operator::OneOf && count > 1 {
-                if properties::text_action(ui, &label, value, "Remove", handle.as_deref()) {
+                if properties::text_action(ui, &label, value, "Remove", Some(&handle)) {
                     remove = Some(index);
                 }
             } else {
                 let response = properties::text(ui, &label, value);
-                if let Some(handle) = handle {
-                    automation::publish(ui, &response, handle);
-                }
+                automation::publish(ui, &response, handle);
             }
         }
         if let Some(index) = remove {
@@ -128,9 +118,7 @@ impl Draft {
         if self.operator == Operator::OneOf {
             let enabled = self.values.len() < 64;
             let response = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add allowed value");
-            if let Some(scope) = scope {
-                automation::publish_enabled(ui, &response, format!("{scope}:add_value"), enabled);
-            }
+            automation::publish_enabled(ui, &response, format!("{scope}:add_value"), enabled);
             if response.clicked() {
                 self.values.push(String::new());
             }
