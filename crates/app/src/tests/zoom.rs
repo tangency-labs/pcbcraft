@@ -427,4 +427,47 @@ fn zoom_to_selection_fits_a_long_label_name_and_a_sheet_symbol() {
     let drawn = egui::Rect::from_two_pos(camera.screen(block.at, canvas), camera.screen(far, canvas));
     assert!(canvas.contains_rect(drawn), "{drawn:?} inside {canvas:?}");
     assert!(drawn.width() > canvas.width() / 4.0 || drawn.height() > canvas.height() / 4.0, "the sheet symbol fills the view: {drawn:?}");
+    let titled = crate::hierarchy::bounds(&h.ctx.debug_painter(), &sheet, camera, canvas, crate::hierarchy::Kind::Sheet, block.id);
+    assert!(titled.top() < drawn.top() - 1.0, "the title above the box is part of the frame: {titled:?} over {drawn:?}");
+    assert!(canvas.contains_rect(titled), "{titled:?} inside {canvas:?}");
+}
+
+/// A hierarchical label is framed with its name at any zoom. Its name is hidden when zoomed far
+/// out, and a 200-character name only fits a narrow view at such a zoom: the frame must then
+/// settle on the name's extent instead of zooming back in on the marker and cutting the name off.
+#[test]
+fn zoom_to_selection_keeps_a_long_hierarchical_label_name_in_view() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"name":"Zoom"}));
+    let revision = app.session.revision();
+    let name = "N".repeat(200);
+    app.run(pcbcraft_engine::hierarchy::ADD_LABEL, &json!({"name":name,"direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(700.0, 700.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    let sheet = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let label = sheet.hierarchical_labels()[0].id;
+    let extent = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let camera = &h.state().views.active.camera;
+        (canvas, crate::hierarchy::bounds(&h.ctx.debug_painter(), &sheet, camera, canvas, crate::hierarchy::Kind::Label, label))
+    };
+    // The extent includes the name where it is hidden too, and scales with the zoom.
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    let shown = extent(&h).1.width();
+    h.state_mut().views.active.camera.set_zoom(0.1);
+    let hidden = extent(&h).1.width();
+    assert!((hidden - shown / 10.0).abs() < shown / 200.0, "{hidden} is a tenth of {shown}");
+    for start in [0.1, 1.0, 8.0] {
+        h.state_mut().views.active.camera.set_zoom(start);
+        h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Label, label));
+        h.run();
+        h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap();
+        h.run();
+        let (canvas, name) = extent(&h);
+        assert!(canvas.contains_rect(name), "from {start}: {name:?} inside {canvas:?}");
+        assert!(name.width() > canvas.width() / 4.0, "from {start}: the name fills the view: {name:?}");
+    }
 }

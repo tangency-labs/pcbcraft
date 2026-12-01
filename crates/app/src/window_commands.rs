@@ -131,7 +131,8 @@ impl PcbApp {
         } else {
             let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
-            // Names are drawn only above a zoom threshold, so measure again at the framed zoom.
+            // Net label names are measured as drawn and appear only above a zoom threshold, so
+            // measure again at the framed zoom. Hierarchy extents already include their text.
             (0..2).all(|_| {
                 let camera = &view.camera;
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
