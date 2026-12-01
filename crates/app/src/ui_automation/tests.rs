@@ -1227,6 +1227,67 @@ fn named_footprint_properties_apply_one_edit() {
     }
 }
 
+/// Named copper fields retire with their selection and retain the ordinary lock and edit guards.
+#[test]
+fn named_copper_properties_follow_the_current_selection() {
+    use pcbcraft_engine::{ADD_TRACKS, INITIALIZE_BOARD_SETUP, schematic::Point};
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let top = session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        for y_nm in [2_540_000, 5_080_000] {
+            let points = [Point { x_nm: 2_540_000, y_nm }, Point { x_nm: 7_620_000, y_nm }];
+            session.apply(ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":points,"expected_revision":session.revision()})).unwrap();
+        }
+        let track_ids: Vec<_> = session.project().unwrap().boards().next().unwrap().tracks().iter().map(|track| track.id).collect();
+        let view = h.state().views.active.id().0;
+        let prefix = format!("copper_properties:{view}:");
+        let width_handle = |h: &mut Harness<'_, PcbApp>| {
+            let targets = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+            targets["handles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|target| target["name"].as_str())
+                .find(|name| name.ends_with(":width"))
+                .unwrap()
+                .to_owned()
+        };
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [track_ids[0]].into();
+        h.run();
+        let old_width = width_handle(&mut h);
+        h.state_mut().views.active.board.tracks.selected = [track_ids[1]].into();
+        h.run();
+
+        let width = width_handle(&mut h);
+        assert_ne!(old_width, width);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":old_width})).is_err());
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &width);
+        command(&mut h, "ui.text", json!({"window":0,"text":"0.4 mm"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        let tracks = h.state().session.project().unwrap().boards().next().unwrap().tracks();
+        assert_eq!(tracks.iter().map(|track| track.width_nm).collect::<Vec<_>>(), [250_000, 400_000]);
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        let scope = width.strip_suffix(":width").unwrap();
+        click_handle(&mut h, &format!("{scope}:lock"));
+        click_handle(&mut h, &format!("{scope}:lock:locked"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).unwrap_err().contains("disabled"));
+        assert_eq!(h.state().session.revision(), revision + 2);
+    }
+}
+
 /// A registered native library part reaches the canvas through ordinary catalog controls,
 /// retaining package/MPN identity, one-step Undo/Redo and normal native persistence.
 #[test]

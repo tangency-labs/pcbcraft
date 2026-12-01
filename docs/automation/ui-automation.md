@@ -125,7 +125,16 @@ The footprint Properties modal uses
 `rotation`, `side`, `apply`, and `cancel`. After opening `side`, choose
 `side:top` or `side:bottom`. The pad Properties modal uses
 `pad_properties:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER` for its `apply` and
-`cancel` actions.
+`cancel` actions. The inline footprint inspector uses
+`footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
+`silkscreen`.
+
+Selected tracks and vias expose the editable fields under
+`copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
+key with `ui.handles` and keep it opaque. Fields include `width`,
+`via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
+`lock:locked` and `lock:unlocked`. After changing the selection, discover
+its handles again.
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after

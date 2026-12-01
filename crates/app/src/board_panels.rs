@@ -232,7 +232,13 @@ impl PcbApp {
                         property(ui, "Board", target.name());
                         property(ui, "Footprint", &footprint.definition);
                         ui.label("Silkscreen");
-                        if ui.button("Edit silkscreen text").clicked() {
+                        let silkscreen = ui.button("Edit silkscreen text");
+                        pcbcraft_chrome::automation::publish(
+                            ui,
+                            &silkscreen,
+                            format!("footprint_transform:{}:{}:silkscreen", view_id.0, footprint.id),
+                        );
+                        if silkscreen.clicked() {
                             reference_pick = Some(footprint.id.clone());
                         }
                         ui.end_row();
