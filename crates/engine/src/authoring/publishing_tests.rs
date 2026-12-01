@@ -248,3 +248,26 @@ fn publication_uses_readable_file_names_and_its_own_revision_counter() {
     let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
     assert_eq!(path(&next), format!("symbols/{}-r2.json", first.item().id), "existing items keep their stem");
 }
+
+/// A reused stem whose next file name already belongs to another item falls back to a free
+/// suffixed stem, ignoring case, so both existing files are kept (#618 review).
+#[test]
+fn reused_stem_skips_a_file_name_held_by_another_item() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.name = name.into();
+        Arc::new(item)
+    };
+    let first = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    let other = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    for held in ["symbols/widget-r2.json", "symbols/Widget-R2.json"] {
+        let mut documents = std::collections::BTreeMap::new();
+        documents.insert("library.json".to_owned(), manifest.clone());
+        documents.insert("symbols/widget-r1.json".to_owned(), first.documents().values().next().unwrap().clone());
+        documents.insert(held.to_owned(), other.documents().values().next().unwrap().clone());
+        let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library);
+        assert_eq!(next.documents().keys().next().unwrap(), "symbols/widget-2-r2.json", "{held}");
+    }
+}
