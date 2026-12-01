@@ -370,3 +370,45 @@ fn wide_pin_sheet(placements: usize) -> String {
          (symbol \"WIDE_1_1\"\n{pins})))\n{symbols}(sheet_instances (path \"/\" (page \"1\")))\n)\n"
     )
 }
+
+/// A legacy label is painted when its ink reaches the canvas but its anchor and the pin are
+/// outside even the expanded culling rectangle. Below the text zoom cutoff it stays culled.
+#[test]
+fn legacy_label_ink_keeps_the_symbol_drawn_at_the_canvas_edge() {
+    let label = "M".repeat(16);
+    let definition = pcbcraft_engine::library::parse_symbol(
+        &json!({
+            "format": "pcbcraft-symbol/2", "id": "legacy-label", "revision": 1,
+            "name": "Legacy label", "reference_prefix": "U", "default_value": "Legacy",
+            "terminals": [{"id":"1","electrical_type":"passive"}],
+            "units": [{"id":"main","pins":[{"terminal":"1","at_nm":[-6 * GRID_NM,0]}],
+                       "drawing":[{"type":"text","at_nm":[-6 * GRID_NM,0],"text":label,"align":"start"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let symbol = SymbolPlacement::preview(Arc::new(definition), 0, Default::default());
+    let mut session = Session::default();
+    session.execute("project.new", &json!({"name":"Legacy label culling"})).unwrap();
+    let project = session.snapshot().unwrap();
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::fonts::install(&ctx);
+    let step = theme::SCHEMATIC_GRID_SPACING;
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 200.));
+    let visible = rect.expand((step * 5.).max(theme::SCHEMATIC_FIT_MARGIN));
+    let center = pos2(2., rect.center().y);
+    assert!(center.x + grid_bounds(symbol.unit_definition(), 0, false).right() * step < visible.left());
+
+    for _ in 0..2 {
+        ctx.begin_pass(egui::RawInput::default());
+        let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(rect);
+        let graphics = visible_symbol_graphics(&ctx, &project, &symbol, center, visible, step).expect("label ink reaches the canvas");
+        paint_symbol(&painter, graphics, center, step, 0, false, Stroke::new(1., egui::Color32::WHITE), egui::Color32::BLACK);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text)
+            if text.galley.job.text == label && text.visual_bounding_rect().intersects(rect))));
+    }
+    let hidden_step = theme::SCHEMATIC_MIN_GRID_SPACING * 0.5;
+    assert!(visible_symbol_graphics(&ctx, &project, &symbol, pos2(-100., center.y), visible, hidden_step).is_none());
+}

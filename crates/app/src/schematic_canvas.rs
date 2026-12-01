@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) mod fields;
 mod overlaps;
@@ -1632,12 +1632,9 @@ fn paint_symbol(
     }
 }
 
-/// Project current pin labels only when this placement passes the canvas's normal culling:
-/// its drawn bounds (body, pins and alternate pin labels, turned and mirrored as placed, `step` points per
-/// grid unit around the on-screen origin `center`) must reach `visible`. Testing the origin alone
-/// would hide a symbol taller than the view while only its far end is on screen. Each unit's
-/// bounds are measured once and kept in `ctx` while a frame uses them, so rejecting an off-screen
-/// placement builds no graphics.
+/// Project the placed symbol's graphics when either its native ink or its legacy canvas
+/// lettering reaches the expanded viewport. Off-screen placements reuse unit geometry and
+/// text measurements rather than regenerating their drawings.
 pub(super) fn visible_symbol_graphics(
     ctx: &egui::Context,
     project: &Project,
@@ -1647,10 +1644,56 @@ pub(super) fn visible_symbol_graphics(
     step: f32,
 ) -> Option<Vec<Shape>> {
     let key = UnitKey(&symbol.definition, symbol.unit_definition());
-    let unturned = ctx.memory_mut(|memory| memory.caches.cache::<egui::cache::FrameCache<UnitBounds, UnitBoundsComputer>>().get(key).0);
+    let (unturned, legacy_text) = ctx.memory_mut(|memory| {
+        let bounds = memory.caches.cache::<egui::cache::FrameCache<UnitBounds, UnitBoundsComputer>>().get(key);
+        (bounds.0, bounds.1)
+    });
     let bounds = turn_rect(unturned, symbol.turns(), symbol.is_mirrored());
     let drawn = Rect::from_min_max(center + bounds.min.to_vec2() * step, center + bounds.max.to_vec2() * step);
-    visible.intersects(drawn).then(|| project.symbol_graphics(symbol))
+    let reaches_view = drawn.intersects(visible)
+        || legacy_text && drawing_text_font(step).is_some_and(|font| legacy_text_reaches(ctx, key, symbol, center, visible, step, font));
+    reaches_view.then(|| project.symbol_graphics(symbol))
+}
+
+/// Check legacy screen-font text with the same font, scale and alignment as the painter.
+/// The layout cache is keyed by unit, font size and DPI, which may differ across views.
+fn legacy_text_reaches(
+    ctx: &egui::Context,
+    key: UnitKey<'_>,
+    symbol: &SymbolPlacement,
+    center: Pos2,
+    visible: Rect,
+    step: f32,
+    font: FontId,
+) -> bool {
+    let pixels_per_point = ctx.pixels_per_point().to_bits();
+    let slot = ctx.memory_mut(|memory| {
+        Arc::clone(
+            &memory
+                .caches
+                .cache::<egui::cache::FrameCache<LegacyTextLayout, LegacyTextComputer>>()
+                .get((key, font.size.to_bits(), pixels_per_point))
+                .0,
+        )
+    });
+    // Layout uses the context's fonts, so initialize only after releasing the egui memory lock.
+    let labels = slot.get_or_init(|| {
+        let painter = ctx.debug_painter();
+        key.1
+            .drawing
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(at, text, align) = shape else { return None };
+                let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(&painter, text.clone(), font.clone(), egui::Color32::WHITE);
+                Some((grid_pos(*at), *align, galley.size()))
+            })
+            .collect()
+    });
+    labels.iter().any(|&(at, align, size)| {
+        let (turns, mirrored) = (symbol.turns(), symbol.is_mirrored());
+        let (x, y) = turn(at.x, at.y, turns, mirrored);
+        text_anchor(align, turns, mirrored).anchor_size(center + vec2(x, y) * step, size).intersects(visible)
+    })
 }
 
 /// Extend the default ink bounds to cover all selectable pin names on this unit. Pin
@@ -1691,15 +1734,28 @@ impl std::hash::Hash for UnitKey<'_> {
     }
 }
 
-/// A unit's [`unit_culling_bounds`] and the definition that owns the unit.
-type UnitBounds = (Rect, Arc<SymbolDefinition>);
+/// A unit's geometry, whether its drawing includes legacy text, and the owning definition.
+type UnitBounds = (Rect, bool, Arc<SymbolDefinition>);
 
 #[derive(Default)]
 struct UnitBoundsComputer;
 
 impl egui::cache::ComputerMut<UnitKey<'_>, UnitBounds> for UnitBoundsComputer {
     fn compute(&mut self, UnitKey(definition, unit): UnitKey<'_>) -> UnitBounds {
-        (unit_culling_bounds(unit), Arc::clone(definition))
+        (unit_culling_bounds(unit), unit.drawing.iter().any(|shape| matches!(shape, Shape::Text(..))), Arc::clone(definition))
+    }
+}
+
+/// Legacy text anchors, alignment and measured logical sizes, with the definition held alive
+/// for the lifetime of the cache entry.
+type LegacyTextLayout = (Arc<OnceLock<Vec<(Pos2, TextAlign, Vec2)>>>, Arc<SymbolDefinition>);
+
+#[derive(Default)]
+struct LegacyTextComputer;
+
+impl egui::cache::ComputerMut<(UnitKey<'_>, u32, u32), LegacyTextLayout> for LegacyTextComputer {
+    fn compute(&mut self, (UnitKey(definition, _), _, _): (UnitKey<'_>, u32, u32)) -> LegacyTextLayout {
+        (Arc::new(OnceLock::new()), Arc::clone(definition))
     }
 }
 
