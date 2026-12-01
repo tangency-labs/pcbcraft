@@ -1014,6 +1014,102 @@ fn named_routing_sizes_use_presets_and_custom_dimensions() {
     }
 }
 
+/// Filter the actual chooser, find the original net address again, and stage placement intent.
+#[test]
+fn named_via_net_search_uses_electrical_identity() {
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (700., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+        );
+        assert!(h.state().message.is_none());
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0,"expected_revision":revision}));
+        assert!(h.state().message.is_none());
+        h.run();
+        let before = h.state().session.inspect();
+        click_handle(&mut h, "tab:Layout");
+        click_handle(&mut h, "toolbar:Route:Via");
+        let (_, _, choices) = h.state().views.active.board.tracks.via_choices.as_ref().unwrap();
+        let expected = choices.iter().find(|choice| choice.label == "GND").unwrap();
+        let handle = format!("via_net:net:{}", expected.key());
+        let target = expected.target.clone();
+
+        click_handle(&mut h, "field:Via placement net");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok());
+        click_handle(&mut h, "via_net:search");
+        command(&mut h, "ui.text", json!({"window":0,"text":"unmatched"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Use net"})).unwrap_err().contains("disabled"));
+
+        command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.text", json!({"window":0,"text":"GND"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &handle);
+        click_handle(&mut h, "button:Use net");
+        assert_eq!(h.state().views.active.board.tracks.via_target.as_ref(), Some(&target));
+        assert_eq!(h.state().session.inspect(), before);
+    }
+}
+
+/// Zone fields follow the selected object id. A scalar edit authors one undoable transaction.
+#[test]
+fn named_zone_priority_edits_the_selected_zone() {
+    use pcbcraft_engine::persistence::encode_documents;
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (700., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let zone = board.zones()[0].id;
+        let view = h.state().views.active.id().0;
+        let priority = format!("zone_properties:{view}:{zone}:priority");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":priority})).is_err());
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, "tab:Layout");
+        click_handle(&mut h, "toolbar:Place:Zone");
+        click_handle(&mut h, "new_zone:net");
+        let choices = command(&mut h, "ui.handles", json!({"window":0,"prefix":"new_zone:net:"})).unwrap();
+        let choice = choices["handles"][0]["name"].as_str().expect("expected one visible net choice");
+        click_handle(&mut h, choice);
+        click_handle(&mut h, "new_zone:rectangle");
+        click_handle(&mut h, "button:Cancel");
+        assert_eq!(h.state().session.revision(), revision);
+        h.state_mut().views.active.board.zones.selected = Some(zone.to_string());
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.run();
+
+        click_handle(&mut h, &priority);
+        command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.text", json!({"window":0,"text":"7"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert_eq!(h.state().session.revision(), revision);
+        command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// The footprint modal keeps side edits in its draft until the named Apply action.
 #[test]
 fn named_footprint_properties_apply_one_edit() {

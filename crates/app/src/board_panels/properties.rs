@@ -19,12 +19,12 @@ pub(super) fn footprint_transform(
     let (mut x, mut y, mut rotation, mut bottom) = (footprint.position.x_nm, footprint.position.y_nm, footprint.rotation, footprint.bottom);
     let mut changed = false;
     ui.label("X");
-    if let Some(value) = committed_length(ui, ("Footprint X", (view, &footprint.id)), x, -limit..=limit, unit, revision, false) {
+    if let Some(value) = committed_length(ui, ("Footprint X", (view, &footprint.id), None), x, -limit..=limit, unit, revision, false) {
         (x, changed) = (value, true);
     }
     ui.end_row();
     ui.label("Y");
-    if let Some(value) = committed_length(ui, ("Footprint Y", (view, &footprint.id)), y, -limit..=limit, unit, revision, false) {
+    if let Some(value) = committed_length(ui, ("Footprint Y", (view, &footprint.id), None), y, -limit..=limit, unit, revision, false) {
         (y, changed) = (value, true);
     }
     ui.end_row();
@@ -136,7 +136,7 @@ pub(super) fn copper_properties(
         let mixed = tracks.iter().any(|track| track.width_nm != first.width_nm);
         if let Some(width) = ui
             .add_enabled_ui(!any_locked, |ui| {
-                committed_length(ui, ("Selected track width", salt), first.width_nm, MIN_WIDTH_NM..=MAX_WIDTH_NM, unit, revision, mixed)
+                committed_length(ui, ("Selected track width", salt, None), first.width_nm, MIN_WIDTH_NM..=MAX_WIDTH_NM, unit, revision, mixed)
             })
             .inner
         {
@@ -184,7 +184,15 @@ pub(super) fn copper_properties(
             .add_enabled_ui(!any_locked, |ui| {
                 // The pad must stay larger than the drill; a smaller pad is refused rather than
                 // silently shrinking the drill, matching the drill field's own limit.
-                committed_length(ui, ("Selected via pad", salt), first.diameter_nm, first.drill_nm + 1..=MAX_VIA_DIAMETER_NM, unit, revision, false)
+                committed_length(
+                    ui,
+                    ("Selected via pad", salt, None),
+                    first.diameter_nm,
+                    first.drill_nm + 1..=MAX_VIA_DIAMETER_NM,
+                    unit,
+                    revision,
+                    false,
+                )
             })
             .inner
         {
@@ -194,7 +202,15 @@ pub(super) fn copper_properties(
         ui.label("Via drill");
         if let Some(drill) = ui
             .add_enabled_ui(!any_locked, |ui| {
-                committed_length(ui, ("Selected via drill", salt), first.drill_nm, MIN_VIA_DRILL_NM..=first.diameter_nm - 1, unit, revision, false)
+                committed_length(
+                    ui,
+                    ("Selected via drill", salt, None),
+                    first.drill_nm,
+                    MIN_VIA_DRILL_NM..=first.diameter_nm - 1,
+                    unit,
+                    revision,
+                    false,
+                )
             })
             .inner
         {
@@ -230,14 +246,15 @@ struct LengthDraft {
 /// equal to it; untouched text still submits nothing. The salt's name is the accessible label.
 fn committed_length(
     ui: &mut Ui,
-    salt: (&str, impl std::hash::Hash + std::fmt::Debug),
+    field: (&str, impl std::hash::Hash + std::fmt::Debug, Option<&str>),
     model_nm: i64,
     range: std::ops::RangeInclusive<i64>,
     unit: units::Unit,
     revision: u64,
     mixed: bool,
 ) -> Option<i64> {
-    let id = ui.scope_id().with(&salt);
+    let (label, salt, handle) = field;
+    let id = ui.scope_id().with((label, salt));
     let shown = units::edit_label(model_nm, unit);
     let pass = ui.ctx().cumulative_pass_nr();
     let fresh = || LengthDraft { text: shown.clone(), model_nm, unit, revision, pass, edited: false, error: None };
@@ -248,7 +265,10 @@ fn committed_length(
     draft.pass = pass;
     let mut committed = None;
     ui.vertical(|ui| {
-        let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(salt.0);
+        let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(label);
+        if let Some(handle) = handle {
+            pcbcraft_chrome::automation::publish(ui, &response, handle);
+        }
         if response.gained_focus() {
             // Like the spin fields this replaces, focusing selects the value so typing overwrites it.
             let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
@@ -297,16 +317,11 @@ fn committed_length(
 }
 
 /// Zone dimensions reuse the same unit-aware, revision-bound commit policy as copper widths.
-pub(crate) fn zone_length(
-    ui: &mut Ui,
-    salt: (&str, impl std::hash::Hash + std::fmt::Debug),
-    value: i64,
-    unit: units::Unit,
-    revision: u64,
-) -> Option<i64> {
+pub(crate) fn zone_length(ui: &mut Ui, field: (&str, uuid::Uuid, &str), value: i64, unit: units::Unit, revision: u64) -> Option<i64> {
+    let (label, zone, handle) = field;
     committed_length(
         ui,
-        salt,
+        (label, zone, Some(handle)),
         value,
         pcbcraft_engine::board::track::MIN_WIDTH_NM..=pcbcraft_engine::board::track::MAX_WIDTH_NM,
         unit,

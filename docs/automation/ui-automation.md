@@ -80,6 +80,19 @@ Routing sizes use `routing_size:VIEW_ID:width` and
 The custom form exposes `value` for width, or `pad` and `drill` for a via.
 It also exposes `save_preset`, `use`, and `cancel` under the same prefix.
 
+The via net picker opens from `field:Via placement net` while placing vias,
+or `field:Via net` for a selection. Use `via_net:search`,
+`via_net:automatic`, and the visible `via_net:net:NET_KEY` rows.
+A net key is its saved UUID or its JSON derived target. Choose
+`button:Use net` to confirm. With no choice selected, the action is disabled.
+
+New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
+`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
+`ui.handles`. Examples include `priority`, `layer`, `connection`, and
+`clearance_override`. Text edits follow the same commit and cancel rules
+as manual input.
+
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `menu:Pour copper`.
 

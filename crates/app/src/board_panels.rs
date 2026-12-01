@@ -217,7 +217,7 @@ impl PcbApp {
                                 {
                                     net_color_pick = Some((zone.net, Some(zone.layer)));
                                 }
-                                crate::board_zones::properties(ui, target, &mut state.zones, unit, revision)
+                                crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
                             })
                             .inner
                         })

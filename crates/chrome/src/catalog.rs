@@ -137,7 +137,7 @@ pub fn property_form_enabled(
     let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
         ui.set_width(width.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0)));
         let field_style = ui.style().clone();
-        window.content(
+        let result = window.content(
             ui,
             enabled,
             |ui| {
@@ -145,7 +145,9 @@ pub fn property_form_enabled(
                 add(ui);
             },
             |_| {},
-        )
+        );
+        publish_form_actions(ui, primary, enabled);
+        result
     });
     let (closed, action) = modal.inner;
     // Let the modal route Escape so an open dropdown dismisses before the draft does.
@@ -259,16 +261,21 @@ pub fn settings_form_width(ctx: &egui::Context, title: &str, width: f32, primary
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let action = kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default());
-            for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
-                if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
-                    crate::automation::region(ui, format!("button:{label}"), rect, enabled);
-                }
-            }
+            publish_form_actions(ui, primary, enabled);
             action
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
     FormAction { close: closed || cancelled || modal.should_close(), primary: modal.inner == kit::Action::Ok, ..Default::default() }
+}
+
+/// Name the buttons sized and drawn by the shared form footer.
+fn publish_form_actions(ui: &Ui, primary: &str, enabled: bool) {
+    for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("button:{label}"), rect, enabled);
+        }
+    }
 }
 
 /// Consistent action surfaces match the library source manager and Preferences.
