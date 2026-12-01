@@ -2,6 +2,7 @@
 mod deletion;
 mod export;
 pub mod inventory;
+pub mod lifecycle;
 mod updates;
 pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
@@ -337,7 +338,7 @@ impl Provenance {
 }
 
 /// Item kind is part of identity: a symbol and a footprint may share an item ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Symbol,
@@ -349,7 +350,8 @@ pub enum Kind {
 }
 
 /// An exact native item revision, independent of source registration and file location.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Key {
     pub library: String,
     pub kind: Kind,
@@ -462,6 +464,7 @@ pub struct NativeSource {
     name: String,
     license: String,
     items: Vec<Item>,
+    assertions: Vec<(String, Arc<lifecycle::Assertion>)>,
     problems: Vec<String>,
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
@@ -498,10 +501,19 @@ impl NativeSource {
             name: manifest.name,
             license: manifest.license,
             items: Vec::new(),
+            assertions: Vec::new(),
             problems: Vec::new(),
             documents: documents.clone(),
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
+            if path.starts_with("lifecycle-assertions/") {
+                match lifecycle::Assertion::read(text) {
+                    Ok(assertion) if assertion.address.library == source.library => source.assertions.push((path.clone(), Arc::new(assertion))),
+                    Ok(_) => source.problems.push(format!("{path}: lifecycle assertion library does not match library.json")),
+                    Err(error) => source.problems.push(format!("{path}: {error}")),
+                }
+                continue;
+            }
             match source.parse_item(path, text) {
                 Ok(item) => source.items.push(item),
                 Err(error) => source.problems.push(format!("{path}: {error}")),
@@ -638,7 +650,7 @@ pub fn is_document_path(path: &str) -> bool {
         return true;
     }
     let Some((directory, name)) = path.split_once('/') else { return false };
-    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts" | "models")
+    matches!(directory, "symbols" | "footprints" | "categories" | "parts" | "manufacturer-parts" | "models" | lifecycle::DIRECTORY)
         && name.ends_with(".json")
         && name.len() <= 128
         && !name.starts_with('.')
@@ -681,6 +693,12 @@ pub struct Catalog {
     /// Keep observed revisions and quarantine state until their registration is removed.
     observed: BTreeMap<String, Arc<RevisionHistory>>,
     conflicts: BTreeSet<Key>,
+    assertion_conflicts: BTreeSet<Reference>,
+    changed_assertions: BTreeMap<String, BTreeSet<Reference>>,
+    /// Retain prior assertions seen for each registration across refreshes that omit a revision,
+    /// until the registration is explicitly removed.
+    seen_assertions: BTreeMap<String, BTreeMap<Reference, Arc<lifecycle::Assertion>>>,
+    assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
     field_conflicts: BTreeSet<String>,
@@ -821,6 +839,7 @@ impl Catalog {
                 name: id.into(),
                 license: String::new(),
                 items: Vec::new(),
+                assertions: Vec::new(),
                 problems: vec![error],
                 documents: Documents::new(),
             });
@@ -919,7 +938,28 @@ impl Catalog {
                 )));
             }
         }
+        let mut seen_assertions = self.seen_assertions.get(id).cloned().unwrap_or_default();
+        let mut changed_assertions = self.changed_assertions.get(id).cloned().unwrap_or_default();
+        for (_, assertion) in &source.assertions {
+            if let Some(previous) = seen_assertions.get(&assertion.address) {
+                if previous != assertion {
+                    changed_assertions.insert(assertion.address.clone());
+                }
+            } else {
+                seen_assertions.insert(assertion.address.clone(), assertion.clone());
+            }
+        }
+        if changed_assertions.len() > MAX_FILES {
+            return Err(CommandError::CapExceeded("Too many conflicting lifecycle assertions in this source registration".into()));
+        }
+        if seen_assertions.len() > MAX_FILES {
+            return Err(CommandError::CapExceeded(
+                "Too many lifecycle assertions tracked for this source registration; remove and re-add the source".into(),
+            ));
+        }
         self.observed.insert(id.into(), Arc::new(observed));
+        self.changed_assertions.insert(id.into(), changed_assertions);
+        self.seen_assertions.insert(id.into(), seen_assertions);
         self.sources.insert(id.into(), source);
         self.unavailable.remove(id);
         self.rebuild_conflicts();
@@ -933,6 +973,8 @@ impl Catalog {
             return Err("Unknown native source ID".into());
         }
         self.observed.remove(id);
+        self.changed_assertions.remove(id);
+        self.seen_assertions.remove(id);
         self.unavailable.remove(id);
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
@@ -949,6 +991,7 @@ impl Catalog {
     /// Rebuild immutable-revision conflicts, exact addresses and shared field meanings after a
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
+        self.rebuild_assertions();
         let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
         let mut conflicts: BTreeSet<_> =
             self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
@@ -991,6 +1034,41 @@ impl Catalog {
             self.manufacturer_index.entry(record.part.clone()).or_default().push(record.reference());
         }
     }
+    /// Compare retained and current assertion content across registrations, but only offer
+    /// assertions present in a current, available source.
+    fn rebuild_assertions(&mut self) {
+        let mut known = BTreeMap::new();
+        let mut conflicts: BTreeSet<_> = self.changed_assertions.values().flatten().cloned().collect();
+        for (address, assertion) in self.seen_assertions.values().flatten() {
+            if known.insert(address, assertion).is_some_and(|old| old != assertion) {
+                conflicts.insert(address.clone());
+            }
+        }
+        let mut available = BTreeMap::new();
+        for (id, source) in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)) {
+            for (_, assertion) in &source.assertions {
+                if known.insert(&assertion.address, assertion).is_some_and(|old| old != assertion) {
+                    conflicts.insert(assertion.address.clone());
+                }
+                if self.source_available(id) {
+                    available.insert(assertion.address.clone(), assertion.clone());
+                }
+            }
+        }
+        available.retain(|address, _| !conflicts.contains(address));
+        self.assertions = available;
+        self.assertion_conflicts = conflicts;
+    }
+
+    /// Read an exact unambiguous assertion without selecting a newer revision or mutating a project.
+    pub fn lifecycle_assertion(&self, address: &Reference) -> Result<&Arc<lifecycle::Assertion>, String> {
+        address.validate()?;
+        if self.assertion_conflicts.contains(address) {
+            return Err("Conflicting content at this immutable lifecycle assertion address".into());
+        }
+        self.assertions.get(address).ok_or_else(|| "Lifecycle assertion revision is unavailable".into())
+    }
+
     /// Search the latest revision of each native identity, omitting all copies of conflicting keys.
     /// Identical copies appear once; their source registrations remain separately inspectable.
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Vec<(&str, &Item)> {
@@ -1068,7 +1146,8 @@ impl Catalog {
     /// Refuse a redundant installation only when every revision already has identical content
     /// in available registrations. Conflicting or empty collections are never called redundant.
     pub fn contains_source(&self, source: &NativeSource) -> bool {
-        !source.items.is_empty()
+        (!source.items.is_empty() || !source.assertions.is_empty())
+            && source.assertions.iter().all(|(_, assertion)| self.lifecycle_assertion(&assertion.address).is_ok_and(|existing| existing == assertion))
             && source.items.iter().all(|item| {
                 !self.conflicts.contains(&item.key)
                     && self
@@ -1089,6 +1168,11 @@ impl Catalog {
         let mut sources = Vec::new();
         sources.extend(self.sources.iter().filter(|(id, _)| id.as_str() != super::compatibility::SOURCE && !self.disabled_builtin.contains(*id)).map(|(id,source)| {
             let mut problems = source.problems.clone();
+            for (file, assertion) in &source.assertions {
+                if self.assertion_conflicts.contains(&assertion.address) {
+                    problems.push(format!("{file}: conflicting lifecycle assertion; use a new revision"));
+                }
+            }
             for item in &source.items {
                 if conflicts.contains(&item.key) { problems.push(format!("{}: conflicting {:?} {}/{} revision {}; use a new revision",item.file,item.key.kind,item.key.library,item.key.id,item.key.revision)); }
                 if let Some(part) = item.part()
@@ -1233,6 +1317,7 @@ impl Session {
                 Ok(self.libraries.inspect())
             }
             LIST => Ok(self.libraries.inspect()),
+            lifecycle::LOOKUP => self.lookup_lifecycle(params),
             AVAILABLE_REVISIONS => {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
