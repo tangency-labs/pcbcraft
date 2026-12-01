@@ -764,7 +764,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },
@@ -797,7 +798,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },
@@ -11123,6 +11125,112 @@
         "type": "object"
       }
     },
+    "schematic.clean_up_wires": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "net_labels": {
+                "items": {
+                  "pattern": "^net-label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "no_connects": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "part": {
+                          "pattern": "^component-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "terminal": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "part",
+                        "terminal"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "junction": {
+                          "pattern": "^junction-[1-9][0-9]*$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "junction"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "symbols": {
+                "items": {
+                  "pattern": "^symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "wires": {
+                "items": {
+                  "pattern": "^wire-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "symbols",
+              "wires"
+            ],
+            "type": "object"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.complete_packages": {
       "params": {
         "additionalProperties": false,
@@ -13666,6 +13774,111 @@
         "required": [
           "items",
           "name"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.preview_wire_cleanup": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "net_labels": {
+                "items": {
+                  "pattern": "^net-label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "no_connects": {
+                "items": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "part": {
+                          "pattern": "^component-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "terminal": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "part",
+                        "terminal"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "junction": {
+                          "pattern": "^junction-[1-9][0-9]*$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "junction"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "symbols": {
+                "items": {
+                  "pattern": "^symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "texts": {
+                "items": {
+                  "pattern": "^text-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "wires": {
+                "items": {
+                  "pattern": "^wire-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "symbols",
+              "wires"
+            ],
+            "type": "object"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       }

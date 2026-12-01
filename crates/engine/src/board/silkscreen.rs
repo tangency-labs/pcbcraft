@@ -178,9 +178,10 @@ pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec
         .collect()
 }
 
-/// Clip centerline segments outside conservative copper bounds expanded by clearance plus half
+/// Clip centerline paths outside conservative copper bounds expanded by clearance plus half
 /// the ink width. Rounded/circular and locally rotated lands use enclosing bounds, never less
-/// clearance than requested. Paths are derived; pinned library geometry is never rewritten.
+/// clearance than requested. Each visible run stays one polyline; a path is split only where
+/// a bound cuts it. Paths are derived; pinned library geometry is never rewritten.
 pub(super) fn clipped<'a>(
     paths: Vec<Vec<Point>>,
     pads: impl IntoIterator<Item = &'a super::definition::RectPad>,
@@ -206,46 +207,63 @@ pub(super) fn clipped<'a>(
             Some([center.x_nm as f64 - dx, center.y_nm as f64 - dy, center.x_nm as f64 + dx, center.y_nm as f64 + dy])
         })
         .collect();
-    paths
-        .into_iter()
-        .flat_map(|path| {
-            path.windows(2)
-                .flat_map(|pair| {
-                    let a = pair[0];
-                    let b = pair[1];
-                    let mut visible = vec![(0., 1.)];
-                    for bounds in &boxes {
-                        if let Some((enter, leave)) = intersection(a, b, *bounds) {
-                            visible = visible
-                                .into_iter()
-                                .flat_map(|(start, end)| {
-                                    let mut ranges = Vec::new();
-                                    if start < enter.min(end) {
-                                        ranges.push((start, enter.min(end)));
-                                    }
-                                    if leave.max(start) < end {
-                                        ranges.push((leave.max(start), end));
-                                    }
-                                    ranges
-                                })
-                                .collect();
+    paths.into_iter().flat_map(|path| clip_path(&path, &boxes)).collect()
+}
+
+/// Clip one centerline path against exclusion boxes and return its visible runs. Consecutive
+/// visible segments stay one polyline, so unclipped strokes keep their joins; a path is split
+/// only where a box removes part of it. Zero-length pieces are dropped.
+fn clip_path(path: &[Point], boxes: &[[f64; 4]]) -> Vec<Vec<Point>> {
+    let mut runs = Vec::new();
+    let mut run: Vec<Point> = Vec::new();
+    // Whether the previous segment stayed visible up to its end, so the next one can continue the run.
+    let mut open = false;
+    for pair in path.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let mut visible = vec![(0., 1.)];
+        for bounds in boxes {
+            if let Some((enter, leave)) = intersection(a, b, *bounds) {
+                visible = visible
+                    .into_iter()
+                    .flat_map(|(start, end)| {
+                        let mut ranges = Vec::new();
+                        if start < enter.min(end) {
+                            ranges.push((start, enter.min(end)));
                         }
-                    }
-                    visible
-                        .into_iter()
-                        .filter_map(|(start, end)| {
-                            let at = |t: f64| Point {
-                                x_nm: (a.x_nm as f64 + (b.x_nm - a.x_nm) as f64 * t).round() as i64,
-                                y_nm: (a.y_nm as f64 + (b.y_nm - a.y_nm) as f64 * t).round() as i64,
-                            };
-                            let (a, b) = (at(start), at(end));
-                            (a != b).then_some(vec![a, b])
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+                        if leave.max(start) < end {
+                            ranges.push((leave.max(start), end));
+                        }
+                        ranges
+                    })
+                    .collect();
+            }
+        }
+        let at = |t: f64| Point {
+            x_nm: (a.x_nm as f64 + (b.x_nm - a.x_nm) as f64 * t).round() as i64,
+            y_nm: (a.y_nm as f64 + (b.y_nm - a.y_nm) as f64 * t).round() as i64,
+        };
+        let mut reached_end = false;
+        for (start, end) in visible {
+            let (from, to) = (at(start), at(end));
+            if from == to {
+                continue;
+            }
+            if !(open && start == 0. && run.last() == Some(&from)) {
+                if run.len() >= 2 {
+                    runs.push(std::mem::take(&mut run));
+                }
+                run = vec![from];
+            }
+            run.push(to);
+            reached_end = end == 1.;
+        }
+        // A zero-length input segment neither breaks nor extends the current run.
+        open = reached_end || (a == b && open);
+    }
+    if run.len() >= 2 {
+        runs.push(run);
+    }
+    runs
 }
 
 /// Return the parametric portion of one segment inside a closed axis-aligned exclusion box.

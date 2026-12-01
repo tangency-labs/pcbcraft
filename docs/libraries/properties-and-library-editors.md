@@ -170,6 +170,11 @@ native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may exten
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A single selected rectangle or circle shows drag handles: corners and edge
+midpoints resize a rectangle, and four points on a circle set its radius. A drag
+snaps to the grid, previews live and commits one undoable edit on release;
+Escape or a right click cancels it, and a zero width, height or radius is refused.
+Courtyard outlines keep their own vertex handles.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
