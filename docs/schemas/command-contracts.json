@@ -400,6 +400,102 @@
         "type": "object"
       }
     },
+    "library.check": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "documents": {
+            "additionalProperties": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "if": {
+              "minProperties": 1
+            },
+            "maxProperties": 8192,
+            "propertyNames": {
+              "anyOf": [
+                {
+                  "const": "library.json"
+                },
+                {
+                  "not": {
+                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                  },
+                  "pattern": "^(symbols|footprints|categories|parts|manufacturer-parts|models|lifecycle-assertions)/[^./\\\\][^/\\\\]{0,122}\\.json$"
+                }
+              ]
+            },
+            "then": {
+              "required": [
+                "library.json"
+              ]
+            },
+            "type": "object"
+          },
+          "item": {
+            "type": "object"
+          },
+          "record": {
+            "type": "object"
+          },
+          "severity": {
+            "additionalProperties": false,
+            "maxProperties": 64,
+            "properties": {
+              "package.pad.not_in_footprint": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.unaccounted": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.terminal.unmapped": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "pad.number.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "stage": {
+            "enum": [
+              "edit",
+              "publish",
+              "place"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "documents"
+        ],
+        "type": "object"
+      }
+    },
     "library.lifecycle_assertion": {
       "params": {
         "additionalProperties": false,

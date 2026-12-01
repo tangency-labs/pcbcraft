@@ -21,6 +21,9 @@ pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
 pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 /// General per-layer copper lands and independent process apertures.
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
+/// Every native footprint format this build reads, oldest first.
+pub(crate) const FORMATS: [&str; 7] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -432,6 +435,11 @@ impl FootprintDefinition {
         (self.library.clone(), self.id.clone(), self.revision)
     }
 
+    /// Check the exact library/item/revision identity independently of metadata and geometry.
+    pub(crate) fn has_valid_identity(&self) -> bool {
+        valid_id(&self.library) && valid_id(&self.id) && self.revision != 0
+    }
+
     /// Report actual slot geometry for fabrication and clipboard feature checks.
     pub(crate) fn has_plated_slots(&self) -> bool {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
@@ -443,9 +451,10 @@ impl FootprintDefinition {
     }
 
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and later. Versions 7 and 8 allow orientation. Version 8 is used only when a pad
-    /// has distinct opposite copper. Pad and hole dimensions are validated separately.
-    fn validate_format(&self) -> Result<(), String> {
+    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
+    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
+    /// Pad and hole dimensions are validated separately.
+    pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
         let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
         if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
@@ -496,9 +505,7 @@ impl FootprintDefinition {
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
-        if !valid_id(&self.library)
-            || !valid_id(&self.id)
-            || self.revision == 0
+        if !self.has_valid_identity()
             || !text(&self.name, 200)
             || !text(&self.license, 200)
             || !text(&self.source.kind, 64)

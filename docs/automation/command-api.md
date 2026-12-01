@@ -63,9 +63,9 @@ Without references or unevaluated keywords, the rules are:
   as every command's top-level parameters are), a required parameter made
   optional, enum values added, a type widened (`integer` to `number`
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
-  or `uniqueItems` dropped, `additionalProperties` or `items` loosened,
-  `anyOf` alternatives appended, a `$defs` or `definitions` entry added,
-  `examples` changed, or an equal-length `prefixItems` child loosened;
+  or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
+  loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
+  added, `examples` changed, or an equal-length `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a

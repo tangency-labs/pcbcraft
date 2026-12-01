@@ -96,7 +96,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 15] = [
+pub(crate) const COMMANDS: [Command; 16] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -318,6 +318,28 @@ pub(crate) const COMMANDS: [Command; 15] = [
             Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },
             Param { name: "definition", summary: "Exact item identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Exact item revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: super::check::CHECK,
+        title: "Check library items",
+        summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
+        params: &[
+            Param {
+                name: "documents",
+                summary: "Native relative paths to document text. Nonempty maps require library.json; use an empty map for drafts alone. UTF-8 limits: 128 bytes per filename, 1 MiB per file, 32 MiB total.",
+                required: true,
+                kind: ParamKind::CheckDocuments,
+            },
+            Param { name: "item", summary: "Captured footprint authoring envelope", required: false, kind: ParamKind::AuthoringItem },
+            Param { name: "record", summary: "Captured native generic part draft", required: false, kind: ParamKind::PartDraft },
+            Param { name: "stage", summary: "Run only rules for edit (default), publish or place", required: false, kind: ParamKind::CheckStage },
+            Param {
+                name: "severity",
+                summary: "Severity per rule ID for this run; required rules go no lower than warning",
+                required: false,
+                kind: ParamKind::CheckSeverities,
+            },
         ],
     },
 ];
@@ -638,9 +660,18 @@ fn bounded_documents<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
 /// Validate transported document bounds before cloning JSON values for native parsing.
 pub(crate) fn valid_documents_value(value: &Value) -> bool {
     value.as_object().is_some_and(|files| {
-        files.len() <= MAX_FILES
-            && files.iter().all(|(path, text)| is_document_path(path) && text.as_str().is_some_and(|text| text.len() <= MAX_FILE_BYTES))
-            && files.values().filter_map(Value::as_str).map(str::len).sum::<usize>() <= MAX_SOURCE_BYTES
+        if files.len() > MAX_FILES {
+            return false;
+        }
+        let mut remaining = MAX_SOURCE_BYTES;
+        files.iter().all(|(path, text)| {
+            let Some(text) = text.as_str() else { return false };
+            if !is_document_path(path) || text.len() > MAX_FILE_BYTES || text.len() > remaining {
+                return false;
+            }
+            remaining -= text.len();
+            true
+        })
     })
 }
 
@@ -1129,6 +1160,11 @@ impl Catalog {
             })
             .and_then(Item::symbol)
     }
+    /// Exact symbol lookup for the checker, without rescanning the catalog for each part.
+    pub(super) fn indexed_symbol(&self, reference: &Reference) -> Option<Arc<SymbolDefinition>> {
+        self.exact(reference, Kind::Symbol).ok()?.symbol()
+    }
+
     /// Inspect every revision from one available registration, including quarantined items.
     /// Browsing does not select placement candidates or silently substitute another source.
     pub fn source_items(&self, source: &str) -> &[Item] {
@@ -1203,6 +1239,11 @@ impl Session {
     /// Share the disposable library catalog with presentation, independently of the open project.
     pub fn libraries(&self) -> &Catalog {
         &self.libraries
+    }
+
+    /// Capture the current catalog for a read-only library check without copying its index or project history.
+    pub fn library_check_job(&self) -> super::check::Job {
+        super::check::Job::new(Arc::clone(&self.libraries))
     }
 
     /// Adopt a source parsed by a background filesystem worker through the same catalog transaction
@@ -1387,6 +1428,7 @@ impl Session {
                     .collect();
                 Ok(json!(items))
             }
+            super::check::CHECK => super::check::execute(params, &self.libraries, None),
             _ => Err(CommandError::Unknown(id.into())),
         }
     }

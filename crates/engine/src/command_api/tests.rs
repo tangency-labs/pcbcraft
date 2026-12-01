@@ -478,7 +478,7 @@ fn every_rule_holds_in_the_listed_schema_positions() {
     .into_iter()
     .map(|(name, old, new, breaking)| (name.to_owned(), old, new, breaking))
     .collect();
-    for keyword in ["items", "additionalProperties"] {
+    for keyword in ["items", "additionalProperties", "propertyNames"] {
         for (route, old, new, breaking) in [
             ("false to schema", Some(json!(false)), Some(json!({"maximum": 3})), false),
             ("schema to true", Some(json!({"maximum": 3})), Some(json!(true)), false),
@@ -571,6 +571,11 @@ fn every_rule_holds_in_the_listed_schema_positions() {
             |s| json!({"type": "object", "properties": {"p": {"type": "object", "additionalProperties": s}}, "additionalProperties": false}),
             false,
         ),
+        (
+            "inside propertyNames",
+            |s| json!({"type": "object", "properties": {"p": {"type": "object", "propertyNames": s}}, "additionalProperties": false}),
+            false,
+        ),
         ("as an anyOf alternative", |s| json!({"type": "object", "properties": {"p": {"anyOf": [s]}}, "additionalProperties": false}), false),
         ("as a oneOf alternative", |s| json!({"type": "object", "properties": {"p": {"oneOf": [s]}}, "additionalProperties": false}), true),
         ("with unevaluated properties", |s| json!({"anyOf": [s], "unevaluatedProperties": false}), true),
@@ -639,7 +644,7 @@ fn unevaluated_contexts_make_annotation_changes_breaking() {
             json!({"type": "array", "anyOf": [true], "unevaluatedItems": false}),
         ),
     ] {
-        for container in [None, Some("items"), Some("additionalProperties"), Some("properties")] {
+        for container in [None, Some("items"), Some("additionalProperties"), Some("propertyNames"), Some("properties")] {
             let wrap = |schema: &Value| match container {
                 None => schema.clone(),
                 Some("properties") => json!({"properties": {"p": schema}}),
@@ -666,7 +671,7 @@ fn unevaluated_contexts_keep_empty_maps_and_local_relaxations_breaking() {
             assert!(changes.iter().any(|change| change.what.contains("params.required: no longer requires `p`")), "{changes:?}");
         }
         for empty_map in ["properties", "$defs", "definitions"] {
-            for container in [None, Some("items"), Some("additionalProperties")] {
+            for container in [None, Some("items"), Some("additionalProperties"), Some("propertyNames")] {
                 let wrap = |schema: Value| match container {
                     None => schema,
                     Some(key) => json!({key: schema}),
@@ -734,7 +739,7 @@ fn unchanged_references_make_target_changes_breaking() {
 #[test]
 fn empty_reference_targets_cannot_disappear_without_a_diagnostic() {
     for keyword in ["properties", "$defs", "definitions"] {
-        for container in [None, Some("items"), Some("additionalProperties")] {
+        for container in [None, Some("items"), Some("additionalProperties"), Some("propertyNames")] {
             let inner = json!({keyword: {}});
             let (mut with, mut without, pointer) = match container {
                 Some(container) => (json!({container: inner}), json!({container: {}}), format!("#/{container}/{keyword}")),
@@ -778,7 +783,7 @@ fn every_keyword_of_the_catalog_has_a_rule() {
                 "properties" | "$defs" | "definitions" | "patternProperties" => {
                     inner.as_object().into_iter().flatten().for_each(|(_, schema)| keywords(schema, found))
                 }
-                "items" | "additionalProperties" => keywords(inner, found),
+                "items" | "additionalProperties" | "propertyNames" => keywords(inner, found),
                 "anyOf" | "oneOf" | "allOf" | "prefixItems" => inner.as_array().into_iter().flatten().for_each(|schema| keywords(schema, found)),
                 _ => {}
             }
@@ -800,6 +805,7 @@ fn every_keyword_of_the_catalog_has_a_rule() {
         "examples",
         "items",
         "additionalProperties",
+        "propertyNames",
         "anyOf",
         "oneOf",
         "prefixItems",
