@@ -889,6 +889,9 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     assert_eq!(harness.state().preferences().scale_percent, 125);
     choose(&mut harness, "Help", "About PCBCraft");
     harness.get_by_label(&format!("PCBCraft {}", display_version()));
+    if let Some(revision) = BUILD_SHA {
+        harness.get_by_label(&format!("Commit {revision}"));
+    }
     harness.get_by_label("Close").click();
     harness.run();
     assert!(harness.query_by_label("Close").is_none());

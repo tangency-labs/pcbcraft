@@ -5,8 +5,9 @@ set in `[workspace.package].version` in the root `Cargo.toml` and recorded for
 the workspace packages in `Cargo.lock`. A release of version `0.2.0` uses the
 tag `v0.2.0`, the title **PCBcraft v0.2.0**, and versioned assets such as
 `pcbcraft-0.2.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
-the same version. Arch checkout builds use it as the base for `pkgver()`, with a
-Git revision suffix for development builds.
+the same version. About also shows the full source commit for packaged builds
+and builds from a Git checkout. Arch checkout builds use the version as the
+base for `pkgver()`, with a Git revision suffix for development builds.
 
 ## Prepare the version
 
