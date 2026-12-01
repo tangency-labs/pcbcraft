@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A derived network's supported anchors and names; anonymous wire geometry is intentionally absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Network {
+pub(super) struct Network {
     /// Logical members used only as transient continuation evidence.
     pub anchors: BTreeSet<Anchor>,
     /// Authored names that make a singleton a meaningful electrical network.
@@ -63,7 +63,7 @@ impl Network {
 
 /// All electrical identity candidates, with a current command endpoint-to-anchor projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Graph {
+pub(super) struct Graph {
     /// Groups ordered by their canonical first anchor, independent of traversal.
     pub networks: Vec<Network>,
     /// Current logical anchor membership; never serialized in the registry.

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     CommandError, Session,
-    nets::{ClassTarget, Graph, State},
+    nets::{ClassTarget, State},
 };
 use pcbcraft_units::quantity::{Quantity, decimal};
 use serde_json::{Value, json};
@@ -294,16 +294,26 @@ impl Session {
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
-        let ClassTarget::Persistent { project: owner, scope, net } = target else {
-            return Err(CommandError::InvalidParams("Track capacity takes a persistent scoped net target.".into()));
+        // Both target kinds resolve through the current schematic connectivity: a persistent
+        // identity through its record's primary anchor, a derived chooser anchor directly.
+        let (anchor, persistent) = match target {
+            ClassTarget::Persistent { project: owner, scope, net } => {
+                if owner != project.id || scope != project.net_scope() {
+                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+                }
+                let record = project.net_registry.record(net).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
+                if !matches!(record.state, State::Active {}) {
+                    return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
+                }
+                (record.primary.clone(), Some(net))
+            }
+            ClassTarget::Derived { anchor } => {
+                if anchor.project != project.id || anchor.scope != project.net_scope() {
+                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+                }
+                (anchor, None)
+            }
         };
-        if owner != project.id || scope != project.net_scope() {
-            return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
-        }
-        let record = project.net_registry.record(net).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
-        if !matches!(record.state, State::Active {}) {
-            return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
-        }
         let current_a = quantity_value(params, "current", Quantity::Current)?;
         if current_a < 0. {
             return Err(CommandError::InvalidParams("The requested current cannot be negative.".into()));
@@ -312,23 +322,23 @@ impl Session {
         if rise_k <= 0. {
             return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
         }
-        let graph = Graph::build(project).map_err(CommandError::InvalidParams)?;
-        let index =
-            graph.network(&record.primary).ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
+        let connectivity = project.borrowed_electrical_connectivity();
+        let index = project
+            .anchor_endpoint(&anchor)
+            .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+            .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
         // A net placed through terminals reconciles through the whole-net counterpart. A
         // net whose board presence is an explicit via assignment has no terminal counterpart,
         // so its intent membership names the same island authority; a pending update stays a
-        // refusal rather than being quietly overridden by an assignment.
+        // refusal rather than being quietly overridden by an assignment. Derived targets
+        // have no registered identity, so they cannot resolve through an assignment.
         let membership = match view.net_counterparts().schematic_to_board(index) {
             NetCounterpart::Matched(membership) => membership,
             NetCounterpart::PendingUpdate => {
                 return Err(CommandError::Unavailable("A board update is pending; review it before analyzing track capacity.".into()));
             }
-            NetCounterpart::Unavailable => project
-                .board_intent_memberships()
-                .ids
-                .get(&net)
-                .copied()
+            NetCounterpart::Unavailable => persistent
+                .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
                 .ok_or_else(|| CommandError::Unavailable("The net has no board counterpart to analyze.".into()))?,
         };
         let name = view.net_membership_name(membership);
@@ -337,7 +347,7 @@ impl Session {
             "revision": self.revision(),
             "track_capacity": {
                 "board": board,
-                "net": {"address": {"project": owner, "scope": scope, "net": net}, "name": name},
+                "net": {"target": params["target"], "name": name},
                 "requested_current": params["current"],
                 "temperature_rise": params["temperature_rise"],
                 "method": {

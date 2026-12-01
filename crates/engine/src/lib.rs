@@ -2777,7 +2777,12 @@ const CATALOG: &[Command] = &[
         summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
         params: &[
             BOARD,
-            Param { name: "target", required: true, summary: "An existing scoped persistent net of this board", kind: ParamKind::ClassTarget },
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
             Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
             Param {
                 name: "temperature_rise",

@@ -46,10 +46,10 @@ Coverage limits are explicit, never silent:
 
 ## Commands
 
-The request takes an addressed board, one scoped persistent net target from the
-[net-class chooser vocabulary](../formats/net-class-assignments.md), a current
-in exact amperes and a temperature rise in exact kelvin; both quantities use
-their base-unit spelling:
+The request takes an addressed board, one scoped net target — persistent or
+derived, as the [net-class chooser](../formats/net-class-assignments.md)
+accepts — a current in exact amperes and a temperature rise in exact kelvin;
+both quantities use their base-unit spelling:
 
 ```json
 {

@@ -251,4 +251,69 @@ mod command {
         let capacity: f64 = arc_segment["capacity_a"].as_str().unwrap().parse().unwrap();
         assert!(close(capacity, 0.9989), "capacity was {capacity}");
     }
+
+    /// The reply names the net it analyzed. With two routed nets, each query
+    /// reports its own net's registry name, so a mismatched index cannot pass
+    /// silently by returning the other net's segments.
+    #[test]
+    fn reply_names_the_addressed_net() {
+        let mut session = routed_net();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        {
+            // Route a second track from a pad on a different net.
+            let board_view = view(&session);
+            let first = board_view.footprints().flat_map(|footprint| footprint.pads.into_iter()).find(|pad| pad.net_membership.is_some()).unwrap();
+            let other = board_view
+                .footprints()
+                .flat_map(|footprint| footprint.pads.into_iter())
+                .find(|pad| pad.net_membership.is_some_and(|membership| Some(membership) != first.net_membership))
+                .unwrap();
+            let end = crate::schematic::Point { x_nm: other.center.x_nm, y_nm: other.center.y_nm - 3_000_000 };
+            session
+                .apply(
+                    crate::ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[other.center,end],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let names: std::collections::BTreeMap<uuid::Uuid, String> = {
+            let project = session.project().unwrap();
+            project.inspect_net_registry().unwrap()["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|net| net["id"].is_string())
+                .map(|net| (serde_json::from_value(net["id"].clone()).unwrap(), net["name"].as_str().unwrap().to_owned()))
+                .collect()
+        };
+        let targets: Vec<_> = {
+            let project = session.project().unwrap();
+            let scope = project.net_scope();
+            project
+                .net_registry
+                .records
+                .iter()
+                .filter(|record| matches!(record.state, State::Active {}))
+                .map(|record| json!({"kind":"persistent","project":project.id,"scope":scope,"net":record.id}))
+                .collect()
+        };
+        let mut analyzed = 0;
+        for target in targets {
+            let net: uuid::Uuid = serde_json::from_value(target["net"].clone()).unwrap();
+            let params = json!({
+                "target":target,
+                "current":{"value":"0.5","unit":"A"},
+                "temperature_rise":{"value":"10","unit":"K"}
+            });
+            let Ok(reply) = session.execute(TRACK_CAPACITY, &params) else { continue };
+            let segments = reply["track_capacity"]["segments"].as_array().unwrap();
+            if segments.is_empty() {
+                continue;
+            }
+            analyzed += 1;
+            assert_eq!(reply["track_capacity"]["net"]["name"], json!(names[&net]), "the reply for {net} named another net");
+        }
+        assert_eq!(analyzed, 2, "both routed nets must report segments");
+    }
 }

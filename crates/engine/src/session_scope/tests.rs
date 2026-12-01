@@ -186,8 +186,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::power::TRACK_CAPACITY => {
-                // A read: this fixture's derived target is refused identically by both hosts,
-                // never by scope. The successful persistent-target run is in board::power::tests.
+                // A read: the derived target resolves identically on both hosts, never by
+                // scope. Here it has no board counterpart; the successful runs are in
+                // board::power::tests.
                 let params = json!({"target":net,"current":{"value":"1","unit":"A"},"temperature_rise":{"value":"10","unit":"K"}});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");

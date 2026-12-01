@@ -313,9 +313,9 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 
 `pcb.analyze_track_capacity` checks every routed track of one addressed net
 against a requested current and an allowed temperature rise with the published
-IPC-2221 relationship. The request takes a scoped persistent net target from
-the net-class chooser vocabulary, a current in exact amperes and a temperature
-rise in exact kelvin. The reply reports one row per segment — width, finished
+IPC-2221 relationship. The request takes a scoped net target, persistent or
+derived as the net-class chooser accepts, a current in exact amperes and a
+temperature rise in exact kelvin. The reply reports one row per segment — width, finished
 copper thickness with basis, outer or inner class, capacity and status — plus
 command-local findings for exceeded segments. Vias, pads and zone copper are
 named as not checked, unknown copper thickness stays unknown, and branch
