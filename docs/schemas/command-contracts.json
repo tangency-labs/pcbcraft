@@ -11963,6 +11963,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -12559,6 +12562,25 @@
         "required": [
           "items",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_bus_members": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^net-label-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
         ],
         "type": "object"
       }
@@ -13236,6 +13258,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -13259,7 +13284,8 @@
           "style": {
             "enum": [
               "local",
-              "global"
+              "global",
+              "bus"
             ],
             "type": "string"
           },
@@ -14232,6 +14258,9 @@
             "default": true,
             "type": "boolean"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -14263,7 +14292,8 @@
           "style": {
             "enum": [
               "local",
-              "global"
+              "global",
+              "bus"
             ],
             "type": "string"
           },
