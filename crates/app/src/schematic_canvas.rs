@@ -1567,8 +1567,9 @@ fn body(definition: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored
 }
 
 /// Draw the symbol's library strokes around its center, with one grid step of `step` points,
-/// turned with the symbol. `background` is the colour of the surface under the symbol, which
-/// background-filled library graphics take: see [`surface_at`].
+/// turned with the symbol. Background-filled library graphics take the shared symbol-body
+/// colour. `background` is the colour of the surface under the symbol (see [`surface_at`]);
+/// lettering anchored on one of the symbol's Solid fills is drawn in it, so it stays readable.
 /// Part instance fields are drawn separately so their layout never changes the body or pins.
 #[allow(clippy::too_many_arguments)]
 fn paint_symbol(
@@ -1590,27 +1591,54 @@ fn paint_symbol(
     let is_background =
         |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
     // Body fills sit behind the symbol's ink even when the source lists them later.
-    let fill = background.lerp_to_gamma(Tokens::get().text, 0.18);
-    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
+    let fill = Tokens::get().symbol_body;
+    let ordered = || graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape)));
+    let fills = pcbcraft_engine::library_graphics::LetteringFills::new(ordered().filter_map(|shape| match shape {
+        Shape::Graphic(graphic) => Some(graphic),
+        _ => None,
+    }));
+    let paint_lettering = |shape: &Shape| {
+        let project = |point: Point| xy(&point);
         match shape {
             Shape::Graphic(graphic) => {
-                if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
-                    if step < theme::SCHEMATIC_MIN_GRID_SPACING {
-                        continue;
-                    }
+                let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry else { return false };
+                if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
                     let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
-                    crate::definition_graphics::paint(
-                        painter,
-                        &text,
-                        |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
-                        step / GRID,
-                        color,
-                        fill,
-                    );
-                } else {
-                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill);
+                    crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
+                        crate::definition_graphics::paint(
+                            painter,
+                            &text,
+                            |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
+                            step / GRID,
+                            ink,
+                            fill,
+                        );
+                    });
                 }
+                true
             }
+            Shape::Text(at, text, align) => {
+                if let Some(font) = drawing_text_font(step) {
+                    crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
+                        pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font.clone(), ink);
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    for shape in ordered() {
+        let lettering = matches!(shape, Shape::Text(..))
+            || matches!(shape, Shape::Graphic(graphic) if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }));
+        if lettering {
+            if !fills.has_solid() {
+                paint_lettering(shape);
+            }
+            continue;
+        }
+        match shape {
+            Shape::Graphic(graphic) => crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill),
             Shape::Line(from, to) => {
                 painter.line_segment([xy(from), xy(to)], stroke);
             }
@@ -1623,11 +1651,12 @@ fn paint_symbol(
             Shape::Circle(at, radius) => {
                 painter.circle_stroke(xy(at), *radius as f32 / GRID * step, stroke);
             }
-            Shape::Text(at, text, align) => {
-                if let Some(font) = drawing_text_font(step) {
-                    pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font, color);
-                }
-            }
+            Shape::Text(..) => {}
+        }
+    }
+    if fills.has_solid() {
+        for shape in &graphics {
+            paint_lettering(shape);
         }
     }
 }

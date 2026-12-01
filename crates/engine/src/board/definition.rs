@@ -3,6 +3,16 @@ use crate::schematic::{Point, TextAlign};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{collections::BTreeSet, sync::Arc};
 
+#[cfg(test)]
+thread_local! {
+    static PADSTACK_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_padstack_scan_visits() -> usize {
+    PADSTACK_SCAN_VISITS.replace(0)
+}
+
 /// Stable identity of an immutable library item revision; paths and labels are only locators.
 pub(crate) type Key = (String, String, u32);
 pub(crate) const MAX_OFFSET_NM: i64 = 100_000_000;
@@ -25,6 +35,9 @@ pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/15";
 /// Highest courtyard height above the board surface that a footprint may record: 100 mm.
 pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
+/// Every native footprint format this build reads, oldest first.
+pub(crate) const FORMATS: [&str; 8] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, CURRENT_FORMAT];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -627,6 +640,11 @@ impl FootprintDefinition {
         (self.library.clone(), self.id.clone(), self.revision)
     }
 
+    /// Check the exact library/item/revision identity independently of metadata and geometry.
+    pub(crate) fn has_valid_identity(&self) -> bool {
+        valid_id(&self.library) && valid_id(&self.id) && self.revision != 0
+    }
+
     /// Report actual slot geometry for fabrication and clipboard feature checks.
     pub(crate) fn has_plated_slots(&self) -> bool {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
@@ -652,12 +670,19 @@ impl FootprintDefinition {
 
     /// Whether any physical pad has a distinct opposite-face land or per-layer pad stack.
     pub fn has_padstacks(&self) -> bool {
-        self.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.is_some())
+        self.pads.iter().any(|pad| {
+            #[cfg(test)]
+            PADSTACK_SCAN_VISITS.set(PADSTACK_SCAN_VISITS.get() + 1);
+            pad.opposite_copper.is_some() || pad.pad_stack.is_some()
+        })
     }
 
     /// Keep historical hole, pad-stack and orientation requirements, and reject courtyard
-    /// metadata in older formats. Pad and hole dimensions are validated separately.
-    fn validate_format(&self) -> Result<(), String> {
+    /// metadata in older formats. Versions 7, 8, 9 and 15 allow orientation; version 8 is used
+    /// only when a pad has distinct opposite copper and version 9 only when a pad has a per-layer
+    /// stack, while version 15 accepts all supported pad-stack and courtyard metadata. Pad and
+    /// hole dimensions are validated separately.
+    pub(crate) fn validate_format(&self) -> Result<(), String> {
         let format = self.format.as_str();
         if matches!(
             format,
@@ -724,9 +749,7 @@ impl FootprintDefinition {
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
-        if !valid_id(&self.library)
-            || !valid_id(&self.id)
-            || self.revision == 0
+        if !self.has_valid_identity()
             || !text(&self.name, 200)
             || !text(&self.license, 200)
             || !text(&self.source.kind, 64)

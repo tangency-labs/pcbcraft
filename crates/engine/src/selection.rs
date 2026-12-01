@@ -366,7 +366,8 @@ impl Selection {
                 .map(|pin| (pin.x_nm, pin.y_nm))
                 .collect()
         };
-        for label in project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())) {
+        // A bus label touches no pin, so reflecting it away from one disconnects nothing.
+        for label in project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
             if fixed_pins.contains(&(label.at.x_nm, label.at.y_nm)) && reflect(label.at)? != label.at {
                 return Err(CommandError::InvalidParams(format!(
                     "Mirroring would disconnect label {} from an unselected pin. Select the symbol too.",
