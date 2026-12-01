@@ -10,6 +10,7 @@ use std::{
 pub mod arc;
 pub mod assembly_profile;
 pub mod assignment;
+pub(crate) mod back_annotation;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;

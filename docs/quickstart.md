@@ -603,6 +603,11 @@ select the footprint body and **Edit silkscreen text** to recover hidden text.
 To set a library default position, open the footprint in **Footprint Editor**,
 select **Definition**, and edit the reference offsets in Properties.
 
+To check a reference rename without changing the design, select the placed PCB
+reference, choose **Rename…** in Properties, enter the proposed reference and
+choose **Preview rename**. The report uses the shared part reference, not custom
+printed text. **Cancel rename** leaves the design unchanged.
+
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state

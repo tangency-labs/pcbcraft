@@ -1188,6 +1188,7 @@ pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -2173,6 +2174,17 @@ const CATALOG: &[Command] = &[
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
         params: &[BOARD, EXPECTED_REVISION],
+    },
+    Command {
+        id: PREVIEW_REFERENCE_RENAME,
+        title: "Preview Board Reference Rename",
+        summary: "Review one proposed schematic reference rename by placed footprint identity without editing the project. Printed text is not a part reference.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
+            Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
+            Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: APPLY_UPDATE,
@@ -3570,6 +3582,14 @@ impl Project {
         self.symbol_index(id).map(|index| &self.symbols[index])
     }
 
+    /// Reject a reference already owned by a different part instance in the project.
+    fn check_reference_available(&self, owner: u64, reference: &str) -> Result<(), CommandError> {
+        if self.components.values().any(|other| other.ordinal != owner && other.reference == reference) {
+            return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
+        }
+        Ok(())
+    }
+
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.
     pub fn component(&self, symbol: &SymbolPlacement) -> Option<&PartInstance> {
         self.components.get(&symbol.component)
@@ -4130,6 +4150,7 @@ impl Session {
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
+            | PREVIEW_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -4344,6 +4365,10 @@ impl Session {
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
+        }
+        if id == PREVIEW_REFERENCE_RENAME {
+            self.validate_project_command(id, params)?;
+            return self.preview_reference_rename(params);
         }
         if id == sheet_split::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -4619,18 +4644,19 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection and output-recipe edits read or store only
-    /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
-    /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename
+    /// previews read or store only metadata and identity, and the assembly check does not
+    /// interpret stored copper arcs or teardrops (it reads package definitions with their
+    /// orientation statements, the board's silkscreen settings, and placements with their
+    /// references and positions). Fabrication checks its copper support in the writer because a
+    /// configured run can leave copper out. Design checking understands native arcs and still
+    /// refuses active teardrops. Zone refill, removal and status also support circular tracks.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | PREVIEW_REFERENCE_RENAME);
         if check_copper_geometry
             && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -4652,6 +4678,7 @@ impl Session {
             id,
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -4780,6 +4807,7 @@ impl Session {
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -5024,6 +5052,9 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENAME => {
+                self.preview_reference_rename(params)?;
+            }
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -5368,9 +5399,7 @@ impl Session {
         }
         schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
         schematic::check_value(&value).map_err(CommandError::InvalidParams)?;
-        if project.components.values().any(|other| other.ordinal != component.ordinal && other.reference == reference) {
-            return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
-        }
+        project.check_reference_available(component.ordinal, &reference)?;
         let rotation = params["rotation"].as_u64().map_or(project.symbols[index].rotation, |degrees| (degrees / 90) as u8);
         let original_position = project.symbols[index].position;
         let position = Point {
