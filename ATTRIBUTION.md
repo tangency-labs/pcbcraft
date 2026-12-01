@@ -2002,6 +2002,14 @@ Board Outline conversion uses the published [KiCad graphical item syntax](https:
 Its outline and cutout fixture is original. The project owner's private board
 was used locally to verify a rounded outline.
 
+Physical stackup conversion follows the published [KiCad stackup layer format](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#stack-up-layer-settings).
+The stack fixture was independently authored. The project owner's private
+four-layer board was used for local verification only.
+
+The board silkscreen converter uses the published [graphical polygon format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-polygon).
+The regression geometry is original. The private project board was used locally
+to verify filled artwork on both faces.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in

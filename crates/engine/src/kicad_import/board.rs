@@ -7,7 +7,6 @@ use crate::{
         self,
         definition::{self, Artwork, CircularNpth, CopperBinding, FootprintDefinition, GraphicPurpose, PadShape, RectPad},
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
-        setup::BoardSetup,
         slot::PlatedSlot,
     },
     library::parts::PadIds,
@@ -23,6 +22,8 @@ use std::{
 
 mod outline;
 mod routing;
+mod silkscreen;
+mod stackup;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
@@ -40,7 +41,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     {
         return Err(CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into()));
     }
-    let setup = BoardSetup::preset(copper.len() as u64)?;
+    let setup = stackup::import(&copper, &source.stackup, &mut imported.report)?;
     if imported.project.board_target().is_some() {
         return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
     }
@@ -202,12 +203,12 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
     outline::import(&mut project, &source.edges, &mut imported.report)?;
+    silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
-    imported.report.note("board stack material and thickness replaced by the native layer-count preset");
-    imported.report.note("non-outline board drawings and zones left out");
+    imported.report.note("other board drawings and zones left out");
     imported.project = Arc::new(project);
     Ok(imported)
 }
@@ -554,6 +555,90 @@ mod tests {
         assert_eq!(copper.vias[&via.id], copper.tracks[&track.id]);
         assert_ne!(copper.tracks[&track.id], copper.tracks[&other.id]);
         assert_eq!(names[&track.id], names[&other.id]);
+    }
+
+    /// Board silk keeps its face and fill through the codec, while linked contours are reported.
+    #[test]
+    fn imports_filled_board_silkscreen() {
+        let source = format!(
+            r#"{}
+            (gr_poly (pts (xy 2 2) (xy 5 2) (xy 3 3) (xy 2 5)) (stroke (width 0) (type solid)) (fill yes) (layer "B.SilkS"))
+            (gr_poly (pts (xy 6 6) (xy 8 8) (xy 6 8) (xy 8 6)) (width 0) (fill yes) (layer "F.SilkS")))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Board silk").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, n)| n == 1 && note.contains("contour or stroke")));
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let drawings = view.drawings();
+        let [logo] = drawings.as_slice() else { panic!("expected one valid logo") };
+        let layer = view.layers().into_iter().find(|layer| layer.id == logo.layer).unwrap();
+        assert_eq!(layer.purpose, board::setup::LayerPurpose::Silkscreen);
+        assert_eq!(layer.side, Some(board::setup::Side::Back));
+        assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
+        assert_eq!(logo.points[1], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
+    }
+
+    const STACKUP: &str = r#"
+        (general (thickness 1.36))
+        (setup (stackup
+          (layer "F.Mask" (thickness 0.01))
+          (layer "F.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 1" (type "prepreg") (thickness 0.4 locked) (material "Glass laminate") (epsilon_r 4.5) (loss_tangent 0.02))
+          (layer "In1.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 2" (type "core") (thickness 0.4) (material "Glass laminate") (epsilon_r 4.5) (loss_tangent 0.02))
+          (layer "In2.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 3" (type "prepreg") (thickness 0.4) (material "Glass laminate") (epsilon_r 4.5) (loss_tangent 0.02))
+          (layer "B.Cu" (type "copper") (thickness 0.035))
+          (copper_finish "None")))"#;
+
+    /// A native arc edit must retain the routed connectivity, stack and unrelated geometry.
+    #[test]
+    fn routed_import_survives_native_edit_and_offline_reopen() {
+        use crate::{
+            Session,
+            board::arc::SET_ARCS,
+            persistence::{decode_packed, encode_packed},
+        };
+        let source = format!("{}{OUTLINE}{STACKUP})", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let imported = import(super::super::import(SCHEMATIC, "Routed board").unwrap(), &source).unwrap();
+        let before = imported.project;
+        let target = before.board_target().unwrap();
+        let view = before.board_view(target).unwrap();
+        let setup = view.setup().unwrap();
+        assert_eq!(setup.stackup().finished_thickness_nm, Some(1_360_000));
+        assert_eq!(setup.laminate_thickness_nm(), Some(1_340_000));
+        assert_eq!(setup.copper_stack().map(|layer| layer.finished.unwrap().thickness_nm).collect::<Vec<_>>(), [35_000; 4]);
+        assert_eq!(setup.materials().len(), 1);
+        let record = &setup.materials()[0].dielectric[0];
+        assert_eq!((record.dk_millionths, record.df_millionths, record.frequency_hz), (Some(4_500_000), Some(20_000), None));
+        let mut arcs = view.arc_tracks().to_vec();
+        arcs[0].width_nm = 225_000;
+        let mut session = Session::default();
+        session.open_snapshot(before.clone());
+        session.apply(SET_ARCS, &json!({"board":target.board,"arcs":arcs,"expected_revision":session.revision()})).unwrap();
+        let saved = encode_packed(session.snapshot().unwrap()).unwrap();
+        let after = decode_packed(&saved).unwrap().project;
+        assert_eq!(encode_packed(after.clone()).unwrap(), saved);
+        let after_view = after.board_view(target).unwrap();
+        assert_eq!(after_view.drawings(), view.drawings());
+        assert_eq!(after_view.setup(), Some(setup));
+        assert_eq!(after_view.tracks(), view.tracks());
+        assert_eq!(after_view.arc_tracks(), arcs);
+        assert_eq!(after_view.vias(), view.vias());
+        assert_eq!(after.board.footprints(), before.board.footprints());
+        assert_eq!(after_view.copper_with_nets().unwrap(), view.copper_with_nets().unwrap());
+        assert_eq!(after.netlist().unwrap().netlist, before.netlist().unwrap().netlist);
+    }
+
+    /// A detailed stack whose conductive order differs from the layer table is ambiguous.
+    #[test]
+    fn imported_stackup_rejects_wrong_copper_order() {
+        let invalid = STACKUP.replace("In1.Cu", "In2.Cu");
+        let source = format!("{}{invalid})", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let error = import(super::super::import(SCHEMATIC, "Invalid stack").unwrap(), &source).unwrap_err().to_string();
+        assert!(error.contains("copper layer order"), "{error}");
     }
 
     const OUTLINE: &str = r#"

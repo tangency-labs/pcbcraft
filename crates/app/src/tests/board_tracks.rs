@@ -4998,3 +4998,42 @@ fn net_highlight_reports_a_pending_counterpart_on_accepted_copper() {
     h.run();
     assert!(inspect(&h).is_null());
 }
+
+/// Layout triangulates a concave filled drawing and removes its mesh when that layer is hidden.
+#[test]
+fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
+    let mut h = routable();
+    let layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| {
+            layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen && layer.side == Some(pcbcraft_engine::board::setup::Side::Front)
+        })
+        .unwrap();
+    let polygon = [[0, 0], [4_000_000, 0], [4_000_000, 1_000_000], [1_000_000, 1_000_000], [1_000_000, 4_000_000], [0, 4_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":layer.id,"points":polygon,"closed":true,"filled":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let has_mesh = |h: &Harness<'_, PcbApp>| {
+        let projected = polygon.map(|point| at(h, point));
+        h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.indices.len() == 12
+            && mesh.vertices.len() == projected.len()
+            && mesh.vertices.iter().zip(projected).all(|(vertex, point)| vertex.pos.distance(point) < 0.001))
+        })
+    };
+    assert!(has_mesh(&h));
+    h.state_mut().views.active.board.hidden_layers.insert(layer.id.to_string());
+    h.run();
+    assert!(!has_mesh(&h));
+}

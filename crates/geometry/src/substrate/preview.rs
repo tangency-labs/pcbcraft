@@ -90,8 +90,14 @@ fn circle(drill: RoundDrill, chord: i64) -> Option<Vec<BoardPoint>> {
     )
 }
 
-/// Keep only material triangles, then extrude exactly the recovered cap boundary as side walls.
-fn add_region(mesh: &mut BoardMesh, outer: &[BoardPoint], holes: &[Vec<BoardPoint>], thickness: i64) -> Option<()> {
+struct Triangulated {
+    points: Vec<Point2<f64>>,
+    caps: Vec<[usize; 3]>,
+    sides: BTreeSet<(usize, usize)>,
+}
+
+/// Keep only triangles inside the exterior and outside its cutouts.
+fn triangulate(outer: &[BoardPoint], holes: &[Vec<BoardPoint>]) -> Option<Triangulated> {
     let mut points = Vec::new();
     let mut constraints = Vec::new();
     for contour in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)) {
@@ -136,6 +142,18 @@ fn add_region(mesh: &mut BoardMesh, outer: &[BoardPoint], holes: &[Vec<BoardPoin
     if sides.iter().map(|&(a, b)| undirected(a, b)).collect::<BTreeSet<_>>() != constraints.into_iter().map(|[a, b]| undirected(a, b)).collect() {
         return None;
     }
+    Some(Triangulated { points, caps, sides })
+}
+
+/// Triangulate one closed profile for flat display without generating back faces or walls.
+pub(super) fn polygon_triangles(outer: &[BoardPoint]) -> Option<Vec<[u32; 3]>> {
+    let result = triangulate(outer, &[])?;
+    Some(result.caps.into_iter().map(|face| face.map(|index| index as u32)).collect())
+}
+
+/// Extrude exactly the recovered cap boundary as side walls.
+fn add_region(mesh: &mut BoardMesh, outer: &[BoardPoint], holes: &[Vec<BoardPoint>], thickness: i64) -> Option<()> {
+    let Triangulated { points, caps, sides } = triangulate(outer, holes)?;
     let top = mesh.positions_nm.len() as u32;
     let bottom = top + points.len() as u32;
     for z in [0, -thickness] {

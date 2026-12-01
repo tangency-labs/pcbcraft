@@ -27,6 +27,7 @@ const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
+const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -462,7 +463,10 @@ impl BoardFragment {
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
-        if (!matches!(envelope.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT) && envelope.format != legacy)
+        let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
+        if filled != (envelope.format == FILLED_DRAWING_FORMAT)
+            || (!matches!(envelope.format.as_str(), FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT)
+                && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
             || envelope.source_board.is_nil()
@@ -505,7 +509,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -563,14 +567,11 @@ impl BoardFragment {
                 return Err(invalid("invalid or duplicate clipboard layer"));
             }
         }
+        super::drawing::validate_limits(&envelope.drawings).map_err(invalid)?;
         let mut used = BTreeSet::new();
         for drawing in &envelope.drawings {
             drawing.validate().map_err(invalid)?;
-            if !uuids.insert(drawing.id)
-                || !layers
-                    .get(&drawing.layer)
-                    .is_some_and(|l| l.purpose != LayerPurpose::Copper && (l.purpose == LayerPurpose::Outline || drawing.stroke_nm.is_some()))
-            {
+            if !uuids.insert(drawing.id) || !layers.get(&drawing.layer).is_some_and(|l| drawing.accepts_layer(l.purpose)) {
                 return Err(invalid("invalid copied drawing layer/identity"));
             }
             used.insert(drawing.layer);
@@ -619,15 +620,18 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: circuit_format(&self.circuits)
-                .unwrap_or_else(|| {
+            format: if self.drawings.iter().any(|drawing| drawing.filled) {
+                FILLED_DRAWING_FORMAT
+            } else {
+                circuit_format(&self.circuits).unwrap_or_else(|| {
                     legacy_format(
                         self.vias.iter().any(|via| via.net_assignment.is_some()),
                         self.tracks.iter().any(|track| track.locked) || self.vias.iter().any(|via| via.locked),
                         self.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()),
                     )
                 })
-                .into(),
+            }
+            .into(),
             kind: "board".into(),
             source_project: self.source_project,
             source_board: self.source_board,

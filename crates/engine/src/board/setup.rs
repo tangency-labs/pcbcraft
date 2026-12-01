@@ -525,6 +525,11 @@ impl BoardSetup {
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
     }
 
+    /// Adopt physical declarations while keeping the already allocated layer catalog.
+    pub(crate) fn with_physical_stackup(&self, stackup: Stackup, materials: Vec<Material>) -> Result<Self, CommandError> {
+        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+    }
+
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
     /// keep their roles/sides and both physical surface IDs survive. Drawing validation separately
     /// rejects removing occupied graphic layers; footprints retain their immutable definitions.

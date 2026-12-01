@@ -8,8 +8,12 @@ use std::collections::BTreeMap;
 
 mod outline;
 mod routing;
+mod silkscreen;
+pub use silkscreen::SilkPolygon;
+mod stackup;
 pub use outline::Edge;
 pub use routing::{Route, RouteGeometry};
+pub use stackup::{StackLayer, Stackup};
 
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
@@ -27,6 +31,8 @@ pub struct Board {
     pub footprints: Vec<Footprint>,
     pub routes: Vec<Route>,
     pub edges: Vec<Edge>,
+    pub stackup: Stackup,
+    pub silk_polygons: Vec<SilkPolygon>,
     pub notes: Notes,
 }
 
@@ -149,6 +155,10 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut notes = Notes::default();
     let mut routes = routing::Routes::default();
     let mut edges = Vec::new();
+    let mut silk_polygons = Vec::new();
+    let mut stack = Stackup::default();
+    let mut saw_general = false;
+    let mut saw_setup = false;
     let mut pad_count = 0;
     while let Some(item) = reader.next_item()? {
         match item.head() {
@@ -181,6 +191,18 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 footprints.push(footprint);
             }
+            Some("general") => {
+                if std::mem::replace(&mut saw_general, true) {
+                    return Err(Error::InvalidRecord("board has repeated general settings".into()));
+                }
+                stack.finished_thickness_nm = stackup::finished(&item)?;
+            }
+            Some("setup") => {
+                if std::mem::replace(&mut saw_setup, true) {
+                    return Err(Error::InvalidRecord("board has repeated setup records".into()));
+                }
+                stack.layers = stackup::read(&item, &mut notes)?.unwrap_or_default();
+            }
             Some("segment" | "arc" | "via") => routes.push(&item, &mut notes)?,
             Some("net") => {
                 let (code, name) = read_net_entry(&item).map_err(|field| Error::InvalidRecord(format!("board net table has invalid {field}")))?;
@@ -194,11 +216,35 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 edges.push(outline::read(&item, edges.len() + 1)?);
             }
+            _ if let Some(bottom) = silkscreen::face(&item) => match item.head() {
+                Some("gr_poly") => {
+                    if silk_polygons.len() == 512 {
+                        return Err(Error::TooLarge("the board has more than 512 supported silkscreen polygons".into()));
+                    }
+                    if let Some(polygon) = silkscreen::polygon(&item, bottom) {
+                        silk_polygons.push(polygon);
+                    } else {
+                        notes.add("board silkscreen polygon uses unsupported source geometry or style");
+                    }
+                }
+                Some("gr_text" | "gr_text_box") => notes.add("board silkscreen text left out"),
+                _ => notes.add("other board silkscreen graphics left out"),
+            },
             _ => {}
         }
     }
     let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
-    Ok(Board { version, copper_layers: copper_layers.unwrap_or_default(), net_names, footprints, routes: routes.items, edges, notes })
+    Ok(Board {
+        version,
+        copper_layers: copper_layers.unwrap_or_default(),
+        net_names,
+        footprints,
+        routes: routes.items,
+        edges,
+        stackup: stack,
+        silk_polygons,
+        notes,
+    })
 }
 
 /// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.

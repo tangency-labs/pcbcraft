@@ -74,8 +74,19 @@ use straight segments, so curved edges become chords with a 10 µm tolerance
 before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
 with the source footprint reference.
 
-This stage uses the source copper layer order with a native stackup preset.
-Non-outline board drawings and copper zones are deferred. The report also
+The stackup preserves the source copper layer order, declared finished thickness,
+and supported copper and dielectric thicknesses. For core and prepreg entries,
+it also preserves material names and declared Dk/Df values. Measurement
+frequency and method remain unspecified when the board supplies neither.
+A single prepreg entry maps to one native entry without inferred stock
+thickness. Multi-sublayer dielectrics, coating details, and manufacturing
+options are reported as omissions. A detailed stack that conflicts with the
+copper layer order is refused. Missing physical dimensions stay unspecified.
+
+Simple board-level silkscreen polygons keep their coordinates, face, fill, and
+supported stroke. Polygons with linked cutouts or other contours the native
+format cannot hold appear in the import report. Board-level text, other
+non-outline board graphics, and copper zones are deferred. The report also
 covers omitted via treatments and circular-track locks where present.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant

@@ -1280,6 +1280,13 @@ offset or nonempty print override. Resetting both omits them from the next
 current-format save.
 The [footprint format specification](../libraries/footprint-schema.md) defines its placement schema and coordinate contract.
 
+Board format 62 adds filled silkscreen polygons to the format 61 vocabulary.
+A filled drawing is closed and belongs to a silkscreen layer. It can include an
+optional stroke. Its vertices form one simple contour, with no repeated closing
+vertex, self-intersections or linked cutouts. Filled polygons support up to
+2,048 vertices each and 16,384 in all, independently of the ordinary drawing
+vertex budget. A board without filled polygons still uses its existing format.
+
 Board format 16 adds optional integer `stroke_nm` to layer graphics, bounded
 from 10,000 to 10,000,000 nanometres. New non-copper technical graphics require
 an explicit width; omitted widths retain legacy Board Outline hairlines, and

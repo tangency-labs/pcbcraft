@@ -1670,7 +1670,7 @@ pub(crate) fn layer_changes_schema() -> Value {
 
 /// Describe a routed path's vertices for command clients.
 pub(crate) fn path_schema() -> Value {
-    let mut schema = super::drawing::geometry_schema();
+    let mut schema = super::drawing::geometry_schema(super::drawing::MAX_POINTS);
     schema["maxItems"] = json!(MAX_PATH_POINTS);
     schema
 }

@@ -76,6 +76,14 @@ pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
     Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
 }
 
+/// Triangulate one simple polygon for display. Returned indices address the original points.
+pub fn polygon_triangles(points: &[BoardPoint]) -> Result<Vec<[u32; 3]>> {
+    if !(3..=MAX_OUTLINE_POINTS).contains(&points.len()) || points.iter().any(|&p| !bounded(p)) {
+        return Err(invalid("polygon points are outside the display limits"));
+    }
+    preview::polygon_triangles(points).filter(|faces| !faces.is_empty()).ok_or_else(|| invalid("unable to triangulate simple polygon"))
+}
+
 /// Share contour nesting and drill validation between display and solid construction.
 fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<(Vec<Region>, BTreeSet<RoundDrill>)> {
     if !(1..=MAX_LENGTH_NM).contains(&thickness_nm) {
