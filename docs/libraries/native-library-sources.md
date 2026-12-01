@@ -137,10 +137,12 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also detects content changes under an existing
-revision. Correct the source or give a changed definition a new revision.
-Removing a registration forgets its disposable source cache, but a project still
-refuses a new placement that conflicts with its already pinned revision.
+A registration remembers up to 8,192 distinct revisions during the session,
+including revisions omitted on a refresh, so changed content at the same address
+is still detected. A refresh that exceeds this limit leaves the current source
+snapshot intact. Use a new revision for changed content. Removing and re-adding
+a source resets its revision history, while projects still refuse placements
+that conflict with an already pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.

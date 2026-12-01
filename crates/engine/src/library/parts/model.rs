@@ -63,9 +63,9 @@ pub struct PointNm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceFrame {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub up_axis: Option<UpAxis>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub origin_offset: Option<PointNm>,
 }
 
@@ -82,8 +82,13 @@ pub struct ModelRecord {
     pub source: Source,
     pub redistribution: Redistribution,
     pub geometry: Geometry,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub source_frame: Option<SourceFrame>,
+}
+
+/// An absent field uses its default. A present field must contain a value of the declared type.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl ModelRecord {
@@ -141,7 +146,7 @@ impl SourceFrame {
             if axes == [0, 0, 0] {
                 return Err("`source_frame.origin_offset` is omitted when it is zero.".into());
             }
-            if axes.iter().any(|value| value.abs() > MAX_ORIGIN_OFFSET_NM) {
+            if axes.iter().any(|value| !(-MAX_ORIGIN_OFFSET_NM..=MAX_ORIGIN_OFFSET_NM).contains(value)) {
                 return Err(format!("`source_frame.origin_offset` holds at most ±{MAX_ORIGIN_OFFSET_NM} nm on each axis."));
             }
         }
@@ -207,10 +212,14 @@ mod tests {
             ("geometry", json!({"kind":"step","sha256":"0".repeat(64),"size_bytes":0})),
             ("geometry", json!({"kind":"step","sha256":"0".repeat(64),"size_bytes":max + 1})),
             ("geometry", json!({"kind":"step","sha256":"0".repeat(64),"size_bytes":1,"path":"a.step"})),
+            ("source_frame", Value::Null),
             ("source_frame", json!({})),
+            ("source_frame", json!({"up_axis":null,"origin_offset":{"x_nm":1,"y_nm":0,"z_nm":0}})),
+            ("source_frame", json!({"up_axis":"y","origin_offset":null})),
             ("source_frame", json!({"up_axis":"z"})),
             ("source_frame", json!({"origin_offset":{"x_nm":0,"y_nm":0,"z_nm":0}})),
             ("source_frame", json!({"origin_offset":{"x_nm":MAX_ORIGIN_OFFSET_NM + 1,"y_nm":0,"z_nm":0}})),
+            ("source_frame", json!({"origin_offset":{"x_nm":i64::MIN,"y_nm":0,"z_nm":0}})),
             ("source_frame", json!({"origin_offset":{"x_nm":1,"y_nm":0}})),
             ("source_frame", json!({"unit":"mm"})),
         ];
@@ -221,7 +230,7 @@ mod tests {
         }
         let mut limit = record();
         limit["geometry"]["size_bytes"] = json!(max);
-        limit["source_frame"] = json!({"origin_offset":{"x_nm":-MAX_ORIGIN_OFFSET_NM,"y_nm":0,"z_nm":0}});
+        limit["source_frame"] = json!({"origin_offset":{"x_nm":-MAX_ORIGIN_OFFSET_NM,"y_nm":MAX_ORIGIN_OFFSET_NM,"z_nm":0}});
         ModelRecord::read(&limit.to_string()).unwrap();
         assert!(ModelRecord::read(r#"{"format":"pcbcraft-model/1","format":"pcbcraft-model/1"}"#).is_err());
     }
