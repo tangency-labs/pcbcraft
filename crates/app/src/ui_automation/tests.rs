@@ -832,6 +832,111 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     h.run();
 }
 
+/// Folding a Browser group only changes visibility, while its named child uses normal selection.
+#[test]
+fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
+    use pcbcraft_chrome::workspace::PanelStyle;
+    for (width, panel_style) in [(1600., PanelStyle::Floating), (960., PanelStyle::Compact)] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready();
+            h.set_size(egui::vec2(width, 950.));
+            h.state_mut().preferences.theme = theme;
+            h.state_mut().preferences.panel_style = panel_style;
+            h.state_mut().browser.open = true;
+            h.run();
+            let view = h.state().views.active.id().0;
+            let project = h.state().session.project().unwrap();
+            let sheet = project.sheet_target().id();
+            let symbol = project.symbols()[0].id();
+            let before = h.state().session.inspect();
+            let fold = format!("browser:{view}:symbols:{sheet}:fold");
+            let child = format!("browser:{view}:symbol:{sheet}:{symbol}");
+
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":child})).is_err());
+            click_handle(&mut h, &fold);
+            click_handle(&mut h, &child);
+            assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
+            click_handle(&mut h, &fold);
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":child})).is_err());
+            assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
+            assert_eq!(h.state().session.inspect(), before);
+        }
+    }
+}
+
+/// The named Board toolbar and its menu run the same derived fill without a project edit.
+#[test]
+fn named_board_actions_refill_zones() {
+    use pcbcraft_engine::persistence::encode_documents;
+    for (width, from_menu) in [(1600., false), (900., true)] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = crate::tests::fill_harness();
+            h.set_size(egui::vec2(width, 850.));
+            h.state_mut().preferences.theme = theme;
+            let ctx = h.ctx.clone();
+            h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+            h.state_mut().automation.observing = true;
+            h.run();
+            let project = h.state().session.project().unwrap();
+            let target = project.board_target().unwrap();
+            let (generation, _) = project.board_view(target).unwrap().completed_zone_fill().unwrap();
+            let revision = h.state().session.revision();
+            let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+            click_handle(&mut h, "tab:Layout");
+            if from_menu {
+                click_handle(&mut h, "toolbar:Board:menu");
+                click_handle(&mut h, "menu:Pour copper");
+            } else {
+                click_handle(&mut h, "toolbar:Board:Pour copper");
+            }
+
+            let project = h.state().session.project().unwrap();
+            let (new_generation, fill) = project.board_view(target).unwrap().completed_zone_fill().unwrap();
+            assert_ne!(generation, new_generation);
+            assert!(fill.zones.iter().any(|zone| zone.islands.iter().any(|island| !island.mesh.triangles.is_empty())));
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+}
+
+/// The footprint modal keeps side edits in its draft until the named Apply action.
+#[test]
+fn named_footprint_properties_apply_one_edit() {
+    for width in [1600., 900.] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = crate::tests::fill_harness();
+            h.set_size(egui::vec2(width, 850.));
+            h.state_mut().preferences.theme = theme;
+            let ctx = h.ctx.clone();
+            h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+            h.state_mut().automation.observing = true;
+            let project = h.state().session.project().unwrap();
+            let target = project.board_target().unwrap();
+            let footprint = project.board_view(target).unwrap().footprints().next().unwrap().id;
+            let view = h.state().views.active.id().0;
+            let base = format!("footprint_properties:{view}:{footprint}");
+            let apply = format!("{base}:apply");
+            let side = format!("{base}:side");
+            let bottom = format!("{side}:bottom");
+            let revision = h.state().session.revision();
+            h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Footprint(footprint.clone()));
+            h.run();
+
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":bottom})).is_err());
+            click_handle(&mut h, &side);
+            click_handle(&mut h, &bottom);
+            assert_eq!(h.state().session.revision(), revision);
+            click_handle(&mut h, &apply);
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert!(h.state().session.project().unwrap().board_view(target).unwrap().footprint(&footprint).unwrap().bottom);
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).is_err());
+        }
+    }
+}
+
 /// A registered native library part reaches the canvas through ordinary catalog controls,
 /// retaining package/MPN identity, one-step Undo/Redo and normal native persistence.
 #[test]

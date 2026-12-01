@@ -20,7 +20,7 @@ use pcbcraft_engine::{
     schematic::{Point, Terminal},
 };
 
-use crate::editor_view::DocumentTarget;
+use crate::editor_view::{DocumentTarget, ViewId};
 use pcbcraft_engine::{SheetTarget, board::view::BoardTarget, selection::Selection};
 
 /// Folding uses document addresses, so names and row positions are never identities.
@@ -39,6 +39,21 @@ enum Node {
 }
 
 impl Node {
+    fn key(self) -> String {
+        match self {
+            Self::Project => "project".into(),
+            Self::Sheets => "sheets".into(),
+            Self::Sheet(sheet) => format!("sheet:{}", sheet.id()),
+            Self::Symbols(sheet) => format!("symbols:{}", sheet.id()),
+            Self::Nets(sheet) => format!("nets:{}", sheet.id()),
+            Self::Boards => "boards".into(),
+            Self::Board(board) => format!("board:{}", board.board),
+            Self::Footprints(board) => format!("footprints:{}", board.board),
+            Self::Pins(sheet, symbol) => format!("pins:{}:symbol-{symbol}", sheet.id()),
+            Self::Pads(board, footprint) => format!("pads:{}:footprint-{footprint}", board.board),
+        }
+    }
+
     /// Keep project/documents and footprint lists open initially; schematic lists start folded.
     fn open_by_default(self, active: DocumentTarget) -> bool {
         match self {
@@ -322,6 +337,7 @@ impl ProjectBrowser {
         ui: &Ui,
         canvas: Rect,
         session: &Session,
+        view: ViewId,
         active: DocumentTarget,
         selected: &Selection,
         footprints: &BTreeSet<String>,
@@ -337,7 +353,7 @@ impl ProjectBrowser {
         let snapshot = session.snapshot()?;
         let mut action = None;
         let (card, toggle) = workspace::floating_card(ui, "project_browser", "Browser", canvas, self.collapsed, |ui| {
-            action = self.tree(ui, snapshot, active, selected, footprints, filters, inspection, hidden, can_close_project);
+            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
         });
         if toggle {
             self.collapsed = !self.collapsed;
@@ -355,6 +371,7 @@ impl ProjectBrowser {
         &mut self,
         ui: &mut Ui,
         snapshot: Arc<Project>,
+        view: ViewId,
         active: DocumentTarget,
         selected: &Selection,
         footprints: &BTreeSet<String>,
@@ -373,6 +390,7 @@ impl ProjectBrowser {
         let mut tree = Tree {
             ancestors: lists.sheets.iter().find(|s| active == DocumentTarget::Sheet(s.target)).map_or(&[][..], |s| s.ancestors.as_slice()),
             toggled: &self.toggled,
+            view,
             active,
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
@@ -422,8 +440,9 @@ impl ProjectBrowser {
                                 selected: active == DocumentTarget::Sheet(sheet) && id.is_some_and(|id| current.contains(id)),
                             };
                             let widget = id.map_or_else(|| ui.make_persistent_id((node, index)), |id| ui.make_persistent_id((node, id)));
-                            let response = workspace::tree_row(ui, widget, &row);
                             if let Some((id, at)) = &item.target {
+                                let kind = if matches!(node, Node::Nets(_)) { "net" } else { "symbol" };
+                                let response = tree.row(ui, widget, &row, format!("{kind}:{}:{id}", sheet.id()));
                                 tree.item(
                                     response,
                                     Action::Schematic { sheet, pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at } },
@@ -450,10 +469,18 @@ impl ProjectBrowser {
                                             tip: "",
                                             selected: inspection.contains(&source),
                                         };
-                                        let response = workspace::tree_row(ui, ui.make_persistent_id((node, id, terminal.number())), &row);
+                                        let number = terminal.number();
+                                        let response = tree.row(
+                                            ui,
+                                            ui.make_persistent_id((node, id, number)),
+                                            &row,
+                                            format!("pin:{}:{id}:{number}", sheet.id()),
+                                        );
                                         tree.item(response, Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) });
                                     }
                                 }
+                            } else {
+                                workspace::tree_row(ui, widget, &row);
                             }
                         }
                     }
@@ -493,7 +520,7 @@ impl ProjectBrowser {
                             tip: &item.tip,
                             selected: active == DocumentTarget::Board(board.target) && footprints.contains(id),
                         };
-                        let response = workspace::tree_row(ui, ui.make_persistent_id((node, id)), &row);
+                        let response = tree.row(ui, ui.make_persistent_id((node, id)), &row, format!("footprint:{}:{id}", board.target.board));
                         tree.item(response, Action::Footprint { board: board.target, id: id.clone(), at: *at });
                         if filters.pads
                             && let Some(number) = id.strip_prefix("footprint-").and_then(|id| id.parse::<u64>().ok())
@@ -505,7 +532,8 @@ impl ProjectBrowser {
                                 if !crate::board_canvas::pad_visible(&pad, view, hidden) {
                                     continue;
                                 }
-                                let Some(pad) = pcbcraft_engine::board::Pad::parse(id, &pad.number) else { continue };
+                                let number = &pad.number;
+                                let Some(pad) = pcbcraft_engine::board::Pad::parse(id, number) else { continue };
                                 let source = pcbcraft_engine::board::correspondence::Source::Pad(pcbcraft_engine::board::correspondence::PadTarget {
                                     board: board.target,
                                     pad: pad.on_board(board.target.board),
@@ -520,7 +548,12 @@ impl ProjectBrowser {
                                     tip: "",
                                     selected: inspection.contains(&source),
                                 };
-                                let response = workspace::tree_row(ui, ui.make_persistent_id((node, id, label.as_str())), &row);
+                                let response = tree.row(
+                                    ui,
+                                    ui.make_persistent_id((node, id, number)),
+                                    &row,
+                                    format!("pad:{}:{id}:{number}", board.target.board),
+                                );
                                 tree.item(response, Action::Inspection { source, modifiers: ui.input(|input| input.modifiers) });
                             }
                         }
@@ -541,6 +574,7 @@ impl ProjectBrowser {
 
 /// Only transient fold and click intents are collected while snapshot data is borrowed.
 struct Tree<'a> {
+    view: ViewId,
     toggled: &'a HashMap<Node, bool>,
     ancestors: &'a [SheetTarget],
     active: DocumentTarget,
@@ -553,6 +587,10 @@ struct Tree<'a> {
 }
 
 impl Tree<'_> {
+    fn row(&self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String) -> workspace::TreeResponse {
+        workspace::named_tree_row(ui, id, row, format!("browser:{}:{key}", self.view.0))
+    }
+
     /// A Paper submenu listing every size and both orientations, with the sheet's current
     /// choices checked. Picking a row asks the host to run `sheet.set_page`.
     fn paper_menu(&mut self, ui: &mut Ui, sheet: SheetTarget, page: Page) {
@@ -633,7 +671,7 @@ impl Tree<'_> {
         let open = self.open(node);
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
-        let response = workspace::tree_row(ui, ui.make_persistent_id(("project_browser", node)), &row);
+        let response = self.row(ui, ui.make_persistent_id(("project_browser", node)), &row, node.key());
         if pick.is_some() || matches!(node, Node::Project | Node::Sheets | Node::Sheet(_)) {
             pcbcraft_chrome::menu::context(&response.response, |ui| {
                 if node == Node::Project && MenuItem::new("Close Project").enabled(self.can_close_project).show(ui) {

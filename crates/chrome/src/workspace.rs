@@ -862,6 +862,15 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
 /// part right of the arrow highlights when the row is selected. The kit draws the disclosure,
 /// while the row owns the PCBcraft glyph and any independent layer color target.
 pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
+    tree_row_control(ui, id, row, None)
+}
+
+/// Publish the row and its independent disclosure under a host-scoped name.
+pub fn named_tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: String) -> TreeResponse {
+    tree_row_control(ui, id, row, Some(handle))
+}
+
+fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<String>) -> TreeResponse {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
     let left = rect.left() + row.depth as f32 * TREE_INDENT;
@@ -901,6 +910,12 @@ pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
         let font = if row.selected { fonts::interface_heading(ui, t.font_body) } else { FontId::proportional(t.font_body) };
         let galley = elided(p, row.label, font, t.text, (body.right() - t.space_6 - x).max(0.0));
         p.galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text);
+    }
+    if let Some(handle) = handle {
+        if let Some(disclosure) = &fold {
+            crate::automation::publish(ui, disclosure, format!("{handle}:fold"));
+        }
+        crate::automation::publish(ui, &response, handle);
     }
     let fold_clicked = fold.is_some_and(|fold| fold.clicked());
     let response = if row.tip.is_empty() { response } else { response.on_hover_text(row.tip) };
@@ -1111,6 +1126,7 @@ pub fn ribbon_group_with_popups(
     }
     if let Some(group) = output.groups.first() {
         let response = &group.label_response;
+        crate::automation::publish(ui, response, format!("toolbar:{title}:menu"));
         response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{title} menu")));
         egui::Popup::menu(response).frame(crate::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(t.control_height * 7.0);

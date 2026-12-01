@@ -1892,6 +1892,7 @@ impl PcbApp {
             ui,
             browser_area,
             &self.session,
+            source.view(),
             self.views.active.target()?,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,

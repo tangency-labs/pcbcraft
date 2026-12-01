@@ -36,7 +36,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon tabs
+Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the
 uncovered region of each project canvas (`canvas:VIEW_ID`); use `ui.project` for
@@ -61,6 +62,26 @@ and `board_layer:VIEW_ID:LAYER_ID:visibility` toggles that layer’s visibility.
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup` and, when available, `board_layers:VIEW_ID:ratsnest`.
+
+For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
+tab, or open `toolbar:Board:menu` and choose `menu:Pour copper`.
+
+Project Browser rows use `browser:VIEW_ID:KEY`, with `:fold` appended
+to address a row’s disclosure arrow. Use `project`, `sheets`, and `boards` for
+the top groups. Sheet and board rows use `sheet:SHEET_ID` and `board:BOARD_ID`.
+The `symbols`, `nets`, and `footprints` groups also include their document ID.
+A selectable object uses its owning document and object ID, for example
+`browser:VIEW_ID:symbol:SHEET_ID:symbol-2`. A selectable net row uses the
+wire ID it selects. Pin and pad rows append the terminal or pad number
+to the owning symbol or footprint ID. Discover the exact names with
+`ui.handles` after expanding the relevant groups.
+
+The footprint Properties modal uses
+`footprint_properties:VIEW_ID:FOOTPRINT_ID:KEY`. Its keys include `x`, `y`,
+`rotation`, `side`, `apply`, and `cancel`. After opening `side`, choose
+`side:top` or `side:bottom`. The pad Properties modal uses
+`pad_properties:VIEW_ID:FOOTPRINT_ID:PAD_NUMBER` for its `apply` and
+`cancel` actions.
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after

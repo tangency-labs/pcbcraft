@@ -9,13 +9,13 @@ tokens where the control’s presentation can change.
 | Editor area | Current coverage and remaining checks |
 | --- | --- |
 | File actions | Shared menu targets exist. Audit File actions across project states and verify navigation through the menu by name. |
-| Ribbon, overflow, and context menus | Ribbon groups and tabs have shared targets. Audit overflow and context rows, including repeated actions and disabled entries. |
-| Browser rows | Add or verify scoped row and disclosure handles for repeated project, sheet, component, and board rows. |
+| Ribbon, overflow, and context menus | Ribbon tools, group menu triggers, and tabs have shared targets. The refill regression uses both the Board toolbar and its menu. Audit overflow and context rows, including repeated actions and disabled entries. |
+| Browser rows | Named rows and disclosures cover project, sheet, board, and selectable object rows. The regression tests folding and symbol selection. Audit row context menus and panel header actions. |
 | Parts Catalog | Named search, library filters, rows, package and manufacturer choices, and Place are exercised in both presentations. Named dock controls and existing-unit entries are available. Verify density, popup position choices, and the filter form. |
-| Properties | Audit scoped fields and Apply across supported selection types, including track, via, and zone properties. |
+| Properties | The footprint modal exposes pose fields and Apply. The regression verifies a draft side change and commit. Pad modal actions are named. Audit remaining fields and inspectors, including track, via, and zone properties. |
 | Layers | Named targets cover physical-layer activation and visibility, Board setup, and the ratsnest toggle. Group disclosures, swatches, and the rest of the toolbar still need verification. |
 | Selection filters | Category, All items, and Reset targets are scoped to the current view. The board regression exercises category changes, an unavailable category, and a collapsed card. |
-| App-owned editing dialogs | Audit app-owned dialog fields and actions, including board setup, track/via, and zone editing. Verify zone refill through named controls. |
+| App-owned editing dialogs | Audit app-owned dialog fields and actions, including board setup, track/via, and zone editing. |
 
 The board layer and selection-filter regression covers normal and compact
 window widths in light and dark themes. The existing automation suite covers

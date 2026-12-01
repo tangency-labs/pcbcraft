@@ -44,6 +44,7 @@ impl PcbApp {
                 pick = self.browser.tree(
                     ui,
                     project.clone(),
+                    view_id,
                     crate::editor_view::DocumentTarget::Board(target.target),
                     &self.views.active.schematic.selection,
                     &browser_selection,

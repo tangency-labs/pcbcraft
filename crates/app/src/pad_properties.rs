@@ -254,7 +254,7 @@ fn length(ui: &mut Ui, label: &str, value: &mut i64, unit: Unit, signed: bool) {
 }
 
 /// Use the shared property row and convert displayed lengths only after an edit.
-pub(super) fn length_in_range(ui: &mut Ui, label: &str, value: &mut i64, unit: Unit, range: std::ops::RangeInclusive<i64>) {
+pub(super) fn length_in_range(ui: &mut Ui, label: &str, value: &mut i64, unit: Unit, range: std::ops::RangeInclusive<i64>) -> egui::Response {
     let scale = unit.nm_per_unit() as f64;
     let mut shown = *value as f64 / scale;
     let range = *range.start() as f64 / scale..=*range.end() as f64 / scale;
@@ -264,4 +264,5 @@ pub(super) fn length_in_range(ui: &mut Ui, label: &str, value: &mut i64, unit: U
     if response.changed() {
         *value = (shown * scale).round() as i64;
     }
+    response
 }
