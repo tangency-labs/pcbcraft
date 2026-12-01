@@ -255,6 +255,20 @@ fn paint_bounded_text(painter: &Painter, at: Pos2, text: &str, font: FontId, col
 }
 
 /// Derive the same screen rectangle for outlines, selection, title hit tests and handles.
+/// Where a selected sheet symbol or hierarchical label is drawn: the symbol's box, or the
+/// label's marker with its name. Nothing when the object is no longer on this sheet.
+pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, kind: Kind, id: u64) -> Rect {
+    match kind {
+        Kind::Sheet => project.sheet_symbols().iter().find(|block| block.id == id).map(|block| block_rect(project, block, camera, rect)),
+        Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
+            let pos = camera.screen(label.at, rect);
+            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), camera.unit_step(), egui::Color32::PLACEHOLDER);
+            ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline))
+        }),
+    }
+    .unwrap_or(Rect::NOTHING)
+}
+
 fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
     let size = project.sheet_symbol_size(block);
     Rect::from_min_max(camera.screen(block.at, rect), camera.screen(Point { x_nm: block.at.x_nm + size.x_nm, y_nm: block.at.y_nm + size.y_nm }, rect))

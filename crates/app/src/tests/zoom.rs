@@ -382,3 +382,49 @@ fn the_view_command_zooms_to_a_board_selection() {
     let center = camera.center();
     assert!((center.x_nm - at.x_nm).abs() < 2_000_000 && (center.y_nm - at.y_nm).abs() < 2_000_000, "{center:?} near {at:?}");
 }
+
+/// A selected net label is framed with its drawn name, so a long name stays readable inside the
+/// canvas instead of being cut off at the selection limit. A selected sheet symbol, which lives
+/// outside the item selection, enables the action and is framed too.
+#[test]
+fn zoom_to_selection_fits_a_long_label_name_and_a_sheet_symbol() {
+    use pcbcraft_engine::selection::Selection;
+    let mut h = two_wires();
+    let at = 20 * 1_270_000;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::net_labels::ADD,
+        &json!({"name":"A_VERY_LONG_NET_NAME_THAT_NEEDS_ROOM_TO_READ","style":"local","x_nm":at,"y_nm":at,"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::hierarchy::CREATE_CHILD, &json!({"name":"Child","x_nm":-at,"y_nm":-at,"expected_revision":revision}));
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let sheet = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let label = &sheet.net_labels()[0];
+    click(&mut h, "View");
+    h.state_mut().select(Selection::one_net_label(label.id));
+    h.run();
+    click(&mut h, "Zoom to selection");
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let camera = &h.state().views.active.camera;
+    let name = crate::net_labels::bounds(&h.ctx.debug_painter(), camera, canvas, label);
+    assert!(camera.zoom() < 8.0, "a long name needs a wider view than the selection limit: {}", camera.zoom());
+    assert!(canvas.contains_rect(name), "{name:?} inside {canvas:?}");
+    assert!(name.width() > canvas.width() / 3.0, "the name fills the view: {name:?}");
+
+    let block = &sheet.sheet_symbols()[0];
+    h.state_mut().select(Selection::default());
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, block.id));
+    h.run();
+    assert!(!h.get_by_label("Zoom to selection").accesskit_node().is_disabled());
+    click(&mut h, "Zoom to selection");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let size = sheet.sheet_symbol_size(block);
+    let camera = &h.state().views.active.camera;
+    let far = pcbcraft_engine::schematic::Point { x_nm: block.at.x_nm + size.x_nm, y_nm: block.at.y_nm + size.y_nm };
+    let drawn = egui::Rect::from_two_pos(camera.screen(block.at, canvas), camera.screen(far, canvas));
+    assert!(canvas.contains_rect(drawn), "{drawn:?} inside {canvas:?}");
+    assert!(drawn.width() > canvas.width() / 4.0 || drawn.height() > canvas.height() / 4.0, "the sheet symbol fills the view: {drawn:?}");
+}

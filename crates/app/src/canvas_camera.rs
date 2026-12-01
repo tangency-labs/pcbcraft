@@ -314,25 +314,27 @@ impl Camera {
         self.reveal_bounds(self.selection_bounds(project, selection));
     }
 
-    /// Zoom and pan so the selected schematic objects fill the usable canvas, without the paper
-    /// frame. Returns false and leaves the camera alone for an empty selection, stale IDs or
-    /// before the canvas has supplied its geometry.
-    pub(crate) fn zoom_to_selection(&mut self, project: &Project, selection: &Selection) -> bool {
-        self.frame_bounds(self.selection_bounds(project, selection))
-    }
-
-    /// Zoom and pan so the selected board objects fill the usable canvas. Returns false and leaves
-    /// the camera alone when nothing selected is on this board or the canvas has no geometry yet.
+    /// Zoom and pan so the selected board objects fill the usable canvas, including track and
+    /// graphic widths and via lands. Returns false and leaves the camera alone when nothing
+    /// selected is on this board or the canvas has no geometry yet.
     pub(crate) fn zoom_to_board_selection(
         &mut self,
         board: pcbcraft_engine::board::view::BoardView<'_>,
         selection: &pcbcraft_engine::board::clipboard::BoardSelection,
     ) -> bool {
-        let footprints = board.footprints().filter(|footprint| selection.footprints.contains(&footprint.id)).flat_map(board_extent);
-        let tracks = board.tracks().iter().filter(|track| selection.tracks.contains(&track.id)).flat_map(|track| [track.start, track.end]);
-        let vias = board.vias().iter().filter(|via| selection.vias.contains(&via.id)).map(|via| via.at);
+        // Only the selected placements are resolved; unrelated footprints cost nothing.
+        let footprints = board.footprints_for_ids(&selection.footprints).flat_map(board_extent);
+        let tracks = board
+            .tracks()
+            .iter()
+            .filter(|track| selection.tracks.contains(&track.id))
+            .flat_map(|track| [track.start, track.end].into_iter().flat_map(|end| extents(end, (track.width_nm + 1) / 2)));
+        let vias = board.vias().iter().filter(|via| selection.vias.contains(&via.id)).flat_map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
-        let drawings = board.drawings().into_iter().filter(|drawing| selection.drawings.contains(&drawing.id)).flat_map(|drawing| drawing.points);
+        let drawings = board.drawings().into_iter().filter(|drawing| selection.drawings.contains(&drawing.id)).flat_map(|drawing| {
+            let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
+            drawing.points.into_iter().flat_map(move |point| extents(point, half))
+        });
         let bounds = footprints
             .chain(tracks)
             .chain(vias)
@@ -354,7 +356,8 @@ impl Camera {
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
     /// markers and text notes at the current zoom. Nothing for an empty selection or stale IDs.
-    fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
+    /// Label names need a painter to measure, so callers that frame them add those bounds.
+    pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
         let rect = Rect::from_center_size(Pos2::ZERO, Vec2::ZERO);
         for symbol in project.symbols().iter().filter(|symbol| selection.symbols.contains(&symbol.id())) {
@@ -385,7 +388,7 @@ impl Camera {
     /// never closer than [`SELECTION_MAX_ZOOM`]. Returns false, leaving the camera alone, for
     /// empty bounds or before the canvas has supplied its geometry. Cancels pending Fit and
     /// centering, as other explicit navigation does.
-    fn frame_bounds(&mut self, bounds: Rect) -> bool {
+    pub(crate) fn frame_bounds(&mut self, bounds: Rect) -> bool {
         let Some(uncovered) = self.uncovered.filter(|rect| rect.is_positive() && bounds.is_finite()) else {
             return false;
         };

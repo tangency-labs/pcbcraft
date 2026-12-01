@@ -1421,10 +1421,9 @@ impl PcbApp {
         let canvas = has_project && !active.auxiliary();
         let selected = canvas
             && if schematic {
-                !active.schematic.selection.is_empty()
+                !active.schematic.selection.is_empty() || active.schematic.selected_hierarchy.is_some()
             } else {
-                // Emptiness needs no via classification, so this stays cheap on every frame.
-                !board_clipboard::selection_with_vias(&active.board, []).is_empty()
+                board_clipboard::any_selected(&active.board)
             };
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
@@ -1451,7 +1450,7 @@ impl PcbApp {
         let shown = navigate.len();
         match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &steps) {
             Some(0) => self.fit_view(self.views.active.id()),
-            Some(1) => self.message = self.zoom_to_selection(self.views.active.id()).err(),
+            Some(1) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
             Some(2) if !schematic => {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
@@ -2263,7 +2262,7 @@ impl PcbApp {
             ToolAction::SelectAll => self.select_all_schematic(),
             ToolAction::UnselectAll => self.select(Selection::default()),
             ToolAction::Fit => self.views.active.camera.request_fit(),
-            ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(self.views.active.id()).err(),
+            ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(ctx, self.views.active.id()).err(),
             ToolAction::Grid(spacing) => self.set_view_grid(self.views.active.id(), spacing),
             ToolAction::Repeat(repeat) => self.parts.set_repeat(repeat),
             ToolAction::FlipWire => {

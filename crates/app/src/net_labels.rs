@@ -112,9 +112,9 @@ pub(super) fn visual(style: Style) -> chrome::Style {
 }
 
 /// Measure name/glyph bounds without adding any shapes to the scene.
-pub(super) fn bounds(ui: &Ui, camera: &Camera, rect: Rect, label: &Label) -> Rect {
+pub(super) fn bounds(painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
     chrome::bounds_with_text(
-        ui.painter(),
+        painter,
         camera.screen(label.at, rect),
         &label.name,
         visual(label.style),
@@ -299,8 +299,11 @@ pub(super) fn input(
         && response.drag_started_by(egui::PointerButton::Primary)
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(label) =
-            project.net_labels().iter().rev().find(|label| filters.allows_net_label(label.style) && bounds(ui, camera, rect, label).contains(origin))
+        && let Some(label) = project
+            .net_labels()
+            .iter()
+            .rev()
+            .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(origin))
     {
         if selection.len() <= 1 || !selection.net_labels.contains(&label.object_id()) {
             return Some(Some(Click::NetLabelDrag(label.clone(), camera.screen(label.at, rect) - origin)));
@@ -317,7 +320,11 @@ pub(super) fn input(
         .hover_pos()
         .or_else(|| response.interact_pointer_pos())
         .and_then(|p| {
-            project.net_labels().iter().rev().find(|label| filters.allows_net_label(label.style) && bounds(ui, camera, rect, label).contains(p))
+            project
+                .net_labels()
+                .iter()
+                .rev()
+                .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(p))
         })
         .cloned();
     let menu_id = response.id.with("named_anchor_context");

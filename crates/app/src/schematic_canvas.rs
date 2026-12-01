@@ -979,7 +979,11 @@ pub(crate) fn show(
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
-            if let Some(action) = tool_menu::split(ui, !selected.symbols.is_empty() || !selected.net_labels.is_empty(), !selected.is_empty()) {
+            if let Some(action) = tool_menu::split(
+                ui,
+                !selected.symbols.is_empty() || !selected.net_labels.is_empty(),
+                !selected.is_empty() || selected_hierarchy.is_some(),
+            ) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);

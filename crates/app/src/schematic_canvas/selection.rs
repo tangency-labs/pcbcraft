@@ -29,7 +29,7 @@ pub(super) fn at(
         .net_labels()
         .iter()
         .rev()
-        .find(|label| filters.allows_net_label(label.style) && crate::net_labels::bounds(ui, camera, canvas, label).contains(point))
+        .find(|label| filters.allows_net_label(label.style) && crate::net_labels::bounds(ui.painter(), camera, canvas, label).contains(point))
     {
         Selection::one_net_label(label.id)
     } else if let Some(text) =
@@ -71,7 +71,7 @@ pub(super) fn boxed(
         }
     }
     for label in project.net_labels().iter().filter(|label| filters.allows_net_label(label.style)) {
-        let bounds = crate::net_labels::bounds(ui, camera, canvas, label);
+        let bounds = crate::net_labels::bounds(ui.painter(), camera, canvas, label);
         if if crossing { window.intersects(bounds) } else { window.contains_rect(bounds) } {
             hits.net_labels.insert(label.object_id());
         }

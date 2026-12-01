@@ -79,6 +79,11 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
         vias: state.tracks.selected.intersection(&vias).copied().collect(),
     }
 }
+/// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
+/// state in place, so it is cheap enough to ask on every frame.
+pub(super) fn any_selected(state: &BoardState) -> bool {
+    !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
+}
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)

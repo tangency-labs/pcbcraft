@@ -112,10 +112,12 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, or the selected objects on its board. This is view state only; the project, its
-    /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
-    /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
-    pub(super) fn zoom_to_selection(&mut self, id: crate::ViewId) -> Result<(), String> {
+    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
+    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
+    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
+    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
+    /// selected, or before its first paint.
+    pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
         let session = &self.session;
         let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
         let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
@@ -127,7 +129,18 @@ impl PcbApp {
                 .and_then(|target| project.board_view(target))
                 .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
         } else {
-            view.camera.zoom_to_selection(&project, &view.schematic.selection)
+            let painter = ctx.debug_painter();
+            let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            // Names are drawn only above a zoom threshold, so measure again at the framed zoom.
+            (0..2).all(|_| {
+                let camera = &view.camera;
+                let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
+                let bounds = labels
+                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union);
+                view.camera.frame_bounds(bounds)
+            })
         };
         framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
     }
@@ -1977,7 +1990,7 @@ mod live {
                         self.fit_view(view);
                     }
                 }
-                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(view)?,
+                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {

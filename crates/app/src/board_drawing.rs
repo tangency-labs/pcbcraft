@@ -132,6 +132,10 @@ impl State {
     pub(super) fn selection(&self) -> BTreeSet<uuid::Uuid> {
         self.selected_many.iter().copied().chain(self.selected.as_ref().and_then(|id| id.parse().ok())).collect()
     }
+    /// Whether [`Self::selection`] would hold anything, without building it.
+    pub(super) fn any_selected(&self) -> bool {
+        !self.selected_many.is_empty() || self.selected.as_ref().is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    }
     /// Replace all drawing editing targets; a single target also enables its existing inspector.
     pub(super) fn select_many(&mut self, selected: BTreeSet<uuid::Uuid>) {
         self.selected = if selected.len() == 1 { selected.first().map(ToString::to_string) } else { None };
