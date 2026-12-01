@@ -250,7 +250,7 @@ The Symbol Editor writes each pin's electrical type (Input, Output, Power in,
 Passive and so on) as a small label in the accent colour beyond the pin's
 connection point, in line with the lead. Labels on vertical pins read from
 bottom to top. The label scales with the pin numbers and is left out when it
-would be too small to read.
+would be too small to read. Fit keeps the labels in view.
 
 The labels are editor presentation only. They are not part of the symbol and
 are not drawn on the schematic or in any output. **View → Pin types** switches

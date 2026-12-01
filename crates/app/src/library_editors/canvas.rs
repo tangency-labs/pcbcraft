@@ -767,7 +767,9 @@ impl Document {
                     && ui.ctx().layer_id_at(p).is_none_or(|layer| layer.order == egui::Order::Background)
             });
         self.camera.set_uncovered(area, workspace::catalog::uncovered(area, &covered));
-        let extents = item.objects.values().flat_map(points).chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()));
+        let labelled = item.kind == Kind::Symbol && self.show_pin_types;
+        let labels = item.objects.values().filter(|_| labelled).flat_map(|primitive| pin_type_label_extent(ui, primitive)).flatten();
+        let extents = item.objects.values().flat_map(points).chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied())).chain(labels);
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
@@ -1439,6 +1441,19 @@ fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primi
     }
 }
 
+/// Model-space corners of a pin's electrical-type label, measured with the same font as
+/// [`paint_pin_type_labels`], so Fit keeps the label in view. Other primitives and pins without a
+/// native lead have no label and give `None`.
+fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
+    // Measure at a fixed size and scale, since the painted size follows the zoom.
+    const MEASURE_SIZE: f32 = 100.0;
+    let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { return None };
+    let text = pcbcraft_engine::authoring::pin_table::electrical_type_label(*electrical_type);
+    let size = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(MEASURE_SIZE), egui::Color32::PLACEHOLDER).size();
+    let nm_per_point = appearance.number_height_nm as f32 * pin_type_labels::HEIGHT_FRACTION / MEASURE_SIZE;
+    pin_type_labels::extent(*at, appearance.end(*at), (size.x * nm_per_point).round() as i64, (size.y * nm_per_point).round() as i64)
+}
+
 /// Write each shown pin's electrical type beyond its connection point, scaled with the pin
 /// numbers. Pins without a native lead have no direction to follow and are skipped, as are
 /// labels too small to read at the current zoom.
@@ -1926,6 +1941,42 @@ mod tests {
         crate::tests::click(&mut h, "Pin types");
         assert_eq!(labels(&h), 0, "Pin types hides the label");
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision, "a view setting, not an edit");
+    }
+
+    /// Fit keeps a type label in view even when it reaches beyond the drawing, here above a pin
+    /// that points down into the body from well above it.
+    #[test]
+    fn fit_keeps_a_type_label_beyond_the_drawing_in_view() {
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let (pin, primitive) = app.library_editors.documents[&id]
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
+            .unwrap();
+        let Primitive::Pin { number, name, alternates, appearance, .. } = primitive else { panic!("pin expected") };
+        let appearance =
+            appearance.map(|a| pcbcraft_engine::schematic::PinAppearance { orientation: pcbcraft_engine::schematic::PinOrientation::Down, ..a });
+        let at = Point { x_nm: 0, y_nm: -7_620_000 };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
+        app.library_editors.documents.get_mut(&id).unwrap().camera.request_fit();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                shape @ egui::Shape::Text(text) if text.galley.text() == "Input" => Some((clipped.clip_rect, shape.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("the Input label is painted");
+        assert!(label.0.contains_rect(label.1), "label {:?} lies inside the canvas {:?}", label.1, label.0);
     }
 
     /// A closed path filled with the symbol ink, as `Fill::Solid` paints it.
