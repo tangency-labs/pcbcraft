@@ -66,11 +66,31 @@ allocating IDs or modifying project state:
   project/sheet capacity limits or exhausted net-identity registries refuse the
   entire insertion without changing the snapshot, revision or undo history.
 
+## Editor workflow and live execution
+
+- **Entry points**: **Save as Block…** and **Insert Block…** appear in the
+  **Capture → Clipboard** ribbon group, the schematic canvas context menu
+  (inserting at the clicked grid point), and the Project Browser sheet context
+  menu. Right-clicking a hierarchy object also offers **Save as Block…**.
+- **Save as Block…**: opens a modal dialog to set the block name and choose
+  between the active selection and the full addressed sheet. Capturing runs
+  through `schematic.capture_block` without altering project revision, dirty
+  state or undo history, then writes `.pcblock` atomically off the editor
+  thread (refusing symlinks, non-regular destinations and payloads above 8 MiB;
+  triggering a browser download on web).
+- **Insert Block…**: reads a bounded `.pcblock` file off the editor thread,
+  runs `schematic.insert_block` with `dry_run: true` to display the engine
+  preview (name, revision, object counts, generated references, net labels with
+  scope and sheet, hierarchical ports, child sheets and free text notes)
+  alongside editable X/Y coordinates, leaves Cancel completely inert, and
+  applies the insertion in one undo step via `schematic.insert_block`.
+- **Live MCP and Assistant**: open desktop editors expose
+  `schematic.capture_block` and `schematic.insert_block` with headless parity.
+  Capture, dry-run preview and insert preparation run off the editor thread;
+  the editor rechecks session revision, endpoint/turn lease, cancellation,
+  modal state and the 16 MiB wire reply cap before publishing any change.
+
 ## Scope and limits
 
-- `schematic.capture_block` and `schematic.insert_block` are headless-only
-  commands in this slice (available through the engine and headless MCP; omitted
-  from and refused by open live editors).
 - Insertions are independent editable copies. Linked reusable circuits,
-  repeated child sheet instances, library-catalog hosting and desktop UI actions
-  remain deferred.
+  repeated child sheet instances and library-catalog hosting remain deferred.

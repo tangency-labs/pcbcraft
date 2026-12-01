@@ -80,6 +80,7 @@ mod properties;
 mod recent_projects;
 mod render_workspace;
 mod requirement_input;
+mod reusable_blocks;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
@@ -263,6 +264,8 @@ enum Dialog {
     DeleteLibraryItem(Box<native_sources::items::Draft>),
     NativePart(Box<native_part_properties::Edit>),
     PasteOptions(Box<clipboard::Options>),
+    SaveBlock(Box<reusable_blocks::SaveDraft>),
+    InsertBlock(Box<reusable_blocks::InsertDraft>),
     BoardPasteOptions(Box<board_clipboard::Options>),
     ExternalPasteOptions(Box<external_clipboard::Options>),
     /// Asks for the name that `project.rename` takes.
@@ -373,6 +376,8 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_block: live_control::RemoteBlock,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -381,6 +386,8 @@ pub struct PcbApp {
     routing_presets: board_presets::Presets,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// The one `.pcblock` save or open worker that may be running at a time.
+    reusable_block_files: reusable_blocks::Files,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -1551,7 +1558,13 @@ impl PcbApp {
             return;
         };
         let valid = match &action {
-            Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::CloseProject
+            | Action::ManageSheet { .. }
+            | Action::SetPage { .. }
+            | Action::SetTemplate { .. }
+            | Action::UpdatePcb
+            | Action::SaveBlock(_)
+            | Action::InsertBlock(_) => false,
             Action::OpenDocument(_) => true,
             Action::Inspection { source, .. } => match source {
                 pcbcraft_engine::board::correspondence::Source::Terminal(target) => {
@@ -1585,7 +1598,9 @@ impl PcbApp {
             | Action::ManageSheet { .. }
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
-            | Action::UpdatePcb => {}
+            | Action::UpdatePcb
+            | Action::SaveBlock(_)
+            | Action::InsertBlock(_) => {}
             Action::Schematic { pick, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -2257,6 +2272,8 @@ impl PcbApp {
             ToolAction::Copy | ToolAction::Cut => self.copy_schematic_clipboard(ctx, matches!(action, ToolAction::Cut)),
             ToolAction::Paste | ToolAction::PasteOptions => self.request_clipboard(ctx, matches!(action, ToolAction::PasteOptions)),
             ToolAction::Duplicate => self.duplicate_schematic_clipboard(),
+            ToolAction::SaveBlock => self.begin_save_block_active(),
+            ToolAction::InsertBlock(at) => self.begin_insert_block_active(ctx, at),
             ToolAction::MoveToNewSheet => self.begin_split_sheet(),
             ToolAction::Symbols => self.parts.focus_search(),
             ToolAction::Wire => self.begin_wire(),
@@ -2726,6 +2743,8 @@ impl PcbApp {
             Dialog::PartReference(state) => self.part_reference_dialog(ctx, *state),
             Dialog::NewLibrary(draft) => self.new_library_dialog(ctx, draft),
             Dialog::PasteOptions(draft) => self.paste_options_dialog(ctx, draft),
+            Dialog::SaveBlock(draft) => self.save_block_dialog(ctx, draft),
+            Dialog::InsertBlock(draft) => self.insert_block_dialog(ctx, draft),
             Dialog::BoardPasteOptions(draft) => self.board_paste_options_dialog(ctx, draft),
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
@@ -2973,6 +2992,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_block(request.body()) {
+            self.start_remote_block(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -3067,6 +3090,7 @@ impl PcbApp {
             Some(Ok(board_outputs::Outcome::Cancelled)) | None => {}
             Some(Err(error)) => self.message = Some(error),
         }
+        self.poll_reusable_block_files(&ctx);
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
         self.warn_before_leaving();
@@ -3078,6 +3102,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_block(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

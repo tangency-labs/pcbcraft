@@ -985,7 +985,8 @@ pub(crate) fn show(
                 }
                 menu::separator(ui);
             }
-            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some()) {
+            let insert_at = ui.data(|data| data.get_temp::<Pos2>(origin_id)).map(|pointer| camera.snap(pointer, rect));
+            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);

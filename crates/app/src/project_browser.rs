@@ -99,6 +99,8 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    SaveBlock(SheetTarget),
+    InsertBlock(SheetTarget),
 }
 
 impl Action {
@@ -111,7 +113,13 @@ impl Action {
             Self::Inspection { .. } => Some("Show in PCB layout"),
             Self::Schematic { .. } => Some("Show in Schematic"),
             Self::Footprint { .. } => Some("Show in PCB layout"),
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::SaveBlock(_)
+            | Self::InsertBlock(_) => None,
         }
     }
 
@@ -125,7 +133,13 @@ impl Action {
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Pad(target), .. } => Some(DocumentTarget::Board(target.board)),
             Self::Schematic { sheet, .. } => Some(DocumentTarget::Sheet(*sheet)),
             Self::Footprint { board, .. } => Some(DocumentTarget::Board(*board)),
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::SaveBlock(_)
+            | Self::InsertBlock(_) => None,
         }
     }
 }
@@ -727,6 +741,13 @@ impl Tree<'_> {
                     }
                     if MenuItem::new("Delete Sheet…").named(&format!("{menu}:delete_sheet")).enabled(self.sheet_count > 1).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
+                    }
+                    pcbcraft_chrome::menu::separator(ui);
+                    if MenuItem::new("Save as Block…").named(&format!("{menu}:save_block")).show(ui) {
+                        self.picked = Some(Action::SaveBlock(sheet));
+                    }
+                    if MenuItem::new("Insert Block…").named(&format!("{menu}:insert_block")).show(ui) {
+                        self.picked = Some(Action::InsertBlock(sheet));
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {
                         self.paper_menu(ui, &menu, sheet, page);

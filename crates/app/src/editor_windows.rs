@@ -313,6 +313,15 @@ impl PcbApp {
     pub(super) fn apply_view_action(&mut self, ctx: &Context, id: crate::ViewId, action: ViewAction) {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
+            ViewAction::Browse(crate::project_browser::Action::SaveBlock(sheet)) => {
+                self.begin_save_block_for_sheet(id, sheet);
+                if matches!(self.dialog, Dialog::SaveBlock(_)) {
+                    ctx.send_viewport_cmd_to(viewport(self.views.main), ViewportCommand::Focus);
+                }
+            }
+            ViewAction::Browse(crate::project_browser::Action::InsertBlock(sheet)) => {
+                self.begin_insert_block_for_sheet(ctx, id, sheet, None);
+            }
             ViewAction::Browse(action) => {
                 self.apply_browser_action(id, action);
                 if matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_) | Dialog::BoardUpdate(_)) {
@@ -521,6 +530,12 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::WireCleanup(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::SaveBlock(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::InsertBlock(edit) => {
                 self.views.bind(edit.source.view());
             }
             _ => {}

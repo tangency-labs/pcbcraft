@@ -9,6 +9,8 @@ pub(crate) enum Action {
     Paste,
     PasteOptions,
     Duplicate,
+    SaveBlock,
+    InsertBlock(Option<Point>),
     MoveToNewSheet,
     Symbols,
     Wire,
@@ -85,13 +87,16 @@ pub(super) fn active(ui: &mut Ui, tool: Option<&Tool>, repeat: bool) -> Option<A
 }
 
 /// Clipboard actions follow the existing selection while Paste always reads the system clipboard.
-pub(super) fn clipboard(ui: &mut Ui, selected: bool) -> Option<Action> {
+/// Save as Block… captures the selection or the whole sheet; Insert Block… targets the clicked point.
+pub(super) fn clipboard(ui: &mut Ui, selected: bool, insert_at: Option<Point>) -> Option<Action> {
     [
         ("Copy", "Ctrl+C", Action::Copy, selected),
         ("Cut", "Ctrl+X", Action::Cut, selected),
         ("Paste", "Ctrl+V", Action::Paste, true),
         ("Paste Options…", "Ctrl+Shift+V", Action::PasteOptions, true),
         ("Duplicate", "Ctrl+D", Action::Duplicate, selected),
+        ("Save as Block…", "", Action::SaveBlock, true),
+        ("Insert Block…", "", Action::InsertBlock(insert_at), true),
     ]
     .into_iter()
     .find_map(|(label, key, action, enabled)| MenuItem::new(label).shortcut(key).enabled(enabled).show(ui).then_some(action))

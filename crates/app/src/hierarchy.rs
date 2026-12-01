@@ -518,6 +518,7 @@ pub(super) fn input(
                     ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
                     ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
                     ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
+                    ("Save as Block…", "", crate::schematic_canvas::ToolAction::SaveBlock),
                 ]
                 .into_iter()
                 .find_map(|(label, key, action)| {

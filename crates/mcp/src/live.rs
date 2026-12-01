@@ -598,6 +598,7 @@ mod reply_size_tests {
         editor.0.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
         let revision = editor.0.revision();
         let before = editor.0.snapshot().unwrap();
+        let before_project = editor.0.inspect()["project"].clone();
 
         let capture =
             json!({"method":"engine.execute","params":{"command":CAPTURE,"params":{"name":"Res","expected_revision":revision},"inspect":false}});
@@ -634,9 +635,10 @@ mod reply_size_tests {
         .unwrap();
         assert!(authorized);
         assert_eq!(applied["revision"], editor.0.revision());
-        assert_eq!(editor.0.project().unwrap().symbols().len(), 2);
+        assert_eq!(editor.0.project().unwrap().components().count(), 2);
+        assert_eq!(editor.0.project().unwrap().sheets().count(), 2);
         editor.0.apply("edit.undo", &Value::Null).unwrap();
-        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.inspect()["project"], before_project);
     }
 
     /// Size and host authority must both allow a bulk Apply before it creates an undo step.

@@ -264,6 +264,10 @@ impl PcbApp {
         let objects: std::collections::BTreeSet<_> =
             [format!("{}-{id}", if kind == crate::hierarchy::Kind::Sheet { "sheet-symbol" } else { "label" })].into();
         let items = pcbcraft_engine::selection::Selection::default();
+        if matches!(action, crate::schematic_canvas::ToolAction::SaveBlock) {
+            self.begin_save_block_hierarchy(kind, id);
+            return;
+        }
         if matches!(action, crate::schematic_canvas::ToolAction::Duplicate) {
             match Fragment::capture_with_hierarchy(&project, &items, &objects, false).and_then(|f| f.to_text()) {
                 Ok(text) => self.receive_schematic_clipboard(text, false),
