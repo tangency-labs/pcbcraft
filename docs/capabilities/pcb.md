@@ -137,7 +137,7 @@
   commands: preview or remove one routed arm without dropping connections between the other pads.
 - [Part unroute](../pcb/unroute.md#unroute-a-part) via shared headless/live MCP: remove the
   eligible routed arms of one placed footprint without breaking retained paths.
-- Skipped locked copper is reported; a nonempty edit undoes in one step.
+- Part unroute reports only locks that would otherwise be cut, not locks on shared paths. A nonempty edit undoes in one step.
 
 ### Remaining scope
 

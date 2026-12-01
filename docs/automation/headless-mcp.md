@@ -71,7 +71,8 @@ It returns `revision`, `dry_run`, `footprint`, `removed_by_net` and `kept` even
 with `inspect: false`. Each nonempty removal group has a snapshot-local `net`
 index, a nullable display `name`, and sorted `tracks` and `vias` UUID lists.
 The index is not a saved net identity. `kept` uses the same sorted locked-object
-entries as connection unroute, for eligible islands reached from the footprint.
+entries as connection unroute. It lists locked items the part's cut would remove
+without locks, not every lock on the same copper island.
 It can be nonempty when there are no deletions. An unknown footprint returns
 `not_found`. See
 [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.

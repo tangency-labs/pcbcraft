@@ -130,15 +130,9 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, Comma
     let contacts = Contacts::new(&lands, tracks, vias).await;
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(via_start).and_then(|index| vias.get(index));
-    let anchor = |node| {
-        if node < pads {
-            !selected(node)
-        } else if node < via_start {
-            track(node).is_some_and(|track| track.locked)
-        } else {
-            via(node).is_some_and(|via| via.locked || via.net_assignment.is_some())
-        }
-    };
+    let retained = |node| (node < pads && !selected(node)) || via(node).is_some_and(|via| via.net_assignment.is_some());
+    let lock = |node| locked_id(pads, tracks, vias, node);
+    let anchor = |node| retained(node) || lock(node).is_some();
 
     let mut seen = vec![false; nodes];
     let mut parent = vec![None; nodes];
@@ -170,22 +164,33 @@ async fn plan(view: BoardView<'_>, footprint: &str) -> Result<PartRemoval, Comma
             continue;
         }
         island.sort_unstable();
+        // Use the ordinary cut with locks ignored to distinguish skipped deletions from
+        // locks on shared copper. The actual edit still reserves paths to every lock.
+        let mut has_lock = false;
         for &node in &island {
             yield_unit().await;
-            if let Some(id) = locked_id(pads, tracks, vias, node) {
-                kept.insert(id);
+            if lock(node).is_some() {
+                has_lock = true;
+                break;
+            }
+        }
+        if has_lock {
+            if reserve_paths(&contacts, &island, retained, &no_removals, &mut parent, &mut protected).await {
+                for node in exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await {
+                    yield_unit().await;
+                    kept.extend(lock(node));
+                }
+            }
+            for &node in &island {
+                yield_unit().await;
+                protected[node] = false;
+                parent[node] = None;
             }
         }
         if !reserve_paths(&contacts, &island, anchor, &no_removals, &mut parent, &mut protected).await {
             continue;
         }
-        let mut cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-        let survivors =
-            island.iter().copied().filter(|node| !cut.contains(node) && (protected.get(*node) == Some(&true) || !selected(*node))).collect();
-        // Automatic vias on an arm can still be attached to copper that stays, even
-        // indirectly through another via. Only delete vias that lose those contacts.
-        contacts.walk_from(survivors, |_, via| via >= via_start && cut.remove(&via)).await;
-        for removed in cut {
+        for removed in exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await {
             yield_unit().await;
             let group = report.entry(net).or_insert_with(|| NetRemoval {
                 net,
@@ -299,6 +304,16 @@ async fn exclusive_arms(
             cut.extend(branch.into_iter().filter(|&node| node >= pads));
         }
     }
+    // A via that still touches surviving copper, even through another via, is not in the cut.
+    let mut survivors = Vec::new();
+    for &node in island {
+        yield_unit().await;
+        if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
+            survivors.push(node);
+        }
+    }
+    let via_start = pads + tracks.len();
+    contacts.walk_from(survivors, |_, via| via >= via_start && cut.remove(&via)).await;
     cut
 }
 

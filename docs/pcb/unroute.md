@@ -32,7 +32,8 @@ vias at a retained junction. An island with overlapping pads or conflicting net
 intent is left alone rather than guessing which pieces belong to the selected pad.
 
 Preview with `dry_run: true`. The result lists removed track and via IDs by
-current net membership and separately reports locks in `kept`. A nonempty
+current net membership. `kept` lists only locked items that would be removed
+if the copper were unlocked. Locks on shared paths are not listed. A nonempty
 deletion on any number of nets is one Undo step; a report without deletions
 leaves the board and Undo history unchanged. Like
 `pcb.unroute_connection`, the command refuses boards with layer-specific plated

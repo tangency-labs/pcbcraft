@@ -80,6 +80,41 @@ fn address(pad: crate::board::Pad) -> Value {
     value
 }
 
+/// A shared trunk and a via supported by that trunk stay with or without their locks.
+#[test]
+fn part_and_connection_omit_locks_outside_the_arm() {
+    let Tee { mut session, mut args, trunk, arm, orphan, junction, .. } = tee();
+    let at = Point { x_nm: (trunk.start.x_nm + junction.x_nm) / 2, ..junction };
+    session.apply(ADD_VIA, &json!({"board":args["board"],"at":at,"expected_revision":session.revision()})).unwrap();
+    let via = view(&session).vias().iter().find(|via| via.at == at).unwrap().id;
+    session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({"board":args["board"],"tracks":[trunk.id],"vias":[via],"locked":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    args["expected_revision"] = json!(revision);
+    args["dry_run"] = json!(true);
+    let connection = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    let mut part = json!({"board":args["board"],"footprint":args["from"]["footprint"],"expected_revision":revision,"dry_run":true});
+    let preview = session.execute(part::UNROUTE_PART, &part).unwrap();
+    assert_eq!(connection["removed"], json!({"tracks":[arm],"vias":[orphan]}));
+    assert_eq!(connection["kept"], json!([]));
+    assert_eq!(preview["kept"], connection["kept"]);
+    assert_eq!(preview["removed_by_net"][0]["tracks"], connection["removed"]["tracks"]);
+    assert_eq!(preview["removed_by_net"][0]["vias"], connection["removed"]["vias"]);
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    part["dry_run"] = json!(false);
+    let apply = session.execute(part::UNROUTE_PART, &part).unwrap();
+    assert_eq!(apply["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(apply["kept"], preview["kept"]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Preview and apply agree on the removed IDs; an interior contact doesn't require splitting
 /// or rebuilding the shared trunk. One airwire returns, and Undo/Redo and save/reopen agree.
 #[test]
