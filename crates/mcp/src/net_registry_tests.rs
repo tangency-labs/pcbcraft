@@ -829,6 +829,8 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0]["status"], "within");
     assert_eq!(segments[0]["thickness_nm"], json!(35_000));
-    assert_eq!(segments[0]["capacity_a"], json!("0.7446"));
+    assert_eq!(segments[0]["capacity"]["value"], json!("0.7446"));
+    assert_eq!(report["track_capacity"]["version"], json!(1));
+    assert_eq!(report["track_capacity"]["requested_current"]["provenance"], json!("request"));
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }

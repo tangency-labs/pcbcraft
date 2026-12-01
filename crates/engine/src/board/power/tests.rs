@@ -174,10 +174,19 @@ mod command {
         assert_eq!(segment["layer_class"], json!("outer"));
         assert_eq!(segment["status"], json!("within"));
         // 0.2 mm × 35 µm outer copper at a 10 K rise carries about 0.7446 A.
-        let capacity: f64 = segment["capacity_a"].as_str().unwrap().parse().unwrap();
+        let capacity: f64 = segment["capacity"]["value"].as_str().unwrap().parse().unwrap();
         assert!(close(capacity, 0.7446), "capacity was {capacity}");
+        assert_eq!(segment["capacity"]["unit"], "A");
         assert!(report["findings"].as_array().unwrap().is_empty());
         assert_eq!(reply["revision"], json!(session.revision()));
+        assert_eq!(report["version"], 1);
+        assert_eq!(report["requested_current"]["provenance"], "request");
+        assert_eq!(report["temperature_rise"]["provenance"], "request");
+        assert!(!report["method"]["sources"].as_array().unwrap().is_empty());
+        assert_eq!(report["segment_total"], 1);
+        assert_eq!(report["segments_omitted"], 0);
+        assert_eq!(report["finding_total"], 0);
+        assert_eq!(report["findings_omitted"], 0);
     }
 
     /// A current above the capacity produces an exceeded status and one
@@ -194,8 +203,10 @@ mod command {
         assert_eq!(findings[0]["kind"], json!("track_capacity"));
         assert_eq!(findings[0]["items"][0], segment["id"]);
         let detail = &findings[0]["detail"];
-        assert_eq!(detail["requested_a"], json!(1.0));
+        assert_eq!(detail["capacity"]["unit"], json!("A"));
         assert_eq!(detail["layer_class"], json!("outer"));
+        assert_eq!(report["finding_total"], 1);
+        assert_eq!(report["findings_omitted"], 0);
     }
 
     /// The query refuses a foreign unit spelling and leaves nothing changed.
@@ -248,7 +259,7 @@ mod command {
         }
         // The 0.3 mm arc carries about 0.9989 A, distinct from the 0.2 mm track.
         let arc_segment = segments.iter().find(|segment| segment["width_nm"] == json!(300_000)).unwrap();
-        let capacity: f64 = arc_segment["capacity_a"].as_str().unwrap().parse().unwrap();
+        let capacity: f64 = arc_segment["capacity"]["value"].as_str().unwrap().parse().unwrap();
         assert!(close(capacity, 0.9989), "capacity was {capacity}");
     }
 
@@ -315,5 +326,38 @@ mod command {
             assert_eq!(reply["track_capacity"]["net"]["name"], json!(names[&net]), "the reply for {net} named another net");
         }
         assert_eq!(analyzed, 2, "both routed nets must report segments");
+    }
+
+    /// A net with more rows than the shared listing budget reports totals and omitted
+    /// counts instead of an oversized reply.
+    #[test]
+    fn oversized_nets_report_totals_and_omissions() {
+        let mut session = routed_net();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        let (x, y) = {
+            let board_view = view(&session);
+            let pad = board_view.footprints().flat_map(|footprint| footprint.pads.into_iter()).find(|pad| pad.net_membership.is_some()).unwrap();
+            (pad.center.x_nm, pad.center.y_nm)
+        };
+        for index in 0..501 {
+            let end = crate::schematic::Point { x_nm: x + (index % 3) as i64 * 254_000 - 254_000, y_nm: y - 3_000_000 - index as i64 * 300 };
+            session
+                .apply(
+                    crate::ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[{"x_nm":x,"y_nm":y},end],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        // 1 A exceeds the 0.7446 A capacity of every 0.2 mm segment, so all 501 rows
+        // are findings too and both lists draw from the shared budget.
+        let reply = query(&mut session, "1");
+        let report = &reply["track_capacity"];
+        assert_eq!(report["segment_total"], 502);
+        assert_eq!(report["finding_total"], 502);
+        assert_eq!(report["segments"].as_array().unwrap().len(), 500);
+        assert_eq!(report["findings"].as_array().unwrap().len(), 500);
+        assert_eq!(report["segments_omitted"], 2);
+        assert_eq!(report["findings_omitted"], 2);
     }
 }

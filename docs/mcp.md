@@ -315,9 +315,11 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 against a requested current and an allowed temperature rise with the published
 IPC-2221 relationship. The request takes a scoped net target, persistent or
 derived as the net-class chooser accepts, a current in exact amperes and a
-temperature rise in exact kelvin. The reply reports one row per segment — width, finished
-copper thickness with basis, outer or inner class, capacity and status — plus
-command-local findings for exceeded segments. Vias, pads and zone copper are
+temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
+copper thickness with basis, outer or inner class, typed capacity and status —
+plus command-local findings for exceeded segments, with request provenance on
+the inputs, named method sources, and totals and omitted counts when the
+shared segment-and-finding listing budget truncates a very large net. Vias, pads and zone copper are
 named as not checked, unknown copper thickness stays unknown, and branch
 currents are not resolved, so every segment is checked against the full
 requested current. The command is read-only, works headless and live, and

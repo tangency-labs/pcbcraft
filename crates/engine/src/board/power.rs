@@ -24,6 +24,15 @@ use uuid::Uuid;
 /// Check one addressed net's routed tracks against a requested current.
 pub const TRACK_CAPACITY: &str = "pcb.analyze_track_capacity";
 
+/// Version of the track-capacity report contract, raised when the report shape changes.
+pub(crate) const REPORT_VERSION: u8 = 1;
+
+/// Rows listed across segments and findings together, matching the design-check report's
+/// deterministic cap. Findings are listed first from half the budget because they are the
+/// actionable rows; segments fill the remainder, so the two lists can never exceed the
+/// budget together. Totals and omitted counts keep the rest reviewable.
+const MAX_LISTED: usize = 1000;
+
 /// The IPC-2221 current-capacity constant for outer copper layers, which
 /// shed heat into air.
 ///
@@ -210,7 +219,7 @@ impl BoardView<'_> {
                     "kind": "track_capacity",
                     "message": format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity),
                     "items": [id.to_string()],
-                    "detail": {"capacity_a": format!("{capacity:.4}"), "requested_a": current_a, "layer_class": class.as_str()},
+                    "detail": {"capacity": {"value": format!("{capacity:.4}"), "unit": "A"}, "layer_class": class.as_str()},
                 }));
             }
             rows.segments.push(json!({
@@ -220,7 +229,7 @@ impl BoardView<'_> {
                 "width_nm": width_nm,
                 "thickness_nm": evaluated.thickness_nm,
                 "thickness_basis": basis,
-                "capacity_a": evaluated.capacity_a.map(|capacity| format!("{capacity:.4}")),
+                "capacity": evaluated.capacity_a.map(|capacity| json!({"value": format!("{capacity:.4}"), "unit": "A"})),
                 "status": evaluated.status.as_str(),
             }));
         }
@@ -343,22 +352,43 @@ impl Session {
         };
         let name = view.net_membership_name(membership);
         let rows = view.track_capacity(membership, current_a, rise_k)?;
+        // Findings are the actionable rows, so they are listed first from half the shared
+        // budget and segments fill the remainder; both totals and omitted counts are
+        // reported so a truncated net stays reviewable within the reply limit.
+        let total_segments = rows.segments.len();
+        let total_findings = rows.findings.len();
+        let listed_findings = total_findings.min(MAX_LISTED / 2);
+        let listed_segments = total_segments.min(MAX_LISTED - listed_findings);
+        let segments_omitted = total_segments - listed_segments;
+        let findings_omitted = total_findings - listed_findings;
+        let segments = rows.segments;
+        let findings = rows.findings;
         Ok(json!({
             "revision": self.revision(),
             "track_capacity": {
+                "version": REPORT_VERSION,
                 "board": board,
                 "net": {"target": params["target"], "name": name},
-                "requested_current": params["current"],
-                "temperature_rise": params["temperature_rise"],
+                "requested_current": {"value": params["current"]["value"], "unit": "A", "provenance": "request"},
+                "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
                 "method": {
                     "name": "ipc2221_v1",
                     "formula": "I = k * temperature_rise^0.44 * area_mil^0.725",
                     "constants": {"outer_k": IPC2221_K_OUTER, "inner_k": IPC2221_K_INNER},
+                    "sources": [
+                        "IPC-2221B figure 6-4 current-capacity chart",
+                        "https://www.smps.us/pcb-calculator.html",
+                        "https://projectslearner.com/pcb-design/trace-width-current-ipc2221"
+                    ],
                     "not_checked": ["vias", "pads", "zones"],
                     "assumption": "every segment is checked against the full requested current; branch currents are not resolved"
                 },
-                "segments": rows.segments,
-                "findings": rows.findings
+                "segments": segments.into_iter().take(listed_segments).collect::<Vec<_>>(),
+                "segment_total": total_segments,
+                "segments_omitted": segments_omitted,
+                "findings": findings.into_iter().take(listed_findings).collect::<Vec<_>>(),
+                "finding_total": total_findings,
+                "findings_omitted": findings_omitted
             }
         }))
     }

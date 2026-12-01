@@ -62,10 +62,14 @@ both quantities use their base-unit spelling:
 }
 ```
 
-The reply carries the source revision, the net's display name, the method
-block, one row per routed segment — identifier, layer, layer class, width,
-thickness with basis, capacity and status — and command-local findings naming
-segments whose capacity the requested current exceeds.
+The reply is versioned and carries the source revision, the net's display
+name, the requested current and rise with explicit `request` provenance, the
+method block with its named sources, one row per routed segment — identifier,
+layer, layer class, width, thickness with basis, typed capacity and status —
+and command-local findings naming segments whose capacity the requested
+current exceeds. Segment and finding rows share one bounded listing budget:
+totals and omitted counts are reported, so a very large net stays reviewable
+within the reply limit.
 
 The net resolves through current whole-net counterparts when its terminals are
 placed, or through its explicit via assignment when its board presence is a
