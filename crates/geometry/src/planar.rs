@@ -14,6 +14,7 @@ use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
 mod bounds;
 mod kernel;
+mod stroke;
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.
