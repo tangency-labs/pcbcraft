@@ -22,7 +22,7 @@ pub struct LandGeometry {
 }
 
 /// Get the stable physical order, ignoring dielectric strata and presentation layer names.
-pub(super) fn copper_order(setup: &BoardSetup) -> Vec<Uuid> {
+pub(crate) fn copper_order(setup: &BoardSetup) -> Vec<Uuid> {
     setup
         .stackup()
         .strata
@@ -343,40 +343,56 @@ impl<'a> super::view::BoardView<'a> {
     }
 }
 
-/// Check compatible reusable bindings and validate board-local replacements against the pinned
-/// pad and current copper stackup. The same check serves published edits and native reopen.
-pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
-    if !board.definitions.values().any(|definition| definition.has_padstacks())
-        && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty())
-    {
+/// Validate one placed footprint's pad stacks and board-local replacements against its pinned
+/// definition and current copper stackup. Callers precompute `has_padstacks` once per pinned
+/// definition so shared ordinary footprints stay out of per-placement pad scans.
+pub(crate) fn validate_footprint(
+    board: &super::Board,
+    footprint: &super::Footprint,
+    order: Option<&[Uuid]>,
+    has_padstacks: bool,
+) -> Result<(), String> {
+    if !has_padstacks && footprint.pad_overrides.is_empty() {
         return Ok(());
     }
-    let order = board.setup.as_ref().map(copper_order);
-    for footprint in board.footprints() {
-        let definition = board.definition_for(footprint);
-        if order.is_none()
-            && (definition.is_some_and(|definition| definition.has_padstacks())
-                || footprint.pad_overrides.values().any(|pad| pad.pad_stack.is_some() || pad.opposite_copper.is_some()))
-        {
-            return Err("layer-specific pads require a configured copper stackup".into());
+    let definition = board.definition_for(footprint);
+    if order.is_none() && (has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
+        return Err("layer-specific pads require a configured copper stackup".into());
+    }
+    for (number, pad) in &footprint.pad_overrides {
+        let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
+        if !default.is_some_and(|default| {
+            pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
+        }) {
+            return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
-        for (number, pad) in &footprint.pad_overrides {
-            let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
-            if !default.is_some_and(|default| {
-                pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
-            }) {
-                return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
-            }
-        }
+    }
+    if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {
             let pad = footprint.pad_overrides.get(&default.number).unwrap_or(default);
             if let Some(stack) = &pad.pad_stack
                 && !stack.copper.is_empty()
-                && !order.as_ref().is_some_and(|order| stack.copper.iter().all(|entry| entry.layer.resolve(order, footprint.bottom).is_some()))
+                && !order.is_some_and(|order| stack.copper.iter().all(|entry| entry.layer.resolve(order, footprint.bottom).is_some()))
             {
                 return Err(format!("Footprint {} pad {} needs a compatible copper stackup", footprint.id, pad.number));
             }
         }
+    }
+    Ok(())
+}
+
+/// Check compatible reusable bindings and validate board-local replacements against the pinned
+/// pad and current copper stackup. The same check serves published edits and native reopen.
+pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
+    let padstack_definitions: std::collections::BTreeSet<_> =
+        board.definitions.iter().filter_map(|(key, definition)| definition.has_padstacks().then_some(key)).collect();
+    if padstack_definitions.is_empty() && board.footprints().iter().all(|footprint| footprint.pad_overrides.is_empty()) {
+        return Ok(());
+    }
+    let order = board.setup.as_ref().map(copper_order);
+    for footprint in board.footprints() {
+        let has_padstacks = !padstack_definitions.is_empty() && footprint.key().is_some_and(|key| padstack_definitions.contains(&key));
+        validate_footprint(board, footprint, order.as_deref(), has_padstacks)?;
     }
     Ok(())
 }

@@ -2,6 +2,16 @@
 
 ## 0.1.0 (unreleased)
 
+Native libraries can ship revision-specific lifecycle assertions under
+`lifecycle-assertions/`, and projects can pin exact assertion revisions and
+scheme policies through `library.lifecycle_assertion`, `project.adopt_lifecycle`
+and `project.inspect_lifecycle`. Adopted assessments are saved as the optional
+`library/lifecycle.json` document under the current `pcbcraft-project/68`
+header, with no format change: projects without adopted assessments write no
+lifecycle document and keep their byte reuse, removing the last adopted
+assessment removes the document, and an older project header that carries it is
+refused.
+
 - Clean up selected schematic wires (#30): select wires and choose **Clean Up Wires…** in the Modify menu, or right-click one wire and choose **Clean Up Wire…**. A review shows the bend and crossing counts and the sheet before and after, and **Clean Up** applies the plan as one undo step; agents use `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` for the same plan. Endpoints, junctions, unselected wires and the netlist stay as they are, routes stay clear of symbols and named-net labels, and a wire keeps its drawing when no route with at most two bends is better. See [wire cleanup](docs/schematic/wire-cleanup.md).
 - Publishing an edited symbol or footprint now offers the generic parts that use the revision it was opened from for review again. The offer only appeared when a drawing was republished without changes, because the check compared the parts against the draft's own next revision, so after an edit **Used by** fell to "No loaded parts" with nothing to review. See [native library sources](docs/libraries/native-library-sources.md).
 - A pin placed with the Symbol Editor's **Pin** tool in an added unit now gets a number that no unit of the symbol uses. It used to take the lowest number free in the current unit, often 1, which made it the same part-wide terminal as the main unit's pin 1 and silently reset that pin's name and electrical type to the new pin's (unnamed, passive). Repeat placement from a selected pin skips numbers of other units the same way; a number typed into Properties can still join a pin to a terminal of another unit on purpose.

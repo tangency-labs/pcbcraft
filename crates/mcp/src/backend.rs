@@ -249,6 +249,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::APPLY_ADOPTION
                         | pcbcraft_engine::library::sources::WHERE_USED
                         | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
+                        | pcbcraft_engine::library::sources::lifecycle::ADOPT
                         | pcbcraft_engine::library::sources::RESOLVE_PART
                         | pcbcraft_engine::library::sources::PARSE_QUANTITY
                         | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
@@ -256,6 +257,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
                         | pcbcraft_engine::kicad_import::IMPORT
+                        | pcbcraft_engine::library::check::CHECK
                 )
             {
                 session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
