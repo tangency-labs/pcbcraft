@@ -69,6 +69,15 @@ while the snap spacing stays unchanged. Clicking, leaving the canvas, losing foc
 using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
+To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
+The view frames the selected objects without the paper frame; one small object
+stops at 8× so its surroundings stay visible. It works for a schematic selection
+and for selected footprints, tracks, vias, zones and board graphics. **Zoom in**
+and **Zoom out** in the **Navigate** menu change the zoom by a quarter around the
+middle of the view; on a schematic sheet **+** and **−** do the same. In PCB
+layout those keys change the active layer. These actions change the view only:
+the project, its unsaved marker and Undo stay as they are.
+
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel

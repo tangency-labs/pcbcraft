@@ -250,3 +250,135 @@ fn shortcut_list_follows_wheel_scroll_mode() {
     assert_eq!(view_row(zooming, "Pan"), None);
     assert_eq!(view_row(zooming, "Zoom").as_deref(), Some("Mouse wheel or middle-button drag"));
 }
+
+/// Two free wires far apart on a new sheet, drawn through the shared command.
+fn two_wires() -> Harness<'static, PcbApp> {
+    let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"name":"Zoom"}));
+    for (from, to) in [(p(4, 4), p(10, 4)), (p(64, 44), p(74, 44))] {
+        app.run(pcbcraft_engine::DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"auto_heal":false,"expected_revision":app.session.revision()}));
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Where a wire's two ends are drawn on the schematic canvas.
+fn wire_ends(h: &Harness<'_, PcbApp>, index: usize) -> [egui::Pos2; 2] {
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let project = h.state().session.snapshot().unwrap();
+    let path = project.wire_path(&project.wires()[index]);
+    [path[0], path[1]].map(|point| h.state().views.active.camera.screen(point, canvas))
+}
+
+/// The View ribbon's Zoom to selection is unavailable with nothing selected. With a selection it
+/// brings the selected objects close up without the paper frame: one short wire stops at the
+/// selection limit, both wires fill the canvas between them. It never edits the project.
+#[test]
+fn zoom_to_selection_frames_the_selected_wires_without_editing() {
+    use pcbcraft_engine::selection::Selection;
+    let mut h = two_wires();
+    let before = h.state().session.snapshot().unwrap();
+    let fitted = h.state().views.active.camera.zoom();
+    click(&mut h, "View");
+    assert!(h.get_by_label("Zoom to selection").accesskit_node().is_disabled());
+    h.state_mut().select(Selection::one_wire(before.wires()[0].id()));
+    h.run();
+    click(&mut h, "Zoom to selection");
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    assert_eq!(h.state().views.active.camera.zoom(), 8.0);
+    assert!(wire_ends(&h, 0).into_iter().all(|end| canvas.contains(end)));
+    assert!(wire_ends(&h, 1).into_iter().all(|end| !canvas.contains(end)), "the other wire is out of view");
+    h.state_mut().select(Selection { wires: before.wires().iter().map(|wire| wire.id()).collect(), ..Selection::default() });
+    h.run();
+    click(&mut h, "Zoom to selection");
+    let zoom = h.state().views.active.camera.zoom();
+    assert!(fitted < zoom && zoom < 8.0, "{fitted} < {zoom} < 8");
+    let ends = [wire_ends(&h, 0), wire_ends(&h, 1)].concat();
+    assert!(ends.iter().all(|end| canvas.contains(*end)), "{ends:?} inside {canvas:?}");
+    let span = ends[3] - ends[0];
+    assert!(span.x > canvas.width() / 2.0 || span.y > canvas.height() / 2.0, "the selection fills the view: {span:?}");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert!(h.state().message.is_none());
+}
+
+/// Right-clicking a selected wire offers Zoom to Selection among its rows.
+#[test]
+fn the_wire_context_menu_zooms_to_the_selection() {
+    let mut h = two_wires();
+    let fitted = h.state().views.active.camera.zoom();
+    let [start, end] = wire_ends(&h, 0);
+    let point = start + (end - start) / 2.0;
+    h.hover_at(point);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    click(&mut h, "Zoom to Selection");
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    assert!(wire_ends(&h, 0).into_iter().all(|end| canvas.contains(end)));
+    assert!(wire_ends(&h, 1).into_iter().all(|end| !canvas.contains(end)));
+}
+
+/// The Navigate menu's Zoom in and Zoom out step the zoom about the view center in either editor
+/// and leave the project alone. On a sheet, plus, its unshifted key and minus take the same
+/// steps; on a board those keys keep changing the active layer.
+#[test]
+fn zoom_steps_keep_the_view_center_in_both_editors() {
+    for workspace in [Workspace::Schematic, Workspace::Board] {
+        let mut h = harness();
+        h.state_mut().start_new_project_in(workspace);
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        let (zoom, center) = (h.state().views.active.camera.zoom(), h.state().views.active.camera.center());
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4 * b;
+        let step = if workspace == Workspace::Schematic { 1.25 } else { 1.0 };
+        for (key, expected) in [(Key::Plus, zoom * step), (Key::Equals, zoom * step * step), (Key::Minus, zoom * step)] {
+            h.key_press(key);
+            h.run();
+            assert!(near(h.state().views.active.camera.zoom(), expected), "{workspace:?} {key:?}");
+        }
+        if workspace == Workspace::Board {
+            h.state_mut().views.active.camera.zoom_step(1);
+        }
+        click(&mut h, "View");
+        click(&mut h, "Navigate menu");
+        click(&mut h, "Zoom out");
+        assert!(near(h.state().views.active.camera.zoom(), zoom));
+        click(&mut h, "Navigate menu");
+        click(&mut h, "Zoom in");
+        assert!(near(h.state().views.active.camera.zoom(), zoom * 1.25));
+        let moved = h.state().views.active.camera.center();
+        assert!((moved.x_nm - center.x_nm).abs() < 1_000 && (moved.y_nm - center.y_nm).abs() < 1_000, "{center:?} -> {moved:?}");
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    }
+}
+
+/// The window command frames a selected footprint on the board, and refuses without moving the
+/// camera when the view has nothing selected.
+#[test]
+fn the_view_command_zooms_to_a_board_selection() {
+    let mut h = board_tracks::routable();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    let zoom = h.state().views.active.camera.zoom();
+    let refused = h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap_err();
+    assert!(refused.to_string().contains("Select something"), "{refused}");
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+    let (id, at) = {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().next().unwrap();
+        (footprint.id.to_owned(), footprint.position)
+    };
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection { footprints: [id].into(), ..Default::default() });
+    h.run();
+    h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap();
+    h.run();
+    let camera = &h.state().views.active.camera;
+    assert_eq!(camera.zoom(), 8.0);
+    let center = camera.center();
+    assert!((center.x_nm - at.x_nm).abs() < 2_000_000 && (center.y_nm - at.y_nm).abs() < 2_000_000, "{center:?} near {at:?}");
+}

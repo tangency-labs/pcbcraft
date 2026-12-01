@@ -110,6 +110,27 @@ impl PcbApp {
             }
         }
     }
+
+    /// Frame the addressed view on its own selection: the selected objects on its schematic
+    /// sheet, or the selected objects on its board. This is view state only; the project, its
+    /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
+    /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
+    pub(super) fn zoom_to_selection(&mut self, id: crate::ViewId) -> Result<(), String> {
+        let session = &self.session;
+        let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
+        let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
+        let framed = if view.workspace == crate::Workspace::Board {
+            let project = session.snapshot().unwrap_or(project);
+            let selection = crate::board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
+        } else {
+            view.camera.zoom_to_selection(&project, &view.schematic.selection)
+        };
+        framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -961,6 +982,12 @@ mod live {
             id: "view.fit",
             title: "Fit",
             summary: "Fit the view to the whole schematic, clear of the visible panels, on its next paint.",
+            params: &[VIEW],
+        },
+        WindowCommand {
+            id: "view.zoom_to_selection",
+            title: "Zoom to Selection",
+            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -1950,6 +1977,7 @@ mod live {
                         self.fit_view(view);
                     }
                 }
+                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {
