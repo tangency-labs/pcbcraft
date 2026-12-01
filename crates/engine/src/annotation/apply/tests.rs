@@ -124,6 +124,7 @@ fn annotation_review_survives_rejected_cross_sheet_duplicate() {
     assert_eq!(preview["errors"], json!([]));
     let rows = preview["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sheet"], json!(second));
     assert_eq!(rows[0]["symbol"], json!(symbol));
     assert_eq!(rows[0]["current"], "R?");
     assert_eq!(rows[0]["proposed"], "R2");
