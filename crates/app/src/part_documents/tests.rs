@@ -212,6 +212,77 @@ fn published_and_placed_properties_display_dated_fixture_read_only() {
     }
 }
 
+/// Long accepted fixture text truncates inside a narrow form while keeping the full observation
+/// accessible and readable in a single hover tooltip.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn long_supply_snapshot_rows_truncate_with_full_text_tooltip() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::supply_fixtures::Snapshot;
+
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let generic = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, generic).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic maker".into();
+    m.mpn = "FIXTURE-LONG".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let exact = app.library_editors.parts[&orderable].session.record().reference();
+
+    let price = format!("USD 0.25 {}", "p".repeat(111));
+    let source = format!("Catalog {}", "s".repeat(112));
+    let lifecycle = format!("Active {}", "l".repeat(113));
+    assert_eq!(price.len(), 120);
+    assert_eq!(source.len(), 120);
+    assert_eq!(lifecycle.len(), 120);
+    let snapshot = Snapshot::new("2026-11-12", &source, Some(&price), Some(42), Some(&lifecycle)).unwrap();
+    app.session.set_supply_fixtures(Some(BTreeMap::from([(exact, snapshot)]))).unwrap();
+
+    let expected = [price.as_str(), "42", lifecycle.as_str()].map(|value| format!("{value} · 2026-11-12 · {source} (synthetic fixture)"));
+    let form_width = 480.0;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(form_width, 700.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    crate::tests::click(&mut h, "Supply snapshot");
+
+    for label in &expected {
+        let row = h.get_by_label(label.as_str()).rect();
+        assert!(row.left() >= 0.0 && row.right() <= form_width, "truncated row {row:?} must stay within {form_width}px");
+        assert!(
+            h.output()
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == *label && text.galley.elided)),
+            "expected elided row galley for {label:?}"
+        );
+
+        h.hover_at(row.center());
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label(label.as_str()).count(), 2, "hovering an elided supply row should show one full-text tooltip");
+        assert!(
+            h.output()
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == *label && !text.galley.elided)),
+            "expected un-elided tooltip text for {label:?}"
+        );
+        h.hover_at(egui::pos2(0.0, 0.0));
+        h.run_steps(2);
+    }
+}
+
 /// Invalid mappings and unapplied input protect prior native bytes, history and close decisions.
 #[test]
 fn invalid_mapping_and_pending_input_never_replace_published_records() {

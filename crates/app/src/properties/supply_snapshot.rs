@@ -19,7 +19,8 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &Session, orderable: Option<&Refe
         ] {
             properties::field(ui, label, |ui| {
                 if let Some(value) = value {
-                    ui.label(format!("{value} · {} · {} (synthetic fixture)", snapshot.date(), snapshot.source()));
+                    let text = format!("{value} · {} · {} (synthetic fixture)", snapshot.date(), snapshot.source());
+                    ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(false)).on_hover_text(&text);
                 } else {
                     ui.label("Unknown");
                 }
