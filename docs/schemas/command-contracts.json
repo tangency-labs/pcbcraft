@@ -422,7 +422,7 @@
                   "not": {
                     "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
                   },
-                  "pattern": "^(symbols|footprints|categories|parts|manufacturer-parts)/[^./\\\\][^/\\\\]{0,122}\\.json$"
+                  "pattern": "^(symbols|footprints|categories|parts|manufacturer-parts|models)/[^./\\\\][^/\\\\]{0,122}\\.json$"
                 }
               ]
             },
@@ -860,7 +860,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },
@@ -893,7 +894,8 @@
               "footprint",
               "category",
               "part",
-              "manufacturer_part"
+              "manufacturer_part",
+              "model"
             ],
             "type": "string"
           },

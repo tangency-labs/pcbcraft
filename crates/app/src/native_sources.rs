@@ -319,8 +319,9 @@ impl Sources {
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
-    /// Consume a worker result only while its registration request is still current. Failed
-    /// refreshes remove stale catalog content without touching pinned project copies or history.
+    /// Consume a worker result only while its registration request is still current.
+    /// Failed reads make sources unavailable; revision history limits preserve their prior
+    /// availability. Refreshes never change pinned project copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
@@ -361,7 +362,9 @@ impl Sources {
                                     }
                                 }
                                 Err(error) => {
-                                    session.mark_library_unavailable(&job.source);
+                                    if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                        session.mark_library_unavailable(&job.source);
+                                    }
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }

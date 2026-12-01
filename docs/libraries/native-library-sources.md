@@ -35,7 +35,9 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/` and `manufacturer-parts/` directories. On desktop its
+`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`models/assets/` folder beside the [model records](../design/3d-model-records.md)
+holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
@@ -135,10 +137,13 @@ source and comply with the asset's redistribution terms when sharing it.
 Definitions with the same library, kind, item ID and revision must have identical
 content. Conflicting copies are reported and excluded from search and placement.
 A conflicting latest revision does not silently fall back to an older one.
-Refreshing a registration also detects content changes under an existing
-revision. Correct the source or give a changed definition a new revision.
-Removing a registration forgets its disposable source cache, but a project still
-refuses a new placement that conflicts with its already pinned revision.
+A registration remembers up to 8,192 distinct revisions during the session,
+including revisions omitted on a refresh, so changed content at the same address
+is still detected. A refresh that exceeds this limit reports the refusal and
+leaves the last accepted snapshot and its availability intact. Use a new
+revision for changed content. Removing and re-adding a source resets its revision
+history, while projects still refuse placements that conflict with an already
+pinned revision.
 
 External symbols retain portable library-name and license attribution with their
 pinned definition, alongside the existing library/item/revision identity.
@@ -362,19 +367,19 @@ notice rather than a clean report. The action is not available in the browser,
 for built-in libraries, or for pinned project copies.
 
 Paths in the command are `library.json` or one flat `.json` file in `symbols`,
-`footprints`, `categories`, `parts` or `manufacturer-parts`. Leading dots,
+`footprints`, `categories`, `parts`, `manufacturer-parts` or `models`. Leading dots,
 path separators in filenames, and control characters are not allowed. The
 schema expresses the path shape and character limits; the command also checks
 UTF-8 bytes (128 per filename and 1 MiB per file) and the 32 MiB aggregate
 input limit. The schema requires `library.json` for every nonempty `documents`
-map, including maps whose only item files are categories or manufacturer
-parts. The manifest binds item documents to a library identity. Use
+map, including maps whose only item files are categories, manufacturer parts
+or 3D model records. The manifest binds item documents to a library identity. Use
 `"documents": {}` when checking only drafts.
 
 The check reads `library.json` and decodes footprint, symbol and part
 files structurally, so it can explain defects that strict loading rejects.
 It checks path and size limits for every file, but does not parse the contents
-of `categories/*.json` or `manufacturer-parts/*.json`. A clean report does not
+of `categories/*.json`, `manufacturer-parts/*.json` or `models/*.json`. A clean report does not
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with

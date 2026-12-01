@@ -111,6 +111,8 @@ fn instances(project: &Project, key: &Key) -> Vec<Instance> {
             Kind::ManufacturerPart => {
                 selection.and_then(|part| part.manufacturer.as_ref()).is_some_and(|item| matches(&item.library, &item.id, item.revision))
             }
+            // Projects do not pin or bind model records yet.
+            Kind::Model => false,
         };
         if used {
             let mut row = instance(project, ordinal);

@@ -88,6 +88,57 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A valid folder result that exceeds the revision history limit preserves availability.
+#[test]
+fn revision_history_limit_preserves_source_availability_on_refresh() {
+    let mut session = Session::default();
+    let mut files = documents();
+    let mut model = json!({
+        "format": "pcbcraft-model/1", "library": "workshop", "id": "body", "revision": 1,
+        "name": "Workshop body", "license": "CC0-1.0", "redistribution": "unknown",
+        "source": {"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "geometry": {"kind":"step","sha256":"a".repeat(64),"size_bytes":1}
+    });
+    let model_path = |revision| format!("models/body.r{revision}.json");
+    for revision in 1..sources::MAX_FILES - 1 {
+        model["revision"] = json!(revision);
+        files.insert(model_path(revision), model.to_string());
+    }
+    session.install_library_source("folder", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+
+    files.retain(|path, _| !path.starts_with("models/"));
+    model["revision"] = json!(sources::MAX_FILES - 1);
+    files.insert(model_path(sources::MAX_FILES - 1), model.to_string());
+    session.install_library_source("folder", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+
+    model["revision"] = json!(sources::MAX_FILES);
+    files.insert(model_path(sources::MAX_FILES), model.to_string());
+    let refresh = Arc::new(NativeSource::load(&files).unwrap());
+    assert!(refresh.problems().is_empty());
+    let mut manager = Sources::default();
+    for available in [true, false] {
+        if !available {
+            session.mark_library_unavailable("folder");
+        }
+        let previous = session.libraries().inspect();
+        let generation = session.libraries().generation();
+        let (send, receive) = mpsc::channel();
+        let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, generation, receive });
+        send.send(Ok(Some((refresh.clone(), None, false)))).unwrap();
+        manager.poll(&mut session, &egui::Context::default());
+
+        assert!(manager.statuses["folder"].contains("distinct revisions"));
+        assert_eq!(session.libraries().inspect(), previous);
+        assert_eq!(session.libraries().generation(), generation);
+        assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), usize::from(available));
+        assert_eq!(
+            session.libraries().search("Workshop body", Some(Kind::Model)).first().map(|(_, item)| item.key.revision),
+            available.then_some((sources::MAX_FILES - 1) as u32)
+        );
+    }
+}
+
 /// A delayed filesystem result cannot overwrite a newer catalog change made through MCP.
 #[test]
 fn newer_source_command_invalidates_an_inflight_folder_result() {

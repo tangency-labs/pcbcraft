@@ -457,15 +457,15 @@ fn malformed_document_is_an_error_not_a_clean_report() {
     }
 }
 
-/// Category and manufacturer-part contents do not affect the report; malformed files the check
-/// actually reads are refused with the file name.
+/// Category, manufacturer-part and 3D model contents do not affect the report; malformed files the
+/// check actually reads are refused with the file name.
 #[test]
 fn library_check_only_decodes_inspected_document_kinds() -> Result<(), crate::CommandError> {
     let mut fixture = fixture();
     let baseline = fixture.session.execute(CHECK, &json!({"documents":fixture.documents}))?;
     assert_eq!(baseline["findings"], json!([]));
     let truncated = "{";
-    for path in ["categories/truncated.json", "manufacturer-parts/truncated.json"] {
+    for path in ["categories/truncated.json", "manufacturer-parts/truncated.json", "models/truncated.json"] {
         let mut documents = fixture.documents.clone();
         documents.insert(path.into(), truncated.into());
         assert_eq!(fixture.session.execute(CHECK, &json!({"documents":documents}))?, baseline, "{path}");
@@ -988,6 +988,8 @@ fn command_document_schema_requires_manifest_only_for_nonempty_maps() {
         ("same footprint with manifest", json!({"documents":{"library.json":manifest,(path.as_str()):text}}), true),
         ("category without manifest", json!({"documents":{"categories/a.json":"{}"}}), false),
         ("same category with manifest", json!({"documents":{"library.json":manifest,"categories/a.json":"{}"}}), true),
+        ("model without manifest", json!({"documents":{"models/a.json":"{}"}}), false),
+        ("same model with manifest", json!({"documents":{"library.json":manifest,"models/a.json":"{}"}}), true),
     ] {
         if accepted {
             assert_eq!(session.execute(CHECK, &params).unwrap()["findings"], json!([]), "execute: {case}");

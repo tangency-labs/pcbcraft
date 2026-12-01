@@ -1,9 +1,13 @@
-//! Native library record contracts: parts, categories, values, packages and manufacturer parts.
+//! Native library record contracts: parts, categories, values, packages, manufacturer parts and 3D models.
 mod category;
 mod codec;
 pub(crate) use codec::unique_map;
 mod definition;
 mod manufacturer;
+mod model;
+pub use model::{
+    Geometry, GeometryKind, MAX_MODEL_BYTES, MAX_ORIGIN_OFFSET_NM, MODEL_FORMAT, ModelRecord, PointNm, Redistribution, SourceFrame, UpAxis,
+};
 pub(crate) mod mapping;
 pub use mapping::PadIds;
 mod package;
