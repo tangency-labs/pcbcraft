@@ -2216,7 +2216,7 @@ pub(crate) fn measure_envelope_v1_native_merge() {
     copper_tests::measure_envelope_v1_native_merge();
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod item_delete_tests {
     use super::*;
     /// Only the reviewed part-deletion command passes its own modal guard; other commands and

@@ -1016,7 +1016,11 @@ fn authoring_basics_ribbon_arrays_and_pin_properties() {
         h.get_by_label(label).type_text(value);
         h.run();
     }
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     crate::tests::click(&mut h, "Create");
+    assert!(h.state().message.is_none());
+    assert!(h.state().library_editors.notice.is_none());
     let changed = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(changed.objects.len(), before.objects.len() + 3);
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
@@ -1051,11 +1055,15 @@ fn library_group_selection_and_stale_array_do_not_overwrite_edits() {
     let draft = editing::ArrayDraft::new(id, view, doc);
     h.state_mut().library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
     h.state_mut().dialog = Dialog::LibraryArray(Box::new(draft));
+    h.state_mut().message = Some("Previous array error".into());
+    h.state_mut().library_editors.notice = Some("Previous array notice".into());
     h.run();
     crate::tests::click(&mut h, "Create");
     assert!(matches!(h.state().dialog, Dialog::LibraryArray(..)));
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), 1);
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().objects.len(), 2);
+    assert_eq!(h.state().message.as_deref(), Some("Previous array error"));
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Previous array notice"));
     crate::tests::click(&mut h, "Cancel");
 }
 
@@ -2097,4 +2105,174 @@ fn definition_menus_separate_file_operations_from_library_actions() {
             assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
         }
     }
+}
+
+/// Deleting the selection with Delete on the canvas is a successful edit that bypasses the
+/// editor's intents; it still replaces an older open error and library notice in the status
+/// bar (#729). A key that changes nothing keeps them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canvas_delete_replaces_an_old_library_message() {
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some(open_error.into());
+    app.library_editors.notice = Some("Old library notice".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let area = h.get_by_label("Library canvas").rect();
+    h.hover_at(area.center());
+    h.run();
+    h.input_mut().focused = true;
+    let press = |h: &mut Harness<'_, PcbApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: Some(egui::Key::Delete),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+    };
+    // Nothing selected: Delete changes nothing, so the old message stays.
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    press(&mut h);
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+    doc.selection = doc.session.snapshot().objects.keys().copied().collect();
+    press(&mut h);
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label_contains("published footprint").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A menu choice or shortcut in a symbol or footprint editor replaces an older shell message
+/// and library notice, and the editor shows messages in its bottom status bar (#614).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editor_messages_are_in_the_status_bar_and_replaced_by_the_next_intent() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    app.message = Some("Open or create a project to use this workspace.".into());
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let message = h.get_by_label("Open or create a project to use this workspace.").rect();
+    assert!(message.top() > 900. - 48., "message drawn at {message:?}, not in the bottom status bar");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Open or create a project to use this workspace.").is_none());
+}
+
+/// A picker open that fails while another workspace is active reports its error in that
+/// workspace's status, not only as a library notice nobody sees there (#615). A failed
+/// save or export, which has no open target, stays a library notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_open_is_shown_in_the_active_workspace() {
+    let error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &serde_json::json!({})).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "schematic"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    h.state_mut().message = None;
+    let send = h.state_mut().library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
+}
+
+/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
+/// error reaches the shell. The refusal clears the open target, a later save error stays a
+/// library notice, and that newer result replaces the shown open error instead of hiding
+/// behind it. An unrelated shell message is never cleared by a library result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_open_is_reported_and_newer_library_results_replace_it() {
+    let ctx = Context::default();
+    let mut app = PcbApp::default();
+    let item = Item::new(Kind::Footprint).unwrap();
+    app.library_editors.open(item.clone(), true).unwrap();
+    // The frame loop places that first document before any later open completes.
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message.as_deref(), Some(refused));
+    assert_eq!(app.library_editors.open_target, None);
+
+    let send = app.library_editors.files.stand_in();
+    send.send(Err("Could not save".into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some("Could not save"));
+
+    app.message = Some("Unrelated problem".into());
+    let send = app.library_editors.files.stand_in();
+    send.send(Ok(io::Outcome::Exported("Exported library item".into()))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some("Exported library item"));
+}
+
+/// The expanded dialog commits after the canvas pass. It preserves previous status on a
+/// refused Apply and clears that status once the valid edit changes the document.
+#[test]
+fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Pad 1 · 1");
+    crate::tests::click(&mut h, "More properties…");
+    assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
+    h.state_mut().message = Some("Old library error".into());
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    let revision = h.state().library_editors.documents[&id].session.revision();
+
+    let apply_width = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.query_all_by_label("Width (mm)").find(|node| !node.accesskit_node().is_disabled()).unwrap().type_text(value);
+        h.run();
+        h.query_all_by_label("Apply").find(|node| !node.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+    };
+
+    apply_width(&mut h, "bad length");
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    assert_eq!(h.state().message.as_deref(), Some("Old library error"));
+    assert_eq!(h.state().library_editors.notice(), Some("Old library notice"));
+
+    apply_width(&mut h, "0.7");
+    assert!(h.state().library_editors.documents[&id].session.revision() > revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), None);
+    crate::tests::click(&mut h, "Close");
+    assert!(h.query_by_label("Old library error").is_none());
+    assert!(h.query_by_label("Old library notice").is_none());
 }

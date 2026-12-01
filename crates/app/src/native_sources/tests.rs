@@ -56,8 +56,14 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, receive, generation: session.libraries().generation() });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
     manager.remove("loading", &mut session);
     assert!(manager.job.is_some());
     send.send(Ok(Some((source.clone(), None, false)))).unwrap();
@@ -68,12 +74,69 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
     let (send, receive) = mpsc::channel();
     drop(send);
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, receive, generation: session.libraries().generation() });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
     manager.poll(&mut session, &egui::Context::default());
     assert!(session.libraries().search("Workshop", None).is_empty());
     assert!(manager.statuses["loading"].contains("disconnected"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A valid folder result that exceeds the revision history limit preserves availability.
+#[test]
+fn revision_history_limit_preserves_source_availability_on_refresh() {
+    let mut session = Session::default();
+    let mut files = documents();
+    let mut model = json!({
+        "format": "pcbcraft-model/1", "library": "workshop", "id": "body", "revision": 1,
+        "name": "Workshop body", "license": "CC0-1.0", "redistribution": "unknown",
+        "source": {"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "geometry": {"kind":"step","sha256":"a".repeat(64),"size_bytes":1}
+    });
+    let model_path = |revision| format!("models/body.r{revision}.json");
+    for revision in 1..sources::MAX_FILES - 1 {
+        model["revision"] = json!(revision);
+        files.insert(model_path(revision), model.to_string());
+    }
+    session.install_library_source("folder", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+
+    files.retain(|path, _| !path.starts_with("models/"));
+    model["revision"] = json!(sources::MAX_FILES - 1);
+    files.insert(model_path(sources::MAX_FILES - 1), model.to_string());
+    session.install_library_source("folder", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+
+    model["revision"] = json!(sources::MAX_FILES);
+    files.insert(model_path(sources::MAX_FILES), model.to_string());
+    let refresh = Arc::new(NativeSource::load(&files).unwrap());
+    assert!(refresh.problems().is_empty());
+    let mut manager = Sources::default();
+    for available in [true, false] {
+        if !available {
+            session.mark_library_unavailable("folder");
+        }
+        let previous = session.libraries().inspect();
+        let generation = session.libraries().generation();
+        let (send, receive) = mpsc::channel();
+        let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, generation, receive });
+        send.send(Ok(Some((refresh.clone(), None, false)))).unwrap();
+        manager.poll(&mut session, &egui::Context::default());
+
+        assert!(manager.statuses["folder"].contains("distinct revisions"));
+        assert_eq!(session.libraries().inspect(), previous);
+        assert_eq!(session.libraries().generation(), generation);
+        assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), usize::from(available));
+        assert_eq!(
+            session.libraries().search("Workshop body", Some(Kind::Model)).first().map(|(_, item)| item.key.revision),
+            available.then_some((sources::MAX_FILES - 1) as u32)
+        );
+    }
 }
 
 /// A delayed filesystem result cannot overwrite a newer catalog change made through MCP.
@@ -83,8 +146,14 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
-    manager.job =
-        Some(Job { installing: false, source: "loading".into(), previous_status: None, generation: session.libraries().generation(), receive });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        source: "loading".into(),
+        previous_status: None,
+        generation: session.libraries().generation(),
+        receive,
+    });
     session.execute(sources::LOAD, &json!({"source":"mcp","documents":documents()})).unwrap();
     send.send(Ok(Some((Arc::new(NativeSource::load(&documents()).unwrap()), None, false)))).unwrap();
     manager.poll(&mut session, &egui::Context::default());
@@ -116,7 +185,7 @@ fn cancelled_picker_restores_the_previous_source_status() {
         let registrations = manager.storage_text();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, source: "folder".into(), previous_status, receive, generation });
+        manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, receive, generation });
         send.send(Ok(None)).unwrap();
         manager.poll(&mut session, &egui::Context::default());
         assert!(manager.job.is_none());
@@ -373,4 +442,32 @@ fn folder_documents_diagnose_unsupported_assertion_filenames_before_loading() {
     catalog.install("workshop-folder", Arc::new(loaded)).unwrap();
     let address = Reference { library: "workshop".into(), id: "resistor-review".into(), revision: 1 };
     assert_eq!(catalog.lifecycle_assertion(&address).unwrap().state, "released");
+}
+
+/// A folder picked for Add library that fails to load keeps the folder's name in the source
+/// list instead of the internal `native-<n>` ID; removing the entry forgets the name (#615).
+#[test]
+fn failed_pick_keeps_the_folder_name_until_removed() {
+    let mut session = Session::default();
+    let mut manager = Sources::default();
+    let (send, receive) = mpsc::channel();
+    let picked = Arc::new(std::sync::OnceLock::new());
+    picked.set("my-parts".to_owned()).unwrap();
+    manager.statuses.insert("native-1".into(), "Loading…".into());
+    manager.job = Some(Job {
+        installing: false,
+        picked: Some(picked),
+        source: "native-1".into(),
+        previous_status: None,
+        receive,
+        generation: session.libraries().generation(),
+    });
+    send.send(Err(pcbcraft_storage::library::NOT_A_LIBRARY.into())).unwrap();
+    manager.poll(&mut session, &egui::Context::default());
+    assert_eq!(manager.statuses["native-1"], pcbcraft_storage::library::NOT_A_LIBRARY);
+    assert_eq!(manager.failed_names["native-1"], "my-parts");
+    assert_eq!(manager.display_name("native-1", None), "my-parts");
+    manager.remove("native-1", &mut session);
+    assert!(manager.failed_names.is_empty());
+    assert_eq!(manager.display_name("native-1", None), "native-1");
 }

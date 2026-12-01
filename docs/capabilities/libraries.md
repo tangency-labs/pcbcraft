@@ -48,6 +48,8 @@
 - Browser folder/bundle reads with names retained for reopening.
 - Symbol/footprint/part/category/manufacturer search with file/conflict diagnostics, exact part
   resolution and canonical quantity normalization.
+- [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
+  and the library list; parts cannot bind them yet and no geometry is read.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
