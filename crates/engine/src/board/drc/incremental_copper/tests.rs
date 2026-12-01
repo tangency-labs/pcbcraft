@@ -299,6 +299,24 @@ fn deleting_from_truncated_page_recovers_unlisted_clearance() {
     assert!(check.authority().is_current(&session));
 }
 
+/// A schematic edit that mutates an authored sheet collection must invalidate incremental reuse
+/// even though board-only edits reset derived sheet connectivity caches.
+#[test]
+fn schematic_net_label_edit_rebuilds_instead_of_reusing_stale_net_intent() {
+    use crate::INITIALIZE_BOARD_SETUP;
+
+    let mut session = crate::board::ratsnest::tests::fixture();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    let mut check = CopperCheck::new(capture(&session)).unwrap();
+    let project = session.project().unwrap();
+    let at = project.terminal_position(project.symbols[0].terminals()[1]).unwrap();
+    apply(&mut session, crate::net_labels::ADD, json!({"name": "ACCEPTED", "style": "global", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+    let query = capture(&session);
+    assert!(recheck(&check, &query, view(&session)).is_none());
+    check.update(query).unwrap();
+    assert_matches_full(&check, &session, "schematic global net label added");
+}
+
 /// Run one fixed saved-artifact edit with matched prepared inputs and alternate path order.
 /// Timing output is diagnostic only; correctness, not wall time, is asserted.
 #[cfg(not(target_family = "wasm"))]

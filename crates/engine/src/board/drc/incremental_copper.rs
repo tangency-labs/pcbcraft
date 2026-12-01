@@ -89,6 +89,61 @@ fn full(query: &ClearanceQuery, view: BoardView<'_>) -> Findings {
     found
 }
 
+/// Sheet connectivity caches are cleared on every project edit whenever named anchors exist.
+/// Compare authored sheet collections by pointer identity so cache invalidation never defeats reuse.
+fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec<crate::sheets::SchematicSheet>>) -> bool {
+    Arc::ptr_eq(before, after)
+        || (before.len() == after.len()
+            && before.iter().zip(after.iter()).all(|(old, new)| {
+                let crate::sheets::SchematicSheet {
+                    sheet_id: old_id,
+                    sheet_name: old_name,
+                    occurrence_id: old_occurrence,
+                    symbols: old_symbols,
+                    wires: old_wires,
+                    junctions: old_junctions,
+                    labels: old_labels,
+                    net_labels: old_net_labels,
+                    subsheets: old_subsheets,
+                    connectivity: _,
+                    generated_legs: old_generated_legs,
+                    no_connect_ends: old_no_connect_ends,
+                    page: _,
+                    parameters: old_parameters,
+                    texts: _,
+                } = old;
+                let crate::sheets::SchematicSheet {
+                    sheet_id: new_id,
+                    sheet_name: new_name,
+                    occurrence_id: new_occurrence,
+                    symbols: new_symbols,
+                    wires: new_wires,
+                    junctions: new_junctions,
+                    labels: new_labels,
+                    net_labels: new_net_labels,
+                    subsheets: new_subsheets,
+                    connectivity: _,
+                    generated_legs: new_generated_legs,
+                    no_connect_ends: new_no_connect_ends,
+                    page: _,
+                    parameters: new_parameters,
+                    texts: _,
+                } = new;
+                old_id == new_id
+                    && old_name == new_name
+                    && old_occurrence == new_occurrence
+                    && Arc::ptr_eq(old_symbols, new_symbols)
+                    && Arc::ptr_eq(old_wires, new_wires)
+                    && Arc::ptr_eq(old_junctions, new_junctions)
+                    && Arc::ptr_eq(old_labels, new_labels)
+                    && Arc::ptr_eq(old_net_labels, new_net_labels)
+                    && Arc::ptr_eq(old_subsheets, new_subsheets)
+                    && Arc::ptr_eq(old_generated_legs, new_generated_legs)
+                    && Arc::ptr_eq(old_no_connect_ends, new_no_connect_ends)
+                    && Arc::ptr_eq(old_parameters, new_parameters)
+            }))
+}
+
 /// Reuse only across geometry edits with the same source of pad-to-terminal and net identity.
 /// Class rules can change for entire islands, and explicit via intent can renumber reported nets.
 fn local_inputs(before: &ClearanceQuery, after: &ClearanceQuery, view: BoardView<'_>) -> Option<()> {
@@ -99,8 +154,9 @@ fn local_inputs(before: &ClearanceQuery, after: &ClearanceQuery, view: BoardView
         && before.authority().class_rules().is_none()
         && after.authority().class_rules().is_none()
         && old.net_scope() == new.net_scope()
-        && Arc::ptr_eq(&old.sheets, &new.sheets)
+        && same_sheets(&old.sheets, &new.sheets)
         && Arc::ptr_eq(&old.components, &new.components)
+        && Arc::ptr_eq(&old.units, &new.units)
         && Arc::ptr_eq(&old.pin_functions, &new.pin_functions)
         && Arc::ptr_eq(&old.net_registry, &new.net_registry)
         && Arc::ptr_eq(&old.net_classes, &new.net_classes)
