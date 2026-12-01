@@ -820,12 +820,15 @@ impl Edit {
             }
             let Some((a, b, p, q)) = self.next_overlap()? else {
                 self.deduplicate()?;
+                let wires_after_dedup = self.project.wires.clone();
                 self.trim_retrace_tails()?;
                 self.collapse()?;
                 if self.straighten_return()? {
                     continue;
                 }
-                self.deduplicate()?;
+                if !Arc::ptr_eq(&wires_after_dedup, &self.project.wires) {
+                    self.deduplicate()?;
+                }
                 self.project.prune_junctions();
                 self.project.sheet_mut().connectivity = Arc::default();
                 self.ends = None;
@@ -987,7 +990,13 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        let moved = edit.finish(auto_heal)?.healed(self, revision, auto_heal)?;
+        let posed = if auto_heal && edit.touched.is_empty() {
+            edit.project.sheet_mut().connectivity = Arc::default();
+            edit.project
+        } else {
+            edit.finish(auto_heal)?
+        };
+        let moved = posed.healed(self, revision, auto_heal)?;
         moved.check_followed_wires(self, &BTreeSet::new())?;
         Ok(moved)
     }

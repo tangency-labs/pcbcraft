@@ -564,13 +564,20 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     draft.preview(&other, revision + 1, key(2), build);
     assert_eq!(builds.get(), 4, "another committed snapshot builds a new candidate");
 
+    // Two distinct empty projects share dangling empty-slice addresses, so document identity must still miss.
+    let mut second_empty = pcbcraft_engine::Session::default();
+    second_empty.apply("project.new", &json!({"name":"Third"})).unwrap();
+    let third = second_empty.project().unwrap().clone();
+    draft.preview(&third, revision + 1, key(2), build);
+    assert_eq!(builds.get(), 5, "another empty project at the same revision must not reuse the cached candidate");
+
     let refused = || {
         builds.set(builds.get() + 1);
         None
     };
     assert!(draft.preview(&project, revision, key(3), refused).is_none());
     assert!(draft.preview(&project, revision, key(3), refused).is_none());
-    assert_eq!(builds.get(), 5, "a refused position is not rebuilt on every repaint");
+    assert_eq!(builds.get(), 6, "a refused position is not rebuilt on every repaint");
 }
 
 /// The paint cache reuses one derivation for the same committed snapshot and revision, sharing

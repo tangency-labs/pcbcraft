@@ -38,7 +38,8 @@ impl PreviewCache {
     /// too, so an invalid position is not rebuilt on every repaint.
     pub(super) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
         let same_base = self.base.as_ref().is_some_and(|cached| {
-            cached.sheet_target() == base.sheet_target()
+            cached.same_document(base)
+                && cached.sheet_target() == base.sheet_target()
                 && std::ptr::eq(cached.wires(), base.wires())
                 && std::ptr::eq(cached.symbols(), base.symbols())
                 && std::ptr::eq(cached.net_labels(), base.net_labels())
