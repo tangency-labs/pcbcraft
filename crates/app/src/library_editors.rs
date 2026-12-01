@@ -895,6 +895,9 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // Every intent is a user's menu choice or shortcut; it replaces older messages.
+            self.message = None;
+            self.library_editors.notice = None;
             let result = match intent {
                 Intent::Home => {
                     let _ = self.library_editors.focus(None);
@@ -940,18 +943,24 @@ impl PcbApp {
         let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         let ribbon = ui.add_enabled_ui(enabled, |ui| self.library_ribbon(ui, can_save)).inner;
         ui.spacing_mut().item_spacing.y = spacing;
-        if let Some(notice) = self.message.as_ref().or(self.library_editors.notice.as_ref()) {
-            ui.label(notice);
-        }
         ui.add_enabled_ui(enabled, |ui| {
-            if let Some((library, state)) = active.and_then(|id| self.library_publication_status(id)) {
+            // Messages live in the painted status bar, as in the schematic and board; the band
+            // under the ribbon has no surface of its own.
+            let publication = active.and_then(|id| self.library_publication_status(id));
+            let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
+            if publication.is_some() || message.is_some() || notice.is_some() {
                 shell::status_bar(
                     ui,
                     |ui| {
-                        ui.label(library);
+                        if let Some((library, _)) = &publication {
+                            ui.label(library.as_str());
+                        }
+                        shell::status_message(ui, message, notice);
                     },
                     |ui| {
-                        ui.label(state);
+                        if let Some((_, state)) = publication {
+                            ui.label(state);
+                        }
                     },
                 );
             }
@@ -1054,6 +1063,8 @@ impl PcbApp {
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         } else if let Some(action) = file_action {
+            // A new action replaces an older shell message as well as the library notice.
+            self.message = None;
             self.library_editors.notice = match action {
                 0 => {
                     self.new_library_item(kind);
@@ -1117,16 +1128,22 @@ impl PcbApp {
         }
     }
     /// Expanded and compact properties operate on the same revision-bound field draft.
+    /// A committed edit replaces the previous shell message and library notice.
     pub(super) fn library_properties_dialog(&mut self, ctx: &Context, id: u64, view: crate::ViewId) {
         if self.bind_library_view(view) != Some(id) {
             return;
         }
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        let revision = doc.session.revision();
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, &format!("library_details_{id}"), "Library Properties", 760.0, |ui| {
             doc.properties(ui, true);
             close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
         });
+        if doc.session.revision() != revision {
+            self.message = None;
+            self.library_editors.notice = None;
+        }
         if !(close || dismissed) {
             self.dialog = Dialog::LibraryProperties(id, view);
         }
