@@ -628,12 +628,18 @@ impl Camera {
                 ..Self::default()
             };
             let copper = project.tracks().iter().flat_map(|track| [track.start, track.end]).chain(project.vias().iter().map(|via| via.at));
+            let arcs = project.arc_tracks().iter().filter_map(|arc| {
+                let geometry = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok()?;
+                let [left, top, right, bottom] = geometry.bounds();
+                Some([Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }])
+            });
             let bounds = project
                 .footprints()
                 .flat_map(board_extent)
                 .chain(project.drawings().into_iter().flat_map(|drawing| drawing.points))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
+                .chain(arcs.flatten())
                 .fold(Rect::NOTHING, |bounds, point| {
                     bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN))
                 });

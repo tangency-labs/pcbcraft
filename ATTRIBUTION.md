@@ -1993,6 +1993,11 @@ The board-only placement conversion uses the published [footprint attributes](ht
 to identify footprints kept outside the schematic. The mounting hole, fiducial
 and logo used in the regression are original PCBcraft fixtures.
 
+The routed copper reader uses the published [KiCad board track syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#tracks-section).
+The converter was checked against an original routed divider and the project
+owner’s private KiCad 10 board. The private board is used for local verification
+only.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in

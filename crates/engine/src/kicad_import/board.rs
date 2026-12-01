@@ -1,4 +1,4 @@
-//! Convert embedded package geometry onto its matching imported schematic in one snapshot.
+//! Convert board geometry onto its matching imported schematic in one snapshot.
 
 use super::Imported;
 use crate::{
@@ -21,15 +21,17 @@ use std::{
     sync::Arc,
 };
 
+mod routing;
+
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
-/// Maximum board input that the footprint reader can accept.
+/// Maximum board input accepted by the reader.
 pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
 /// Add pinned native placements to a matching schematic, including board-only mechanical parts.
-/// This imports packages and their copper layer order. Other board geometry has its own import stages.
+/// Validate the routing and its physical contacts before publishing the imported project.
 pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandError> {
-    let source = source::read_board_footprints(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
         || copper.last().map(String::as_str) != Some("B.Cu")
@@ -55,6 +57,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     let mut seen = BTreeSet::new();
     let mut terminals = BTreeSet::new();
     let mut source_nets = BTreeMap::<SourceNet<'_>, BTreeSet<TerminalRef>>::new();
+    let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let library = format!("kicad-{}", project.id().simple());
     for footprint in &source.footprints {
@@ -145,6 +148,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
                 let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
                 terminals.insert(terminal.clone());
                 if let Some(net) = net {
+                    pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
                     source_nets.entry(net).or_default().insert(terminal);
                 }
                 mapping.entry(pad.number.clone()).or_default().push(number);
@@ -192,20 +196,21 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
         board.definitions.insert(definition.key(), Arc::new(definition));
         board.append(placed).map_err(|why| error(why.into()))?;
     }
-    verify_nets(&project, &terminals, source_nets)?;
+    verify_nets(&project, &terminals, &source_nets)?;
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
+    routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
     imported.report.note("board stack material and thickness replaced by the native layer-count preset");
-    imported.report.note("board outline, drawings, routing and zones left out");
+    imported.report.note("board outline, drawings and zones left out");
     imported.project = Arc::new(project);
     Ok(imported)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SourceNet<'a> {
     Name(&'a str),
     Code(u32),
@@ -235,7 +240,7 @@ fn source_net<'a>(net: Option<&'a PadNet>, names: &'a BTreeMap<u32, String>) -> 
 fn verify_nets(
     project: &crate::Project,
     terminals: &BTreeSet<TerminalRef>,
-    source_nets: BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
+    source_nets: &BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
 ) -> Result<(), CommandError> {
     let native = project.netlist().map_err(CommandError::InvalidParams)?;
     let native_groups: BTreeSet<BTreeSet<_>> = native
@@ -245,7 +250,7 @@ fn verify_nets(
         .map(|net| net.terminals.into_iter().filter(|terminal| terminals.contains(terminal)).collect::<BTreeSet<_>>())
         .filter(|group| group.len() > 1)
         .collect();
-    let source_groups: BTreeSet<_> = source_nets.into_values().filter(|group| group.len() > 1).collect();
+    let source_groups: BTreeSet<_> = source_nets.values().filter(|group| group.len() > 1).cloned().collect();
     if native_groups != source_groups {
         let first = source_groups.symmetric_difference(&native_groups).next().and_then(|group| group.first());
         let address = first
@@ -460,6 +465,94 @@ mod tests {
         (pad "" smd rect (at 0 3 90) (size 1 1) (layers "B.Paste"))
         (pad "2" thru_hole oval (at 3 3 90) (size 2 1.5) (drill oval 1.2 0.6) (layers "*.Cu" "*.Mask"))
         (pad "" np_thru_hole circle (at -4 1 90) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+
+    const ROUTED_BOARD: &str = r#"(kicad_pcb (version 20260206)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (net 3 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))
+            (pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "B.Cu") (at 20 10) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "B.Cu") (net 3 "joined"))
+            (pad "2" smd circle (at 0 4) (size 0.8 0.8) (layers "B.Cu")))
+        (arc (start 10 10) (mid 11 9) (end 12 10) (width 0.2) (layer "F.Cu") (net 3)
+            (uuid "bd8db539-761a-43fe-a0e5-c3b6e4760952"))
+        (via (at 12 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "joined")
+            (uuid "fb9d4c11-ac36-478a-8f6d-e543077c0da2"))
+        (segment (start 12 10) (end 20 10) (width 0.25) (layer "B.Cu") (net "joined")
+            (uuid "394af7fd-fe33-446b-b55e-c0a4632a7cd0"))
+        (segment (start 2 10) (end 4 10) (width 0.25) (layer "In1.Cu") (net 0)))"#;
+
+    /// A front arc, through via and back track share the schematic net after offline reopen.
+    #[test]
+    fn routed_copper_connects_layers_and_reopens() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let converted = import(super::super::import(SCHEMATIC, "Routed divider").unwrap(), ROUTED_BOARD).unwrap();
+        let packed = encode_packed(converted.project).unwrap();
+        let project = decode_packed(&packed).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), packed);
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let via = &view.vias()[0];
+        assert_eq!(via.at, Point { x_nm: 12_000_000, y_nm: 10_000_000 });
+        assert_eq!((via.diameter_nm, via.drill_nm), (600_000, 300_000));
+        let arc = &view.arc_tracks()[0];
+        assert_eq!(arc.center, Point { x_nm: 11_000_000, y_nm: 10_000_000 });
+        assert_eq!(arc.direction, board::arc::Direction::Clockwise);
+        assert_eq!(arc.layer, layers[0]);
+        let track = view.tracks().iter().find(|track| track.layer == layers[3]).unwrap();
+        assert_eq!(track.id.to_string(), "394af7fd-fe33-446b-b55e-c0a4632a7cd0");
+        let inner = view.tracks().iter().find(|track| track.layer == layers[1]).unwrap();
+        let (copper, names) = view.copper_with_nets().unwrap();
+        assert_eq!(copper.arcs[&arc.id], copper.vias[&via.id]);
+        assert_eq!(copper.tracks[&track.id], copper.vias[&via.id]);
+        assert_ne!(copper.tracks[&inner.id], copper.vias[&via.id]);
+        assert_eq!(names[&track.id], names[&arc.id]);
+        assert_eq!(names[&via.id], names[&arc.id]);
+        assert!(!names.contains_key(&inner.id));
+    }
+
+    /// Refuse changed copper connectivity and malformed geometry without returning a project.
+    #[test]
+    fn routed_copper_refuses_conflicts_and_invalid_records() {
+        let fresh = || super::super::import(SCHEMATIC, "Routed divider").unwrap();
+        for (source, diagnostic) in [
+            (ROUTED_BOARD.replace("(layer \"B.Cu\") (net \"joined\")", "(layer \"B.Cu\") (net \"other\")"), "net membership"),
+            (ROUTED_BOARD.replace("(mid 11 9)", "(mid 11 10)"), "non-collinear"),
+            (ROUTED_BOARD.replace("(layers \"F.Cu\" \"B.Cu\") (net \"joined\")", "(layers \"F.Cu\" \"In1.Cu\") (net \"joined\")"), "must span"),
+            (ROUTED_BOARD.replace("fb9d4c11-ac36-478a-8f6d-e543077c0da2", "bd8db539-761a-43fe-a0e5-c3b6e4760952"), "duplicate"),
+        ] {
+            let error = import(fresh(), &source).unwrap_err().to_string();
+            assert!(error.contains("KiCad routing record") && error.contains(diagnostic), "{error}");
+        }
+        let loose = ROUTED_BOARD.replace("(layer \"In1.Cu\") (net 0)", "(layer \"In1.Cu\") (net 3)");
+        let result = import(fresh(), &loose).unwrap();
+        assert!(result.report.notes().any(|(note, count)| note.contains("without recoverable net intent") && count == 1));
+    }
+
+    /// An island that relies on a detached via can carry its verified schematic net after save.
+    #[test]
+    fn routed_copper_keeps_net_intent_on_detached_via_islands() {
+        let source = ROUTED_BOARD.replace(
+            r#"(layer "In1.Cu") (net 0)))"#,
+            r#"(layer "In1.Cu") (net 3))
+               (via (at 2 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3)))"#,
+        );
+        assert_ne!(source, ROUTED_BOARD);
+        let imported = import(super::super::import(SCHEMATIC, "Routed divider").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("without recoverable net intent")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let via = view.vias().iter().find(|via| via.at.x_nm == 2_000_000).unwrap();
+        assert_eq!(view.via_net_state(via.net_assignment.unwrap()), "active");
+        let track = view.tracks().iter().find(|track| track.start.x_nm == 2_000_000).unwrap();
+        let other = view.tracks().iter().find(|track| track.start.x_nm == 12_000_000).unwrap();
+        let (copper, names) = view.copper_with_nets().unwrap();
+        assert_eq!(copper.vias[&via.id], copper.tracks[&track.id]);
+        assert_ne!(copper.tracks[&track.id], copper.tracks[&other.id]);
+        assert_eq!(names[&track.id], names[&other.id]);
+    }
 
     const MECHANICAL_SCHEMATIC: &str = r#"(kicad_sch (version 20231120)
         (lib_symbols

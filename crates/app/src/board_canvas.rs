@@ -17,6 +17,8 @@ use pcbcraft_engine::{
 };
 use std::collections::BTreeSet;
 
+pub(super) const ARC_CANVAS_NOTICE: &str = "PCB Layout is view-only on boards with circular tracks.";
+
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
 pub(super) struct Draft {
@@ -203,19 +205,20 @@ pub(super) fn show(
     markers: &[(Point, bool)],
     unit: pcbcraft_chrome::units::Unit,
 ) -> Interaction {
+    let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
         state.tracks.take_key_requests();
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        ui.label(error);
-        if project.teardrops().is_empty() {
-            ui.label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.");
-        } else {
+        if !project.teardrops().is_empty() {
+            ui.label(error);
             ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
+            return Interaction::default();
         }
-        return Interaction::default();
+        ui.label(ARC_CANVAS_NOTICE);
     }
+    let owner_enabled = owner_enabled && !circular;
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
@@ -888,6 +891,7 @@ pub(super) fn show(
         && project.zones().is_empty()
         && project.drawings().is_empty()
         && project.tracks().is_empty()
+        && project.arc_tracks().is_empty()
         && project.vias().is_empty()
         && state.zones.tool.is_none()
         && state.zones.source().is_none()
@@ -898,7 +902,7 @@ pub(super) fn show(
         board::empty(&p, rect);
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
-    if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
+    if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if response.secondary_clicked() {
             state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
@@ -949,7 +953,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    out
+    if circular { Interaction::default() } else { out }
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's

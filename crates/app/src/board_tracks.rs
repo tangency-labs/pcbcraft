@@ -14,6 +14,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     CommandError,
     board::{
+        arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
         route::{Mode, ViaMove},
         setup::{LayerPurpose, Side},
@@ -1397,6 +1398,48 @@ fn layer_color(view: BoardView<'_>, appearance: &Appearance, layer: &str) -> egu
         .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |record| appearance.color(view, record))
 }
 
+/// Project a circular track into a bounded screen path. Sampling affects paint only; the
+/// native contact and clearance queries continue to use the exact circle.
+fn paint_arc(
+    painter: &egui::Painter,
+    camera: &Camera,
+    rect: Rect,
+    arc: &ArcTrack,
+    color: egui::Color32,
+    labels: &mut pcbcraft_chrome::board::TrackLabels,
+) {
+    let Ok(geometry) = ArcGeometry::from_track(arc) else { return };
+    let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+    let [left, top, right, bottom] = geometry.bounds();
+    if !rect.intersects(Rect::from_two_pos(screen(left, top), screen(right, bottom)).expand(1.)) {
+        return;
+    }
+    let radius = f64::from(width_px(camera, rect, geometry.radius().round() as i64)).max(1.);
+    // Keep the chord's sagitta below half a screen point at the current scale, with a fixed cap.
+    let step = (2. * (1. - 0.5 / radius).acos()).min(std::f64::consts::FRAC_PI_4);
+    let pieces = ((geometry.sweep() / step).ceil() as usize).clamp(1, 256);
+    let sweep = match geometry.direction() {
+        Direction::Clockwise => geometry.sweep(),
+        Direction::Counterclockwise => -geometry.sweep(),
+    };
+    let mut points = Vec::with_capacity(pieces + 1);
+    let start = camera.screen(arc.start, rect);
+    let end = camera.screen(arc.end, rect);
+    points.push(start);
+    for index in 1..pieces {
+        let (x, y) = geometry.point_at_angle(geometry.start_angle() + sweep * index as f64 / pieces as f64);
+        points.push(screen(x, y));
+    }
+    points.push(end);
+    let width = width_px(camera, rect, arc.width_nm).max(1.);
+    for leg in points.windows(2) {
+        labels.cover_track([leg[0], leg[1]], width);
+    }
+    painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
+    painter.circle_filled(start, width / 2., color);
+    painter.circle_filled(end, width / 2., color);
+}
+
 /// Paint visible tracks with round ends at their physical width and draw the active layer above
 /// other layers. Selected segments rise above ordinary tracks so overlapping hits can be seen.
 /// Via rings remain above track copper. A route committed this frame is
@@ -1422,9 +1465,15 @@ pub(super) fn paint(
 ) -> pcbcraft_chrome::board::TrackLabels {
     let painter = ui.painter().with_clip_rect(rect);
     let mut labels = pcbcraft_chrome::board::TrackLabels::new(painter.clone());
-    let mut tracks: Vec<_> = view.tracks().iter().filter(|track| !hidden.contains(&track.layer.to_string())).collect();
     let active_layer = active.and_then(|id| Uuid::try_parse(id).ok());
-    tracks.sort_by_key(|track| (state.selected.contains(&track.id), Some(track.layer) == active_layer));
+    let mut strokes: Vec<_> = view
+        .tracks()
+        .iter()
+        .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
+        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
+        .filter(|(layer, _, _)| !hidden.contains(&layer.to_string()))
+        .collect();
+    strokes.sort_by_key(|(layer, selected, _)| (*selected, Some(*layer) == active_layer));
     let segment = |color, a: Point, b: Point, width_nm: i64, selected: bool, emphasized| {
         pcbcraft_chrome::board::track(
             &painter,
@@ -1445,9 +1494,20 @@ pub(super) fn paint(
     let reshaped = ends.iter().copied().chain(carried.iter().map(|track| (track.id, track.start, track.end)));
     let (replacements, visible_moves) = state.displacements();
     let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
-    for track in tracks {
-        let color =
-            net_colors.and_then(|palette| palette.track(&track.id)).unwrap_or_else(|| layer_color(view, appearance, &track.layer.to_string()));
+    for (layer, selected, stroke) in strokes {
+        let id = match stroke {
+            Ok(track) => &track.id,
+            Err(arc) => &arc.id,
+        };
+        let color = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        let emphasized = focus.map(|focus| focus.contains_copper(id));
+        let track = match stroke {
+            Ok(track) => track,
+            Err(arc) => {
+                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), &mut labels);
+                continue;
+            }
+        };
         if let Some(replacement) = replacements.get(&track.id) {
             for leg in replacement.points.windows(2) {
                 let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
@@ -1457,13 +1517,12 @@ pub(super) fn paint(
             }
             continue;
         }
-        let selected = state.selected.contains(&track.id);
         let reshaped_track = reshaped.clone().find(|(id, _, _)| *id == track.id);
         let (start, end) = reshaped_track.map_or((moved(track.start, selected), moved(track.end, selected)), |(_, start, end)| (start, end));
         let ends = [camera.screen(start, rect), camera.screen(end, rect)];
         let width = width_px(camera, rect, track.width_nm);
         labels.cover_track(ends, width);
-        segment(color, start, end, track.width_nm, selected, focus.map(|focus| focus.contains_copper(&track.id)));
+        segment(color, start, end, track.width_nm, selected, emphasized);
         if let Some(name) = names.and_then(|names| names.get(&track.id)) {
             labels.track(ends, width, name, color);
         }

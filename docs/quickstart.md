@@ -644,8 +644,8 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs display an unsupported-geometry explanation instead of an incomplete PCB
-view; DRC, queries, clipboard and fabrication refuse them.
+arcs support viewing and navigation in PCB Layout. Canvas editing, DRC, clearance
+queries, clipboard and fabrication remain unavailable for these boards.
 See [circular copper records](pcb/circular-copper-records.md) before trying that
 storage command. Undo or remove the records to resume ordinary PCB editing.
 

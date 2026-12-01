@@ -30,7 +30,7 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
-To import the matching board's embedded packages at the same time, use
+To import the matching board's embedded packages and routed copper at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
 converted footprints in the project, including front and back placements,
 supported per-layer copper and process openings, plated slots and round
@@ -51,8 +51,23 @@ placements that use them. The project carries the definitions for offline use.
 
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
+The converter preserves straight tracks, circular tracks and through vias with
+their source positions, sizes and copper layer assignments. Routed copper gets its
+net from the pads it reaches. The import checks those contacts against the KiCad
+net records. For an island without a connected netted pad, a through via can hold
+the matching schematic net as an explicit assignment. The import reports
+remaining copper without recoverable net intent, including copper whose
+connection may depend on a zone. A conflicting copper connection,
+an unsupported via span or an arc that cannot be represented within native
+precision stops the import with the routing record's address.
+
+Open the imported board in PCB Layout to inspect its tracks and vias, toggle
+layers, and use Fit. If the board contains circular tracks, the canvas supports
+navigation and display while picking and editing remain disabled.
+
 This stage uses the source copper layer order with a native stackup preset.
-It leaves board outlines, tracks, vias and zones for later import stages.
+It leaves board outlines, board drawings and zones for later stages. The report
+also covers omitted via treatments and circular-track locks where present.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
