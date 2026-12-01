@@ -25,19 +25,6 @@ pub(super) struct Directory {
     ancestors: Vec<Arc<File>>,
 }
 
-/// Largest changed recovery copy that Windows cleanup also keeps in memory as a last resort.
-#[cfg(windows)]
-const BACKUP_LIMIT: u64 = 64 << 20;
-
-/// Outcome of [`Directory::remove_if_unchanged`].
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Cleanup {
-    /// The leaf held the expected bytes and is gone, or was already absent.
-    Removed,
-    /// The leaf differed and is kept under this name in the same directory.
-    Kept(String),
-}
-
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
@@ -161,108 +148,6 @@ impl Directory {
             return Err(io::Error::other("Published revision bytes differ"));
         }
         file.sync_all()
-    }
-
-    /// Remove a regular leaf only while it still holds exactly `expected`.
-    ///
-    /// Returns [`Cleanup::Removed`] once the leaf is removed or was already absent, and
-    /// [`Cleanup::Kept`] with the name the leaf is kept under when its bytes differ. Unix has
-    /// no mandatory locking: a writer that already holds the file open can still change it
-    /// after the comparison, and that change is removed with the leaf.
-    #[cfg(not(windows))]
-    pub(super) fn remove_if_unchanged(&self, name: &str, expected: &[u8]) -> io::Result<Cleanup> {
-        let Some(file) = self.open_leaf(name, false)? else { return Ok(Cleanup::Removed) };
-        let mut bytes = Vec::new();
-        (&file).take(expected.len() as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes != expected {
-            return Ok(Cleanup::Kept(name.into()));
-        }
-        drop(file);
-        self.remove_file(name)?;
-        Ok(Cleanup::Removed)
-    }
-
-    /// Remove a regular leaf only while it still holds exactly `expected`, deleting exactly the
-    /// file that was compared.
-    ///
-    /// Deleting through the compared handle needs `SetFileInformationByHandle`, which the
-    /// workspace's `unsafe` ban rules out. Instead the leaf is opened with delete-on-close and
-    /// shared for reading only, so while the handle is open no other process can write,
-    /// rename or delete it, and closing the handle removes exactly the compared file. When the
-    /// bytes differ, or the leaf is not a regular file, the open handle pins the name, so a
-    /// hard link made through it reaches the same file and keeps it when the handle closes;
-    /// the link is then moved back to `name`. The kept name is returned when `name` was taken
-    /// in between. If no link can be made, the bytes read into memory (up to 64 MiB) are
-    /// written back under an unused name; a leaf that can't be kept either way is reported as
-    /// an error.
-    ///
-    /// A reparse point or non-file leaf is refused with an error before the delete-on-close
-    /// open, and kept. A leaf another process holds open for writing, or without delete
-    /// sharing, is refused with an error and kept unchanged.
-    #[cfg(windows)]
-    pub(super) fn remove_if_unchanged(&self, name: &str, expected: &[u8]) -> io::Result<Cleanup> {
-        use std::io::{Seek, Write};
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        // Refuse a reparse point or non-file before delete-on-close can take effect; the
-        // pinned handle below repeats the check in case the leaf was replaced in between.
-        if self.open_leaf(name, false)?.is_none() {
-            return Ok(Cleanup::Removed);
-        }
-        let opened = fs::OpenOptions::new()
-            // GENERIC_READ | DELETE
-            .access_mode(0x8000_0000 | 0x0001_0000)
-            // FILE_SHARE_READ only: no other writer, rename or delete while the handle lives.
-            .share_mode(0x1)
-            // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE
-            .custom_flags(0x0020_0000 | 0x0400_0000)
-            .open(self.path.join(name));
-        let mut file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Cleanup::Removed),
-            Err(error) => return Err(error),
-        };
-        // From here on, closing `file` deletes the leaf unless another link keeps it.
-        let regular = file.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0);
-        let mut bytes = Vec::new();
-        let unchanged = regular && (&file).take(expected.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == expected;
-        if unchanged {
-            drop(file);
-            return Ok(Cleanup::Removed);
-        }
-        let backup = if regular {
-            bytes.clear();
-            // Bounded like every other document read; a larger copy relies on the link alone.
-            file.rewind()
-                .and_then(|_| (&file).take(BACKUP_LIMIT + 1).read_to_end(&mut bytes))
-                .ok()
-                .filter(|_| bytes.len() as u64 <= BACKUP_LIMIT)
-                .map(|_| bytes)
-        } else {
-            None
-        };
-        let kept = (0..16).map(|n| format!("{name}.kept-{n}")).find(|kept| fs::hard_link(self.path.join(name), self.path.join(kept)).is_ok());
-        drop(file);
-        if let Some(kept) = kept {
-            // hard_link refuses an existing name, so a file created at `name` meanwhile stays.
-            if fs::hard_link(self.path.join(&kept), self.path.join(name)).is_ok() {
-                let _ = fs::remove_file(self.path.join(&kept));
-                return Ok(Cleanup::Kept(name.into()));
-            }
-            return Ok(Cleanup::Kept(kept));
-        }
-        if let Some(bytes) = backup {
-            for kept in std::iter::once(name.to_string()).chain((0..16).map(|n| format!("{name}.kept-{n}"))) {
-                let written = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(self.path.join(&kept))
-                    .and_then(|mut copy| copy.write_all(&bytes).and_then(|_| copy.sync_all()));
-                if written.is_ok() {
-                    return Ok(Cleanup::Kept(kept));
-                }
-            }
-        }
-        Err(io::Error::other(format!("A changed recovery copy {name} could not be kept")))
     }
 
     /// Apply identical no-follow and regular-file checks to reading and durable confirmation.
@@ -500,63 +385,6 @@ mod tests {
         assert!(captured.matches_path(&first).unwrap());
         assert!(captured.matches_path(&dir.path().join("second").join("..").join("first")).unwrap());
         assert!(!captured.matches_path(&second).unwrap());
-    }
-
-    /// Cleanup removes a leaf holding the expected bytes and keeps a changed one under its own
-    /// name, with no leftover rescue link. An absent leaf counts as removed (#712).
-    #[test]
-    fn remove_if_unchanged_removes_only_expected_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("same.json"), b"reviewed").unwrap();
-        std::fs::write(
-            dir.path().join("changed.json"),
-            b"reviewed
-",
-        )
-        .unwrap();
-        let directory = Directory::open(dir.path()).unwrap();
-        assert_eq!(directory.remove_if_unchanged("same.json", b"reviewed").unwrap(), Cleanup::Removed);
-        assert!(!dir.path().join("same.json").exists());
-        assert_eq!(directory.remove_if_unchanged("changed.json", b"reviewed").unwrap(), Cleanup::Kept("changed.json".into()));
-        assert_eq!(
-            std::fs::read(dir.path().join("changed.json")).unwrap(),
-            b"reviewed
-"
-        );
-        assert_eq!(directory.remove_if_unchanged("missing.json", b"reviewed").unwrap(), Cleanup::Removed);
-        let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        names.sort();
-        assert_eq!(names, ["changed.json"]);
-    }
-
-    /// While cleanup holds the compared file, no other process can rename it away or put
-    /// another file under its name, so the removed file is exactly the compared one (#712).
-    /// A reader that shares deletion does not block cleanup.
-    #[cfg(windows)]
-    #[test]
-    fn windows_cleanup_holds_the_compared_file() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("copy.json");
-        std::fs::write(&path, b"reviewed").unwrap();
-        // The same open cleanup uses: GENERIC_READ | DELETE, read sharing, delete-on-close.
-        let held = std::fs::OpenOptions::new()
-            .access_mode(0x8000_0000 | 0x0001_0000)
-            .share_mode(0x1)
-            .custom_flags(0x0020_0000 | 0x0400_0000)
-            .open(&path)
-            .unwrap();
-        assert!(std::fs::rename(&path, dir.path().join("moved.json")).is_err());
-        assert!(std::fs::remove_file(&path).is_err());
-        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
-        drop(held);
-        assert!(!path.exists());
-        std::fs::write(&path, b"reviewed").unwrap();
-        let reader = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2 | 0x4).open(&path).unwrap();
-        let directory = Directory::open(dir.path()).unwrap();
-        assert_eq!(directory.remove_if_unchanged("copy.json", b"reviewed").unwrap(), Cleanup::Removed);
-        drop(reader);
-        assert!(!path.exists());
     }
 
     /// Windows denies ancestor renaming while a verified descendant binding is alive.

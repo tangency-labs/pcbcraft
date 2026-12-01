@@ -1,11 +1,8 @@
 //! Confirmed per-item removal stages exact revisions reversibly before invoking system trash.
-use crate::bound::{Cleanup, Directory};
+use crate::bound::Directory;
 use pcbcraft_engine::library::sources::{Documents, ItemRemoval, Key, MAX_FILE_BYTES, NativeSource};
 use sha2::{Digest, Sha256};
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{io::Write, path::Path};
 
 /// Reserved root-level folders retain a native recovery library until trash or rollback completes.
 pub(super) const RECOVERY_PREFIX: &str = "pcbcraft-deleted-part-";
@@ -146,19 +143,19 @@ fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<()
         Ok::<_, String>(())
     })();
     if let Err(error) = staged {
-        return Err(restore(archive, &archive_identity, &moved, &recovery, error));
+        return Err(restore(&archive, &archive_identity, &moved, &recovery, error));
     }
     // No handle inside the recovery folder may stay open, or Windows refuses to move it.
     drop(archive);
     if let Err(error) = trash(&recovery) {
         return match Directory::open(&recovery) {
-            Ok(archive) => Err(restore(archive, &archive_identity, &moved, &recovery, error)),
+            Ok(archive) => Err(restore(&archive, &archive_identity, &moved, &recovery, error)),
             Err(_) => Err(format!("Trash completion is uncertain: {error}. Refresh the library before retrying.")),
         };
     }
     if recovery.exists() {
         let archive = Directory::open(&recovery).map_err(|e| e.to_string())?;
-        return Err(restore(archive, &archive_identity, &moved, &recovery, "System trash did not remove the recovery folder".into()));
+        return Err(restore(&archive, &archive_identity, &moved, &recovery, "System trash did not remove the recovery folder".into()));
     }
     super::load(root).map_err(|e| format!("Part records were moved to trash, but refreshing the library failed: {e}"))
 }
@@ -177,87 +174,46 @@ struct Moved {
 }
 /// Temporary name inside the recovery folder used to check hard-link support before staging.
 const HARD_LINK_PROBE: &str = "hard-link-check.tmp";
-/// Restore only unused source names, keeping raced-in replacements and durable recovery copies.
-/// Cleanup failures name the retained folder even after all reviewed records were restored.
-/// Records that could not be restored, changed recovery copies and copies that could not be
-/// removed are tracked separately and each named in the message (see `rollback_message`).
-/// Takes the recovery handle by value and closes it before removing the emptied folder.
-/// The reopened recovery folder and each record directory must still have the identity
-/// captured during staging; otherwise nothing from them is published and the folder is kept,
-/// so a replacement planted under the same name never reaches the library.
-/// Each record is republished from the reviewed bytes held in memory, never from the recovery
-/// copy, so the library only ever receives the revision that was reviewed. A recovery copy
-/// that no longer matches those bytes is kept for inspection and the message names it.
-fn restore(archive: Directory, archive_identity: &str, moved: &[Moved], recovery: &PathBuf, error: String) -> String {
+/// Restore reviewed bytes to unused source names after verifying the captured recovery
+/// directory identities. Keep the staged copies in place, including copies that still
+/// compare equal, because a writer or path replacement can race automatic cleanup.
+fn restore(archive: &Directory, archive_identity: &str, moved: &[Moved], recovery: &Path, error: String) -> String {
     if archive.identity().ok().as_deref() != Some(archive_identity) {
         return format!(
             "{error}. The recovery folder {} was moved or replaced, so no records were restored. Find the moved folder and refresh before retrying.",
             recovery.display()
         );
     }
-    let mut retained = false;
     let mut changed = Vec::new();
     let mut unrestored = Vec::new();
-    let mut uncleaned = Vec::new();
     for (index, moved) in moved.iter().enumerate().rev() {
         let record = format!("{}/{}", moved.parent, moved.name);
         let Some(target) =
             archive.child(&moved.parent, false).ok().flatten().filter(|target| target.identity().ok().as_deref() == Some(moved.target.as_str()))
         else {
-            retained = true;
             unrestored.push(record);
             continue;
         };
-        if !republish(&archive, index, moved) {
-            retained = true;
-            unrestored.push(record);
-            continue;
+        if !republish(archive, index, moved) {
+            unrestored.push(record.clone());
         }
-        match target.remove_if_unchanged(&moved.name, moved.reviewed.as_bytes()) {
-            Ok(Cleanup::Removed) => {}
-            Ok(Cleanup::Kept(kept)) => {
-                changed.push(format!("{}/{kept}", moved.parent));
-                retained = true;
-            }
-            Err(_) => {
-                uncleaned.push(record);
-                retained = true;
-            }
+        // This comparison is diagnostic only. Even an unreadable copy stays in recovery.
+        if let Ok(Some(bytes)) = target.read(&moved.name, MAX_FILE_BYTES)
+            && bytes != moved.reviewed.as_bytes()
+        {
+            changed.push(record);
         }
     }
-    if !retained {
-        let parents: std::collections::BTreeSet<_> = moved.iter().map(|m| m.parent.as_str()).collect();
-        for parent in parents {
-            if archive.remove_dir(parent).is_err() {
-                retained = true;
-            }
-        }
-        if !retained {
-            let manifest_cleanup = archive.remove_file("library.json");
-            drop(archive);
-            let folder_cleanup = std::fs::remove_dir(recovery);
-            retained = manifest_cleanup.is_err() || folder_cleanup.is_err();
-        }
-    }
-    rollback_message(&error, recovery, moved.len(), unrestored, changed, uncleaned, retained)
+    rollback_message(&error, recovery, moved.len(), unrestored, changed)
 }
-/// Describe a rollback result: whether all, some or none of the `total` reviewed records were
-/// restored, which ones were not (`unrestored`), which recovery copies changed after review
-/// and were kept (`changed`), which unchanged copies could not be removed (`uncleaned`), and where the retained recovery folder is. The original trash
-/// `error` always comes first. Lists are given in reverse staging order and shown in order.
-fn rollback_message(
-    error: &str,
-    recovery: &Path,
-    total: usize,
-    mut unrestored: Vec<String>,
-    mut changed: Vec<String>,
-    mut uncleaned: Vec<String>,
-    retained: bool,
-) -> String {
+/// Report how many staged records were restored and where to inspect the retained copies.
+/// Record lists are given in reverse staging order and shown in staging order.
+fn rollback_message(error: &str, recovery: &Path, total: usize, mut unrestored: Vec<String>, mut changed: Vec<String>) -> String {
     unrestored.reverse();
-    uncleaned.reverse();
     changed.reverse();
-    let mut message = if unrestored.is_empty() {
+    let mut message = if total == 0 {
+        format!("{error}. No records needed restoration")
+    } else if unrestored.is_empty() {
         format!("{error}. The reviewed records were restored")
     } else if unrestored.len() == total {
         format!(
@@ -270,19 +226,13 @@ fn rollback_message(
             unrestored.join(", ")
         )
     };
-    if !uncleaned.is_empty() {
-        message.push_str(&format!(". These recovery copies could not be removed and were kept: {}", uncleaned.join(", ")));
-    }
     if !changed.is_empty() {
         message.push_str(&format!(". These recovery copies changed after the deletion was reviewed and were kept: {}", changed.join(", ")));
     }
-    if retained {
-        message.push_str(&format!(". Recovery folder retained at {}. Refresh before retrying.", recovery.display()));
-    } else {
-        message.push_str("; refresh before retrying.");
-    }
+    message.push_str(&format!(". Recovery folder retained at {}. Inspect and move it out of the library before retrying.", recovery.display()));
     message
 }
+
 /// Write the reviewed bytes from memory to an unused staging file in the recovery folder and
 /// hard-link it under the record's library name, the same way publishing stages a revision.
 /// Returns `false` without touching the library when staging fails or the name is taken.
@@ -305,7 +255,7 @@ mod tests {
         library::{parts::Reference, sources::Catalog},
         part_authoring::{Record, ReferenceField, Session},
     };
-    use std::sync::Arc;
+    use std::{path::PathBuf, sync::Arc};
     /// Build original records through the production authoring and immutable publisher, with
     /// two revisions of the target and a separate item that deletion must leave untouched.
     #[allow(clippy::unwrap_used, clippy::panic)]
@@ -364,8 +314,16 @@ mod tests {
         let (_temp, root, key) = fixture();
         let before = super::super::read_documents(&root).unwrap().0;
         let plan = prepare(&root, &key).unwrap();
-        assert!(execute_with(&root, &plan, |_| Err("Simulated unavailable trash".into())).unwrap_err().contains("restored"));
+        let mut recovery = PathBuf::new();
+        let error = execute_with(&root, &plan, |archive| {
+            recovery = archive.to_path_buf();
+            Err("Simulated unavailable trash".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("The reviewed records were restored"), "{error}");
         assert_eq!(super::super::read_documents(&root).unwrap().0, before);
+        assert!(prepare(&root, &key).unwrap_err().contains("diagnostics"));
+        std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
         let lock = plan.directory.lock_file(".library-publish.pcbcraft-lock").unwrap();
         lock.try_lock().unwrap();
         assert!(execute_with(&root, &plan, |_| panic!("must not trash")).unwrap_err().contains("publisher"));
@@ -393,7 +351,7 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with("pcbcraft-deleted-part-"))
             .unwrap();
-        assert_eq!(super::super::load(&recovery).unwrap().items().len(), 1);
+        assert_eq!(super::super::load(&recovery).unwrap().items().len(), 2);
     }
     /// Rollback publishes only from the recovery folders staging created. A same-named
     /// replacement of the whole recovery folder, or of one record directory inside it, is
@@ -456,7 +414,7 @@ mod tests {
             )
         );
         assert_eq!(std::fs::read_to_string(root.join(&unchanged)).unwrap(), plan.documents[&unchanged]);
-        assert!(!recovery.join(&unchanged).exists());
+        assert_eq!(std::fs::read_to_string(recovery.join(&unchanged)).unwrap(), plan.documents[&unchanged]);
     }
     /// When one record can't be restored because its name was taken and another record's
     /// recovery copy changed, the message says that only some records were restored, names
@@ -509,37 +467,41 @@ mod tests {
     #[test]
     fn rollback_message_counts_restored_records() {
         let folder = Path::new("recovery");
-        let all = rollback_message("Failed", folder, 2, vec![], vec![], vec![], false);
-        assert_eq!(all, "Failed. The reviewed records were restored; refresh before retrying.");
-        let some = rollback_message("Failed", folder, 2, vec!["b/2.json".into()], vec![], vec!["a/1.json".into()], true);
+        let all = rollback_message("Failed", folder, 2, vec![], vec![]);
+        assert!(all.starts_with("Failed. The reviewed records were restored. Recovery folder retained"));
+        let some = rollback_message("Failed", folder, 2, vec!["b/2.json".into()], vec!["a/1.json".into()]);
         assert!(some.starts_with("Failed. Only some reviewed records were restored. These were not"), "{some}");
-        assert!(some.contains("These recovery copies could not be removed and were kept: a/1.json"), "{some}");
-        assert!(some.ends_with(&format!("a/1.json. Recovery folder retained at {}. Refresh before retrying.", folder.display())), "{some}");
-        let none = rollback_message("Failed", folder, 2, vec!["b/2.json".into(), "a/1.json".into()], vec![], vec![], true);
+        assert!(some.contains("changed after the deletion was reviewed and were kept: a/1.json"), "{some}");
+        let none = rollback_message("Failed", folder, 2, vec!["b/2.json".into(), "a/1.json".into()], vec![]);
         assert!(none.contains("No reviewed records were restored"), "{none}");
         assert!(none.contains("a/1.json, b/2.json"), "{none}");
+        let empty = rollback_message("Failed", folder, 0, vec![], vec![]);
+        assert!(empty.starts_with("Failed. No records needed restoration"), "{empty}");
     }
-    /// On Windows a recovery copy another process holds open for writing is never removed,
-    /// because its bytes could still change after the comparison. The library still gets the
-    /// reviewed bytes and the recovery folder is retained.
-    #[cfg(windows)]
+    /// Keep a replacement recovery file in place even with a writer open, while restoring the
+    /// original reviewed revision from memory without linking it to the recovery copy.
     #[test]
-    fn rollback_keeps_recovery_copies_open_for_writing() {
+    fn rollback_keeps_replacement_recovery_file_open_for_writing() {
         let (_temp, root, key) = fixture();
         let plan = prepare(&root, &key).unwrap();
-        let held = plan.removal.files[0].clone();
+        let held = &plan.removal.files[0];
         let mut recovery = PathBuf::new();
         let mut writer = None;
         let error = execute_with(&root, &plan, |archive| {
             recovery = archive.to_path_buf();
-            writer = Some(std::fs::OpenOptions::new().write(true).open(archive.join(&held)).unwrap());
+            let path = archive.join(held);
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            writer = Some(std::fs::File::create(path).unwrap());
+            writer.as_mut().unwrap().write_all(plan.documents[held].as_bytes()).unwrap();
             Err("Simulated trash failure".into())
         })
         .unwrap_err();
+        writer.as_mut().unwrap().write_all(b"\n").unwrap();
         drop(writer);
         assert!(error.contains("Recovery folder retained"), "{error}");
-        assert_eq!(std::fs::read_to_string(root.join(&held)).unwrap(), plan.documents[&held]);
-        assert_eq!(std::fs::read_to_string(recovery.join(&held)).unwrap(), plan.documents[&held]);
+        assert_eq!(std::fs::read_to_string(root.join(held)).unwrap(), plan.documents[held]);
+        assert_eq!(std::fs::read_to_string(recovery.join(held)).unwrap(), format!("{}\n", plan.documents[held]));
+        assert_eq!(std::fs::read_to_string(recovery.join(held).with_extension("original")).unwrap(), plan.documents[held]);
     }
     /// Root replacement and record symlinks cannot redirect a reviewed operation to another folder.
     #[cfg(unix)]
@@ -637,7 +599,8 @@ mod tests {
     }
     /// Exercise the real Windows Recycle Bin (#630, #707). Reached through a UNC path, the
     /// library has no Recycle Bin: deletion fails with a clear error and every record is restored
-    /// in place. Through the local path the reviewed records go to the Recycle Bin as one native
+    /// in place and the staged copies stay in recovery. After moving recovery out of the library,
+    /// the local path sends the reviewed records to the Recycle Bin as one native
     /// recovery library. Run on demand:
     /// `cargo test -p pcbcraft-storage -- --ignored windows_recycle_bin`. Needs `\\localhost\C$`.
     #[cfg(windows)]
@@ -652,7 +615,16 @@ mod tests {
         let error = execute(&unc, &plan).unwrap_err();
         assert!(error.contains("Recycle Bin") && error.contains("restored"), "{error}");
         assert_eq!(super::super::read_documents(&root).unwrap().0, before);
-        assert!(super::super::load(&root).unwrap().problems().is_empty());
+        let recovery = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(RECOVERY_PREFIX))
+            .unwrap();
+        assert!(super::super::load(&root).unwrap().problems().iter().any(|problem| problem.contains("Pending part-deletion recovery")));
+        for path in &plan.removal.files {
+            assert_eq!(std::fs::read_to_string(recovery.join(path)).unwrap(), before[path]);
+        }
+        std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
         let plan = prepare(&root, &key).unwrap();
         let after = execute(&root, &plan).unwrap();
         assert_eq!(after.items().len(), 1);
@@ -715,10 +687,10 @@ mod tests {
         std::fs::remove_dir_all(&recovery).unwrap();
         assert!(super::super::load(&root).unwrap().problems().is_empty());
     }
-    /// Even after record restoration succeeds, failed metadata or directory cleanup must name
-    /// the retained folder while preserving the original trash failure and external contents.
+    /// Rollback keeps the original trash failure and names the retained folder even if its
+    /// manifest was replaced or another file was added during trash.
     #[test]
-    fn cleanup_failures_report_retained_folder_and_original_error() {
+    fn rollback_preserves_other_recovery_contents_and_reports_original_error() {
         for marker_failure in [true, false] {
             let (_temp, root, key) = fixture();
             let before = super::super::read_documents(&root).unwrap().0;
