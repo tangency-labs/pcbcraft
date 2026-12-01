@@ -271,3 +271,43 @@ fn reused_stem_skips_a_file_name_held_by_another_item() {
         assert_eq!(next.documents().keys().next().unwrap(), "symbols/widget-2-r2.json", "{held}");
     }
 }
+
+/// Keep a reused stem at the exact file-name limit and check the final suffix length when
+/// other records occupy the short suffixes.
+#[test]
+fn reused_stem_checks_the_actual_filename_length() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.name = name.into();
+        Arc::new(item)
+    };
+    let first = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    let first_text = first.documents().values().next().unwrap().clone();
+    let mut documents = crate::library::sources::Documents::from([("library.json".into(), manifest.clone())]);
+    let next_file = |documents: &crate::library::sources::Documents| {
+        let source = crate::library::sources::NativeSource::load(documents).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&source);
+        let file = next.documents().keys().next().unwrap();
+        assert!(crate::library::sources::is_document_path(file), "{file}");
+        file.clone()
+    };
+    let longest = "a".repeat(120);
+    let longest_file = format!("symbols/{longest}-r1.json");
+    documents.insert(longest_file.clone(), first_text.clone());
+    assert_eq!(next_file(&documents), format!("symbols/{longest}-r2.json"));
+
+    documents.remove(&longest_file);
+    let stem = "b".repeat(117);
+    documents.insert(format!("symbols/{stem}-r1.json"), first_text);
+    let other_text = || prepare(draft("Other"), &manifest, 0, None, false).unwrap().documents().values().next().unwrap().clone();
+    documents.insert(format!("symbols/{stem}-r2.json"), other_text());
+    documents.insert("symbols/widget-r1.json".into(), other_text());
+    for suffix in 2..99 {
+        documents.insert(format!("symbols/{stem}-{suffix}-r1.json"), other_text());
+    }
+    assert_eq!(next_file(&documents), format!("symbols/{stem}-99-r2.json"));
+    documents.insert(format!("symbols/{stem}-99-r1.json"), other_text());
+    assert_eq!(next_file(&documents), "symbols/widget-2-r2.json");
+}

@@ -546,14 +546,13 @@ impl PcbApp {
                 {
                     return Err("Destination library changed; refresh before publishing.".into());
                 }
-                // Name the file against what is on disk now, so later revisions reuse its stem (#618).
-                let existing = pcbcraft_storage::library::load(std::path::Path::new(&path))?;
                 let prepared = if copy {
                     engine::prepare_copy(item, &disk_manifest)?
                 } else {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
-                }
-                .in_library(&existing);
+                };
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?);
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
