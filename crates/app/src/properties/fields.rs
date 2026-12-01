@@ -130,18 +130,19 @@ impl Edit {
 
     /// Standard optional fields remain absent until authored; custom fields have independent IDs.
     pub(super) fn metadata_fields(&mut self, ui: &mut Ui) -> bool {
+        let scope = self.scope();
         chrome::field_header(ui);
-        let reference = row(ui, "Reference", &mut self.reference, self.appearance.get_mut("reference"), None);
+        let reference = row(ui, "Reference", &mut self.reference, self.appearance.get_mut("reference"), None, &format!("{scope}:reference"));
         if !self.focused {
             reference.request_focus();
             self.focused = true;
         }
         self.designator_lock(ui);
-        let value = row(ui, "Value", &mut self.value, self.appearance.get_mut("value"), None);
+        let value = row(ui, "Value", &mut self.value, self.appearance.get_mut("value"), None, &format!("{scope}:value"));
         let enter = (reference.lost_focus() || value.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
         for (id, name) in fields::STANDARD {
             let mut value = self.metadata.fields.get(id).map(|f| f.value.clone()).unwrap_or_default();
-            if row(ui, name, &mut value, self.appearance.get_mut(id), (id == "datasheet").then_some(name)).changed() {
+            if row(ui, name, &mut value, self.appearance.get_mut(id), (id == "datasheet").then_some(name), &format!("{scope}:field:{id}")).changed() {
                 if value.is_empty() {
                     self.metadata.fields.remove(id);
                     self.appearance.remove(id);
@@ -162,10 +163,11 @@ impl Edit {
                 continue;
             }
             ui.push_id(id, |ui| {
+                let handle = format!("{scope}:field:{id}");
                 ui.separator();
-                chrome::text(ui, "Field name", &mut field.name);
-                row(ui, &field.name, &mut field.value, self.appearance.get_mut(id), Some(&field.name));
-                if pcbcraft_chrome::controls::button(ui, "Remove field").clicked() {
+                chrome::named_text(ui, "Field name", &mut field.name, format!("{handle}:name"));
+                row(ui, &field.name, &mut field.value, self.appearance.get_mut(id), Some(&field.name), &handle);
+                if pcbcraft_chrome::controls::named_button(ui, true, "Remove field", format!("{handle}:remove")).clicked() {
                     remove = Some(id.clone());
                 }
             });
@@ -177,10 +179,10 @@ impl Edit {
         let mut added = None;
         ui.horizontal(|ui| {
             let enabled = self.metadata.fields.len() < 64;
-            if pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add field").clicked() {
+            if pcbcraft_chrome::controls::named_button(ui, enabled, "Add field", format!("{scope}:add_field")).clicked() {
                 added = Some("Field");
             }
-            if pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add link").clicked() {
+            if pcbcraft_chrome::controls::named_button(ui, enabled, "Add link", format!("{scope}:add_link")).clicked() {
                 added = Some("Link");
             }
         });
@@ -204,6 +206,7 @@ impl Edit {
 
     /// Each field's controls edit the same draft as canvas movement, with offsets in symbol space.
     pub(super) fn field_appearance(&mut self, ui: &mut Ui) {
+        let scope = format!("{}:appearance:field", self.scope());
         let names: Vec<_> = [("reference".to_owned(), "Reference".to_owned()), ("value".to_owned(), "Value".to_owned())]
             .into_iter()
             .chain(self.metadata.fields.iter().map(|(id, f)| (id.clone(), f.name.clone())))
@@ -213,15 +216,17 @@ impl Edit {
         }
         chrome::field(ui, "Field", |ui| {
             let current = names.iter().find(|(id, _)| id == &self.appearance_field).map(|(_, name)| name.as_str()).unwrap_or("Reference");
-            pcbcraft_chrome::controls::Choice::from_id_salt("appearance_field")
+            let response = pcbcraft_chrome::controls::Choice::from_id_salt("appearance_field")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (id, name) in &names {
-                        ui.selectable_value(&mut self.appearance_field, id.clone(), name);
+                        let response = ui.selectable_value(&mut self.appearance_field, id.clone(), name);
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:{id}"));
                     }
                 })
                 .response
                 .accessible_name("Field appearance target");
+            pcbcraft_chrome::automation::publish(ui, &response, &scope);
         });
         let Some(draft) = self.appearance.get_mut(&self.appearance_field) else { return };
         ui.push_id(&self.appearance_field, |ui| {
@@ -249,6 +254,6 @@ impl Edit {
 }
 
 /// Field content and visibility share a row so routine editing does not require another page.
-fn row(ui: &mut Ui, name: &str, value: &mut String, appearance: Option<&mut Appearance>, link: Option<&str>) -> egui::Response {
-    chrome::field_row(ui, name, value, appearance.map(|appearance| &mut appearance.layout.visible), link)
+fn row(ui: &mut Ui, name: &str, value: &mut String, appearance: Option<&mut Appearance>, link: Option<&str>, handle: &str) -> egui::Response {
+    chrome::field_row(ui, name, value, appearance.map(|appearance| &mut appearance.layout.visible), link, handle)
 }

@@ -114,7 +114,7 @@ pub fn paged_window<S>(
         let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
         ui.set_width(width);
         let page_style = ui.style().clone();
-        window.content(
+        let result = window.content(
             ui,
             true,
             |ui| {
@@ -123,10 +123,22 @@ pub fn paged_window<S>(
                 body(ui, id, state, pages, data);
             },
             |ui| {
-                defaults =
-                    kit::text_button(ui, "Restore page defaults", footer.defaults_enabled).on_hover_text("Reset the settings on this page").clicked();
+                let response =
+                    kit::text_button(ui, "Restore page defaults", footer.defaults_enabled).on_hover_text("Reset the settings on this page");
+                crate::automation::publish_enabled(ui, &response, "preferences:defaults", footer.defaults_enabled);
+                defaults = response.clicked();
             },
-        )
+        );
+        for (slot, handle, enabled) in [
+            ("dialog:ok", "preferences:ok", true),
+            ("dialog:cancel", "preferences:cancel", true),
+            ("dialog:apply", "preferences:apply", footer.apply_enabled),
+        ] {
+            if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                crate::automation::region(ui, handle, rect, enabled);
+            }
+        }
+        result
     });
     let action = match modal.inner {
         (_, kit::Action::Ok) => Action::Ok,
@@ -205,7 +217,9 @@ fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data
     egui::ScrollArea::vertical().id_salt("settings_pages").max_height(list.height().max(0.0)).show(&mut sidebar, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_2;
         for (index, page) in pages.iter().enumerate() {
-            if nav_row(ui, page, index == state.page).clicked() {
+            let response = nav_row(ui, page, index == state.page);
+            crate::automation::publish(ui, &response, format!("preferences:page:{}", page.label));
+            if response.clicked() {
                 state.page = index;
                 state.query.clear();
             }
@@ -224,6 +238,7 @@ fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data
     contents.set_clip_rect(contents.clip_rect().intersect(content));
     contents.scope(|ui| {
         let field = kit::preferences_search_field(ui, id.with("search"), &mut state.query, "Search settings", "preferences");
+        crate::automation::publish(ui, &field, "preferences:search");
         if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F)) {
             field.request_focus();
         }

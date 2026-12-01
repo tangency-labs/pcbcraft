@@ -467,6 +467,7 @@ pub fn ribbon_with_controls(
                             ui.painter()
                                 .add(Shape::line(vec![c + vec2(-3.0, -1.5), c + vec2(0.0, 1.5), c + vec2(3.0, -1.5)], Stroke::new(1.0, t.text_dim)));
                             tile.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Choose workspace"));
+                            crate::automation::publish(ui, &tile, "toolbar:workspace");
                             picked = picker(ui, &tile, workspaces, !was_open);
                         }
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -497,6 +498,7 @@ pub fn ribbon_with_controls(
                                     response.widget_info(|| {
                                         WidgetInfo::selected(Role::Button, tool.enabled && ui.is_enabled(), tool.active, tool.description)
                                     });
+                                    crate::automation::publish_enabled(ui, &response, format!("toolbar:quick:{}", tool.description), tool.enabled);
                                     paint_icon(ui.painter(), tool.icon, rect.center(), t.space_16, t, tool.enabled);
                                     if response.clicked() {
                                         quick_pick = Some(index);
@@ -516,10 +518,11 @@ pub fn ribbon_with_controls(
                         let mut command_ui = ui
                             .new_child(egui::UiBuilder::new().id_salt("ribbon_command_host").max_rect(commands).layout(Layout::top_down(Align::Min)));
                         command_ui.set_clip_rect(ui.clip_rect().intersect(commands));
-                        ScrollArea::horizontal().id_salt("ribbon_actions").auto_shrink([false, true]).show(&mut command_ui, |ui| {
+                        let actions = ScrollArea::horizontal().id_salt("ribbon_actions").auto_shrink([false, true]).show(&mut command_ui, |ui| {
                             describe_scroll_viewport(ui);
                             ui.horizontal_top(|ui| add(ui, RibbonSection::Commands(*tab)));
                         });
+                        crate::automation::region(&command_ui, "toolbar:commands", actions.inner_rect, true);
                         if pinned_fields > 0 {
                             let controls = if side_controls {
                                 ui.painter().vline(commands.right() + t.space_6, row.top()..=row.bottom(), Stroke::new(1.0, t.border));
@@ -582,6 +585,7 @@ pub fn ribbon_with_controls(
                         // One divider between the joined workspace tile and command card.
                         paint_dividers(ui.painter(), rect, Dividers { right: true, ..Dividers::default() });
                     }
+                    crate::automation::publish(&workspace_ui, &tile, "toolbar:workspace");
                     picked = picker(ui, &tile, workspaces, !was_open);
                 }
             });
@@ -696,6 +700,8 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
     ScrollArea::vertical().id_salt("workspace_rows").max_height((height - 116.0).max(60.0)).show(ui, |ui| {
         for (index, entry) in workspaces.entries.iter().enumerate() {
             let (response, actions) = workspace_row(ui, entry, width, workspaces.native_windows);
+            let scope = format!("toolbar:workspace:{}", entry.id);
+            crate::automation::publish_enabled(ui, &response, &scope, entry.tabs.is_some());
             if entry.tabs.is_some() && response.clicked() {
                 if !entry.current {
                     picked = Some(WorkspacePick { index, placement: Placement::Here });
@@ -705,6 +711,12 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
             if entry.tabs.is_some() {
                 choices.push((WorkspacePick { index, placement: Placement::Here }, response));
                 for (placement, button) in actions {
+                    let key = match placement {
+                        Placement::Here => "here",
+                        Placement::Beside => "beside",
+                        Placement::Window => "window",
+                    };
+                    crate::automation::publish(ui, &button, format!("{scope}:{key}"));
                     if button.clicked() {
                         picked = Some(WorkspacePick { index, placement });
                         ui.close();
@@ -1331,8 +1343,9 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
 /// canvas and below popups, so it takes its own clicks and wheel input. Returns the card's
 /// rectangle and whether the header was clicked, which should toggle `collapsed`. Inherits
 /// the host's enabled state, including when a project dialog lives in another native window.
-pub fn floating_card(ui: &Ui, id: &'static str, title: &str, area: Rect, collapsed: bool, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
-    floating_card_with_id(ui, egui::Id::unique(id), title, area, collapsed, add)
+pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+    let width = (area.width() * 0.4).min(260.0);
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1383,6 +1396,22 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
+}
+
+/// Share the layout and collapse response between ordinary and named floating cards.
+#[allow(clippy::too_many_arguments)]
+fn floating_card_body(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    right: bool,
+    width: f32,
+    header: Option<&str>,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
     let t = Tokens::get();
     let compact = PanelStyle::compact(ui.ctx());
     let gap = edge_gap(ui.ctx());
@@ -1407,12 +1436,15 @@ pub fn floating_card_width(
             let card = frame.show(ui, |ui| {
                 ui.set_width(width - margins.x);
                 ui.spacing_mut().item_spacing.y = t.space_2;
-                let toggle = card_header(ui, title, collapsed).clicked();
+                let response = card_header(ui, title, collapsed);
+                if let Some(header) = header {
+                    crate::automation::publish(ui, &response, header);
+                }
                 if !collapsed && body_height > 0.0 {
                     ui.separator();
                     ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
                 }
-                toggle
+                response.clicked()
             });
             if compact {
                 paint_dividers(ui.painter(), card.response.rect, Dividers::edge_card(card.response.rect, area, right));

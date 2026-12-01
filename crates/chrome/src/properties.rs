@@ -41,6 +41,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
     .inner
 }
 
+/// Register a caller-owned identity for the shared labelled text field.
+pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
+    let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// A labelled single-line field whose empty state shows `hint` dimmed, such as an inherited
 /// value. Its accessible and automation names come from `label`, like [`text`].
 pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
@@ -55,8 +62,8 @@ pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> eg
 }
 
 /// Keep a labelled value and its trailing action inside the form, reserving the action's measured width.
-/// The returned flag reports only the action; its accessible name includes the field label.
-pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -> bool {
+/// The returned flag reports only the action. A supplied handle also names the field and its action.
+pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str, handle: Option<&str>) -> bool {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
@@ -66,9 +73,15 @@ pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str) -
                 + ui.spacing().item_spacing.x;
         let field_width = (ui.available_width() - action_width).max(0.0);
         ui.allocate_ui_with_layout(vec2(field_width, t.control_height), Layout::left_to_right(Align::Center), |ui| {
-            crate::controls::text(ui, value).labelled_by(label_response.id);
+            let response = crate::controls::text(ui, value).labelled_by(label_response.id);
+            if let Some(handle) = handle {
+                crate::automation::publish(ui, &response, handle);
+            }
         });
         let response = crate::controls::bounded_button(ui, label, action, action_width - ui.spacing().item_spacing.x, true);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, format!("{handle}:remove"));
+        }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{action} {label}")));
         response.clicked()
     })
@@ -244,18 +257,34 @@ fn mapping_label_width(width: f32) -> f32 {
 
 /// A quarter-turn field shares its label and alignment in compact and expanded properties.
 pub fn rotation(ui: &mut Ui, degrees: &mut u16) {
+    rotation_control(ui, degrees, None);
+}
+
+/// Name the rotation trigger and angle choices using the object's property scope.
+pub fn named_rotation(ui: &mut Ui, degrees: &mut u16, handle: &str) {
+    rotation_control(ui, degrees, Some(handle));
+}
+
+/// Ordinary and named rotation fields use the same shared choice and accessible label.
+fn rotation_control(ui: &mut Ui, degrees: &mut u16, handle: Option<&str>) {
     let t = Tokens::get();
     ui.horizontal(|ui| {
         let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new("Rotation").halign(Align::Min));
-        crate::controls::Choice::from_id_salt("property_rotation")
+        let response = crate::controls::Choice::from_id_salt("property_rotation")
             .selected_text(format!("{degrees}°"))
             .show_ui(ui, |ui| {
                 for rotation in [0, 90, 180, 270] {
-                    ui.selectable_value(degrees, rotation, format!("{rotation}°"));
+                    let response = ui.selectable_value(degrees, rotation, format!("{rotation}°"));
+                    if let Some(handle) = handle {
+                        crate::automation::publish(ui, &response, format!("{handle}:{rotation}"));
+                    }
                 }
             })
             .response
             .labelled_by(label.id);
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, &response, handle);
+        }
     });
 }
 
@@ -414,17 +443,20 @@ fn field_name(ui: &mut Ui, name: &str, width: f32, header: bool) -> egui::Respon
 /// Editable field rows use a fixed left-aligned name column and the same eye toggle as layers.
 /// The accessible input/toggle names do not depend on the displayed icon or column headings.
 /// Web values expose an open-link action; `link` names an explicit link action even when its URL is empty.
-pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&mut bool>, link: Option<&str>) -> egui::Response {
+pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&mut bool>, link: Option<&str>, handle: &str) -> egui::Response {
     let t = Tokens::get();
     let width = ui.available_width();
     let label_width = field_label_width(width);
     ui.horizontal(|ui| {
         let label = field_name(ui, name, label_width, false);
         let response = ui.add(input(value).desired_width((width - label_width - 3. * t.space_8 - 2. * t.space_24).max(40.))).labelled_by(label.id);
+        crate::automation::publish(ui, &response, handle);
         let url = web_link(value);
         if url.is_some() || link.is_some() {
             let label = format!("Open {} link", link.unwrap_or(name));
-            if crate::menu::quick_action(ui, crate::menu::MenuIcon::ExternalLink, &label, "", url.is_some()).clicked()
+            let response = crate::menu::quick_action(ui, crate::menu::MenuIcon::ExternalLink, &label, "", url.is_some());
+            crate::automation::publish_enabled(ui, &response, format!("{handle}:open_link"), url.is_some());
+            if response.clicked()
                 && let Some(url) = url
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -432,13 +464,16 @@ pub fn field_row(ui: &mut Ui, name: &str, value: &mut String, visible: Option<&m
         } else {
             ui.allocate_space(vec2(t.space_24, t.space_24));
         }
-        if let Some(visible) = visible {
-            if crate::board::visibility(ui, name, *visible).clicked() {
+        let visibility = if let Some(visible) = visible {
+            let visibility = crate::board::visibility(ui, name, *visible);
+            if visibility.clicked() {
                 *visible = !*visible;
             }
+            visibility
         } else {
-            ui.add_enabled_ui(false, |ui| crate::board::visibility(ui, name, false));
-        }
+            ui.add_enabled_ui(false, |ui| crate::board::visibility(ui, name, false)).inner
+        };
+        crate::automation::publish(ui, &visibility, format!("{handle}:visibility"));
         response
     })
     .inner

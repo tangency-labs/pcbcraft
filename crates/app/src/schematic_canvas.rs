@@ -663,15 +663,18 @@ pub(crate) fn show(
     }
 
     if let Some(click) =
-        crate::net_labels::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+        crate::net_labels::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
     {
         return click;
     }
-    if let Some(click) = crate::sheet_text::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
+    if let Some(click) =
+        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
     {
         return click;
     }
-    if let Some(click) = crate::hierarchy::input(ui, &response, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters) {
+    if let Some(click) =
+        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters)
+    {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.

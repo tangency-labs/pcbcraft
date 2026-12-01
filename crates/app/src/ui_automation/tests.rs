@@ -135,6 +135,11 @@ fn named_file_menu_opens_rename_and_edits_the_project() {
             click_handle(&mut h, &format!("{layout}:activate"));
             assert_eq!(h.state().session.revision(), revision);
             click_handle(&mut h, "menu:File");
+            click_handle(&mut h, "file:save_as");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"file:save_as:archive"})).is_ok());
+            click_handle(&mut h, "file:save_as:cancel");
+            assert_eq!(h.state().session.revision(), revision);
+            click_handle(&mut h, "menu:File");
             click_handle(&mut h, rename);
             assert!(matches!(h.state().dialog, crate::Dialog::Name { .. }));
             command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
@@ -886,9 +891,13 @@ fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
             let sheet = project.sheet_target().id();
             let symbol = project.symbols()[0].id();
             let before = h.state().session.inspect();
+            let collapse = format!("browser:{view}:collapse");
             let fold = format!("browser:{view}:symbols:{sheet}:fold");
             let child = format!("browser:{view}:symbol:{sheet}:{symbol}");
 
+            click_handle(&mut h, &collapse);
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":fold})).is_err());
+            click_handle(&mut h, &collapse);
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":child})).is_err());
             click_handle(&mut h, &fold);
             click_handle(&mut h, &child);
@@ -1519,6 +1528,43 @@ fn named_footprint_properties_apply_one_edit() {
     }
 }
 
+/// Sheet and project parameter rows with the same label resolve independently.
+#[test]
+fn named_sheet_properties_scope_parameter_rows_and_paper() {
+    for width in [1600., 900.] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready();
+            h.set_size(egui::vec2(width, 950.));
+            h.state_mut().preferences.theme = theme;
+            h.state_mut().views.active.schematic.selection = Default::default();
+            h.state_mut().parts.open = false;
+            h.state_mut().views.active.filters_open = false;
+            h.state_mut().properties_open = true;
+            h.run();
+            assert!(h.query_by_label("Collapse Properties").is_some(), "Properties is visible at width {width}");
+            let view = h.state().views.active.id().0;
+            let sheet = h.state().session.project().unwrap().sheet_target();
+            let scope = format!("properties:{view}:sheet:{}", sheet.id());
+            click_handle(&mut h, "panel:Properties:collapse");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:paper:size")})).is_err());
+            click_handle(&mut h, "panel:Properties:collapse");
+            let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"properties:"})).unwrap();
+            let sheet_row = command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:parameter:sheet:value:Revision")}))
+                .unwrap_or_else(|error| panic!("{error}. Width {width}. Visible properties: {targets}"));
+            let project_row = command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:parameter:project:value:Revision")}))
+                .unwrap_or_else(|error| panic!("{error}. Width {width}. Visible properties: {targets}"));
+            assert_ne!(sheet_row["y"], project_row["y"]);
+            let before = h.state().session.revision();
+            let orientation = format!("{scope}:paper:orientation");
+            click_handle(&mut h, &orientation);
+            click_handle(&mut h, &format!("{orientation}:portrait"));
+            assert_eq!(h.state().session.revision(), before + 1);
+            let project = h.state().session.project().unwrap();
+            assert_eq!(project.for_sheet(sheet).unwrap().page().unwrap().orientation().as_str(), "portrait");
+        }
+    }
+}
+
 /// Named copper fields retire with their selection and retain the ordinary lock and edit guards.
 #[test]
 fn named_copper_properties_follow_the_current_selection() {
@@ -1634,6 +1680,53 @@ fn named_pad_properties_keep_layer_fields_scoped_until_apply() {
         assert_eq!(h.state().session.revision(), revision + 1);
         h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Catalog filters use native category and field identities and apply personal settings only.
+#[test]
+fn named_catalog_filter_edits_are_applied_through_preferences() {
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (960., crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 960.));
+        h.state_mut().preferences.theme = theme;
+        let library =
+            pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+        h.state_mut().session.install_library_source("automation-catalog-filter", std::sync::Arc::new(library)).unwrap();
+        h.run();
+        let before = h.state().session.revision();
+        command(&mut h, "ui.key", json!({"window":0,"key":"A"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, "catalog:filters");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:apply"})).unwrap_err().contains("disabled"));
+
+        click_handle(&mut h, "catalog:filter:enabled");
+        click_handle(&mut h, "catalog:filter:category");
+        click_handle(&mut h, "catalog:filter:category:parts-demo/resistor@1");
+        click_handle(&mut h, "catalog:filter:parameter");
+        click_handle(&mut h, "catalog:filter:parameter:pcbcraft:resistance");
+        click_handle(&mut h, "catalog:filter:add_parameter");
+        let scope = "catalog:filter:parameter:parts-demo/resistor@1:pcbcraft:resistance";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:operator")})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"catalog:filter:add_parameter"},"delta_x":0,"delta_y":-260})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, &format!("{scope}:operator"));
+        click_handle(&mut h, &format!("{scope}:operator:exact"));
+        click_handle(&mut h, &format!("{scope}:value:0"));
+        command(&mut h, "ui.text", json!({"window":0,"text":"0.1 Ohm"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert!(!h.state().library_preferences.filter.enabled);
+        click_handle(&mut h, "preferences:apply");
+        let filter = &h.state().library_preferences.filter;
+        assert!(filter.enabled);
+        assert!(filter.parameters[0].requirement.is_some());
+        assert_eq!(h.state().session.revision(), before);
+        click_handle(&mut h, "preferences:cancel");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"catalog:filter:enabled"})).is_err());
     }
 }
 

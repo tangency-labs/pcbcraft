@@ -2730,13 +2730,13 @@ impl PcbApp {
                 let mut cancel = false;
                 let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
                     ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::button(ui, "Project file or archive…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
                             selected = Some(false);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
                             selected = Some(true);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
                     });
                 });
                 if let Some(folder) = selected {
@@ -2751,13 +2751,13 @@ impl PcbApp {
                 let title = if IN_BROWSER { "Download Project" } else { "Save Project As" };
                 let closing = shell::dialog(ctx, "save_encoding", title, |ui| {
                     ui.vertical(|ui| {
-                        if !IN_BROWSER && pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if !IN_BROWSER && pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:save_as:folder").clicked() {
                             selected = Some(SaveFormat::Folder);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Packed project (.pc)…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Packed project (.pc)…", "file:save_as:archive").clicked() {
                             selected = Some(SaveFormat::Archive);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:save_as:cancel").clicked();
                     });
                 });
                 if let Some(encoding) = selected {
@@ -2774,10 +2774,16 @@ impl PcbApp {
                     let closing = shell::dialog(ctx, "archive_folder", "Archive Project Folder", |ui| {
                         ui.label("Save the current edits to a compressed .pc and switch to that archive.");
                         ui.label(source.display().to_string());
-                        pcbcraft_chrome::controls::checkbox(ui, &mut trash_source, "Move original folder to Trash");
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut trash_source,
+                            "Move original folder to Trash",
+                            "file:archive_folder:trash",
+                        );
                         ui.horizontal(|ui| {
-                            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
-                            archive = pcbcraft_chrome::controls::button(ui, "Choose archive location…").clicked();
+                            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:archive_folder:cancel").clicked();
+                            archive =
+                                pcbcraft_chrome::controls::named_button(ui, true, "Choose archive location…", "file:archive_folder:choose").clicked();
                         });
                     });
                     if archive {

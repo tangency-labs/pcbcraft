@@ -11,6 +11,13 @@ pub fn button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     response
 }
 
+/// Publish a stable identity alongside the shared button's display label and enabled state.
+pub fn named_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, handle: impl Into<String>) -> Response {
+    let response = enabled_button(ui, enabled, label);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Compact command action using shared button styling and native small-button sizing.
 pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     let label = label.into();

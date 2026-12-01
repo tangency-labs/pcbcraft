@@ -40,20 +40,28 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse) = if self.browser.open {
-            workspace::floating_card_with_id(ui, host.with("browser"), "Browser", browser_area, state.browser_collapsed, |ui| {
-                pick = self.browser.tree(
-                    ui,
-                    project.clone(),
-                    view_id,
-                    crate::editor_view::DocumentTarget::Board(target.target),
-                    &self.views.active.schematic.selection,
-                    &browser_selection,
-                    self.views.active.filters,
-                    &self.views.active.inspection,
-                    &state.hidden_layers,
-                    can_close_project,
-                );
-            })
+            workspace::named_floating_card(
+                ui,
+                host.with("browser"),
+                "Browser",
+                browser_area,
+                state.browser_collapsed,
+                &format!("browser:{}:collapse", view_id.0),
+                |ui| {
+                    pick = self.browser.tree(
+                        ui,
+                        project.clone(),
+                        view_id,
+                        crate::editor_view::DocumentTarget::Board(target.target),
+                        &self.views.active.schematic.selection,
+                        &browser_selection,
+                        self.views.active.filters,
+                        &self.views.active.inspection,
+                        &state.hidden_layers,
+                        can_close_project,
+                    );
+                },
+            )
         } else {
             (Rect::NOTHING, false)
         };

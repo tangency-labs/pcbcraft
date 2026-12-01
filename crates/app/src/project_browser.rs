@@ -352,9 +352,17 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) = workspace::floating_card(ui, "project_browser", "Browser", canvas, self.collapsed, |ui| {
-            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
-        });
+        let (card, toggle) = workspace::named_floating_card(
+            ui,
+            egui::Id::unique("project_browser"),
+            "Browser",
+            canvas,
+            self.collapsed,
+            &format!("browser:{}:collapse", view.0),
+            |ui| {
+                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
+            },
+        );
         if toggle {
             self.collapsed = !self.collapsed;
         }

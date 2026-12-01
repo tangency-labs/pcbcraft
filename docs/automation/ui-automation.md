@@ -129,12 +129,25 @@ as manual input.
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
 Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+Open `toolbar:workspace` to discover workspace rows by workspace ID,
+including beside and window actions where offered. Use `toolbar:commands`
+as the scroll target when a narrow ribbon clips the commands.
 
 Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
 menu with a right click on a projected point or the canvas. Contexts include
 `board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
+Net labels, text, and hierarchy objects expose the same view and object
+scoping. Split and detached view headers use `pane:VIEW_ID`, with
+`:close`, `:dock`, and context menu entries where available.
+
+In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
+fields for a symbol, text note, net label, or sheet. Sheet parameter fields
+include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
+under the sheet prefix.
+Shared workspace card headers have `panel:TITLE:collapse`,
+`:position`, and `:drag` targets. Open Position to discover its docking actions.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
@@ -204,6 +217,12 @@ prefix. When density choices are visible, use `catalog:density:small`,
 `medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
+
+Open `catalog:filters` to edit placement rules in Preferences. Choose a
+category and parameter through the `catalog:filter:` handles. Comparison
+controls include the category revision and parameter key in their names.
+Use `preferences:apply` to keep the criteria or `preferences:cancel` to
+leave the form. Applied filters are personal settings.
 
 See the [editor-control coverage checklist](editor-control-coverage.md) for
 the areas tracked in [#413](https://github.com/tangency-labs/pcbcraft/issues/413).

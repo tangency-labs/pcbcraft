@@ -384,6 +384,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
 pub(super) fn input(
     ui: &mut Ui,
     response: &Response,
+    view: crate::editor_view::ViewId,
     project: &Project,
     camera: &Camera,
     rect: Rect,
@@ -468,34 +469,35 @@ pub(super) fn input(
     if (enabled || response.context_menu_opened())
         && let Some((kind, id, _)) = ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))
         && kind.allowed(filters)
-        && let Some(menu) = pcbcraft_chrome::menu::context(response, |ui| {
-            let rows = if kind == Kind::Sheet {
-                vec![
-                    ("Enter Sheet", "", Action::Enter),
-                    ("Rename Sheet…", "E", Action::Edit),
-                    ("Move", "M", Action::Move),
-                    ("Remove Sheet Symbol", "Del", Action::Delete),
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
+                let rows = if kind == Kind::Sheet {
+                    vec![
+                        ("Enter Sheet", "", Action::Enter),
+                        ("Rename Sheet…", "E", Action::Edit),
+                        ("Move", "M", Action::Move),
+                        ("Remove Sheet Symbol", "Del", Action::Delete),
+                    ]
+                } else {
+                    vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                };
+                if let Some(action) = rows
+                    .into_iter()
+                    .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
+                {
+                    return Some(action);
+                }
+                pcbcraft_chrome::menu::separator(ui);
+                [
+                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
+                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
+                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
                 ]
-            } else {
-                vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
-            };
-            if let Some(action) = rows
                 .into_iter()
-                .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
-            {
-                return Some(action);
-            }
-            pcbcraft_chrome::menu::separator(ui);
-            [
-                ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
-                ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
-                ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
-            ]
-            .into_iter()
-            .find_map(|(label, key, action)| {
-                MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                .find_map(|(label, key, action)| {
+                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                })
             })
-        })
     {
         return Some(menu.inner);
     }

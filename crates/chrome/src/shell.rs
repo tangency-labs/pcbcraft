@@ -347,13 +347,23 @@ pub fn save_changes(ctx: &egui::Context, title: &str, message: &str, offer_save:
             if ui.ctx().memory(|memory| memory.focused().is_none()) {
                 ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            kit::footer(
+            let action = kit::footer(
                 ui,
                 if offer_save { "Save" } else { "" },
                 "Cancel",
                 save_enabled,
                 kit::Footer { apply: Some("Don't Save"), confirm: true, secondary_left: true, ..Default::default() },
-            )
+            );
+            for (slot, name, visible, enabled) in [
+                ("dialog:ok", "file:unsaved:save", offer_save, save_enabled),
+                ("dialog:apply", "file:unsaved:discard", true, true),
+                ("dialog:cancel", "file:unsaved:cancel", true, true),
+            ] {
+                if visible && let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                    crate::automation::region(ui, name, rect, enabled);
+                }
+            }
+            action
         })
     });
     if closed || modal.should_close() {
