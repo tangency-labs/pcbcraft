@@ -200,7 +200,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is supported in footprint formats 7 and 15, with any supported mix of holes. When
+orientation statement is supported in footprint formats 7, 8, 9 and 15, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.

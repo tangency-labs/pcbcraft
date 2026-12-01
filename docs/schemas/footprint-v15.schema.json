@@ -36,7 +36,7 @@
     "reference": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/reference" },
     "reference_offset": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/reference_offset" },
     "orientation": { "$ref": "urn:pcbcraft:schema:footprint:7#/properties/orientation" },
-    "courtyard_required": { "type": "boolean" },
+    "courtyard_required": { "const": true },
     "pads": {
       "type": "array",
       "maxItems": 1024,

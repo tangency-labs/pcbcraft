@@ -217,9 +217,14 @@ leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/15`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols.
+Footprints use [`pcbcraft-footprint/15`](footprint-schema.md) for ordinary
+footprints and footprints with courtyard metadata (including with pad stacks),
+`pcbcraft-footprint/8` for opposite-face copper lands without courtyard
+metadata, and `pcbcraft-footprint/9` for per-layer pad stacks without courtyard
+metadata; removing optional records from an ordinary footprint keeps format 15,
+while removing courtyard metadata from a pad-stack footprint returns its next
+export to format 8 or 9. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

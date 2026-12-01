@@ -79,11 +79,37 @@ class FootprintSchemaTests(unittest.TestCase):
         validator.validate(value)
         validator.validate(dict(plain, courtyard_required=True))
         validator.validate(plain)
+        self.assertFalse(validator.is_valid(dict(plain, courtyard_required=False)))
+        self.assertFalse(validator.is_valid(dict(plain, courtyard_required=None)))
         historical = Draft202012Validator(schemas[4], registry=registry)
         self.assertFalse(historical.is_valid(dict(value, format="pcbcraft-footprint/7")))
         for idx, fmt in ((5, "pcbcraft-footprint/8"), (6, "pcbcraft-footprint/9")):
             self.assertFalse(Draft202012Validator(schemas[idx], registry=registry).is_valid(dict(value, format=fmt)))
+        hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
+        slot_pad = dict(plain["pads"][0], copper="all_copper",
+                        plated_slot={"width_nm": 250000, "length_nm": 400000, "rotation_mdeg": 0})
+        header = json.loads((ROOT / "libraries/basic-components/footprints/header-1x02-254.json").read_text())
+        opp_pad = dict(header["pads"][1], opposite_copper={
+            "width_nm": header["pads"][1]["width_nm"] + 30000,
+            "height_nm": header["pads"][1]["height_nm"] + 30000,
+            "rotation": 0,
+            "shape": "circle",
+        })
         stacked_pad = dict(plain["pads"][0], pad_stack={"mounting_mask": {"kind": "omitted"}})
+        historical_bases = (
+            (0, dict(plain, format="pcbcraft-footprint/1")),
+            (1, dict(plain, format="pcbcraft-footprint/4", non_plated_holes=[hole])),
+            (2, dict(plain, format="pcbcraft-footprint/5", pads=[slot_pad, plain["pads"][1]])),
+            (3, dict(plain, format="pcbcraft-footprint/6")),
+            (4, dict(plain, format="pcbcraft-footprint/7")),
+            (5, dict(header, format="pcbcraft-footprint/8", pads=[header["pads"][0], opp_pad])),
+            (6, dict(plain, format="pcbcraft-footprint/9", pads=[stacked_pad, plain["pads"][1]])),
+        )
+        for idx, base in historical_bases:
+            old_validator = Draft202012Validator(schemas[idx], registry=registry)
+            old_validator.validate(base)
+            for flag in (False, True, None):
+                self.assertFalse(old_validator.is_valid(dict(base, courtyard_required=flag)))
         validator.validate(dict(value, pads=[stacked_pad, plain["pads"][1]]))
         for invalid in (
             dict(banded, purpose="silkscreen"),
@@ -108,7 +134,6 @@ class FootprintSchemaTests(unittest.TestCase):
             dict(banded_rectangle, unknown=True),
         ):
             self.assertFalse(validator.is_valid(dict(plain, graphics=[invalid])))
-        hole = {"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1000000}
         padless = dict(plain, courtyard_required=True, pads=[])
         validator.validate(dict(padless, non_plated_holes=[hole]))
         validator.validate(padless)

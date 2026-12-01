@@ -378,6 +378,12 @@ fn nonempty_mechanical_holes<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     Ok(holes)
 }
 
+/// Absence is the only encoding for `false`. In particular, older formats
+/// and symbol drafts must not accept a `courtyard_required` field disguised as `false`.
+pub(crate) fn present_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("omit courtyard_required when false")) }
+}
+
 /// A bounded physical footprint definition independent of any schematic component.
 /// It is pinned in the project at an exact library/item/revision and opens offline.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -404,11 +410,11 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly orientation statement, supported by format 7 and the current format.
+    /// Optional assembly orientation statement, supported by formats 7, 8, 9 and the current format.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
     /// The library check reports this footprint when it has pads but no courtyard.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "present_true")]
     pub courtyard_required: bool,
 }
 

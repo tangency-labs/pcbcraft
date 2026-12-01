@@ -385,6 +385,98 @@ fn courtyard_requirement_set_kept_and_cleared_by_the_editor() {
     assert!(item.validate().is_err(), "a symbol document cannot carry the requirement");
 }
 
+/// Absence is the only encoding for `courtyard_required: false`: every published footprint
+/// format and editable library-item draft rejects explicit `false` or `null`, and formats
+/// before format 15 (and drafts before format 14) also reject `true`.
+#[test]
+fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
+    use crate::authoring::{Item, Kind};
+    use crate::board::padstack::{LandGeometry, LayerFeature, PadStack};
+
+    let smd = (*basic_components("resistor-0402").unwrap()).clone();
+    let mut format_1 = smd.clone();
+    format_1.format = LEGACY_FORMAT.into();
+    let mut format_4 = smd.clone();
+    format_4.format = NPTH_FORMAT.into();
+    format_4.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 });
+    let mut format_5 = smd.clone();
+    format_5.format = SLOT_FORMAT.into();
+    let pad = &mut format_5.pads[0];
+    pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
+    pad.width_nm = 800_000;
+    pad.height_nm = 500_000;
+    pad.shape = PadShape::Oval;
+    pad.corner_radius_nm = 0;
+    pad.copper = CopperBinding::AllCopper;
+    pad.drill_nm = None;
+    pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
+    let mut format_6 = smd.clone();
+    format_6.format = MIXED_HOLES_FORMAT.into();
+    let mut format_7 = smd.clone();
+    format_7.format = ORIENTATION_FORMAT.into();
+    let header = (*basic_components("header-1x02-254").unwrap()).clone();
+    let mut format_8 = header.clone();
+    format_8.format = PADSTACK_FORMAT.into();
+    let land = format_8.pads[1].land();
+    format_8.pads[1].opposite_copper = Some(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land });
+    let mut format_9 = header;
+    format_9.format = LAYER_PADSTACK_FORMAT.into();
+    format_9.pads[1].pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    let mut format_15 = smd;
+    format_15.format = CURRENT_FORMAT.into();
+
+    for (label, definition, accepts_true) in [
+        ("v1", &format_1, false),
+        ("v4", &format_4, false),
+        ("v5", &format_5, false),
+        ("v6", &format_6, false),
+        ("v7", &format_7, false),
+        ("v8", &format_8, false),
+        ("v9", &format_9, false),
+        ("v15", &format_15, true),
+    ] {
+        let base: Value = serde_json::from_slice(&write_saved(definition).unwrap()).unwrap();
+        assert!(read_saved(&serde_json::to_vec(&base).unwrap()).is_ok(), "{label} baseline should decode");
+        for (bad_label, bad_value) in [("false", json!(false)), ("null", json!(null))] {
+            let mut mutated = base.clone();
+            mutated["courtyard_required"] = bad_value;
+            assert!(read_saved(&serde_json::to_vec(&mutated).unwrap()).is_err(), "{label} must reject courtyard_required={bad_label}");
+        }
+        let mut with_true = base;
+        with_true["courtyard_required"] = json!(true);
+        assert_eq!(read_saved(&serde_json::to_vec(&with_true).unwrap()).is_ok(), accepts_true, "{label} courtyard_required=true");
+    }
+
+    let draft_1 = Item::edit_footprint(&format_1).unwrap();
+    let draft_3 = Item::edit_footprint(&format_4).unwrap();
+    let draft_4 = Item::edit_footprint(&format_5).unwrap();
+    let draft_9 = Item::edit_footprint(&format_9).unwrap();
+    let mut banded_item = format_15;
+    banded_item.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
+    let draft_14 = Item::edit_footprint(&banded_item).unwrap();
+    let symbol_draft = Item::new(Kind::Symbol).unwrap();
+
+    for (label, draft, accepts_true) in [
+        ("item/1", &draft_1, false),
+        ("item/3", &draft_3, false),
+        ("item/4", &draft_4, false),
+        ("item/9", &draft_9, false),
+        ("item/14", &draft_14, true),
+        ("symbol", &symbol_draft, false),
+    ] {
+        let base = serde_json::to_value(draft).unwrap();
+        assert!(Item::decode(&serde_json::to_vec(&base).unwrap()).is_ok(), "{label} baseline should decode");
+        for (bad_label, bad_value) in [("false", json!(false)), ("null", json!(null))] {
+            let mut mutated = base.clone();
+            mutated["courtyard_required"] = bad_value;
+            assert!(Item::decode(&serde_json::to_vec(&mutated).unwrap()).is_err(), "{label} must reject courtyard_required={bad_label}");
+        }
+        let mut with_true = base;
+        with_true["courtyard_required"] = json!(true);
+        assert_eq!(Item::decode(&serde_json::to_vec(&with_true).unwrap()).is_ok(), accepts_true, "{label} courtyard_required=true");
+    }
+}
+
 /// The newest format also carries plated slots and round non-plated holes beside a band, and
 /// such a footprint still counts as slotted.
 #[test]

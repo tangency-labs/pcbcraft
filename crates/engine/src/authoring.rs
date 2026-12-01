@@ -267,7 +267,7 @@ pub struct Item {
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
     /// A footprint flag the library check uses to report pads drawn without a courtyard.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
     pub courtyard_required: bool,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]

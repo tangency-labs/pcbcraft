@@ -17,10 +17,12 @@ placement schema below remains frozen and does not accept this newer field.
 
 Historical board format 15 adds local reference position and print overrides.
 These fields are optional in current boards. Independently, new footprint exports
-and publications use `pcbcraft-footprint/15` for any supported mix of pads and
-holes, with optional [assembly orientation](#assembly-orientation) and [courtyard
-metadata](#courtyard-heights-and-required-courtyards). Published and project-pinned
-revisions retain their original formats and addresses.
+and publications use `pcbcraft-footprint/15` for ordinary footprints and for any
+footprint with [courtyard metadata](#courtyard-heights-and-required-courtyards)
+(including with pad stacks, holes and optional [assembly orientation](#assembly-orientation)),
+`pcbcraft-footprint/8` for opposite-face copper lands without courtyard metadata,
+and `pcbcraft-footprint/9` for per-layer pad stacks without courtyard metadata.
+Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
 | --- | --- | --- |
@@ -102,15 +104,15 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole and format 4, 6 or 7 | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole (formats 4, 6, 7 or 15) or artwork or silkscreen (formats 7 or 15) | Physical lands with optional plated circular or obround holes |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6, 7, 8, 9 and 15, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
 | `orientation` | Optional in formats 7, 8, 9 and 15 | Polarity, pin 1 pad and stated zero orientation for assembly |
-| `courtyard_required` | Optional in format 15 | Report a footprint with pads but no courtyard |
+| `courtyard_required` | Optional `true` in format 15 (omitted when false) | Report a footprint with pads but no courtyard |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -120,7 +122,7 @@ Pad numbers and mapping identifiers retain their spelling, including `01`.
 They contain 1…8 ASCII letters, digits, `+`, `-` or `_`. The
 [footprint guide](footprint-library.md#definition-and-placement-contract)
 defines the existing land shapes, copper bindings and drill relationships.
-In formats 5, 6 and 7 a pad may use `plated_slot` in place of `drill_nm`, only with
+In formats 5, 6, 7, 8, 9 and 15 a pad may use `plated_slot` in place of `drill_nm`, only with
 `copper: "all_copper"`. Its anchor is the pad centre. `width_nm` is the finished
 opening width and `length_nm` is the full end-to-end length, including both
 round caps. Both use the existing footprint dimension bounds and length must be
@@ -480,10 +482,11 @@ A finding involving any courtyard with an explicit height bound (including
 unbanded courtyards keep the plain overlap finding.
 
 `courtyard_required: true` asks the library check to report the footprint
-when it has pads and draws no courtyard. The field is written only when true.
+when it has pads and draws no courtyard. The field is written only when true;
+explicit `false` is rejected.
 
-A format 15 footprint without pads needs at least one non-plated hole or
-artwork. Earlier readers refuse format 15 rather than silently dropping a
+A format 15 footprint without pads needs at least one non-plated hole,
+artwork or silkscreen path. Earlier readers refuse format 15 rather than silently dropping a
 height. Removing every band and the flag omits those fields from the next export
 but keeps the current footprint format (or format 8/9 for a pad-stack footprint
 without courtyard metadata). Clipboard envelopes keep their existing format
