@@ -17,6 +17,29 @@ pub struct Zone {
     pub connection: ZoneConnection,
     pub remove_unconnected_islands: bool,
     pub omissions: Vec<&'static str>,
+    pub cached_fill: CachedFill,
+}
+
+/// Read-only evidence from saved fill. Only a complete polygon cache can be compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedFill {
+    Missing,
+    Unsupported,
+    Polygons(Vec<FilledPolygon>),
+}
+
+/// Material contour on one copper layer. KiCad may join interior contours with retraced edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilledPolygon {
+    pub layer: String,
+    pub points: Vec<Point>,
+}
+
+/// Keep source-reference verification bounded independently of authored zones.
+#[derive(Default)]
+pub(super) struct FillBudget {
+    polygons: usize,
+    points: usize,
 }
 
 /// Explicit pad connection settings supported by PCBCraft's native zone model.
@@ -38,7 +61,7 @@ pub(super) fn label(node: &Node<'_>, index: usize) -> String {
 }
 
 /// Read bounded outline and fill intent. Leave rule areas and unsupported fill modes unconverted.
-pub(super) fn read(node: &Node<'_>, label: String) -> Result<Zone, &'static str> {
+pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> Result<Zone, &'static str> {
     if node.child("keepout").is_some() {
         return Err("keepout rules are unsupported");
     }
@@ -53,18 +76,7 @@ pub(super) fn read(node: &Node<'_>, label: String) -> Result<Zone, &'static str>
     .map(|layer| layer.word().filter(|name| !name.is_empty()).map(str::to_owned).ok_or("invalid layer name"))
     .collect::<Result<Vec<_>, _>>()?;
     let outline = unique(node, "polygon").map_err(|_| "outline cutouts are unsupported")?.ok_or("missing outline")?;
-    let pts = unique(outline, "pts")?.ok_or("missing outline vertices")?;
-    if !(3..=257).contains(&pts.args().len()) {
-        return Err("outline outside native vertex limits");
-    }
-    let mut points = pts
-        .args()
-        .iter()
-        .map(|p| (p.head() == Some("xy") && p.args().len() == 2).then(|| point(p)).flatten().ok_or("invalid outline vertex"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if points.first() == points.last() {
-        points.pop();
-    }
+    let points = vertices(outline, 256)?;
 
     let net_name = optional_word(node, "net_name")?.filter(|name| !name.is_empty());
     let net = match (read_net(node)?, net_name) {
@@ -100,9 +112,7 @@ pub(super) fn read(node: &Node<'_>, label: String) -> Result<Zone, &'static str>
     if fill.is_some_and(|f| f.child("smoothing").is_some() || f.child("radius").is_some()) {
         omissions.push("outline smoothing left out");
     }
-    if ["filled_polygon", "fill_segments", "filled_segments"].iter().any(|key| node.child(key).is_some()) {
-        omissions.push("cached KiCad fill left out and native refill equivalence is unverified");
-    }
+    let cached_fill = cached_fill(node, fill, budget);
     Ok(Zone {
         label,
         uuid: source_id(node)?,
@@ -116,7 +126,50 @@ pub(super) fn read(node: &Node<'_>, label: String) -> Result<Zone, &'static str>
         connection,
         remove_unconnected_islands,
         omissions,
+        cached_fill,
     })
+}
+
+/// Read line-only contours, stripping a redundant closing vertex when present.
+fn vertices(node: &Node<'_>, maximum: usize) -> Result<Vec<Point>, &'static str> {
+    let pts = unique(node, "pts")?.ok_or("missing outline vertices")?;
+    if !(3..=maximum + 1).contains(&pts.args().len()) {
+        return Err("outline outside vertex limits");
+    }
+    let mut points = pts
+        .args()
+        .iter()
+        .map(|p| (p.head() == Some("xy") && p.args().len() == 2).then(|| point(p)).flatten().ok_or("invalid outline vertex"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if points.first() == points.last() {
+        points.pop();
+    }
+    if !(3..=maximum).contains(&points.len()) {
+        return Err("outline outside vertex limits");
+    }
+    Ok(points)
+}
+
+/// A fill must be marked filled and contain only bounded polygon records to be usable as evidence.
+fn cached_fill(node: &Node<'_>, fill: Option<&Node<'_>>, budget: &mut FillBudget) -> CachedFill {
+    if node.child("fill_segments").is_some() || node.child("filled_segments").is_some() {
+        return CachedFill::Unsupported;
+    }
+    let mut polygons = Vec::new();
+    for row in node.all("filled_polygon") {
+        if !fill.is_some_and(|fill| fill.flag("yes")) || budget.polygons >= 128 {
+            return CachedFill::Unsupported;
+        }
+        let Ok(Some(layer)) = optional_word(row, "layer") else { return CachedFill::Unsupported };
+        let Ok(points) = vertices(row, 2048) else { return CachedFill::Unsupported };
+        if budget.points + points.len() > 8192 {
+            return CachedFill::Unsupported;
+        }
+        budget.polygons += 1;
+        budget.points += points.len();
+        polygons.push(FilledPolygon { layer: layer.to_owned(), points });
+    }
+    if polygons.is_empty() { CachedFill::Missing } else { CachedFill::Polygons(polygons) }
 }
 
 /// Read one non-negative length, retaining omission separately from an explicit zero.

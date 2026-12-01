@@ -7,7 +7,11 @@ use crate::{
     kicad_import::Report,
     netlist::TerminalRef,
 };
-use pcbcraft_kicad::board::{Zone as SourceZone, ZoneConnection};
+use pcbcraft_geometry::{
+    planar::Regions,
+    substrate::{BoardPoint, CACHED_FILL_SHORT_EDGE_NM, cached_polygon_region},
+};
+use pcbcraft_kicad::board::{CachedFill, Zone as SourceZone, ZoneConnection};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -22,6 +26,7 @@ pub(super) fn import(
     names: &BTreeMap<u32, String>,
     copper: &[String],
     source_nets: &BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
+    source_count: usize,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     if source.is_empty() {
@@ -104,25 +109,130 @@ pub(super) fn import(
     }
     let promoted = project.promote_imported_net_anchors(pending.iter().map(|(_, anchor, ..)| anchor.clone()).collect::<BTreeSet<_>>())?;
     let mut imported = Vec::with_capacity(count);
+    let layer_names: BTreeMap<_, _> = layers.iter().map(|(&name, &id)| (id, name)).collect();
+    let mut references = BTreeMap::new();
+    let mut imported_records = 0;
     for (record, anchor, first, layers, points, options) in pending {
         let Some(&net) = promoted.get(&anchor) else {
             omit(report, record, "the schematic net cannot be persisted");
             continue;
         };
+        imported_records += 1;
         for (index, layer) in layers.into_iter().enumerate() {
             let id = if index == 0 { first } else { crate::fresh_id()? };
+            references.insert(id, (record, layer_names[&layer]));
             imported.push(Zone { id, layer, net, points: points.clone(), options: options.clone() });
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));
         }
-    }
-    if !imported.is_empty() {
-        report.note("imported zone outlines are editable intent; native refill equivalence to KiCad is unverified");
+        if !matches!(record.cached_fill, CachedFill::Missing) {
+            report.note(&format!("{}: cached KiCad fill left out of the saved native project", record.label));
+        }
     }
     imported.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project.board).zones = imported;
-    zones::validate(project).map_err(CommandError::InvalidParams)
+    zones::validate(project).map_err(CommandError::InvalidParams)?;
+    if !references.is_empty() {
+        compare_fill(project, &references, imported_records == source_count, report);
+    }
+    Ok(())
+}
+
+/// Compare only when every source zone/layer is represented and has usable cached copper.
+/// A refusal or mismatch leaves the authored records available and reports the source address.
+fn compare_fill(project: &Project, references: &BTreeMap<Uuid, (&SourceZone, &str)>, complete: bool, report: &mut Report) {
+    let unverified = "imported zone outlines are editable intent; native refill equivalence to KiCad is unverified";
+    if references.values().all(|(zone, _)| matches!(zone.cached_fill, CachedFill::Missing)) {
+        report.note(unverified);
+        return;
+    }
+    if !complete {
+        report.note("native refill comparison unavailable because at least one source zone or keepout was omitted");
+        return;
+    }
+    let Some(view) = project.boards().next() else { return };
+    if view.require_linear_copper().is_err() {
+        for (zone, layer) in references.values() {
+            report.note(&format!("{} on {layer}: native refill comparison unavailable on a board with circular tracks", zone.label));
+        }
+        return;
+    }
+    let mut material = BTreeMap::new();
+    let mut normalized = false;
+    for (&id, &(zone, layer)) in references {
+        match cached_region(zone, layer) {
+            Ok((region, collapsed)) => {
+                if collapsed {
+                    report.note(&format!(
+                        "{} on {layer}: compared cached fill after collapsing edges up to {CACHED_FILL_SHORT_EDGE_NM} nm long",
+                        zone.label
+                    ));
+                    normalized = true;
+                }
+                material.insert(id, region);
+            }
+            Err(reason) => report.note(&format!("{} on {layer}: native refill comparison unavailable ({reason})", zone.label)),
+        }
+    }
+    if material.len() != references.len() {
+        report.note("native refill comparison requires usable cached copper on every imported zone layer");
+        return;
+    }
+    match crate::board::fill::reference::compare(view, material) {
+        Ok(result) if result.changed_zones.is_empty() && result.copper_matches => {
+            let note = if normalized {
+                "native refill matches island contact sets and routed copper connectivity after source cache normalization"
+            } else {
+                "native refill matches cached KiCad island contact sets and routed copper connectivity"
+            };
+            report.note(note);
+        }
+        Ok(result) => {
+            for (&id, &(zone, layer)) in references {
+                if result.changed_zones.contains(&id) {
+                    report.note(&format!("{} on {layer}: native refill differs from cached KiCad island or copper contacts", zone.label));
+                }
+            }
+            if !result.copper_matches {
+                for (zone, layer) in references.values() {
+                    report.note(&format!("{} on {layer}: board copper connectivity differs after native refill", zone.label));
+                }
+            }
+        }
+        Err(reason) => {
+            for (zone, layer) in references.values() {
+                report.note(&format!("{} on {layer}: native refill comparison unavailable ({reason})", zone.label));
+            }
+        }
+    }
+}
+
+/// Require a real material cache on this declared layer; never assume missing means empty.
+fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), String> {
+    let polygons = match &zone.cached_fill {
+        CachedFill::Missing => return Err("missing cached fill".into()),
+        CachedFill::Unsupported => return Err("unsupported or over-budget cached fill".into()),
+        CachedFill::Polygons(polygons) => polygons,
+    };
+    if polygons.iter().any(|polygon| !zone.layers.contains(&polygon.layer)) {
+        return Err("cached fill references an undeclared zone layer".into());
+    }
+    let (mut pieces, normalized): (Vec<_>, Vec<_>) = polygons
+        .iter()
+        .filter(|polygon| polygon.layer == layer)
+        .map(|polygon| {
+            let points = polygon.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect();
+            cached_polygon_region(points).map_err(|err| err.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    let material = match pieces.len() {
+        0 | 1 => pieces.pop().ok_or("layer has no cached material")?,
+        _ => Regions::union_all(&pieces).map_err(|err| err.to_string())?,
+    };
+    Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
 }
 
 /// Note a skipped record with its original name or net.

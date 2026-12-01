@@ -206,7 +206,7 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     outline::import(&mut project, &source.edges, &mut imported.report)?;
     silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
-    zones::import(&mut project, &source.zones, &source.net_names, &copper, &source_nets, &mut imported.report)?;
+    zones::import(&mut project, &source.zones, &source.net_names, &copper, &source_nets, source.zone_record_count, &mut imported.report)?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
@@ -700,6 +700,46 @@ mod tests {
         assert!(first.options.remove_unconnected_islands);
         assert_eq!(first.options.connection, board::zones::Connection::Thermal);
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+    }
+
+    /// Saved reference geometry can corroborate contacts or report a changed physical partition.
+    #[test]
+    fn compares_cached_zone_contacts_with_native_refill() {
+        // Move the second resistor to the front, then leave the joined pads to the pour.
+        let placements = ROUTED_BOARD
+            .split_once("        (arc ")
+            .unwrap()
+            .0
+            .replace(r#"(layer "B.Cu") (at 20 10)"#, r#"(layer "F.Cu") (at 20 10)"#)
+            .replace(r#"(layers "B.Cu")"#, r#"(layers "F.Cu")"#);
+        let fixture = format!(
+            r#"{placements}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Signal pour")
+              (connect_pads (clearance 0.25))
+              (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3))
+              (polygon (pts (xy 7 8) (xy 23 8) (xy 23 12) (xy 7 12)))
+              (filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 23 8) (xy 23 12) (xy 7 12)))))"#
+        );
+        let import_fixture = |source: &str| import(super::super::import(SCHEMATIC, "Reference fill").unwrap(), source).unwrap();
+        let matched = import_fixture(&fixture);
+        let has = |report: &crate::kicad_import::Report, query: &str| report.notes().any(|(note, _)| note.contains(query));
+        assert!(has(&matched.report, "native refill matches cached KiCad island contact sets"));
+        let shrunk = fixture.replace(
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 23 8) (xy 23 12)"#,
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 15 8) (xy 15 12)"#,
+        );
+        let mismatch = import_fixture(&shrunk);
+        assert!(has(&mismatch.report, "Signal pour\" on F.Cu: native refill differs"));
+        assert!(has(&mismatch.report, "board copper connectivity differs"));
+        let stale = import_fixture(&fixture.replace("(fill yes", "(fill"));
+        assert!(has(&stale.report, "unsupported or over-budget cached fill"));
+        assert!(!has(&stale.report, "native refill matches"));
+        let bytes = crate::persistence::encode_packed(mismatch.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        assert_eq!(view.zones().len(), 1);
+        let no_pour = view.copper().unwrap();
+        assert_eq!(no_pour.pads.values().copied().collect::<BTreeSet<_>>().len(), 4);
     }
 
     const STACKUP: &str = r#"

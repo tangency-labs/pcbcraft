@@ -101,9 +101,17 @@ keepouts, outline cutouts, hatched fills, through-hole-only thermal connections
 and isolated-island area thresholds.
 
 The import carries authored intent. Cached KiCad fill, minimum fill thickness
-and outline smoothing are reported when omitted. A later native pour uses
-PCBcraft's own [fill rules](../pcb/copper-zone-outlines.md), and equivalence with the source
-fill is unverified.
+and outline smoothing are reported when omitted. When every imported zone layer
+has a usable cached polygon and the board fits the verification limits, the
+importer recalculates a temporary native pour with PCBcraft's own
+[fill rules](../pcb/copper-zone-outlines.md). It compares the pad, track and via
+contacts per island and the resulting physical copper connections. It names
+zones when the comparison is unavailable or differs. The importer
+reports whether it collapsed contour edges up to 10 nm long to make the
+reference usable by the geometry kernel. A match
+covers contacts and connections for this snapshot and the geometry actually
+compared. Clearance and manufacturing checks are separate. The source polygons
+and temporary native pour are both discarded.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import
