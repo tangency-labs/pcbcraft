@@ -14,11 +14,11 @@ use std::sync::{
 /// path, symbol reference) is charged once per part, at most about 3,400 units for each of the
 /// at most 8,192 files (about 28 M units in all). Each package is charged 256 plus its name and
 /// footprint reference, against at least 70 bytes of package JSON. Each mapping entry
-/// `"t":["p"],` is charged `64 + 4 * 32 + 12 * (len(t) + len(p))` (the entry, the terminal
-/// twice, the pad twice), the most per byte of any element: 216 units for 10 bytes with one-byte
+/// `"t":["p"],` is charged `64 + 4 * 32 + 12 * (len(t) + len(p))` (the entry and two
+/// visits to each label), the most per byte of any element: 216 units for 10 bytes with one-byte
 /// IDs, less with longer ones; an extra or unconnected pad is charged twice, 76 units for 4 bytes.
-/// Findings add no unbacked work: each package with a symbol is charged its copy of the symbol's
-/// terminals before its terminals are checked, each distinct pad checked for coverage is charged,
+/// Findings add no unbacked work: each package with a symbol is charged for traversing its shared
+/// list of terminals, each distinct pad checked for coverage is charged,
 /// and repeated pads come from charged pads and map entries. A source is therefore charged at most
 /// 22 units per byte (about 738 M units at 32 MiB), and `measure_native_limit_*` asserts that.
 ///
@@ -27,10 +27,12 @@ use std::sync::{
 /// as unconnected, 6.61 for parts with the longest identities the formats allow (64-character
 /// IDs, 128-byte file names, 64 packages per part and a symbol from another library), 4.54 for
 /// symbol-less packages, 2.34 for compact 1,024-pad footprints and 1.46 for pretty-printed 32×32
-/// BGAs; the slowest check took 3.1 s and the check itself raised resident memory by at most
-/// 1,165 MiB (the 1:1 maps, measured as the peak minus the resident size at a peak reset just
-/// before the check, so the process baseline and the 32 MiB source text the caller already holds
-/// are excluded). Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
+/// BGAs. With packed assignments and shared terminal lists, the 1:1 map fixture added 91 MiB
+/// of resident memory, down from 1,172 MiB. The largest observed increase was 237 MiB for
+/// 345,792 packages with long part identities. The measurement excludes the process baseline
+/// and the source text already held when the check begins.
+///
+/// Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
 /// every full 32 MiB native source, including desktop folder checks that cannot split a folder,
 /// and leaves at least 335 M units for drafts and referenced catalog definitions (roughly 900
 /// distinct 1,024-pad catalog footprints at about 375,000 units each), which bounds catalog

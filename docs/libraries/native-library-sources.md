@@ -452,12 +452,12 @@ packages in one part or 1024 terminals or pads in one package also return
 
 One check also has an aggregate limit of 1,073,741,824 work units (32 work units
 per byte of the 32 MiB native source limit). Work units account for captured
-entries and text, counting every mapping occurrence and each package's copy of
-its symbol terminals. A footprint is indexed by pad number once per exact
-capture, each resolved symbol is decoded once, and symbol-backed packages also
-account for each distinct pad they check for coverage. Each package's copy of its
-symbol terminals is charged before they are checked, so every finding is backed
-by charged work and an empty-mapping flood is refused before anything is copied.
+entries and text, counting every mapping occurrence and each traversal of the
+symbol terminals. A footprint is indexed by pad number once per exact capture.
+Each resolved symbol is decoded once, and its terminal list is shared by the
+packages that reference it. Symbol-backed packages also account for each distinct
+pad they check for coverage. The checker charges and packs the assignments of one
+native part at a time before releasing that part's decoded data.
 A part's identity (its reference, file path and symbol reference) is charged
 once per part, not once per package. The densest element, a mapping entry with
 one-character terminal and pad, costs 21.6 work units per byte, so a library's
@@ -467,10 +467,12 @@ desktop **Check library** on a registered folder, with at least 335 million
 units left for the catalog definitions it references (roughly 900 distinct
 1,024-pad footprints). In release builds, full 32 MiB libraries used at most
 18.71 work units per byte (packages mapping each of 1,024 terminals to its own
-pad) and 6.61 with the longest IDs and file names the formats allow. Checks took
-at most 3.1 seconds and added at most 1.2 GB of resident memory beyond what the
-process already held when the check started (the library text and the process
-baseline). Exceeding the work budget, for example with a request that pulls
+pad) and 6.61 with the longest IDs and file names the formats allow. On the Linux
+release fixtures, the dense mapping check added 91 MiB of peak resident memory,
+down from 1,172 MiB with the previous representation. The largest increase
+observed was 237 MiB for a fixture with 345,792 packages and long part identities.
+These measurements exclude the source text and process baseline present when the
+check begins. Exceeding the work budget, for example with a request that pulls
 thousands of large footprints from the loaded catalog or thousands of packages
 that each leave every terminal of a 1,024-pin symbol unmapped, returns
 `invalid_params` with a size error and no partial report. In MCP, you can supply

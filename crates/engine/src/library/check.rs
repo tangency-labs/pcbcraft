@@ -4,6 +4,7 @@
 //! only explains one: it decodes the transported documents structurally, keeps every authored pad
 //! in its authored order without deduplication, and reports each defect with its measured count,
 //! limit and basis. It writes no file, changes no project and records no history step.
+mod assignments;
 mod budget;
 mod listing;
 
@@ -19,6 +20,7 @@ use crate::{
     part_authoring::Record,
     persistence::reject_duplicate_json_keys,
 };
+pub use assignments::{PadLabels, TerminalMapping};
 use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
 use listing::{Listing, SubjectKey};
 use serde::{Deserialize, Serialize};
@@ -73,9 +75,8 @@ pub struct FootprintCapture {
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
-/// The part identity, its source and its symbol reference are shared by every package of the
-/// part, so they are stored and charged once per part, not once per package; they serialize
-/// exactly as unshared values, so the canonical capture is unchanged.
+/// Packages share their part identity and symbol terminals. Assignments are packed in contiguous
+/// buffers. Both representations serialize as the original canonical capture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PackageCapture {
     pub part: Arc<Reference>,
@@ -83,10 +84,10 @@ pub struct PackageCapture {
     pub source: Arc<CaptureSource>,
     pub symbol: Option<Arc<Reference>>,
     pub footprint: Reference,
-    pub mapping: BTreeMap<String, Vec<String>>,
-    pub unconnected_pads: Vec<String>,
-    /// Logical terminals in native symbol order; empty for a part without a symbol.
-    pub terminals: Vec<String>,
+    pub mapping: TerminalMapping,
+    pub unconnected_pads: PadLabels,
+    /// Shared logical terminals in native symbol order; empty for a part without a symbol.
+    pub terminals: Arc<[String]>,
 }
 
 /// An immutable capture of everything one check reads. Its digest binds a report to it.
@@ -470,8 +471,8 @@ struct Header {
 #[derive(Default)]
 struct Transported {
     footprints: BTreeMap<Reference, FootprintCapture>,
-    symbols: BTreeMap<Reference, Vec<String>>,
-    parts: Vec<(String, PartDefinition)>,
+    symbols: BTreeMap<Reference, Arc<[String]>>,
+    parts: Vec<CapturedPart>,
 }
 
 impl Transported {
@@ -532,7 +533,7 @@ impl Transported {
                 if !part_refs.insert(reference) {
                     return Err(malformed("Another document defines the same part revision"));
                 }
-                transported.parts.push((path.clone(), part));
+                transported.parts.push(CapturedPart::new(&part, CaptureSource::Document { path: path.clone() }, work)?);
             }
         }
         Ok(transported)
@@ -541,7 +542,7 @@ impl Transported {
 
 /// Resolve an exact symbol once, from the transported documents first and then the catalog.
 fn resolve_symbol<'a>(
-    symbols: &'a mut BTreeMap<Reference, Vec<String>>,
+    symbols: &'a mut BTreeMap<Reference, Arc<[String]>>,
     symbol: Option<&Reference>,
     catalog: &Catalog,
     work: &mut Budget,
@@ -555,17 +556,17 @@ fn resolve_symbol<'a>(
         let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
         symbols.insert(reference.clone(), terminals);
     }
-    Ok(symbols.get(reference).map_or(&[], Vec::as_slice))
+    Ok(symbols.get(reference).map_or(&[], Arc::as_ref))
 }
 
 /// Copy terminal IDs only after charging their text and entry overhead.
-fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mut Budget) -> Result<Vec<String>, CheckError> {
+fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mut Budget) -> Result<Arc<[String]>, CheckError> {
     let mut copy = Vec::new();
     for terminal in terminals {
         work.text(terminal)?;
         copy.push(terminal.clone());
     }
-    Ok(copy)
+    Ok(copy.into())
 }
 
 /// Read the format first, then check identity and pad-number spelling without requiring
@@ -683,15 +684,57 @@ fn bounded_package(part: &Reference, name: &str, package: &Package, work: &mut B
 
 /// Refuse assignments that cannot belong to this package. Missing real terminals and
 /// missing or repeated pads still reach the checker as findings.
-fn validate_package_assignments(name: &str, package: &Package, has_symbol: bool, terminals: &BTreeSet<&str>, file: &str) -> Result<(), CheckError> {
+fn validate_package_assignments(package: &PackageCapture, has_symbol: bool, terminals: &BTreeSet<&str>, file: &str) -> Result<(), CheckError> {
+    let name = &package.package;
     let malformed = |reason| CheckError::Malformed { file: file.into(), reason };
     if !has_symbol && (!package.mapping.is_empty() || !package.unconnected_pads.is_empty()) {
         return Err(malformed(format!("Package {name:?} has a mapping or unconnected pads but the part has no symbol.")));
     }
-    if let Some(terminal) = package.mapping.keys().find(|terminal| !terminals.contains(terminal.as_str())) {
+    if let Some(terminal) = package.mapping.keys().find(|terminal| !terminals.contains(terminal)) {
         return Err(malformed(format!("Package {name:?} maps unknown symbol terminal {terminal:?}.")));
     }
     Ok(())
+}
+
+/// Only data needed by the checker survives the decode of each native part document.
+struct CapturedPart {
+    source: Arc<CaptureSource>,
+    symbol: Option<Arc<Reference>>,
+    packages: Vec<PackageCapture>,
+}
+
+impl CapturedPart {
+    /// Charge package limits and pack assignments before dropping the native part map.
+    fn new(part: &PartDefinition, source: CaptureSource, work: &mut Budget) -> Result<Self, CheckError> {
+        let reference = Arc::new(part.reference());
+        let source = Arc::new(source);
+        work.reference(&reference)?;
+        work.source(&source)?;
+        if part.packages.len() > MAX_PACKAGES {
+            let what = format!("Packages of part {}/{} revision {}", reference.library, reference.id, reference.revision);
+            return Err(CheckError::TooLarge { what, limit: MAX_PACKAGES });
+        }
+        let symbol = part.symbol.clone().map(Arc::new);
+        let empty_terminals = Arc::default();
+        let mut packages = Vec::with_capacity(part.packages.len());
+        for (name, package) in &part.packages {
+            work.charge(256)?;
+            work.text(name)?;
+            work.reference(&package.footprint)?;
+            bounded_package(&reference, name, package, work)?;
+            packages.push(PackageCapture {
+                part: Arc::clone(&reference),
+                package: name.clone(),
+                source: Arc::clone(&source),
+                symbol: symbol.clone(),
+                footprint: package.footprint.clone(),
+                mapping: TerminalMapping::from_map(&package.mapping),
+                unconnected_pads: PadLabels::from_labels(&package.unconnected_pads),
+                terminals: Arc::clone(&empty_terminals),
+            });
+        }
+        Ok(Self { source, symbol, packages })
+    }
 }
 
 impl Capture {
@@ -727,54 +770,33 @@ impl Capture {
         work: &mut Budget,
         output: &mut Budget,
     ) -> Result<Self, CheckError> {
-        let mut transported = Transported::read(documents, work)?;
-        let mut footprints = std::mem::take(&mut transported.footprints);
-        let mut symbols = std::mem::take(&mut transported.symbols);
+        let Transported { mut footprints, mut symbols, mut parts } = Transported::read(documents, work)?;
         let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
-        let mut parts: Vec<(CaptureSource, &PartDefinition)> =
-            transported.parts.iter().map(|(path, part)| (CaptureSource::Document { path: path.clone() }, part)).collect();
         match record {
             Some(Record::Part(part)) => {
                 validate_part_format("record", part)?;
-                parts.push((CaptureSource::Draft, part));
+                parts.push(CapturedPart::new(part, CaptureSource::Draft, work)?);
             }
             Some(Record::Orderable(_)) => {
                 return Err(CheckError::Malformed { file: "record".into(), reason: "Only generic part drafts own package maps".into() });
             }
             None => {}
         }
-        let mut packages = Vec::new();
-        for (source, part) in parts {
-            // Every package of the part shares its identity and source: charge them once here.
-            let reference = Arc::new(part.reference());
-            let source = Arc::new(source);
-            work.reference(&reference)?;
-            work.source(&source)?;
-            if part.packages.len() > MAX_PACKAGES {
-                let what = format!("Packages of part {}/{} revision {}", reference.library, reference.id, reference.revision);
-                return Err(CheckError::TooLarge { what, limit: MAX_PACKAGES });
-            }
-            let terminals = resolve_symbol(&mut symbols, part.symbol.as_ref(), catalog, work)?;
-            let terminal_ids = if part.packages.values().any(|package| !package.mapping.is_empty()) {
+        let mut packages = Vec::with_capacity(parts.iter().map(|part| part.packages.len()).sum());
+        for part in parts {
+            let terminals = resolve_symbol(&mut symbols, part.symbol.as_deref(), catalog, work)?;
+            let terminal_ids = if part.packages.iter().any(|package| !package.mapping.is_empty()) {
                 terminals.iter().map(String::as_str).collect()
             } else {
                 BTreeSet::new()
             };
-            // `resolve_symbol` has charged the symbol reference once for this part.
-            let shared_symbol = part.symbol.clone().map(Arc::new);
-            let file = match source.as_ref() {
+            let file = match part.source.as_ref() {
                 CaptureSource::Document { path } => path.as_str(),
                 _ => "record",
             };
-            for (name, package) in &part.packages {
-                // Fixed overhead covers the shared identity pointers; the name and footprint
-                // reference are this package's own authored text.
-                work.charge(256)?;
-                work.text(name)?;
+            for package in part.packages {
+                validate_package_assignments(&package, part.symbol.is_some(), &terminal_ids, file)?;
                 let target = &package.footprint;
-                work.reference(target)?;
-                bounded_package(&reference, name, package, work)?;
-                validate_package_assignments(name, package, part.symbol.is_some(), &terminal_ids, file)?;
                 if let std::collections::btree_map::Entry::Vacant(entry) = footprints.entry(target.clone()) {
                     let definition = catalog
                         .footprint(&target.library, &target.id, target.revision)
@@ -783,24 +805,14 @@ impl Capture {
                     let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
                     entry.insert(footprint);
                 }
-                packages.push(PackageCapture {
-                    part: Arc::clone(&reference),
-                    package: name.clone(),
-                    source: Arc::clone(&source),
-                    symbol: shared_symbol.clone(),
-                    footprint: target.clone(),
-                    mapping: package.mapping.clone(),
-                    unconnected_pads: package.unconnected_pads.clone(),
-                    terminals: Vec::new(),
-                });
+                packages.push(package);
             }
         }
         let mut footprints: Vec<_> = footprints.into_values().chain(draft).collect();
         footprints.sort_by(|a, b| (&a.reference, &a.source).cmp(&(&b.reference, &b.source)));
-        packages.sort_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
-        // Evaluation charges each package's copy of its symbol terminals before checking them,
-        // so an empty-mapping flood is refused by the work budget before anything is copied,
-        // and the copies below are already paid for.
+        packages.sort_unstable_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
+        // Evaluation charges each package's traversal of its symbol terminals. Share the
+        // terminal list itself, including when it is serialized into the capture digest.
         let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
@@ -943,13 +955,12 @@ fn evaluate(
 }
 
 /// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
-/// charge each package's copy of them before checking them, so the copies made after evaluation
-/// are paid for and an unmapped-terminal flood is refused before it is copied. Return the
-/// findings that fit the report budget, in report order, and a count per rule of the rest.
+/// charge each package's traversal before checking those terminals. Return the findings that
+/// fit the report budget, in report order, and a count per rule of the rest.
 fn evaluate_with_symbols(
     footprints: &[FootprintCapture],
     packages: &[PackageCapture],
-    symbols: Option<&BTreeMap<Reference, Vec<String>>>,
+    symbols: Option<&BTreeMap<Reference, Arc<[String]>>>,
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<(Vec<Finding>, BTreeMap<RuleId, usize>), CheckError> {
@@ -974,8 +985,8 @@ fn evaluate_with_symbols(
     let symbol_terminals: BTreeMap<&Reference, BTreeSet<&str>> = symbols
         .map(|map| map.iter().map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).collect())).collect())
         .unwrap_or_default();
-    // What one package's copy of each symbol's terminals costs, the same as `copy_terminals`.
-    let copy_cost: BTreeMap<&Reference, usize> = symbols
+    // Charge each package for traversing the shared list, including hashing its canonical form.
+    let terminal_work: BTreeMap<&Reference, usize> = symbols
         .map(|map| {
             map.iter()
                 .map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).map(budget::text_cost).fold(0, usize::saturating_add)))
@@ -988,9 +999,9 @@ fn evaluate_with_symbols(
         let footprint =
             published.get(&package.footprint).ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: package.footprint.clone() })?;
         // Capture already charged this package's map entries and each resolved symbol; the
-        // package's own copy of its symbol terminals is charged here, before they are checked.
+        // package's traversal of its symbol terminals is charged here, before they are checked.
         if let (Some(_), Some(symbol)) = (symbols, &package.symbol) {
-            work.charge(copy_cost.get(symbol.as_ref()).copied().unwrap_or(0))?;
+            work.charge(terminal_work.get(symbol.as_ref()).copied().unwrap_or(0))?;
         }
         let pad = |number: &str| Subject::PackagePad {
             part: Reference::clone(&package.part),
@@ -1009,7 +1020,7 @@ fn evaluate_with_symbols(
         };
         for &terminal in terminals {
             work.checkpoint()?;
-            let mapped = package.mapping.get(terminal).map_or(0, Vec::len);
+            let mapped = package.mapping.count(terminal);
             if mapped == 0 {
                 let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), terminal, 0);
                 let key = SubjectKey::Terminal { part: &package.part, package: &package.package, terminal, source: &package.source };
@@ -1025,9 +1036,9 @@ fn evaluate_with_symbols(
             }
         }
         let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
-        for number in package.mapping.values().flatten().chain(&package.unconnected_pads) {
+        for number in package.mapping.pads().chain(package.unconnected_pads.iter()) {
             work.checkpoint()?;
-            *assigned.entry(number.as_str()).or_default() += 1;
+            *assigned.entry(number).or_default() += 1;
         }
         if package.symbol.is_some() {
             for (number, occurrences) in footprint {
