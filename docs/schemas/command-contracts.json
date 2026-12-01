@@ -3963,6 +3963,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "arcs": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
               "drawings": {
                 "items": {
                   "format": "uuid",
@@ -4951,6 +4960,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "arcs": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
               "drawings": {
                 "items": {
                   "format": "uuid",
@@ -5076,6 +5094,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "arcs": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
               "drawings": {
                 "items": {
                   "format": "uuid",
@@ -6585,6 +6612,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "arcs": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
               "drawings": {
                 "items": {
                   "format": "uuid",
@@ -10931,6 +10967,86 @@
         "required": [
           "expected_revision",
           "zone"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.transform_arc_tracks": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "arcs": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "dx_nm": {
+            "maximum": 1974600000,
+            "minimum": -1974600000,
+            "type": "integer"
+          },
+          "dy_nm": {
+            "maximum": 1974600000,
+            "minimum": -1974600000,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mirror": {
+            "enum": [
+              "horizontal",
+              "vertical"
+            ],
+            "type": "string"
+          },
+          "rotation": {
+            "enum": [
+              0,
+              90,
+              180,
+              270
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "arcs"
         ],
         "type": "object"
       }

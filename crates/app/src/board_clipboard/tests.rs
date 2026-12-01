@@ -237,6 +237,116 @@ fn board_previews_cancel_without_partial_mutation() {
     }
 }
 
+/// Canvas handlers must not use the engine's arc support to edit geometry that the canvas cannot pick or edit.
+#[test]
+fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
+    use pcbcraft_engine::board::{
+        arc::{SET_ARCS, UNSUPPORTED},
+        setup::LayerPurpose,
+    };
+
+    let mut h = board();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let layers = app.session.project().unwrap().board_view(target).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    for y in [10_000_000, 12_000_000] {
+        app.session
+            .apply(
+                ADD_DRAWING,
+                &json!({"board":target.board,"layer":outline,"closed":false,
+            "points":[{"x_nm":0,"y_nm":y},{"x_nm":10_000_000,"y_nm":y}],"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+    }
+    let linear = app.session.snapshot().unwrap();
+    let drawings = BoardSelection { drawings: linear.board_view(target).unwrap().drawings().iter().map(|d| d.id).collect(), ..Default::default() };
+    let plain = BoardFragment::capture(&linear, &drawings, false).unwrap().to_text().unwrap();
+    let arc = Uuid::from_u128(1);
+    app.session
+        .apply(
+            SET_ARCS,
+            &json!({"board":target.board,"arcs":[{
+        "id":arc,"layer":copper,"width_nm":250_000,"center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}],
+        "expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let curved = app.session.snapshot().unwrap();
+    let external = BoardFragment::capture(&curved, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&external).unwrap()["format"], "pcbcraft-clipboard/14");
+
+    let assert_refused = |app: &PcbApp, snapshot: &Arc<Project>, revision| {
+        assert_eq!(app.message.as_deref(), Some(UNSUPPORTED));
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!app.views.active.board.clipboard.active());
+        assert!(!app.views.active.board.movement.active());
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(snapshot, &app.session.snapshot().unwrap()));
+        assert!(app.session.next_undo_is_authored());
+        assert!(app.session.available("edit.redo"));
+    };
+
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    for special in [false, true] {
+        app.message = None;
+        app.receive_board_clipboard(external.clone(), special);
+        assert_refused(app, &before, revision);
+    }
+    app.message = None;
+    app.receive_prepared_board_clipboard(external, true);
+    assert_refused(app, &before, revision);
+
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+    app.session.apply("project.rename", &json!({"name":"Redo sentinel"})).unwrap();
+    let renamed = app.session.snapshot().unwrap();
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    app.select_board_items(BoardSelection::default());
+    app.message = None;
+    app.select_all_board();
+    assert!(selection(&app.views.active.board, &before).is_empty());
+    assert_refused(app, &before, revision);
+
+    // Seed the same valid mixed-move geometry a selection could retain across an edit.
+    app.select_board_items(drawings.clone());
+    assert_eq!(selection(&app.views.active.board, &before), drawings);
+    let ctx = Context::default();
+    for action in [Action::Copy, Action::Cut, Action::Duplicate, Action::Delete] {
+        app.message = None;
+        app.board_clipboard_action(&ctx, action);
+        assert_refused(app, &before, revision);
+    }
+    for special in [false, true] {
+        app.message = None;
+        app.receive_board_clipboard(plain.clone(), special);
+        assert_refused(app, &before, revision);
+    }
+    app.message = None;
+    app.receive_prepared_board_clipboard(plain, true);
+    assert_refused(app, &before, revision);
+    app.message = None;
+    app.views.active.board.move_requested = true;
+    let id = app.views.active.id();
+    assert!(!app.board_move_ready(&ctx, id, true));
+    assert!(!app.views.active.board.move_requested);
+    assert_refused(app, &before, revision);
+
+    // Exercise both authored history entries, not just the availability flags.
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&linear, &app.session.snapshot().unwrap());
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&renamed, &app.session.snapshot().unwrap());
+    assert!(!app.session.available("edit.redo"));
+}
+
 /// Mixed visible geometry can be selected, copied and deleted atomically; hidden layers and
 /// filters constrain selection without removing any authored data.
 #[test]

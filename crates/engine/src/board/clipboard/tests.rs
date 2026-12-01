@@ -45,6 +45,7 @@ fn all(s: &Session) -> BoardSelection {
         tracks: board.tracks().iter().map(|t| t.id).collect(),
         vias: board.vias().iter().map(|v| v.id).collect(),
         zones: board.zones().iter().map(|z| z.id).collect(),
+        arcs: board.arc_tracks().iter().map(|a| a.id).collect(),
     }
 }
 /// Submit a duplicate at a distinct physical and schematic anchor with explicit source-sheet mapping.

@@ -644,13 +644,15 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved teardrop
-intents. A board containing both displays an unsupported-geometry notice.
-The shared clearance query and DRC check arcs on their copper layers. Canvas
-editing, clipboard, default fabrication exports and recipes that select copper
-layers remain unavailable on arc boards. See
-[circular copper records](pcb/circular-copper-records.md) for the command and
-supported operations. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved
+teardrop intents; a board containing both displays an unsupported-geometry
+notice. The shared clearance query and DRC check arcs on their copper layers,
+and board clipboard commands, `pcb.transform_arc_tracks`, and `pcb.move_items`
+without selected footprints support arcs. Canvas editing, default fabrication
+exports and recipes that select copper layers remain unavailable on arc boards.
+See [circular copper records](pcb/circular-copper-records.md) for these
+commands and their limits. Undo or remove the records to resume ordinary PCB
+editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.

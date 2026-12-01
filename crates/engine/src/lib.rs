@@ -230,6 +230,7 @@ enum ParamKind {
     LayerChanges,
     TrackEnds,
     ArcTracks,
+    ArcIds,
     TeardropEdits,
     TrackReplacements,
     ViaMoves,
@@ -332,7 +333,8 @@ impl ParamKind {
                 "drawings":{"type":"array","maxItems":512,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
                 "tracks":{"type":"array","maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
                 "vias":{"type":"array","maxItems":board::track::MAX_VIAS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
-                "zones":{"type":"array","maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":ParamKind::DrawingId.schema()}
+                "zones":{"type":"array","maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":ParamKind::DrawingId.schema()},
+                "arcs":{"type":"array","maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":ParamKind::DrawingId.schema()}
             },"additionalProperties":false}),
             Self::SchematicPasteTargets => {
                 json!({"type":"object","maxProperties":sheets::MAX_SHEETS,"additionalProperties":{"type":"object","properties":{"sheet":ParamKind::SheetId.schema(),"at":ParamKind::Point.schema()},"required":["sheet","at"],"additionalProperties":false}})
@@ -411,6 +413,9 @@ impl ParamKind {
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
+            Self::ArcIds => {
+                json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":Self::DrawingId.schema()})
+            }
             Self::TeardropEdits => board::teardrop::schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
@@ -619,6 +624,9 @@ impl ParamKind {
             Self::BoardSelection if value["vias"].as_array().is_some_and(|a| a.len() > board::track::MAX_VIAS) => {
                 Err("must select at most 16384 vias")
             }
+            Self::BoardSelection if value["arcs"].as_array().is_some_and(|a| a.len() > board::arc::MAX_ARCS) => {
+                Err("must select at most 4096 circular arcs")
+            }
             Self::BoardSelection => Err("must be bounded unique board object ID lists"),
             Self::SchematicPasteTargets => Err("must map source sheet UUIDs to explicit destination sheets and anchors"),
             Self::ClipboardLayers => Err("must map source layer UUIDs to destination layer UUIDs"),
@@ -824,6 +832,18 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–256 unique non-nil zone UUIDs"),
+            Self::ArcIds => value
+                .as_array()
+                .filter(|ids| {
+                    let mut unique = std::collections::BTreeSet::new();
+                    !ids.is_empty()
+                        && ids.len() <= board::arc::MAX_ARCS
+                        && ids.iter().all(|id| {
+                            id.as_str().and_then(|text| uuid::Uuid::parse_str(text).ok()).is_some_and(|uuid| !uuid.is_nil() && unique.insert(uuid))
+                        })
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–4096 unique non-nil arc UUIDs"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -1367,7 +1387,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Translate a mixed board selection atomically, optionally preserving direct pad, track and via contacts.",
+        summary: "Translate an explicit mixed board selection atomically. On boards with circular copper, footprint selections and contact-preserving moves are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -1393,7 +1413,12 @@ const CATALOG: &[Command] = &[
             SYMBOL_X,
             SYMBOL_Y,
             NET_ROTATION,
-            Param { name: "text", required: true, kind: ParamKind::ClipboardText, summary: "Native board clipboard/1, /2 or /3 UTF-8 envelope" },
+            Param {
+                name: "text",
+                required: true,
+                kind: ParamKind::ClipboardText,
+                summary: "Native board clipboard UTF-8 envelope: /1, /2, /3, /4, /7, /8, /9, /11, /12 or /14",
+            },
             Param {
                 name: "reuse_components",
                 required: false,
@@ -2521,7 +2546,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries and DRC account for arcs. Copper preparation, route planning, transforms, clipboard and other PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -2530,6 +2555,37 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Complete arc list with caller-owned stable UUIDs; empty removes all arcs",
                 kind: ParamKind::ArcTracks,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and report the full diff without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::arc::TRANSFORM_ARCS,
+        title: "Transform Circular Tracks",
+        summary: "Translate, quarter-turn rotate, or mirror addressed circular copper arcs in exact integer nanometres. Applies optional mirror across anchor, then counterclockwise quarter-turn rotation about anchor, then translation. One undo step; dry_run returns the full before/after lists without changes.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "arcs", required: true, summary: "Nonempty list of existing circular arc UUIDs to transform", kind: ParamKind::ArcIds },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "Integer anchor point for rotation and mirroring (defaults to 0, 0)",
+                kind: ParamKind::Point,
+            },
+            Param { name: "dx_nm", required: false, summary: "Horizontal translation in nanometres (defaults to 0)", kind: ParamKind::Displacement },
+            Param { name: "dy_nm", required: false, summary: "Vertical translation in nanometres (defaults to 0)", kind: ParamKind::Displacement },
+            NET_ROTATION,
+            Param {
+                name: "mirror",
+                required: false,
+                summary: "Optional horizontal or vertical reflection across anchor; reverses arc sweep direction",
+                kind: ParamKind::MirrorAxis,
             },
             Param {
                 name: "dry_run",
@@ -4143,6 +4199,7 @@ impl Session {
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
             | board::arc::SET_ARCS
+            | board::arc::TRANSFORM_ARCS
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
@@ -4310,10 +4367,11 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
             let result = match id {
                 board::arc::SET_ARCS => self.set_arc_tracks(params)?,
+                board::arc::TRANSFORM_ARCS => self.transform_arc_tracks(params)?,
                 _ => self.edit_teardrops(params)?,
             };
             if self.revision != before {
@@ -4591,6 +4649,10 @@ impl Session {
             self.set_arc_tracks(params)?;
             return Ok(self.revision());
         }
+        if id == board::arc::TRANSFORM_ARCS {
+            self.transform_arc_tracks(params)?;
+            return Ok(self.revision());
+        }
         if id == board::teardrop::EDIT_TEARDROPS {
             self.edit_teardrops(params)?;
             return Ok(self.revision());
@@ -4624,15 +4686,28 @@ impl Session {
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions). Fabrication checks its
     /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// checking, zone refill/removal/status, arc transforms, explicit item moves and board
+    /// clipboard understand native arcs and still refuse active teardrops.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
+            && !matches!(
+                id,
+                board::arc::SET_ARCS
+                    | board::arc::TRANSFORM_ARCS
+                    | CHECK_DESIGN
+                    | REFILL_ZONES
+                    | UNFILL_ZONES
+                    | board::fill::INSPECT_FILL
+                    | board::clipboard::COPY
+                    | board::clipboard::CUT
+                    | board::clipboard::PASTE
+                    | board::clipboard::DELETE
+                    | board::movement::MOVE_ITEMS
+            )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -4703,7 +4778,7 @@ impl Session {
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
-        if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
+        if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::teardrop::EDIT_TEARDROPS) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
             return Ok(());
         }
@@ -5610,8 +5685,20 @@ impl Session {
     pub(crate) fn prepare_change_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_with_arc_policy(previous, defer_net_reconciliation, project, reconcile, false)
+    }
+
+    /// Prepare a candidate with all the normal checks. Only the already-validated arc-aware
+    /// move and clipboard path may allow other edits alongside an unchanged set of arcs.
+    fn prepare_change_with_arc_policy(
+        previous: Option<&Arc<Project>>,
+        defer_net_reconciliation: bool,
         mut project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+        allow_unchanged_arcs: bool,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
@@ -5633,7 +5720,11 @@ impl Session {
         }
         if let Some(previous) = previous.filter(|previous| previous.id == project.id) {
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
+            if !allow_unchanged_arcs
+                && !previous.board.arcs.is_empty()
+                && previous.board.arcs == project.board.arcs
+                && previous.board != project.board
+            {
                 return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
             }
             if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
@@ -5726,6 +5817,15 @@ impl Session {
     /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         let (project, highest) = self.prepare_change(project)?;
+        self.publish_prepared_change(project, highest);
+        Ok(())
+    }
+
+    /// Publish a move or clipboard candidate that has already validated arc geometry and its
+    /// effects. Unrelated callers still use `change` and reject edits alongside unchanged arcs.
+    fn change_with_checked_arcs(&mut self, project: Project) -> Result<(), CommandError> {
+        let (project, highest) =
+            Self::prepare_change_with_arc_policy(self.project.as_ref(), self.defer_net_reconciliation, project, Project::reconcile_nets, true)?;
         self.publish_prepared_change(project, highest);
         Ok(())
     }
