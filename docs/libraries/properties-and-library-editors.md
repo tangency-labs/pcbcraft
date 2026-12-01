@@ -75,8 +75,9 @@ package cannot be silently exchanged by this chooser.
 Symbol Editor and Footprint Editor appear alongside Schematic and PCB layout
 in the shared workspace picker. Each has Draw, Library and View ribbon tabs,
 a canvas, Browser and compact/expanded Properties. The picker can open them
-here, beside the current pane or in a new native window. Their View ribbon
-also provides Split, Detach/Dock and New window, using the same host/layout
+here, beside the current pane or in a new native window. The Symbol Editor's
+View ribbon has a Pin types toggle (see [Pin type labels](#pin-type-labels)).
+Their View ribbon also provides Split, Detach/Dock and New window, using the same host/layout
 controller as project views. Browser builds support splits within one tab.
 
 Up to four definition documents can remain open, each with one session and undo
@@ -242,6 +243,19 @@ navigation. `app.set_workspace` accepts source pane and placement; ordinary
 that library revision and use the same engine authoring transactions as the GUI.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
+
+## Pin type labels
+
+The Symbol Editor writes each pin's electrical type (Input, Output, Power in,
+Passive and so on) as a small label in the accent colour beyond the pin's
+connection point, in line with the lead. Labels on vertical pins read from
+bottom to top. The label scales with the pin numbers and is left out when it
+would be too small to read. Fit keeps the labels in view.
+
+The labels are editor presentation only. They are not part of the symbol and
+are not drawn on the schematic or in any output. **View → Pin types** switches
+them off and on for the open symbol; pins without a native lead are not
+labelled.
 
 ## Alternate pin functions
 

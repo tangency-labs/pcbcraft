@@ -8,6 +8,7 @@ mod export_tests;
 mod form;
 mod io;
 pub(super) mod pin_table;
+mod pin_type_labels;
 pub(super) mod publishing;
 pub(super) mod remap;
 #[cfg(test)]
@@ -69,6 +70,8 @@ struct Document {
     courtyard_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
+    /// Symbol pins show their electrical-type labels on the canvas.
+    show_pin_types: bool,
     selected_vertex: Option<usize>,
     draft: Option<form::Draft>,
     /// Validated pin-table plan and source state staged in memory by the preview dialog for symbol
@@ -123,6 +126,12 @@ impl Editors {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn document_revision(&self, id: u64) -> Option<u64> {
         self.parts.get(&id).map(|doc| doc.session.revision()).or_else(|| self.documents.get(&id).map(|doc| doc.session.revision()))
+    }
+
+    /// Whether a definition document shows pin-type labels, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn shows_pin_types(&self, id: u64) -> Option<bool> {
+        self.documents.get(&id).map(|doc| doc.show_pin_types)
     }
     #[cfg(not(target_arch = "wasm32"))]
     /// Retain a host-confirmed destination suggestion on the owning part document.
@@ -321,6 +330,7 @@ impl Editors {
                 courtyard_requested: false,
                 details_requested: false,
                 show_courtyard: true,
+                show_pin_types: true,
                 selected_vertex: None,
                 draft: None,
                 staged_pin_table: None,
@@ -1014,7 +1024,9 @@ impl PcbApp {
         }
     }
     /// Authoring uses the shared workspace picker and ribbon while keeping drawing state,
-    /// file operations and contextual panels owned by the active definition document.
+    /// file operations and contextual panels owned by the active definition document. A changed
+    /// display toggle (Pin types, Courtyard layer) repaints every editor window, since another
+    /// window may show the same document.
     fn library_ribbon(&mut self, ui: &mut Ui, can_save: bool) -> Option<pcbcraft_chrome::workspace::RibbonBackground> {
         use pcbcraft_chrome::workspace::{self, RibbonTool, ToolIcon};
         let entries = self.workspace_entries();
@@ -1047,6 +1059,8 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        // Other windows may show this document; they repaint when a display toggle changes.
+        let display_before = (doc.show_pin_types, doc.show_courtyard);
         let response = workspace::ribbon(
             ui,
             title,
@@ -1085,6 +1099,9 @@ impl PcbApp {
             },
         );
         doc.ribbon_tab = tab;
+        if (doc.show_pin_types, doc.show_courtyard) != display_before {
+            self.repaint_editors(ui.ctx());
+        }
         if let Some(index) = layout_action {
             match index {
                 0 => self.split_editors(ui.ctx(), !split),
