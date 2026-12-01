@@ -178,7 +178,7 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
             content.set_style(field_style);
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            kit::footer(
+            let result = kit::footer(
                 ui,
                 "Assign",
                 "Close",
@@ -190,7 +190,15 @@ pub fn footprint_form(ctx: &egui::Context, enabled: bool, place: Option<bool>, a
                     secondary_left: true,
                     ..Default::default()
                 },
-            )
+            );
+            for (slot, key, enabled) in
+                [("dialog:ok", "assign", Some(enabled)), ("dialog:cancel", "close", Some(true)), ("dialog:apply", "place", place)]
+            {
+                if let (Some(enabled), Some(rect)) = (enabled, solidcraft_ui_registry::rect_of(slot)) {
+                    crate::automation::region(ui, format!("footprint_assignment:{key}"), rect, enabled);
+                }
+            }
+            result
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));

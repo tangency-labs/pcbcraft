@@ -657,11 +657,12 @@ impl PcbApp {
             }
             return;
         }
-        let (title, reset) = match &edit.address.target {
-            ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
-            ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+        let (title, reset, key) = match &edit.address.target {
+            ColorTarget::Layer(layer) => ("Layer Color", "Reset to default", format!("layer:{layer}")),
+            ColorTarget::Net(net) => ("Net Color", "Use layer color", format!("net:{net}")),
         };
-        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref());
+        let scope = format!("board_color:{}:{}:{key}", edit.source.view().0, edit.address.board.board);
+        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
         let value = match action {
             board::LayerColorAction::Cancel => {
                 if let Some(rules) = edit.return_rules {

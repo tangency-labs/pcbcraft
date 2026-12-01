@@ -852,9 +852,10 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             click_handle(&mut h, &copper);
             click_handle(&mut h, &color);
             assert!(matches!(h.state().dialog, crate::Dialog::BoardColor(_)));
-            command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
-            assert_eq!(finish(&mut h)["state"], "completed");
-            h.run();
+            let board = h.state().session.project().unwrap().board_target().unwrap().board;
+            let color_scope = format!("board_color:{view}:{board}:layer:{bottom}");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{color_scope}:hex")})).is_ok());
+            click_handle(&mut h, &format!("{color_scope}:cancel"));
             click_handle(&mut h, &format!("board_layers:{view}:show_all"));
             assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
             assert_eq!(h.state().session.inspect(), before);
@@ -1563,6 +1564,122 @@ fn named_sheet_properties_scope_parameter_rows_and_paper() {
             assert_eq!(project.for_sheet(sheet).unwrap().page().unwrap().orientation().as_str(), "portrait");
         }
     }
+}
+
+/// Wire appearance exposes disabled channels and withdraws the old targets after deselection.
+#[test]
+fn named_net_appearance_respects_the_current_selection() {
+    let mut h = ready();
+    let session = &mut h.state_mut().session;
+    session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let parts = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    session
+        .apply(
+            pcbcraft_engine::CONNECT_PINS,
+            &json!({
+                "from":{"symbol":parts[0],"terminal":"2"},
+                "to":{"symbol":parts[1],"terminal":"1"},
+                "expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    let wire = session.project().unwrap().wires()[0].id();
+    h.state_mut().properties_open = true;
+    h.state_mut().parts.open = false;
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_wire(wire);
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"net_properties:"})).unwrap();
+    let toggle = handles["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|target| target["name"].as_str())
+        .find(|name| name.ends_with(":width:enabled"))
+        .unwrap();
+    let scope = toggle.strip_suffix(":width:enabled").unwrap();
+    let width = format!("{scope}:width:value");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, toggle);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).is_ok());
+    let before = h.state().session.revision();
+    click_handle(&mut h, &format!("{scope}:apply"));
+    assert_eq!(h.state().session.revision(), before + 1);
+    h.state_mut().views.active.schematic.selection = Default::default();
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":width})).is_err());
+}
+
+/// Definition fields keep their identity after a change, and Apply reflects the draft state.
+#[test]
+fn named_definition_properties_edit_a_definition() {
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (900., crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 950.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+        h.run();
+        let view = h.state().views.active.id().0;
+        let base = format!("definition_properties:{view}:main:definition");
+        let apply = format!("{base}:apply");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        click_handle(&mut h, &format!("{base}:field:name"));
+        command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.text", json!({"window":0,"text":"Named symbol"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &apply);
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":apply})).unwrap_err().contains("disabled"));
+        assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Named symbol"));
+    }
+}
+
+/// Assignment searches and picks a pinned footprint before committing the draft.
+#[test]
+fn named_footprint_assignment_selects_a_pinned_revision() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let scope = format!("footprint_assignment:{view}:{component}");
+    h.state_mut().begin_footprint_assignment(Some(component.clone()));
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"footprint_assignment:assign"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{scope}:search"));
+    command(&mut h, "ui.text", json!({"window":0,"text":"0603"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let items = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:footprint:")})).unwrap();
+    let resistor =
+        items["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.contains("\"resistor-0603\"")).unwrap();
+    click_handle(&mut h, resistor);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{scope}:terminal:1")})).is_ok());
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "footprint_assignment:assign");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(
+        h.state()
+            .session
+            .project()
+            .unwrap()
+            .footprint_assignments()
+            .iter()
+            .any(|item| { item["component"] == component && item["definition"] == "resistor-0603" })
+    );
+}
+
+/// Board Update uses its named primary action to create a PCB and then review it.
+#[test]
+fn named_update_pcb_creates_board_and_can_close_review() {
+    let mut h = ready();
+    let view = h.state().views.active.id();
+    assert!(h.state().session.project().unwrap().board_target().is_none());
+    h.state_mut().begin_board_update(view).unwrap();
+    h.run();
+    click_handle(&mut h, "board_update:primary");
+    assert!(h.state().session.project().unwrap().board_target().is_some());
+    click_handle(&mut h, "board_update:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Named copper fields retire with their selection and retain the ordinary lock and edit guards.

@@ -608,6 +608,7 @@ pub enum LayerColorAction {
 
 /// Use the shared modal surface and egui picker for an opaque PCB color draft.
 /// Hex edits stay pending until Apply; Cancel never changes any layer appearance.
+#[allow(clippy::too_many_arguments)]
 pub fn color_dialog(
     ctx: &egui::Context,
     title: &str,
@@ -616,6 +617,7 @@ pub fn color_dialog(
     rgb: &mut [u8; 3],
     hex: &mut String,
     error: Option<&str>,
+    scope: &str,
 ) -> LayerColorAction {
     let mut action = LayerColorAction::None;
     let closing = crate::shell::scrolling_dialog(ctx, "board_color", title, |ui| {
@@ -634,20 +636,20 @@ pub fn color_dialog(
             *rgb = [r, g, b];
             *hex = format!("#{r:02X}{g:02X}{b:02X}");
         }
-        if crate::properties::text(ui, "Hex", hex).changed() {
+        if crate::properties::named_text(ui, "Hex", hex, format!("{scope}:hex")).changed() {
             action = LayerColorAction::HexChanged;
         }
         if let Some(error) = error {
             ui.label(crate::shell::error(error));
         }
         ui.horizontal(|ui| {
-            if crate::controls::button(ui, "Apply color").clicked() {
+            if crate::controls::named_button(ui, true, "Apply color", format!("{scope}:apply")).clicked() {
                 action = LayerColorAction::Apply;
             }
-            if crate::controls::button(ui, reset).clicked() {
+            if crate::controls::named_button(ui, true, reset, format!("{scope}:reset")).clicked() {
                 action = LayerColorAction::Reset;
             }
-            if crate::controls::button(ui, "Cancel").clicked() {
+            if crate::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
                 action = LayerColorAction::Cancel;
             }
         });

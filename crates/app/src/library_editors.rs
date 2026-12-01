@@ -526,8 +526,12 @@ impl Document {
     }
     /// A form retains invalid input and its original revision until Apply or Reset.
     fn properties(&mut self, ui: &mut Ui, expanded: bool) {
+        use pcbcraft_chrome::{automation, controls};
+
         properties::inspector_body(ui);
         let item = self.session.snapshot();
+        let view = self.bound_view.map_or(0, |view| view.0);
+        let root = format!("definition_properties:{view}");
         if item.kind == Kind::Symbol {
             let mut action = None;
             ui.horizontal(|ui| {
@@ -536,15 +540,18 @@ impl Document {
                     .selected_text(&item.unit)
                     .show_ui(ui, |ui| {
                         for unit in std::iter::once(&item.unit).chain(item.other_units.keys()) {
-                            if ui.selectable_label(unit == &item.unit, unit).clicked() && unit != &item.unit {
+                            let response = ui.selectable_label(unit == &item.unit, unit);
+                            automation::publish(ui, &response, format!("{root}:unit:{unit}"));
+                            if response.clicked() && unit != &item.unit {
                                 action = Some(Action::SelectUnit { unit: unit.clone() });
                             }
                         }
                     })
                     .response;
                 pcbcraft_chrome::shell::keep_dropdown_above(ui, &unit);
+                automation::publish(ui, &unit, format!("{root}:unit"));
                 unit.labelled_by(label.id);
-                if pcbcraft_chrome::controls::enabled_button(ui, item.other_units.len() < 31, "Add unit")
+                if controls::named_button(ui, item.other_units.len() < 31, "Add unit", format!("{root}:add_unit"))
                     .on_hover_text("Add schematic unit")
                     .clicked()
                 {
@@ -582,22 +589,25 @@ impl Document {
         }
         let snapshot = self.session.snapshot();
         let reference_clipped = self.selected.is_none() && self.reference_preview(&snapshot).is_some_and(|(_, trimmed)| trimmed);
+        let object = self.selected.map_or_else(|| "definition".to_owned(), |id| id.to_string());
+        let scope = format!("{root}:{}:{object}", snapshot.unit);
         let draft = self.draft.get_or_insert_with(|| form::Draft::new(&snapshot, self.selected, self.session.revision()));
         properties::identity(ui, &form::title(draft), &snapshot.name);
         if let Some(error) = &self.error {
             ui.label(shell::error(error));
         }
-        draft.show(ui, expanded, reference_clipped);
+        draft.show(ui, expanded, reference_clipped, &scope);
         let dirty = draft.dirty();
         if expanded
             && self.selected.is_none()
             && let Some(source) = &snapshot.original_source
         {
-            ui.collapsing("Original source", |ui| {
+            let section = ui.collapsing("Original source", |ui| {
                 ui.label(&source.kind);
                 ui.add(egui::Label::new(&source.reference).wrap());
                 ui.add(egui::Label::new(&source.locator).wrap());
             });
+            automation::publish(ui, &section.header_response, format!("{scope}:original_source"));
         }
         if item.kind == Kind::Footprint && self.selected.is_none() {
             ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
@@ -606,8 +616,8 @@ impl Document {
         }
         let (mut apply, mut reset) = (false, false);
         ui.horizontal(|ui| {
-            apply = pcbcraft_chrome::controls::enabled_button(ui, dirty, "Apply").clicked();
-            reset = pcbcraft_chrome::controls::button(ui, "Reset").clicked();
+            apply = controls::named_button(ui, dirty, "Apply", format!("{scope}:apply")).clicked();
+            reset = controls::named_button(ui, true, "Reset", format!("{scope}:reset")).clicked();
         });
         if apply {
             if let Some((revision, action_result)) = self.draft.as_ref().map(|d| (d.revision, d.action())) {
@@ -629,11 +639,12 @@ impl Document {
     /// Match project Browser row metrics, selection and disclosure behavior. Primitive identities
     /// stay stable while their electrical numbers change; folding never changes the definition.
     fn browser(&mut self, ui: &mut Ui) {
-        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, tree_row};
+        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, named_tree_row};
         let item = self.session.snapshot();
+        let scope = format!("definition_browser:{}:{}", self.bound_view.map_or(0, |view| view.0), item.unit);
         let fold_id = ui.make_persistent_id("definition_browser");
         let open = ui.ctx().data(|data| data.get_temp::<bool>(fold_id).unwrap_or(true));
-        let root = tree_row(
+        let root = named_tree_row(
             ui,
             fold_id,
             &TreeRow {
@@ -645,6 +656,7 @@ impl Document {
                 tip: "",
                 selected: self.selection.is_empty(),
             },
+            scope.clone(),
         );
         if root.fold {
             ui.ctx().data_mut(|data| data.insert_temp(fold_id, !open));
@@ -666,7 +678,9 @@ impl Document {
                 tip: "",
                 selected: self.selection.contains(&object_id),
             };
-            if tree_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row).clicked {
+            let response =
+                named_tree_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row, format!("{scope}:object:{object_id}"));
+            if response.clicked {
                 let mut selection = if ui.input(|i| i.modifiers.shift || i.modifiers.command) { self.selection.clone() } else { Default::default() };
                 if !selection.insert(object_id) {
                     selection.remove(&object_id);
@@ -690,7 +704,9 @@ impl Document {
             authoring::Region::Browser => self.browser(ui),
             authoring::Region::Properties => {
                 self.properties(ui, false);
-                expanded = pcbcraft_chrome::controls::button(ui, "More properties…").clicked();
+                let view = self.bound_view.map_or(0, |view| view.0);
+                expanded =
+                    pcbcraft_chrome::controls::named_button(ui, true, "More properties…", format!("definition_properties:{view}:more")).clicked();
             }
             authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
         });
@@ -1143,7 +1159,7 @@ impl PcbApp {
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, &format!("library_details_{id}"), "Library Properties", 760.0, |ui| {
             doc.properties(ui, true);
-            close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+            close = pcbcraft_chrome::controls::named_button(ui, true, "Close", format!("definition_properties:{}:close", view.0)).clicked();
         });
         if doc.session.revision() != revision {
             self.message = None;

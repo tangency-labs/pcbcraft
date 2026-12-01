@@ -500,6 +500,23 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, opti
     })
 }
 
+/// Choose a typed value through the same settings row, naming each option by its supplied key.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(key, _, _)| *key == before).map_or("", |(_, _, name)| *name);
+    kit::named_control(ui, label, |ui| {
+        let response = kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            for (option, key, name) in options {
+                let response = ui.selectable_value(value, *option, solidcraft_ui_text::tr_label(name));
+                crate::automation::publish(ui, &response, format!("{handle}:{key}"));
+            }
+        });
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
+}
+
 /// Choose one of `options` with the shared segments, which fall back to a dropdown in a narrow row.
 /// Returns whether the setting changed.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {

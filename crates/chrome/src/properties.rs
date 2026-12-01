@@ -200,7 +200,7 @@ pub fn mapping_header(ui: &mut Ui) {
 
 /// A mapping row uses the Preferences control height and a full-width pad selector.
 /// Long terminal names wrap within their column; the accessible name remains complete.
-pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)]) -> egui::Response {
+pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, options: &[(&str, String)], handle: &str) -> egui::Response {
     let t = Tokens::get();
     let label_width = mapping_label_width(ui.available_width());
     ui.horizontal(|ui| {
@@ -208,23 +208,34 @@ pub fn mapping_choice(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String
         ui.spacing_mut().interact_size.y = t.control_height;
         let label = field_name(ui, label, label_width, false);
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str());
-        crate::controls::Choice::from_id_salt(id)
+        let response = crate::controls::Choice::from_id_salt(id)
             .width(ui.available_width())
             .selected_text(selected)
             .show_ui(ui, |ui| {
                 for (key, text) in options {
-                    ui.selectable_value(value, (*key).into(), text);
+                    let response = ui.selectable_value(value, (*key).into(), text);
+                    let option = if key.is_empty() { format!("{handle}:none") } else { format!("{handle}:value:{key}") };
+                    crate::automation::publish(ui, &response, option);
                 }
             })
             .response
-            .labelled_by(label.id)
+            .labelled_by(label.id);
+        crate::automation::publish(ui, &response, handle);
+        response
     })
     .inner
 }
 
 /// Edit a terminal's physical pad set in the same aligned row as a single-pad mapping.
 /// Checkbox choices keep the popup open; callers validate exclusive ownership across rows.
-pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut Vec<String>, options: &[(&str, String)]) -> egui::Response {
+pub fn mapping_multi_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: egui::Id,
+    values: &mut Vec<String>,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
     let t = Tokens::get();
     let label_width = mapping_label_width(ui.available_width());
     ui.horizontal(|ui| {
@@ -235,7 +246,7 @@ pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut
         let response = solidcraft_ui_kit::dropdown_menu_with_close_behavior(ui, id, &selected, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             for (key, text) in options {
                 let mut checked = values.iter().any(|value| value == key);
-                if crate::controls::checkbox(ui, &mut checked, text).changed() {
+                if crate::controls::named_checkbox(ui, &mut checked, text, format!("{handle}:value:{key}")).changed() {
                     if checked {
                         values.push((*key).into());
                     } else {
@@ -245,6 +256,7 @@ pub fn mapping_multi_choice(ui: &mut Ui, label: &str, id: egui::Id, values: &mut
             }
         });
         crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
         response.labelled_by(label.id)
     })
     .inner

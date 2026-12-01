@@ -55,46 +55,51 @@ impl Appearance {
         }
     }
     /// Show the shared physical text controls; the caller owns default/reset policy.
-    pub(crate) fn controls(&mut self, ui: &mut Ui, visibility: bool) -> bool {
-        if visibility {
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.layout.visible, "Show net name");
-        }
+    fn controls(&mut self, ui: &mut Ui, handle: &str) -> bool {
+        use pcbcraft_chrome::{automation, controls};
+
         ui.horizontal_wrapped(|ui| {
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.layout.show_name, "Show name");
-            pcbcraft_chrome::controls::checkbox(ui, &mut self.automatic, "Automatic position");
+            controls::named_checkbox(ui, &mut self.layout.show_name, "Show name", format!("{handle}:show_name"));
+            controls::named_checkbox(ui, &mut self.automatic, "Automatic position", format!("{handle}:automatic"));
         });
         if !self.automatic {
-            chrome::text(ui, "Text X", &mut self.x);
-            chrome::text(ui, "Text Y", &mut self.y);
+            chrome::named_text(ui, "Text X", &mut self.x, format!("{handle}:x"));
+            chrome::named_text(ui, "Text Y", &mut self.y, format!("{handle}:y"));
         }
-        chrome::text(ui, "Text height", &mut self.height);
+        chrome::named_text(ui, "Text height", &mut self.height, format!("{handle}:height"));
         chrome::field(ui, "Text rotation", |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt("field_rotation")
+            let response = controls::Choice::from_id_salt("field_rotation")
                 .selected_text(format!("{}°", self.layout.rotation))
                 .show_ui(ui, |ui| {
                     for rotation in [0, 90, 180, 270] {
-                        ui.selectable_value(&mut self.layout.rotation, rotation, format!("{rotation}°"));
+                        let response = ui.selectable_value(&mut self.layout.rotation, rotation, format!("{rotation}°"));
+                        automation::publish(ui, &response, format!("{handle}:rotation:{rotation}"));
                     }
                 })
                 .response
                 .accessible_name("Field rotation");
+            automation::publish(ui, &response, format!("{handle}:rotation"));
         });
         chrome::field(ui, "Align", |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt("text_align")
+            let response = controls::Choice::from_id_salt("text_align")
                 .selected_text(match self.layout.align {
                     TextAlign::Start => "Left",
                     TextAlign::Middle => "Center",
                     TextAlign::End => "Right",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.layout.align, TextAlign::Start, "Left");
-                    ui.selectable_value(&mut self.layout.align, TextAlign::Middle, "Center");
-                    ui.selectable_value(&mut self.layout.align, TextAlign::End, "Right");
+                    for (align, key, label) in
+                        [(TextAlign::Start, "left", "Left"), (TextAlign::Middle, "center", "Center"), (TextAlign::End, "right", "Right")]
+                    {
+                        let response = ui.selectable_value(&mut self.layout.align, align, label);
+                        automation::publish(ui, &response, format!("{handle}:align:{key}"));
+                    }
                 })
                 .response
                 .accessible_name("Field text alignment");
+            automation::publish(ui, &response, format!("{handle}:align"));
         });
-        pcbcraft_chrome::controls::button(ui, "Reset appearance").clicked()
+        controls::named_button(ui, true, "Reset appearance", format!("{handle}:reset")).clicked()
     }
 }
 
@@ -230,7 +235,7 @@ impl Edit {
         });
         let Some(draft) = self.appearance.get_mut(&self.appearance_field) else { return };
         ui.push_id(&self.appearance_field, |ui| {
-            if draft.controls(ui, false) {
+            if draft.controls(ui, &format!("{scope}:{}:layout", self.appearance_field)) {
                 *draft = Appearance::new(
                     Layout { visible: matches!(self.appearance_field.as_str(), "reference" | "value"), ..Layout::default() },
                     self.units,

@@ -148,6 +148,24 @@ include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
+by the typed net selection. Discover the current prefix with `ui.handles`
+after selecting the nets. Definition editors use
+`definition_browser:VIEW_ID:UNIT` for object selection and
+`definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
+metadata uses `definition` as the object key.
+
+Review footers have `board_update:primary`, `board_update:close`,
+`annotation_review:primary`, and `annotation_review:close` targets.
+Update PCB report actions include the current report identity. Output Setup
+recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
+with `new` for the unsaved recipe.
+Footprint assignment exposes `footprint_assignment:assign`,
+`footprint_assignment:close`, and `footprint_assignment:place` when offered.
+Component fields include the view and component IDs, and result handles
+include the footprint's library, definition ID, and pinned revision.
+Terminal mapping options include the pad key. Layer and net color dialogs
+expose their Hex field and actions under `board_color:VIEW_ID:BOARD_ID`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
 `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
