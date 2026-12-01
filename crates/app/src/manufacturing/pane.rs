@@ -201,6 +201,8 @@ fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
         LayerRole::BottomPaste => Color32::from_rgb(157, 139, 178),
         LayerRole::TopSilkscreen => tokens.board_silkscreen,
         LayerRole::BottomSilkscreen => Color32::from_rgb(215, 169, 115),
+        LayerRole::TopAssembly => Color32::from_rgb(222, 84, 172),
+        LayerRole::BottomAssembly => Color32::from_rgb(150, 104, 226),
         LayerRole::Profile => tokens.board_ink,
         LayerRole::PlatedDrill => Color32::from_rgb(255, 197, 102),
         LayerRole::NonPlatedDrill => Color32::from_rgb(133, 221, 255),

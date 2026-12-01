@@ -473,7 +473,9 @@ The diagnostic single-file writer also refuses recipes rather than losing them.
 non-control characters), `units` (`mm` or `in`), `file_stem` (1–48 lowercase
 ASCII letters, digits or interior hyphens; no reserved device names),
 `gerber_layers` (up to 128 distinct non-nil layer UUIDs in authored order), and
-`drill` (boolean). Select at least one layer or drill. `origin` may specify a
+`drill` (boolean). Select at least one layer or drill. `assembly_layers` (boolean,
+default false) adds Gerber X3 assembly layers to the package; it is written only
+when true, so recipes without it keep their bytes. `origin` may specify a
 board-zero, outline-lower-left or bounded integer-nanometre point anchor; omitted
 means use the board origin. `assembly_profile` may name a non-nil profile UUID
 and positive `revision`. Layer and profile references record intent, not a
@@ -482,7 +484,9 @@ Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
 With no recipes, a save omits the field and keeps project/68. Output Setup can
-use this configuration to generate a metric Gerber and drill package. Export
+use this configuration to generate a metric Gerber and drill package, with one
+Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
+per populated side when `assembly_layers` is true. Export
 paths, generated files and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
