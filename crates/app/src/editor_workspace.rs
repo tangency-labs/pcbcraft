@@ -1842,7 +1842,15 @@ impl PcbApp {
                     let surface = if sheet { "Schematic canvas" } else { "PCB canvas" };
                     let name = if self.views.is_split() || !active { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() };
                     let id_salt = ui.scope_id().with(("canvas_navigation", id));
-                    if let Some(command) = pcbcraft_chrome::canvas_navigation::show(ui, id_salt, bar, &name, view.any_selected(), sheet) {
+                    if let Some(command) = pcbcraft_chrome::canvas_navigation::show(
+                        ui,
+                        id_salt,
+                        &format!("canvas_navigation:{}", id.0),
+                        bar,
+                        &name,
+                        view.any_selected(),
+                        sheet,
+                    ) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
                 }

@@ -57,10 +57,11 @@ pub fn layout(content: Rect) -> BarLayout {
 }
 
 /// Draw `bar` on its own layer above the canvas named `canvas` and return the command clicked.
-/// `id` must differ per pane. Zoom to selection is disabled without a `selection`, and a
-/// `sheet` shows the + and − shortcuts. A disabled button, on the bar or in More, takes no
-/// hover or click and is reported as disabled to assistive technology.
-pub fn show(ui: &Ui, id: Id, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
+/// `id` must differ per pane, and each button, More and each More row is published as the live
+/// automation target `{scope}:{slot}` (`{scope}:more` for More). Zoom to selection is disabled
+/// without a `selection`, and a `sheet` shows the + and − shortcuts. A disabled button, on the
+/// bar or in More, is drawn faded, takes no hover or click and is reported as disabled.
+pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
     if !bar.rect.is_positive() {
         return None;
     }
@@ -93,6 +94,7 @@ pub fn show(ui: &Ui, id: Id, bar: &BarLayout, canvas: &str, selection: bool, she
                     })
                     .inner;
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
+                crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
                 solidcraft_ui_kit::navigation_tooltip(&response, bar.rect, prefs.edge, label, key);
                 if response.clicked() {
                     clicked = Some(command);
@@ -110,6 +112,7 @@ pub fn show(ui: &Ui, id: Id, bar: &BarLayout, canvas: &str, selection: bool, she
                 };
                 let more = solidcraft_ui_kit::navigation_button(ui, bar.more, button);
                 more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("More ({canvas})")));
+                crate::automation::publish(ui, &more, format!("{scope}:more"));
                 solidcraft_ui_kit::navigation_tooltip(&more, bar.rect, prefs.edge, "More", None);
                 let inset = 2.0 * (f32::from(solidcraft_ui_kit::NAV_POPUP_PADDING) + solidcraft_ui_kit::NAV_BORDER);
                 Container::new(ui.ctx(), Surface::Popup)
@@ -122,12 +125,14 @@ pub fn show(ui: &Ui, id: Id, bar: &BarLayout, canvas: &str, selection: bool, she
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for slot in &bar.overflow {
                             let (command, label, _) = describe(slot.id, sheet);
-                            let mut row = NavigationMenuRow::new(slot.id, label, slot.icon);
-                            row.enabled = enabled(slot);
-                            let response = row.show(ui);
+                            // The row's own disabled flag only stops clicks; the scope also fades it.
+                            let response = ui.add_enabled_ui(enabled(slot), |ui| NavigationMenuRow::new(slot.id, label, slot.icon).show(ui)).inner;
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
+                            crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
                             if response.clicked() {
                                 clicked = Some(command);
+                                // Keyboard activation does not close the menu by itself.
+                                ui.close();
                             }
                         }
                     });
@@ -168,12 +173,12 @@ mod tests {
     }
 
     /// Run one frame of the bar, returning its command and the accessible nodes it published.
-    fn frame(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>) -> (Option<Command>, Vec<egui::accesskit::Node>) {
+    fn frame(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>) -> (Option<Command>, Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>) {
         let mut command = None;
         let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.))), events, ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| command = show(ui, egui::Id::unique("bar"), bar, "Canvas", false, true));
+        let mut output = ctx.run_ui(input, |ui| command = show(ui, egui::Id::unique("bar"), "nav", bar, "Canvas", false, true));
         output.textures_delta.clear();
-        (command, output.platform_output.accesskit_update.map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default())
+        (command, output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default())
     }
 
     /// Hover `at` for a frame, then press and release there; the command of the second frame.
@@ -184,8 +189,8 @@ mod tests {
     }
 
     /// The bounds of the node labelled `label` and whether it is disabled; `None` when absent.
-    fn rect(nodes: &[egui::accesskit::Node], label: &str) -> Option<(Rect, bool)> {
-        nodes.iter().find(|node| node.label() == Some(label)).and_then(|node| {
+    fn rect(nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str) -> Option<(Rect, bool)> {
+        nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(label)).and_then(|node| {
             let b = node.bounds()?;
             Some((Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)), node.is_disabled()))
         })
@@ -212,5 +217,16 @@ mod tests {
             None => rect(&open(&ctx), "Fit (Canvas)").expect("More lists Fit").0,
         };
         assert_eq!(click(&ctx, &bar, fit.center()), Some(Command::Fit));
+        // A keyboard or assistive activation runs the row and closes More, as a click does.
+        let nodes = open(&ctx);
+        let (id, _) = nodes.iter().find(|(_, node)| node.label() == Some("Zoom in (Canvas)")).expect("More lists Zoom in");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        };
+        assert_eq!(frame(&ctx, &bar, vec![Event::AccessKitActionRequest(request)]).0, Some(Command::ZoomIn));
+        assert!(rect(&frame(&ctx, &bar, Vec::new()).1, "Zoom in (Canvas)").is_none(), "More closed");
     }
 }
