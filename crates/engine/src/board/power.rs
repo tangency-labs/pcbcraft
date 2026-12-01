@@ -1,4 +1,5 @@
-//! Request-local current-capacity evaluation for routed copper.
+//! Request-local current-capacity evaluation for routed copper, and the pure DC
+//! computation behind the voltage-drop analysis.
 //!
 //! The evaluation applies the published IPC-2221 current-capacity
 //! relationship for rectangular copper cross-sections. It is pure
@@ -393,6 +394,8 @@ impl Session {
         }))
     }
 }
+
+pub(crate) mod voltage_drop;
 
 #[cfg(test)]
 pub(crate) mod tests;
