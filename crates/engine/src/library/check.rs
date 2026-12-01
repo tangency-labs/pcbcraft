@@ -1,0 +1,1127 @@
+//! Read-only library checks: typed findings over exactly authored pad occurrences and package maps.
+//!
+//! Strict loaders, editors and publication keep refusing every defect reported here. The check
+//! only explains one: it decodes the transported documents structurally, keeps every authored pad
+//! in its authored order without deduplication, and reports each defect with its measured count,
+//! limit and basis. It writes no file, changes no project and records no history step.
+mod assignments;
+mod budget;
+mod listing;
+
+use super::{
+    parse_manifest, parse_symbol,
+    parts::{Package, PartDefinition, PartFormatError, Reference},
+    sources::{Catalog, Documents, MAX_FILE_BYTES, MAX_FILES, check_documents},
+};
+use crate::CommandError;
+use crate::{
+    authoring::{Item, Kind, Primitive},
+    board::definition::{FootprintDefinition, RectPad},
+    part_authoring::Record,
+    persistence::reject_duplicate_json_keys,
+};
+pub use assignments::{PadLabels, TerminalMapping};
+use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
+use listing::{Listing, SubjectKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::AtomicBool},
+};
+
+/// Report typed findings for transported documents and optional drafts without changing anything.
+pub const CHECK: &str = "library.check";
+/// Pads in one captured footprint, the native format's own limit; also the most distinct pads,
+/// pads per terminal, or unconnected pads in one captured package.
+pub const MAX_PADS: usize = crate::board::definition::MAX_PADS;
+/// Packages in one captured part, the part draft limit.
+pub const MAX_PACKAGES: usize = 64;
+/// Terminals mapped in one captured package, the symbol terminal limit.
+pub const MAX_PACKAGE_TERMINALS: usize = super::MAX_TERMINALS;
+
+/// Where a captured footprint or package came from. It never names a host path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureSource {
+    /// A transported native document, by its portable relative path.
+    Document { path: String },
+    /// The captured authoring item or part draft.
+    Draft,
+    /// An exact definition resolved from the session catalog.
+    Catalog,
+}
+
+/// One authored pad. Occurrences stay in authored order and repeated numbers are kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PadOccurrence {
+    /// Position in the native `pads` array, or the authoring primitive ID for a draft.
+    pub index: u64,
+    /// 1-based count among the pads with the same number, in authored order.
+    pub ordinal: u16,
+    /// The authored pad number.
+    pub number: String,
+    /// The complete authored pad, so later rules read its other fields without a new capture.
+    pub pad: RectPad,
+}
+
+/// The pads of one exact footprint revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FootprintCapture {
+    pub reference: Reference,
+    pub source: CaptureSource,
+    pub pads: Vec<PadOccurrence>,
+}
+
+/// One package of a part with the terminals of its exact resolved symbol, kept as authored.
+/// Packages share their part identity and symbol terminals. Assignments are packed in contiguous
+/// buffers. Both representations serialize as the original canonical capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PackageCapture {
+    pub part: Arc<Reference>,
+    pub package: String,
+    pub source: Arc<CaptureSource>,
+    pub symbol: Option<Arc<Reference>>,
+    pub footprint: Reference,
+    pub mapping: TerminalMapping,
+    pub unconnected_pads: PadLabels,
+    /// Shared logical terminals in native symbol order; empty for a part without a symbol.
+    pub terminals: Arc<[String]>,
+}
+
+/// An immutable capture of everything one check reads. Its digest binds a report to it.
+/// Construction also completes the raw findings: those that fit the report budget, in report
+/// order, and a count per rule of the rest. Reporting only selects and labels them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capture {
+    footprints: Vec<FootprintCapture>,
+    packages: Vec<PackageCapture>,
+    digest: String,
+    findings: Vec<Finding>,
+    /// Findings past the listed ones in report order, per rule.
+    omitted: BTreeMap<RuleId, usize>,
+}
+
+/// A capture that cannot be checked. There is no partial or clean report for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    /// The caller canceled the capture; no report is available.
+    Cancelled,
+    /// Invalid JSON, fields, identities or package assignments.
+    Malformed { file: String, reason: String },
+    /// A format the check does not read, or one that does not match the authored content.
+    UnsupportedFormat { file: String, format: String },
+    /// An exact reference found neither in the transported documents nor in the catalog.
+    Unresolved { kind: &'static str, reference: Reference },
+    /// More data than the native formats or the aggregate check budget allow.
+    TooLarge { what: String, limit: usize },
+    /// A severity override names no registered rule.
+    UnknownRule { rule: String },
+    /// A severity override lowers a required rule below its floor.
+    BelowFloor { rule: String, floor: Severity },
+    /// The rule set registers one identity more than once.
+    DuplicateRule { rule: String },
+}
+
+impl std::fmt::Display for CheckError {
+    /// One line naming the file or reference, for command errors.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Library check canceled"),
+            Self::Malformed { file, reason } => write!(f, "{file}: {reason}"),
+            Self::UnsupportedFormat { file, format } => write!(f, "{file}: unsupported or mismatched format {format:?}"),
+            Self::Unresolved { kind, reference } => {
+                write!(f, "Unresolved {kind} {}/{} revision {}", reference.library, reference.id, reference.revision)
+            }
+            Self::TooLarge { what, limit } => write!(f, "{what} exceeds the limit of {limit}"),
+            Self::UnknownRule { rule } => write!(f, "Unknown library check rule {rule:?}"),
+            Self::BelowFloor { rule, floor } => write!(f, "Rule {rule} is required and cannot be set below {}", floor.id()),
+            Self::DuplicateRule { rule } => write!(f, "Library check rule {rule:?} is registered more than once"),
+        }
+    }
+}
+
+/// Stable rule identities. Their declaration order is the report order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum RuleId {
+    /// One footprint has more than one pad with the same number.
+    #[serde(rename = "pad.number.repeated")]
+    PadNumberRepeated,
+    /// A symbol terminal has no pad in a package map.
+    #[serde(rename = "package.terminal.unmapped")]
+    PackageTerminalUnmapped,
+    /// A footprint pad on a package with a symbol is neither mapped nor explicitly unconnected.
+    #[serde(rename = "package.pad.unaccounted")]
+    PackagePadUnaccounted,
+    /// A package names a pad number its footprint does not have.
+    #[serde(rename = "package.pad.not_in_footprint")]
+    PackagePadNotInFootprint,
+    /// A package assigns the same pad number more than once.
+    #[serde(rename = "package.pad.repeated")]
+    PackagePadRepeated,
+}
+
+impl RuleId {
+    /// The stable text identity used in reports.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::PadNumberRepeated => "pad.number.repeated",
+            Self::PackageTerminalUnmapped => "package.terminal.unmapped",
+            Self::PackagePadUnaccounted => "package.pad.unaccounted",
+            Self::PackagePadNotInFootprint => "package.pad.not_in_footprint",
+            Self::PackagePadRepeated => "package.pad.repeated",
+        }
+    }
+
+    /// Repetition rules allow at most one; presence rules require at least one.
+    fn limit(self) -> Limit {
+        let comparator = match self {
+            Self::PadNumberRepeated | Self::PackagePadRepeated => Comparator::Max,
+            Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint => Comparator::Min,
+        };
+        Limit { value: 1, unit: Unit::Count, comparator }
+    }
+
+    /// The project rule each check enforces; standard clauses arrive with numeric rules.
+    fn basis(self) -> Basis {
+        match self {
+            Self::PadNumberRepeated => Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Semantic validation" },
+            Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::PackagePadRepeated => {
+                Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" }
+            }
+        }
+    }
+}
+
+/// How much a finding matters. Declared from least to most severe, so severities compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Worth knowing; never sets [`Report::blocks_publish`].
+    Info,
+    /// Worth fixing; never sets [`Report::blocks_publish`].
+    Warning,
+    /// Sets [`Report::blocks_publish`] when its rule runs at publish. The report only describes
+    /// publication; publication validates on its own and never reads it.
+    Error,
+}
+
+impl Severity {
+    /// The stable text identity used in reports and parameters.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Where in an item's life a check runs: while editing, before publication or before placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[default]
+    Edit,
+    Publish,
+    Place,
+}
+
+/// Every stage, for rules that always run.
+const ALL_STAGES: &[Stage] = &[Stage::Edit, Stage::Publish, Stage::Place];
+
+/// The lowest severity an override may give a required rule.
+const REQUIRED_FLOOR: Severity = Severity::Warning;
+
+/// Maximum number of severity overrides supplied to the command.
+pub(crate) const MAX_SEVERITY_OVERRIDES: usize = 64;
+
+/// One registered rule: its identity, its default severity, the stages it runs at and whether an
+/// override may lower it below [`REQUIRED_FLOOR`]. Rules are found by their text identity, so a
+/// rule set can grow without changing how overrides or reports name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub id: RuleId,
+    pub severity: Severity,
+    pub stages: &'static [Stage],
+    pub required: bool,
+}
+
+impl Rule {
+    /// Required rules may not be overridden below the shared floor.
+    fn accepts_override(self, severity: Severity) -> bool {
+        !self.required || severity >= REQUIRED_FLOOR
+    }
+}
+
+/// The built-in rules, in report order. Strict loading and publication refuse each of these
+/// defects, so every one is a required error that runs at every stage.
+pub const RULES: &[Rule] = &[
+    Rule { id: RuleId::PadNumberRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
+    Rule { id: RuleId::PackageTerminalUnmapped, severity: Severity::Error, stages: ALL_STAGES, required: true },
+    Rule { id: RuleId::PackagePadUnaccounted, severity: Severity::Error, stages: ALL_STAGES, required: true },
+    Rule { id: RuleId::PackagePadNotInFootprint, severity: Severity::Error, stages: ALL_STAGES, required: true },
+    Rule { id: RuleId::PackagePadRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
+];
+
+/// Publish each registered rule as an optional override, with only the severities it permits.
+pub(crate) fn severity_schema() -> Value {
+    let properties: serde_json::Map<String, Value> = RULES
+        .iter()
+        .map(|rule| {
+            let allowed: Vec<_> = [Severity::Error, Severity::Warning, Severity::Info]
+                .into_iter()
+                .filter(|&severity| rule.accepts_override(severity))
+                .map(Severity::id)
+                .collect();
+            (rule.id.id().to_owned(), json!({"type":"string","enum":allowed}))
+        })
+        .collect();
+    json!({"type":"object","maxProperties":MAX_SEVERITY_OVERRIDES,"properties":properties,"additionalProperties":false})
+}
+
+/// The choices of one check run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Only rules that run at this stage report findings.
+    pub stage: Stage,
+    /// A severity per rule identity, replacing that rule's default for this run.
+    pub severity: BTreeMap<String, Severity>,
+}
+
+impl Options {
+    /// The rules of `rules` with this run's severities applied.
+    ///
+    /// # Errors
+    /// Refuses a rule set that registers one identity twice, so an override is never validated
+    /// against one rule and applied to another; an override naming no rule in `rules`; and one
+    /// that sets a required rule below [`REQUIRED_FLOOR`]. A refused run has no report.
+    fn resolve(&self, rules: &[Rule]) -> Result<Vec<Rule>, CheckError> {
+        let mut seen = BTreeSet::new();
+        if let Some(rule) = rules.iter().find(|rule| !seen.insert(rule.id)) {
+            return Err(CheckError::DuplicateRule { rule: rule.id.id().to_owned() });
+        }
+        for (id, severity) in &self.severity {
+            let rule = rules.iter().find(|rule| rule.id.id() == id).ok_or_else(|| CheckError::UnknownRule { rule: id.clone() })?;
+            if !rule.accepts_override(*severity) {
+                return Err(CheckError::BelowFloor { rule: id.clone(), floor: REQUIRED_FLOOR });
+            }
+        }
+        Ok(rules.iter().map(|rule| Rule { severity: self.severity.get(rule.id.id()).copied().unwrap_or(rule.severity), ..*rule }).collect())
+    }
+}
+
+/// Findings per severity in one report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub error: usize,
+    pub warning: usize,
+    pub info: usize,
+}
+
+/// What a finding is about. Fields are ordered so reports sort by identity before source.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Subject {
+    Pad { footprint: Reference, number: String, source: CaptureSource },
+    Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
+    PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
+}
+
+/// One authored pad occurrence named by a finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PadOccurrenceRef {
+    pub index: u64,
+    pub ordinal: u16,
+}
+
+/// Units of measured values. Current rules count occurrences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    Count,
+}
+
+/// A measured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Quantity {
+    pub value: i64,
+    pub unit: Unit,
+}
+
+/// Whether the limit is an upper or a lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparator {
+    Max,
+    Min,
+}
+
+/// The required value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Limit {
+    pub value: i64,
+    pub unit: Unit,
+    pub comparator: Comparator,
+}
+
+/// Where a rule comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Basis {
+    ProjectRule { doc: &'static str, section: &'static str },
+}
+
+/// One defect with its measured value, limit and basis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub rule: RuleId,
+    /// The rule's severity in the run that produced this finding.
+    pub severity: Severity,
+    pub subject: Subject,
+    /// Every footprint occurrence involved, in authored order; empty when none exists.
+    pub occurrences: Vec<PadOccurrenceRef>,
+    pub measured: Quantity,
+    pub limit: Limit,
+    pub basis: Basis,
+}
+
+impl Finding {
+    /// Fill the limit and basis from the rule, so one rule cannot report two limits. The severity
+    /// starts as an error and the run sets it from its resolved rule.
+    fn new(rule: RuleId, subject: Subject, measured: usize, occurrences: Vec<PadOccurrenceRef>) -> Self {
+        Self {
+            rule,
+            severity: Severity::Error,
+            subject,
+            occurrences,
+            measured: Quantity { value: i64::try_from(measured).unwrap_or(i64::MAX), unit: Unit::Count },
+            limit: rule.limit(),
+            basis: rule.basis(),
+        }
+    }
+}
+
+/// The findings for one exact capture, in deterministic order. A report lists the longest
+/// prefix of its findings, in report order, whose estimated compact size fits the 4 MiB report
+/// budget; `counts`, `totals` and `blocks_publish` cover every finding, listed or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    capture_digest: String,
+    stage: Stage,
+    findings: Vec<Finding>,
+    counts: Counts,
+    blocks_publish: bool,
+    /// True when findings past the listed ones were counted but not listed.
+    truncated: bool,
+    /// Findings counted but not listed.
+    omitted: usize,
+    /// Every finding of each rule that ran, listed or not, in rule order.
+    totals: BTreeMap<RuleId, usize>,
+}
+
+impl Report {
+    /// SHA-256 of the canonical capture; a changed capture needs a new report.
+    pub fn capture_digest(&self) -> &str {
+        &self.capture_digest
+    }
+    /// Listed findings sorted by rule, subject and first occurrence.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+    /// Clean only when no rule reports a finding, listed or not; errors never produce a report.
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty() && self.omitted == 0
+    }
+    /// True when some findings were counted but not listed.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+    /// Findings counted but not listed, the ones after [`Report::findings`] in report order.
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+    /// Every finding per rule that ran, listed or not.
+    pub fn totals(&self) -> &BTreeMap<RuleId, usize> {
+        &self.totals
+    }
+    /// The stage whose rules ran.
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+    /// Findings per severity.
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+    /// True when a finding is an error from a rule that runs at publish. Informational only:
+    /// publication validates on its own and never reads this report.
+    pub fn blocks_publish(&self) -> bool {
+        self.blocks_publish
+    }
+}
+
+/// The only field read before the full structural decode, so a format is named before its fields.
+#[derive(Deserialize)]
+struct Header {
+    format: String,
+}
+
+/// The transported documents, decoded structurally and bound to their manifest.
+#[derive(Default)]
+struct Transported {
+    footprints: BTreeMap<Reference, FootprintCapture>,
+    symbols: BTreeMap<Reference, Arc<[String]>>,
+    parts: Vec<CapturedPart>,
+}
+
+impl Transported {
+    /// Decode every footprint, symbol and part document. Category, manufacturer part, 3D model
+    /// and lifecycle assertion records own no pads or package maps and are not decoded.
+    fn read(documents: &Documents, work: &mut Budget) -> Result<Self, CheckError> {
+        work.checkpoint()?;
+        if documents.len() <= MAX_FILES {
+            for (path, text) in documents {
+                if text.len() > MAX_FILE_BYTES {
+                    return Err(CheckError::TooLarge { what: path.clone(), limit: MAX_FILE_BYTES });
+                }
+            }
+        }
+        check_documents(documents).map_err(|reason| CheckError::Malformed { file: "documents".into(), reason })?;
+        let library = documents
+            .get("library.json")
+            .map(|text| {
+                reject_duplicate_json_keys(text)?;
+                parse_manifest(text).map(|manifest| manifest.id)
+            })
+            .transpose()
+            .map_err(|reason| CheckError::Malformed { file: "library.json".into(), reason })?;
+        let mut transported = Self::default();
+        let mut part_refs = BTreeSet::new();
+        for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
+            work.checkpoint()?;
+            let malformed = |reason: &str| CheckError::Malformed { file: path.clone(), reason: reason.into() };
+            let library = library.as_deref().ok_or_else(|| malformed("library.json is required to bind document identity"))?;
+            if path.starts_with("footprints/") {
+                let definition = decode_footprint(path, text)?;
+                if definition.library != library {
+                    return Err(malformed("Footprint library does not match library.json"));
+                }
+                let reference = Reference { library: definition.library.clone(), id: definition.id.clone(), revision: definition.revision };
+                if transported.footprints.contains_key(&reference) {
+                    return Err(malformed("Another document defines the same footprint revision"));
+                }
+                let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
+                let footprint = capture_footprint(reference.clone(), CaptureSource::Document { path: path.clone() }, pads, work)?;
+                transported.footprints.insert(reference, footprint);
+            } else if path.starts_with("symbols/") {
+                reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
+                let symbol = parse_symbol(text).map_err(|reason| malformed(&reason))?;
+                let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
+                work.reference(&reference)?;
+                let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
+                if transported.symbols.insert(reference, terminals).is_some() {
+                    return Err(malformed("Another document defines the same symbol revision"));
+                }
+            } else if path.starts_with("parts/") {
+                let part = decode_part(path, text)?;
+                if part.library != library {
+                    return Err(malformed("Part library does not match library.json"));
+                }
+                let reference = part.reference();
+                work.reference(&reference)?;
+                if !part_refs.insert(reference) {
+                    return Err(malformed("Another document defines the same part revision"));
+                }
+                transported.parts.push(CapturedPart::new(&part, CaptureSource::Document { path: path.clone() }, work)?);
+            }
+        }
+        Ok(transported)
+    }
+}
+
+/// Resolve an exact symbol once, from the transported documents first and then the catalog.
+fn resolve_symbol<'a>(
+    symbols: &'a mut BTreeMap<Reference, Arc<[String]>>,
+    symbol: Option<&Reference>,
+    catalog: &Catalog,
+    work: &mut Budget,
+) -> Result<&'a [String], CheckError> {
+    let Some(reference) = symbol else {
+        return Ok(&[]);
+    };
+    work.reference(reference)?;
+    if !symbols.contains_key(reference) {
+        let symbol = catalog.indexed_symbol(reference).ok_or_else(|| CheckError::Unresolved { kind: "symbol", reference: reference.clone() })?;
+        let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
+        symbols.insert(reference.clone(), terminals);
+    }
+    Ok(symbols.get(reference).map_or(&[], Arc::as_ref))
+}
+
+/// Copy terminal IDs only after charging their text and entry overhead.
+fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mut Budget) -> Result<Arc<[String]>, CheckError> {
+    let mut copy = Vec::new();
+    for terminal in terminals {
+        work.text(terminal)?;
+        copy.push(terminal.clone());
+    }
+    Ok(copy.into())
+}
+
+/// Read the format first, then check identity and pad-number spelling without requiring
+/// unique pad numbers or publication readiness.
+fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, CheckError> {
+    let malformed = |error: serde_json::Error| CheckError::Malformed { file: path.into(), reason: error.to_string() };
+    let header: Header = serde_json::from_str(text).map_err(malformed)?;
+    if !crate::board::definition::FORMATS.contains(&header.format.as_str()) {
+        return Err(CheckError::UnsupportedFormat { file: path.into(), format: header.format });
+    }
+    let definition: FootprintDefinition = serde_json::from_str(text).map_err(malformed)?;
+    if definition.validate_format().is_err() {
+        return Err(CheckError::UnsupportedFormat { file: path.into(), format: definition.format });
+    }
+    if !definition.has_valid_identity() {
+        return Err(CheckError::Malformed { file: path.into(), reason: "invalid footprint identity".into() });
+    }
+    // Leave oversized footprints to the existing capture limit instead of scanning their pads.
+    if definition.pads.len() <= MAX_PADS
+        && let Some(index) = definition.pads.iter().position(|pad| crate::schematic::PinNumber::new(&pad.number).is_none())
+    {
+        return Err(CheckError::Malformed { file: path.into(), reason: format!("invalid footprint pad number at pads[{index}].number") });
+    }
+    Ok(definition)
+}
+
+/// Decode a transported part with native format and header checks but without strict package-map validation.
+fn decode_part(path: &str, text: &str) -> Result<PartDefinition, CheckError> {
+    let malformed = |error: serde_json::Error| CheckError::Malformed { file: path.into(), reason: error.to_string() };
+    let header: Header = serde_json::from_str(text).map_err(malformed)?;
+    if PartDefinition::supported_format(&header.format).is_none() {
+        return Err(CheckError::UnsupportedFormat { file: path.into(), format: header.format });
+    }
+    let part: PartDefinition = serde_json::from_str(text).map_err(malformed)?;
+    validate_part_format(path, &part)?;
+    part.validate_header().map_err(|reason| CheckError::Malformed { file: path.into(), reason })?;
+    Ok(part)
+}
+
+/// Preserve native content errors for transported definitions and typed drafts, while keeping
+/// the unsupported-format error for versions the native validator does not recognize.
+fn validate_part_format(file: &str, part: &PartDefinition) -> Result<(), CheckError> {
+    part.validate_format().map_err(|error| match error {
+        PartFormatError::Incompatible(_) if PartDefinition::supported_format(&part.format).is_none() => {
+            CheckError::UnsupportedFormat { file: file.into(), format: part.format.clone() }
+        }
+        PartFormatError::Incompatible(reason) | PartFormatError::InvalidContent(reason) => CheckError::Malformed { file: file.into(), reason },
+    })
+}
+
+/// Keep every pad in authored order and number its same-number occurrences.
+fn capture_footprint<'a>(
+    reference: Reference,
+    source: CaptureSource,
+    pads: impl Iterator<Item = (u64, &'a RectPad)>,
+    work: &mut Budget,
+) -> Result<FootprintCapture, CheckError> {
+    work.charge(128)?;
+    work.reference(&reference)?;
+    work.source(&source)?;
+    let mut ordinals: BTreeMap<&str, u16> = BTreeMap::new();
+    let mut occurrences = Vec::new();
+    for (index, pad) in pads {
+        if occurrences.len() == MAX_PADS {
+            let what = format!("Pads of footprint {}/{} revision {}", reference.library, reference.id, reference.revision);
+            return Err(CheckError::TooLarge { what, limit: MAX_PADS });
+        }
+        work.charge(256)?;
+        work.text(&pad.number)?;
+        let ordinal = ordinals.entry(pad.number.as_str()).or_insert(0);
+        *ordinal = ordinal.saturating_add(1);
+        occurrences.push(PadOccurrence { index, ordinal: *ordinal, number: pad.number.clone(), pad: pad.clone() });
+    }
+    Ok(FootprintCapture { reference, source, pads: occurrences })
+}
+
+/// Capture the pads of a footprint authoring draft. Non-plated holes are not pads.
+fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, CheckError> {
+    if item.kind != Kind::Footprint {
+        return Err(CheckError::Malformed { file: "item".into(), reason: "Only footprint drafts carry pad occurrences".into() });
+    }
+    work.charge(item.objects.len())?;
+    work.text(&item.library)?;
+    work.text(&item.id)?;
+    let pads = item.objects.iter().filter_map(|(id, primitive)| match primitive {
+        Primitive::Pad { pad } => Some((*id, pad)),
+        _ => None,
+    });
+    capture_footprint(Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision }, CaptureSource::Draft, pads, work)
+}
+
+/// Refuse an oversized package, and charge all map entries before copying the map. Repeated
+/// assignments count toward aggregate work even if they add no distinct pad to the set.
+fn bounded_package(part: &Reference, name: &str, package: &Package, work: &mut Budget) -> Result<(), CheckError> {
+    let what = || format!("Package {name} of part {}/{} revision {}", part.library, part.id, part.revision);
+    if package.mapping.len() > MAX_PACKAGE_TERMINALS {
+        return Err(CheckError::TooLarge { what: what(), limit: MAX_PACKAGE_TERMINALS });
+    }
+    if package.unconnected_pads.len() > MAX_PADS || package.mapping.values().any(|pads| pads.len() > MAX_PADS) {
+        return Err(CheckError::TooLarge { what: what(), limit: MAX_PADS });
+    }
+    for terminal in package.mapping.keys() {
+        work.charge(64)?;
+        work.text(terminal)?;
+    }
+    let mut distinct_pads = BTreeSet::new();
+    for pad in package.mapping.values().flatten().chain(&package.unconnected_pads) {
+        work.text(pad)?;
+        if distinct_pads.insert(pad.as_str()) && distinct_pads.len() > MAX_PADS {
+            return Err(CheckError::TooLarge { what: what(), limit: MAX_PADS });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse assignments that cannot belong to this package. Missing real terminals and
+/// missing or repeated pads still reach the checker as findings.
+fn validate_package_assignments(package: &PackageCapture, has_symbol: bool, terminals: &BTreeSet<&str>, file: &str) -> Result<(), CheckError> {
+    let name = &package.package;
+    let malformed = |reason| CheckError::Malformed { file: file.into(), reason };
+    if !has_symbol && (!package.mapping.is_empty() || !package.unconnected_pads.is_empty()) {
+        return Err(malformed(format!("Package {name:?} has a mapping or unconnected pads but the part has no symbol.")));
+    }
+    if let Some(terminal) = package.mapping.keys().find(|terminal| !terminals.contains(terminal)) {
+        return Err(malformed(format!("Package {name:?} maps unknown symbol terminal {terminal:?}.")));
+    }
+    Ok(())
+}
+
+/// Only data needed by the checker survives the decode of each native part document.
+struct CapturedPart {
+    source: Arc<CaptureSource>,
+    symbol: Option<Arc<Reference>>,
+    packages: Vec<PackageCapture>,
+}
+
+impl CapturedPart {
+    /// Charge package limits and pack assignments before dropping the native part map.
+    fn new(part: &PartDefinition, source: CaptureSource, work: &mut Budget) -> Result<Self, CheckError> {
+        let reference = Arc::new(part.reference());
+        let source = Arc::new(source);
+        work.reference(&reference)?;
+        work.source(&source)?;
+        if part.packages.len() > MAX_PACKAGES {
+            let what = format!("Packages of part {}/{} revision {}", reference.library, reference.id, reference.revision);
+            return Err(CheckError::TooLarge { what, limit: MAX_PACKAGES });
+        }
+        let symbol = part.symbol.clone().map(Arc::new);
+        let empty_terminals = Arc::default();
+        let mut packages = Vec::with_capacity(part.packages.len());
+        for (name, package) in &part.packages {
+            work.charge(256)?;
+            work.text(name)?;
+            work.reference(&package.footprint)?;
+            bounded_package(&reference, name, package, work)?;
+            packages.push(PackageCapture {
+                part: Arc::clone(&reference),
+                package: name.clone(),
+                source: Arc::clone(&source),
+                symbol: symbol.clone(),
+                footprint: package.footprint.clone(),
+                mapping: TerminalMapping::from_map(&package.mapping),
+                unconnected_pads: PadLabels::from_labels(&package.unconnected_pads),
+                terminals: Arc::clone(&empty_terminals),
+            });
+        }
+        Ok(Self { source, symbol, packages })
+    }
+}
+
+impl Capture {
+    /// Capture a whole transported library: its footprints and the packages of its parts.
+    pub fn from_documents(documents: &Documents, catalog: &Catalog) -> Result<Self, CheckError> {
+        Self::new(documents, None, None, catalog)
+    }
+
+    /// Capture the pads of one footprint authoring draft.
+    pub fn from_item(item: &Item) -> Result<Self, CheckError> {
+        Self::new(&Documents::new(), Some(item), None, &Catalog::default())
+    }
+
+    /// Capture a generic part draft, resolving its references in the documents and then the catalog.
+    pub fn from_part_record(record: &Record, documents: &Documents, catalog: &Catalog) -> Result<Self, CheckError> {
+        Self::new(documents, None, Some(record), catalog)
+    }
+
+    /// Capture documents and optional drafts once. Exact references resolve in the transported
+    /// documents first and then in the catalog; an unresolved reference is an error.
+    /// Refuses the whole capture if its work exceeds the aggregate budget. Findings past the
+    /// report budget are counted, not refused.
+    pub fn new(documents: &Documents, item: Option<&Item>, record: Option<&Record>, catalog: &Catalog) -> Result<Self, CheckError> {
+        Self::new_bounded(documents, item, record, catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(MAX_REPORT_BYTES))
+    }
+
+    /// Capture the requested documents and drafts within both work and report budgets.
+    fn new_bounded(
+        documents: &Documents,
+        item: Option<&Item>,
+        record: Option<&Record>,
+        catalog: &Catalog,
+        work: &mut Budget,
+        output: &mut Budget,
+    ) -> Result<Self, CheckError> {
+        let Transported { mut footprints, mut symbols, mut parts } = Transported::read(documents, work)?;
+        let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
+        match record {
+            Some(Record::Part(part)) => {
+                validate_part_format("record", part)?;
+                parts.push(CapturedPart::new(part, CaptureSource::Draft, work)?);
+            }
+            Some(Record::Orderable(_)) => {
+                return Err(CheckError::Malformed { file: "record".into(), reason: "Only generic part drafts own package maps".into() });
+            }
+            None => {}
+        }
+        let mut packages = Vec::with_capacity(parts.iter().map(|part| part.packages.len()).sum());
+        for part in parts {
+            let terminals = resolve_symbol(&mut symbols, part.symbol.as_deref(), catalog, work)?;
+            let terminal_ids = if part.packages.iter().any(|package| !package.mapping.is_empty()) {
+                terminals.iter().map(String::as_str).collect()
+            } else {
+                BTreeSet::new()
+            };
+            let file = match part.source.as_ref() {
+                CaptureSource::Document { path } => path.as_str(),
+                _ => "record",
+            };
+            for package in part.packages {
+                validate_package_assignments(&package, part.symbol.is_some(), &terminal_ids, file)?;
+                let target = &package.footprint;
+                if let std::collections::btree_map::Entry::Vacant(entry) = footprints.entry(target.clone()) {
+                    let definition = catalog
+                        .footprint(&target.library, &target.id, target.revision)
+                        .ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: target.clone() })?;
+                    let pads = definition.pads.iter().enumerate().map(|(index, pad)| (u64::try_from(index).unwrap_or(u64::MAX), pad));
+                    let footprint = capture_footprint(target.clone(), CaptureSource::Catalog, pads, work)?;
+                    entry.insert(footprint);
+                }
+                packages.push(package);
+            }
+        }
+        let mut footprints: Vec<_> = footprints.into_values().chain(draft).collect();
+        footprints.sort_by(|a, b| (&a.reference, &a.source).cmp(&(&b.reference, &b.source)));
+        packages.sort_unstable_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
+        // Evaluation charges each package's traversal of its symbol terminals. Share the
+        // terminal list itself, including when it is serialized into the capture digest.
+        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
+        for package in &mut packages {
+            if let Some(symbol) = &package.symbol {
+                work.checkpoint()?;
+                package.terminals = symbols.get(symbol.as_ref()).cloned().unwrap_or_default();
+            }
+        }
+        let mut hash = CaptureHash { sha: Sha256::new(), work: &*work, until_checkpoint: 0 };
+        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages));
+        work.checkpoint()?;
+        encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
+        let digest = format!("{:x}", hash.sha.finalize());
+        Ok(Self { footprints, packages, digest, findings, omitted })
+    }
+
+    /// Captured footprints sorted by exact reference and source.
+    pub fn footprints(&self) -> &[FootprintCapture] {
+        &self.footprints
+    }
+    /// Captured packages sorted by part, package and source.
+    pub fn packages(&self) -> &[PackageCapture] {
+        &self.packages
+    }
+    /// SHA-256 of the canonical capture.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+/// Stream the original compact canonical JSON into SHA-256, without a second capture-sized buffer.
+struct CaptureHash<'a> {
+    sha: Sha256,
+    work: &'a Budget,
+    until_checkpoint: usize,
+}
+
+impl std::io::Write for CaptureHash<'_> {
+    /// Check cancellation between chunks of the canonical capture, not for each JSON token.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() >= self.until_checkpoint {
+            self.work.checkpoint().map_err(|error| std::io::Error::other(error.to_string()))?;
+            self.until_checkpoint = 4096;
+        }
+        self.until_checkpoint = self.until_checkpoint.saturating_sub(bytes.len());
+        self.sha.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Index a footprint once, retaining authored order within each pad number.
+fn by_number<'a>(pads: &'a [PadOccurrence], work: &mut Budget) -> Result<BTreeMap<&'a str, Vec<PadOccurrenceRef>>, CheckError> {
+    let mut groups: BTreeMap<&str, Vec<PadOccurrenceRef>> = BTreeMap::new();
+    for pad in pads {
+        work.text(&pad.number)?;
+        groups.entry(pad.number.as_str()).or_default().push(PadOccurrenceRef { index: pad.index, ordinal: pad.ordinal });
+    }
+    Ok(groups)
+}
+
+/// The one checker with the built-in rules at the edit stage and their default severities.
+pub fn check(capture: &Capture) -> Report {
+    report(capture, RULES, Stage::Edit)
+}
+
+/// The one checker, run by the `library.check` command with its stage and severity overrides;
+/// `rules` is the registered rule set, normally [`RULES`]. Publication does not consult the
+/// report, so an override changes only this report, never what publication validates.
+///
+/// # Errors
+/// Refuses a rule set with a repeated identity, an override of an unknown rule, or one below a
+/// required rule's floor.
+pub fn check_with(capture: &Capture, options: &Options, rules: &[Rule]) -> Result<Report, CheckError> {
+    let rules = options.resolve(rules)?;
+    Ok(report(capture, &rules, options.stage))
+}
+
+/// Keep the findings of rules that run at `stage`, give each its rule's severity and count them,
+/// together with the findings counted but not listed. A rule missing from `rules` reports nothing.
+fn report(capture: &Capture, rules: &[Rule], stage: Stage) -> Report {
+    let ran = |id: RuleId| rules.iter().find(|rule| rule.id == id && rule.stages.contains(&stage));
+    let mut tally = Tally::default();
+    for rule in rules.iter().filter(|rule| rule.stages.contains(&stage)) {
+        tally.totals.entry(rule.id).or_insert(0);
+    }
+    let findings = capture
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let rule = ran(finding.rule)?;
+            tally.add(rule, 1);
+            Some(Finding { severity: rule.severity, ..finding.clone() })
+        })
+        .collect();
+    let mut omitted = 0usize;
+    for (&id, &count) in &capture.omitted {
+        if let Some(rule) = ran(id) {
+            tally.add(rule, count);
+            omitted = omitted.saturating_add(count);
+        }
+    }
+    let Tally { counts, blocks_publish, totals } = tally;
+    Report { capture_digest: capture.digest.clone(), stage, findings, counts, blocks_publish, truncated: omitted > 0, omitted, totals }
+}
+
+/// Findings per severity and per rule, listed or not.
+#[derive(Default)]
+struct Tally {
+    counts: Counts,
+    blocks_publish: bool,
+    totals: BTreeMap<RuleId, usize>,
+}
+
+impl Tally {
+    fn add(&mut self, rule: &Rule, count: usize) {
+        let severity = match rule.severity {
+            Severity::Error => &mut self.counts.error,
+            Severity::Warning => &mut self.counts.warning,
+            Severity::Info => &mut self.counts.info,
+        };
+        *severity = severity.saturating_add(count);
+        let total = self.totals.entry(rule.id).or_insert(0);
+        *total = total.saturating_add(count);
+        self.blocks_publish |= count > 0 && rule.severity == Severity::Error && rule.stages.contains(&Stage::Publish);
+    }
+}
+
+/// Every built-in rule's listed findings, sorted by rule, subject and first occurrence.
+#[cfg(test)]
+fn evaluate(
+    footprints: &[FootprintCapture],
+    packages: &[PackageCapture],
+    work: &mut Budget,
+    output: &mut Budget,
+) -> Result<Vec<Finding>, CheckError> {
+    evaluate_with_symbols(footprints, packages, None, work, output).map(|(findings, _)| findings)
+}
+
+/// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
+/// charge each package's traversal before checking those terminals. Return the findings that
+/// fit the report budget, in report order, and a count per rule of the rest.
+fn evaluate_with_symbols(
+    footprints: &[FootprintCapture],
+    packages: &[PackageCapture],
+    symbols: Option<&BTreeMap<Reference, Arc<[String]>>>,
+    work: &mut Budget,
+    output: &mut Budget,
+) -> Result<(Vec<Finding>, BTreeMap<RuleId, usize>), CheckError> {
+    let mut listing = Listing::new(output)?;
+    let mut published = BTreeMap::new();
+    for footprint in footprints {
+        work.checkpoint()?;
+        let groups = by_number(&footprint.pads, work)?;
+        for (&number, occurrences) in groups.iter().filter(|(_, occurrences)| occurrences.len() > 1) {
+            let bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, number, occurrences.len());
+            let key = SubjectKey::Pad { footprint: &footprint.reference, number, source: &footprint.source };
+            listing.offer(RuleId::PadNumberRepeated, key, occurrences.first(), bytes, || {
+                let subject = Subject::Pad { footprint: footprint.reference.clone(), number: number.into(), source: footprint.source.clone() };
+                Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone())
+            })?;
+        }
+        // Package maps name published footprints, so a draft never stands in for one.
+        if footprint.source != CaptureSource::Draft {
+            published.insert(&footprint.reference, groups);
+        }
+    }
+    let symbol_terminals: BTreeMap<&Reference, BTreeSet<&str>> = symbols
+        .map(|map| map.iter().map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).collect())).collect())
+        .unwrap_or_default();
+    // Charge each package for traversing the shared list, including hashing its canonical form.
+    let terminal_work: BTreeMap<&Reference, usize> = symbols
+        .map(|map| {
+            map.iter()
+                .map(|(reference, terminals)| (reference, terminals.iter().map(String::as_str).map(budget::text_cost).fold(0, usize::saturating_add)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let empty_terminals = BTreeSet::new();
+    for package in packages {
+        work.checkpoint()?;
+        let footprint =
+            published.get(&package.footprint).ok_or_else(|| CheckError::Unresolved { kind: "footprint", reference: package.footprint.clone() })?;
+        // Capture already charged this package's map entries and each resolved symbol; the
+        // package's traversal of its symbol terminals is charged here, before they are checked.
+        if let (Some(_), Some(symbol)) = (symbols, &package.symbol) {
+            work.charge(terminal_work.get(symbol.as_ref()).copied().unwrap_or(0))?;
+        }
+        let pad = |number: &str| Subject::PackagePad {
+            part: Reference::clone(&package.part),
+            package: package.package.clone(),
+            number: number.into(),
+            source: CaptureSource::clone(&package.source),
+        };
+        let owned_terminals: BTreeSet<&str>;
+        let terminals: &BTreeSet<&str> = match (symbols, &package.symbol) {
+            (Some(_), Some(reference)) => symbol_terminals.get(reference.as_ref()).unwrap_or(&empty_terminals),
+            (Some(_), None) => &empty_terminals,
+            (None, _) => {
+                owned_terminals = package.terminals.iter().map(String::as_str).collect();
+                &owned_terminals
+            }
+        };
+        for &terminal in terminals {
+            work.checkpoint()?;
+            let mapped = package.mapping.count(terminal);
+            if mapped == 0 {
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), terminal, 0);
+                let key = SubjectKey::Terminal { part: &package.part, package: &package.package, terminal, source: &package.source };
+                listing.offer(RuleId::PackageTerminalUnmapped, key, None, bytes, || {
+                    let subject = Subject::Terminal {
+                        part: Reference::clone(&package.part),
+                        package: package.package.clone(),
+                        terminal: terminal.into(),
+                        source: CaptureSource::clone(&package.source),
+                    };
+                    Finding::new(RuleId::PackageTerminalUnmapped, subject, mapped, Vec::new())
+                })?;
+            }
+        }
+        let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
+        for number in package.mapping.pads().chain(package.unconnected_pads.iter()) {
+            work.checkpoint()?;
+            *assigned.entry(number).or_default() += 1;
+        }
+        if package.symbol.is_some() {
+            for (number, occurrences) in footprint {
+                // Symbol-backed packages still evaluate each distinct pad's coverage.
+                work.text(number)?;
+                if !assigned.contains_key(number) {
+                    let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, occurrences.len());
+                    listing.offer(RuleId::PackagePadUnaccounted, package_pad(package, number), occurrences.first(), bytes, || {
+                        Finding::new(RuleId::PackagePadUnaccounted, pad(number), 0, occurrences.clone())
+                    })?;
+                }
+            }
+        }
+        for (number, count) in &assigned {
+            work.checkpoint()?;
+            let occurrences = footprint.get(number).map_or(&[][..], Vec::as_slice);
+            if occurrences.is_empty() {
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, 0);
+                listing.offer(RuleId::PackagePadNotInFootprint, package_pad(package, number), None, bytes, || {
+                    Finding::new(RuleId::PackagePadNotInFootprint, pad(number), 0, Vec::new())
+                })?;
+            }
+            if *count > 1 {
+                let bytes = Budget::finding_bytes(&package.part, &package.source, Some(&package.package), number, occurrences.len());
+                listing.offer(RuleId::PackagePadRepeated, package_pad(package, number), occurrences.first(), bytes, || {
+                    Finding::new(RuleId::PackagePadRepeated, pad(number), *count, occurrences.to_vec())
+                })?;
+            }
+        }
+    }
+    Ok(listing.finish())
+}
+
+/// The report-order key of a package pad subject, borrowed from the package.
+fn package_pad<'a>(package: &'a PackageCapture, number: &'a str) -> SubjectKey<'a> {
+    SubjectKey::PackagePad { part: &package.part, package: &package.package, number, source: &package.source }
+}
+
+/// Immutable catalog snapshot used to run the command off the editor thread.
+pub struct Job(Arc<Catalog>);
+
+impl Job {
+    pub(super) fn new(catalog: Arc<Catalog>) -> Self {
+        Self(catalog)
+    }
+
+    /// Validate and run the same read-only command as headless execution, with cooperative cancellation.
+    pub fn run(self, params: &Value, cancel: Arc<AtomicBool>) -> Result<Value, CommandError> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CommandError::Unavailable(CheckError::Cancelled.to_string()));
+        }
+        let command = crate::command(CHECK).ok_or_else(|| CommandError::Unknown(CHECK.into()))?;
+        crate::check_params(command, params)?;
+        execute(params, &self.0, Some(cancel))
+    }
+}
+
+/// Distinguish an aborted worker from a refusal caused by the request's data.
+fn command_failure<T>(result: Result<T, CheckError>) -> Result<T, CommandError> {
+    result.map_err(|error| match error {
+        CheckError::Cancelled => CommandError::Unavailable(error.to_string()),
+        error => CommandError::InvalidParams(error.to_string()),
+    })
+}
+
+/// Decode validated `library.check` parameters, capture once and return the serialized report.
+pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<AtomicBool>>) -> Result<Value, CommandError> {
+    let invalid = |error: serde_json::Error| CommandError::InvalidParams(error.to_string());
+    let mut work = Budget::work(MAX_WORK).with_cancel(cancel.clone());
+    command_failure(work.checkpoint())?;
+    let documents = Documents::deserialize(&params["documents"]).map_err(invalid)?;
+    let item =
+        params.get("item").map(|item| Item::decode(&serde_json::to_vec(item).map_err(invalid)?).map_err(CommandError::InvalidParams)).transpose()?;
+    let record = params.get("record").map(Record::deserialize).transpose().map_err(invalid)?;
+    let options = Options {
+        stage: params.get("stage").map(Stage::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
+        severity: params.get("severity").map(BTreeMap::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
+    };
+    let mut output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
+    let capture = command_failure(Capture::new_bounded(&documents, item.as_ref(), record.as_ref(), catalog, &mut work, &mut output))?;
+    let report = command_failure(check_with(&capture, &options, RULES))?;
+    serde_json::to_value(report).map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests;

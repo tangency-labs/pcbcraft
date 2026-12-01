@@ -197,7 +197,8 @@ impl PcbApp {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
-        let nets_selected = crate::net_appearance::has_net_selection(&self.views.active.schematic.selection);
+        let nets_selected =
+            crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {
             self.views.active.schematic.properties.wire_appearance = None;
         }

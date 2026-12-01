@@ -214,9 +214,17 @@ impl GraphBuilder {
                     }
                     1 => {
                         if let Some(label) = sheet.net_labels.get(self.item_index) {
-                            let anchor =
-                                Anchor { kind: AnchorKind::Label, project: project.id, scope, occurrence, object: label.id, terminal: String::new() };
-                            self.add_anchor(graph, sheet_id, WireEndpoint::NetLabel(label.id), anchor, Some(&label.name))?;
+                            if label.style.contact() {
+                                let anchor = Anchor {
+                                    kind: AnchorKind::Label,
+                                    project: project.id,
+                                    scope,
+                                    occurrence,
+                                    object: label.id,
+                                    terminal: String::new(),
+                                };
+                                self.add_anchor(graph, sheet_id, WireEndpoint::NetLabel(label.id), anchor, Some(&label.name))?;
+                            }
                             self.item_index += 1;
                         } else {
                             self.item_index = 0;

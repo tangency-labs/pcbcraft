@@ -995,4 +995,23 @@ mod tests {
             assert_eq!(encode_documents(crate::open(&archive).unwrap()).unwrap(), encode_documents(project).unwrap());
         }
     }
+
+    /// An unrecognized top-level `library/<doc>.json` document in a project folder is refused on
+    /// load, open and read-only preview, naming its path.
+    #[test]
+    fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("board");
+        let documents = pinning("workshop", "resistor");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("library")).unwrap();
+        fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+        let expected = "library/future-advisory.json: unexpected project file";
+        assert_eq!(load(&root).err().as_deref(), Some(expected));
+        assert_eq!(load_with_upgrade(&root).err().as_deref(), Some(expected));
+        assert_eq!(crate::open(&root).err().as_deref(), Some(expected));
+        assert_eq!(crate::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+        assert_eq!(crate::preview(&root).err().as_deref(), Some(expected));
+    }
 }

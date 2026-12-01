@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::{
     Project, SheetTarget,
     library_graphics::{Fill, Geometry, Graphic},
+    net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
@@ -341,6 +342,13 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             let (dx, dy) = place(x, y, (label.rotation / 90) as u8, false);
             add(label.at, dx, dy)
         };
+        if label.style == Style::Bus {
+            // The canvas glyph in tenths of a grid step: a heavy stub along the label's direction
+            // and a short width slash across it. The name sits above it like a local label's.
+            let unit = GRID_NM / 10;
+            page.path([pose(0, 0), pose(20 * unit, 0)], 3 * STROKE_NM, false, Fill::None);
+            page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
+        }
         let shown = if layout.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);

@@ -35,7 +35,7 @@ are runtime workspaces excluded from saved project arrangements.
 
 **Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
-`categories/`, `parts/`, `manufacturer-parts/` and `models/` directories. A
+`categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
 holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
@@ -305,6 +305,47 @@ and changed package maps are not adopted by these commands. A conflict, unresolv
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
+## Lifecycle assertions
+
+A publisher may supply separate `lifecycle-assertions/*.json` documents in a
+native source folder or bundle. [Schema](../schemas/lifecycle-v1.schema.json) format
+`pcbcraft-lifecycle-assertion/1` records have
+required fields `format`, `address`, `target`, `scheme`, `state`, `reason` and
+`provenance`. `address` and `scheme` each contain `library`, `id` and a positive
+`revision`; `target` adds the native item `kind`. The assertion and target must
+belong to the publishing library. `state` is a stable lowercase ID, `reason` is a
+nonempty single-line trimmed note of up to 4,096 characters (no control
+characters), and `provenance` contains `publisher` (up to 256 characters)
+without a personal registration or path. No fields accept null or unknown keys.
+The payload, not the filename, defines the exact address. Publish a new assertion
+revision to change a state; reusing an address for different content is a conflict,
+even across source registrations. A refresh that omits a revision stops serving
+that copy but retains its content for conflict checks until the registration is
+removed.
+The transfer packager and bundled-library embedding include this directory, and
+`scripts/check-library-schemas.py` validates its records.
+
+- `library.lifecycle_assertion` reads an exact `library`, `assertion` and
+  `assertion_revision` from loaded sources and returns its content `digest`.
+- `project.adopt_lifecycle` takes those fields, `digest` and `expected_revision`.
+  Optionally pass `dry_run: true` for the before/after report without editing, or
+  `policy` to supply a project mapping for that exact scheme revision. The policy
+  has a `scheme` reference and one to 64 `states` with their stable `id`, display
+  `label` and explicit `disposition`. Adoption or a policy change is one Undo step;
+  reselecting the same pin and policy leaves history unchanged.
+- `project.inspect_lifecycle` reads adopted assertions and project policy,
+  including offline. Only `pcbcraft/lifecycle` revision 1 has a default policy:
+  draft, released, deprecated and obsolete. Other schemes and unmapped state IDs
+  remain unknown until explicitly mapped; labels do not determine release status.
+
+These are shared engine commands accessible through MCP. A
+[read-only session](../mcp.md) runs the lookup and inspection; adoption returns
+`out_of_scope` there. There is no dedicated
+lifecycle editor or publisher action in this slice. Source changes are never
+automatically adopted. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
+describes offline pins. Lifecycle metadata does not change placement eligibility
+or emit a design finding.
+
 ## Find where a revision is used
 
 With a project open, select an exact item revision in Parts Library and click
@@ -345,6 +386,150 @@ source`, false for `Update available`, and null when the loaded catalog cannot
 establish either status. This is not a compatibility or adoption decision.
 The query does not search other projects or address future model and reusable
 module records.
+
+## Check library items
+
+`library.check` explains footprint and package-map defects that strict loading,
+the editors and publication refuse. It takes transported `documents` (the same
+relative-path map as `library.load_source`), an optional footprint authoring
+`item` and an optional generic part draft `record`. It needs no open project,
+writes no file, changes no project, source registration or history, and runs in
+read-only headless MCP sessions with either `inspect` setting. Live editor MCP
+and the in-app Assistant do not offer the synchronous command.
+
+In the desktop **Parts Library**, open **Manage**, select a registered native
+folder, and choose **Check library**. The report lists the rule, exact item and
+pad or terminal, measured count and limit. Hover over a clipped row for its
+full text. The desktop reads the folder on a worker and uses the same checker
+with default options. **Cancel check** discards the result and stops between
+bounded operations; an OS file read already in progress must return first. A
+filesystem diagnostic or a source catalog change during the check produces a
+notice rather than a clean report. The action is not available in the browser,
+for built-in libraries, or for pinned project copies.
+
+Paths in the command are `library.json` or one flat `.json` file in `symbols`,
+`footprints`, `categories`, `parts`, `manufacturer-parts`, `models` or
+`lifecycle-assertions`. Leading dots,
+path separators in filenames, and control characters are not allowed. The
+schema expresses the path shape and character limits; the command also checks
+UTF-8 bytes (128 per filename and 1 MiB per file) and the 32 MiB aggregate
+input limit. The schema requires `library.json` for every nonempty `documents`
+map, including maps whose only item files are categories, manufacturer parts
+or 3D model records. The manifest binds item documents to a library identity. Use
+`"documents": {}` when checking only drafts.
+
+The check reads `library.json` and decodes footprint, symbol and part
+files structurally, so it can explain defects that strict loading rejects.
+It checks path and size limits for every file, but does not parse the contents
+of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
+`lifecycle-assertions/*.json`. A clean report does not
+validate those files; use `library.load_source` to validate the whole source.
+
+Every footprint format this build reads is accepted, including footprints with
+plated slots, opposite-side copper (`pcbcraft-footprint/8`) and per-layer pad
+stacks (`pcbcraft-footprint/9`). Format `pcbcraft-footprint/7` and later accept
+any supported mix of holes and optional orientation metadata;
+`pcbcraft-footprint/6` refuses orientation metadata, and formats 8 and 9 must
+match their authored pad-stack fields. An older format must match the authored
+holes. Part documents and
+drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
+including the format-specific rules for symbols, ratings and descriptive metadata.
+A part that uses a supported format but has invalid values, such as a description
+that is too long or a reversed supply range, reports the specific content error.
+Transported parts must also have a valid native header, including a positive
+revision; this check does not impose that requirement on draft records.
+Every authored pad is kept in its authored order, with no
+deduplication; slotted pads are pads, and non-plated holes are not. Exact symbol and footprint
+references resolve in the transported documents first and then in the loaded
+catalog. A map entry for an unknown symbol terminal is refused, as is any mapping
+or unconnected-pad list on a package without a symbol. Missing assignments for
+real terminals still produce findings. Invalid JSON, unknown fields and
+repeated keys in the files the check reads are `invalid_params` errors, never a
+clean report. Invalid assignments, an unsupported or mismatched format, an
+unresolved reference, more than 1024 pads in one footprint, or more than 64
+packages in one part or 1024 terminals or pads in one package also return
+`invalid_params`, as does any document over the 1 MiB file limit.
+
+One check also has an aggregate limit of 1,073,741,824 work units (32 work units
+per byte of the 32 MiB native source limit). Work units account for captured
+entries and text, counting every mapping occurrence and each traversal of the
+symbol terminals. A footprint is indexed by pad number once per exact capture.
+Each resolved symbol is decoded once, and its terminal list is shared by the
+packages that reference it. Symbol-backed packages also account for each distinct
+pad they check for coverage. The checker charges and packs the assignments of one
+native part at a time before releasing that part's decoded data.
+A part's identity (its reference, file path and symbol reference) is charged
+once per part, not once per package. The densest element, a mapping entry with
+one-character terminal and pad, costs 21.6 work units per byte, so a library's
+own text costs at most 22 work units per byte, about 738 million units at
+32 MiB. Any library that loads natively therefore fits in one check, including
+desktop **Check library** on a registered folder, with at least 335 million
+units left for the catalog definitions it references (roughly 900 distinct
+1,024-pad footprints). In release builds, full 32 MiB libraries used at most
+18.71 work units per byte (packages mapping each of 1,024 terminals to its own
+pad) and 6.61 with the longest IDs and file names the formats allow. On the Linux
+release fixtures, the dense mapping check added 91 MiB of peak resident memory,
+down from 1,172 MiB with the previous representation. The largest increase
+observed was 237 MiB for a fixture with 345,792 packages and long part identities.
+These measurements exclude the source text and process baseline present when the
+check begins. Exceeding the work budget, for example with a request that pulls
+thousands of large footprints from the loaded catalog or thousands of packages
+that each leave every terminal of a 1,024-pin symbol unmapped, returns
+`invalid_params` with a size error and no partial report. In MCP, you can supply
+a smaller set of documents while keeping the manifest and referenced definitions
+available to resolve exact revisions; desktop **Check library** checks the whole
+selected folder and displays that size error directly.
+
+Findings never refuse a check. A report lists findings up to an estimated
+4 MiB of compact JSON (about 1,000 bytes for an ordinary finding, so about
+4,000 findings), and always the first ones in report order, whatever order the
+documents were read in. Findings after them are counted but not listed:
+`truncated` is true, `omitted` gives their number, and `counts`, `totals` and
+`blocks_publish` still cover every finding. A registered folder of 5,000 parts
+that each leave one exposed pad unaccounted lists the first findings and counts
+all 5,000; desktop **Check library** shows those rows and how many more there
+are. In a release build that folder lists 4,039 findings and counts 961 more;
+the report is 1.9 MB, because the estimate is conservative, and the check takes
+about 0.13 seconds. Fix the listed findings and check again to see the next ones. The limit
+applies before `stage` and `severity` settings, which do not change which
+findings are listed.
+
+The result has `capture_digest`, the SHA-256 of the canonical capture, the
+`stage` that ran, `findings`, `counts` of findings per severity (`error`,
+`warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
+number of findings of each rule that ran. A report with no findings, listed or
+omitted, is clean. Findings are sorted by rule and exact
+identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
+`subject` (`kind` is `pad`, `terminal` or `package_pad`, with its exact
+footprint or part reference and a `source` whose `kind` is `document` with its
+`path`, `draft` or `catalog`),
+the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
+`measured` count, the `limit` and its `basis` in these documents.
+
+| Rule | Reports |
+| --- | --- |
+| `pad.number.repeated` | A footprint has more than one pad with the same number; one finding per number lists every occurrence. |
+| `package.terminal.unmapped` | A symbol terminal has no pad in a package map. |
+| `package.pad.unaccounted` | A package with a symbol has a footprint pad that is neither mapped nor listed as unconnected. |
+| `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
+| `package.pad.repeated` | A package assigns the same pad number more than once. |
+
+Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
+(`edit`, `publish` and `place`) and whether it is required. The five rules above
+are required errors that run at every stage. The optional `stage` parameter
+(default `edit`) runs only the rules for that stage. `blocks_publish` is true
+when a finding is an error from a rule that also runs at `publish`.
+
+The optional `severity` parameter maps rule IDs to a severity for this run, for
+example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
+rule and its allowed override values. An unknown rule or `info` for a required
+rule returns `invalid_params`; all five current rules accept `error` or
+`warning`. Overrides change only the report, never the capture digest,
+loading or publication. Rules are registered by ID; user-written rules are not
+supported yet.
+
+The check reports defects; it does not relax validation, repair a document or
+make a refused one loadable.
 
 ## Edit and publish native items
 

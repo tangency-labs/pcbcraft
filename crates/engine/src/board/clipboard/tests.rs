@@ -607,3 +607,24 @@ fn unsupported_internal_hierarchy_connections_refuse_copy_and_cut_without_loss()
     };
     assert_eq!(BoardFragment::capture(s.project().unwrap(), &flat, false).unwrap().counts().0, 2);
 }
+
+/// A bus label is no named boundary: lying over a copied footprint's dangling stub, it neither
+/// keeps that stub nor travels with the circuit. An ordinary label at the same point does both.
+#[test]
+fn circuit_copy_ignores_a_bus_label_over_a_dangling_stub() {
+    let mut s = fixture();
+    let pin = s.project().unwrap().symbols()[0].terminals()[0];
+    let start = s.project().unwrap().terminal_position(pin).unwrap();
+    let to = json!({"x_nm":start.x_nm,"y_nm":start.y_nm + 10 * GRID_NM});
+    s.apply(crate::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":s.revision()})).unwrap();
+    let copied = |s: &Session| BoardFragment::capture(s.project().unwrap(), &all(s), false).unwrap().circuits()[0].fragment.counts();
+    let pruned = copied(&s);
+    for (name, style) in [("D[0..7]", "bus"), ("STUB", "local")] {
+        let params = json!({"name":name,"style":style,"x_nm":start.x_nm,"y_nm":start.y_nm + 5 * GRID_NM,"expected_revision":s.revision()});
+        s.apply(crate::net_labels::ADD, &params).unwrap();
+        if style == "bus" {
+            assert_eq!(copied(&s), pruned, "a bus over the stub keeps nothing and is not copied");
+        }
+    }
+    assert_eq!(copied(&s), (pruned.0, pruned.1 + 1, pruned.2 + 1), "only the ordinary label keeps the stub and travels");
+}

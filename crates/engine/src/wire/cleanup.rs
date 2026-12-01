@@ -125,11 +125,13 @@ impl Obstacle {
 }
 
 /// The box a named-net label's glyph and name occupy, following the canvas layout. Without
-/// authored text a local name sits one grid above its anchor and reads horizontally away
-/// from it; a global flag extends from its anchor along the label's rotation. An authored
-/// name is placed on its own alignment and rotation instead, so it can reach back past the
-/// anchor; a global flag keeps its default outline and the box also covers such a name. A
-/// hidden name is not drawn: a local label then has no box, a global one only its flag.
+/// authored text a local or bus name sits one grid above its anchor and reads horizontally away
+/// from it; a bus stub and width slash extend two grid steps along the label's rotation, and a
+/// global flag extends from its anchor along the label's rotation. An authored name is placed on
+/// its own alignment and rotation instead, so it can reach back past the anchor; a bus stub or
+/// global flag keeps its default outline and the box also covers such a name. A hidden name is
+/// not drawn: a local label then has no box, a bus label keeps its stub and a global one only
+/// its flag.
 fn label_box(label: &Label) -> Option<Obstacle> {
     // shortcut: the name width is estimated at 0.6 of the text height per character and an
     // authored text offset is ignored; use real metrics once the engine owns text layout.
@@ -153,14 +155,19 @@ fn label_box(label: &Label) -> Option<Obstacle> {
     };
     let width = wide(GRID_NM, 0);
     let hidden = label.text.as_ref().is_some_and(|text| !text.visible);
+    let local_name = || {
+        let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
+        authored((x, y)).unwrap_or_else(|| {
+            let reach = if label.rotation == 180 { -width } else { width };
+            Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
+        })
+    };
     match label.style {
         Style::Local if hidden => None,
-        Style::Local => {
-            let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-            Some(authored((x, y)).unwrap_or_else(|| {
-                let reach = if label.rotation == 180 { -width } else { width };
-                Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
-            }))
+        Style::Local => Some(local_name()),
+        Style::Bus => {
+            let stub = Obstacle::new(at(turn(0, -GRID_NM * 4 / 10)), at(turn(GRID_NM * 2, GRID_NM * 4 / 10)));
+            Some(if hidden { stub } else { stub.union(local_name()) })
         }
         Style::Global => {
             let flag = Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10)));
@@ -242,8 +249,9 @@ struct Scene {
     /// Pins and hierarchy anchors without a named-net contact: a route may end on one but
     /// never pass over it.
     contacts: Vec<Point>,
-    /// Named-net label and power terminal anchors: each connects every wire leg through it,
-    /// so a wire must keep running through exactly the ones it ran through.
+    /// Single-net label and power terminal anchors: each connects every wire leg through it,
+    /// so a wire must keep running through exactly the ones it ran through. Bus labels make no
+    /// contact and are excluded here.
     anchors: Vec<Point>,
     /// The positions of `anchors`, for lookup.
     joined: BTreeSet<(i64, i64)>,
@@ -265,7 +273,13 @@ impl Scene {
             Obstacle::new(block.at, Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) }).outlined()
         });
         let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().filter_map(label_box)).collect();
-        let anchors: Vec<Point> = project.net_labels.iter().map(|label| label.at).chain(project.power_terminals().map(|(_, _, at)| at)).collect();
+        let anchors: Vec<Point> = project
+            .net_labels
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(project.power_terminals().map(|(_, _, at)| at))
+            .collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
         let contacts = project
@@ -356,9 +370,10 @@ impl Project {
     /// wire keeps its endpoints and takes the best route among its current one, a straight
     /// run, the two elbows and one-channel detours on the grid: clear of symbols, sheet
     /// symbols, labels and other wires' contacts first, then the lowest weighted cost of
-    /// crossings, bends and length. A route must run through exactly the named-net label and
+    /// crossings, bends and length. A route must run through exactly the single-net label and
     /// power terminal anchors the wire already runs through, because those connect every leg
-    /// through them. A wire with no better route keeps its drawing. Unselected
+    /// through them. Bus labels remain drawn obstacles but make no electrical contact. A wire
+    /// with no better route keeps its drawing. Unselected
     /// wires are fixed. The selection must name one to [`MAX_WIRES`] existing wires and
     /// nothing else; a selection in a region too dense to compare within the work bound is
     /// refused as a whole.

@@ -10,9 +10,17 @@ use serde_json::{Value, json};
 
 mod bulk;
 
-/// A wire selection or several net labels can address logical nets in Properties.
-pub(super) fn has_net_selection(selection: &Selection) -> bool {
-    !selection.wires.is_empty() || selection.net_labels.len() > 1
+/// A wire selection or several contact net labels can address logical nets in Properties.
+pub(super) fn has_net_selection(project: Option<&pcbcraft_engine::Project>, target: Option<DocumentTarget>, selection: &Selection) -> bool {
+    if !selection.wires.is_empty() {
+        return true;
+    }
+    if selection.net_labels.len() <= 1 {
+        return false;
+    }
+    let Some(DocumentTarget::Sheet(sheet)) = target else { return false };
+    let Some(own) = project.and_then(|project| project.for_sheet(sheet)) else { return false };
+    own.net_labels().iter().filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id())).take(2).count() > 1
 }
 
 #[derive(Debug)]
@@ -154,7 +162,7 @@ impl PcbApp {
     pub(super) fn sync_wire_appearance(&mut self) {
         let view = &mut self.views.active;
         let selection = &view.schematic.selection;
-        let Some(source) = view.input(&self.session).filter(|_| has_net_selection(selection)) else {
+        let Some(source) = view.input(&self.session).filter(|_| has_net_selection(self.session.project(), view.target(), selection)) else {
             view.schematic.properties.wire_appearance = None;
             return;
         };
@@ -169,7 +177,7 @@ impl PcbApp {
             let labels = own
                 .net_labels()
                 .iter()
-                .filter(|label| selection.net_labels.contains(&label.object_id()))
+                .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
                 .map(|label| pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id));
             let mut targets = Vec::new();
             let mut unsupported = false;
