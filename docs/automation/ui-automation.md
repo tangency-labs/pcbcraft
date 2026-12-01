@@ -51,6 +51,20 @@ inspectable but cannot be selected by name.
 `layout`. Missing or duplicate names produce errors. Identical names in separate
 windows are independent; duplicate names within one window are ambiguous.
 
+Selection filter handles use `selection_filter:VIEW_ID:KEY`. Use the view ID
+from `inspect_editor` and a key such as `tracks`, `symbols`, `all` or
+`reset`. Unavailable categories such as board `dimensions` are reported as
+disabled. Collapsing the card removes its controls from the target list.
+
+In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
+and `board_layer:VIEW_ID:LAYER_ID:visibility` toggles that layer’s visibility.
+Use the physical layer ID from board inspection, including when two layers
+have similar display names. The Layers card also publishes
+`board_layers:VIEW_ID:setup` and, when available, `board_layers:VIEW_ID:ratsnest`.
+
+See the [editor-control coverage checklist](editor-control-coverage.md) for
+the areas tracked in [#413](https://github.com/tangency-labs/pcbcraft/issues/413).
+
 ## Project a model point
 
 ```json

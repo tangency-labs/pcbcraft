@@ -1,5 +1,8 @@
 //! Board Browser, grouped Layers and contextual placement readouts.
-use crate::{PcbApp, editor_view::BoardState};
+use crate::{
+    PcbApp,
+    editor_view::{BoardState, ViewId},
+};
 use egui::{Id, Rect, Ui};
 use pcbcraft_chrome::{board, units, workspace};
 use pcbcraft_engine::board::{
@@ -79,7 +82,9 @@ impl PcbApp {
             pcbcraft_chrome::board_setup::layer_actions_height(),
             |ui| {
                 ui.horizontal(|ui| {
-                    setup_open = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled).clicked();
+                    let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                    pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                    setup_open = setup.clicked();
                     pcbcraft_chrome::controls::checkbox(ui, &mut net_names_visible, "Net names");
                     pcbcraft_chrome::controls::checkbox(ui, &mut net_colors_visible, "Net colors");
                 });
@@ -87,11 +92,12 @@ impl PcbApp {
                     show_all = pcbcraft_chrome::controls::small_button(ui, "Show all").clicked();
                     isolate = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner.clicked();
                     if target.has_accepted_connectivity() {
-                        pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                        let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                        pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
                     }
                 });
             },
-            |ui| layer_groups(ui, target, state, Id::unique((view_id, target.target)), &self.board_appearance, &mut color_pick),
+            |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
         );
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
@@ -433,10 +439,11 @@ fn layer_groups(
     ui: &mut Ui,
     board: pcbcraft_engine::board::view::BoardView<'_>,
     state: &mut BoardState,
-    id: Id,
+    view: ViewId,
     appearance: &crate::board_appearance::Appearance,
     pick: &mut Option<String>,
 ) {
+    let id = Id::unique((view, board.target));
     let current = (state.active_layer.clone(), ui.clip_rect().height().to_bits());
     let reveal = ui.ctx().data_mut(|data| {
         let key = id.with("last_active_layer");
@@ -454,7 +461,12 @@ fn layer_groups(
         let contains_active = items.iter().any(|layer| state.active_layer.as_deref() == Some(layer.id.to_string().as_str()));
         pcbcraft_chrome::controls::collapsing(ui, id.with(index), title, index <= 1, (reveal && contains_active).then_some(true), |ui| {
             for layer in items {
-                if layer_row(ui, layer, &layers, state, reveal, board, appearance) {
+                let reveal_active = reveal && state.active_layer.as_deref() == Some(layer.id.to_string().as_str());
+                let row = layer_row(ui, layer, &layers, state, board, appearance, view);
+                if reveal_active {
+                    row.response.scroll_to_me(Some(egui::Align::Center));
+                }
+                if row.icon_clicked {
                     *pick = Some(layer.id.to_string());
                 }
             }
@@ -469,18 +481,19 @@ fn layer_row(
     layer: &Layer,
     layers: &[Layer],
     state: &mut BoardState,
-    reveal: bool,
     board: pcbcraft_engine::board::view::BoardView<'_>,
     appearance: &crate::board_appearance::Appearance,
-) -> bool {
+    view: ViewId,
+) -> workspace::TreeResponse {
     let id = layer.id.to_string();
     let label = layer_name(layer, layers);
-    let mut color_clicked = false;
     ui.push_id(&id, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let visible = !state.hidden_layers.contains(&id);
-                if board::layer_visibility(ui, label, visible).clicked() {
+                let visibility = board::layer_visibility(ui, label, visible);
+                pcbcraft_chrome::automation::publish(ui, &visibility, format!("board_layer:{}:{id}:visibility", view.0));
+                if visibility.clicked() {
                     state.set_layer(&id, false, Some(!visible));
                 }
                 let active = state.active_layer.as_ref() == Some(&id);
@@ -497,15 +510,15 @@ fn layer_row(
                         selected: active,
                     },
                 );
-                if reveal && active {
-                    row.response.scroll_to_me(Some(egui::Align::Center));
-                }
-                color_clicked = row.icon_clicked;
+                pcbcraft_chrome::automation::publish(ui, &row.response, format!("board_layer:{}:{id}:activate", view.0));
                 if row.clicked {
                     state.set_layer(&id, true, None);
                 }
-            });
+                row
+            })
+            .inner
         })
-    });
-    color_clicked
+        .inner
+    })
+    .inner
 }

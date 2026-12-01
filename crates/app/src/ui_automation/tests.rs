@@ -762,3 +762,65 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
         assert_eq!(h.state().views.active.schematic.selection.single_symbol().is_some(), uncovered);
     }
 }
+
+/// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
+#[test]
+fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
+    for (width, panel_style) in [(1600., pcbcraft_chrome::workspace::PanelStyle::Floating), (820., pcbcraft_chrome::workspace::PanelStyle::Compact)] {
+        for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+            let mut h = ready();
+            h.set_size(egui::vec2(width, 950.));
+            h.state_mut().preferences.theme = theme;
+            h.state_mut().preferences.panel_style = panel_style;
+            h.state_mut().run("project.new", &json!({"create_board":true}));
+            let revision = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+            let ctx = h.ctx.clone();
+            let view = h.state().views.active.id().0;
+            h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+            h.state_mut().browser.open = false;
+            h.state_mut().views.active.filters_open = true;
+            h.run();
+            let view = h.state().views.active.id().0;
+            let bottom = h
+                .state()
+                .session
+                .project()
+                .unwrap()
+                .boards()
+                .next()
+                .unwrap()
+                .layers()
+                .into_iter()
+                .find(|layer| layer.name == "Bottom")
+                .unwrap()
+                .id
+                .to_string();
+            let before = h.state().session.inspect();
+
+            let disabled = format!("selection_filter:{view}:dimensions");
+            let tracks = format!("selection_filter:{view}:tracks");
+            let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("selection_filter:{view}:")})).unwrap();
+            assert!(
+                handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == disabled && target["enabled"] == false),
+                "{handles}"
+            );
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":disabled})).unwrap_err().contains("disabled"));
+            for name in [tracks, format!("board_layer:{view}:{bottom}:activate"), format!("board_layer:{view}:{bottom}:visibility")] {
+                let at = command(&mut h, "ui.at", json!({"window":0,"handle":name})).unwrap();
+                command(&mut h, "ui.click", json!({"window":0,"target":{"handle":name},"layout":at["layout"]})).unwrap();
+                assert_eq!(finish(&mut h)["state"], "completed");
+                h.run();
+            }
+            assert!(!h.state().views.active.filters.tracks);
+            assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+            assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+            assert_eq!(h.state().session.inspect(), before);
+
+            h.state_mut().views.active.filters_collapsed = true;
+            h.run();
+            let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("selection_filter:{view}:")})).unwrap();
+            assert_eq!(handles["handles"], json!([]));
+        }
+    }
+}
