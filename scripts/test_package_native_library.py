@@ -15,18 +15,20 @@ class PackageNativeLibraryTests(unittest.TestCase):
     """Package a small flat source folder and read back the bundle's exact document set."""
 
     def test_lifecycle_assertions_are_packaged_with_items(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "library.json").write_text('{"format":"pcbcraft-library/1"}\n')
-            for path, text in [("symbols/resistor.json", '{"symbol":1}\n'),
-                               ("lifecycle-assertions/review.r1.json", '{"assertion":1}\n')]:
-                (root / path).parent.mkdir(exist_ok=True)
-                (root / path).write_text(text)
-            bundle = json.loads(packager.bundle(root))
-            self.assertEqual(bundle["format"], "pcbcraft-library-bundle/1")
-            self.assertEqual(sorted(bundle["documents"]),
-                             ["library.json", "lifecycle-assertions/review.r1.json", "symbols/resistor.json"])
-            self.assertEqual(bundle["documents"]["lifecycle-assertions/review.r1.json"], '{"assertion":1}\n')
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                documents = {
+                    "library.json": '{"format":"pcbcraft-library/1"}' + newline,
+                    "symbols/resistor.json": '{"symbol":1}' + newline,
+                    "lifecycle-assertions/review.r1.json": '{"assertion":1}' + newline,
+                }
+                for path, text in documents.items():
+                    (root / path).parent.mkdir(exist_ok=True)
+                    (root / path).write_bytes(text.encode("utf-8"))
+                bundle = json.loads(packager.bundle(root))
+                self.assertEqual(bundle["format"], "pcbcraft-library-bundle/1")
+                self.assertEqual(bundle["documents"], documents)
 
     def test_assertion_filenames_match_native_bundle_path_limits(self):
         """Use the actual packager at the UTF-8 byte boundary and reject a hidden assertion."""
