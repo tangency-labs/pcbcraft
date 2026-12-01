@@ -1,7 +1,7 @@
 //! Read-only net-name pattern previews. A pattern only lists candidate nets for review; applying
 //! a class to the reviewed nets is an ordinary explicit `nets.set_properties` edit. Nothing
 //! pattern-based is saved, and nothing is re-derived when the project is edited or opened.
-use super::{ClassTarget, State, graph::Graph};
+use super::{Anchor, ClassTarget, Scope, State, graph::Graph};
 use crate::{
     CommandError, Project, Session,
     glob::{Glob, validate_pattern},
@@ -33,6 +33,21 @@ struct Unregistered {
     names: Vec<String>,
 }
 
+/// Deterministic tie-break key so distinct nets sharing the same authored name across sheets
+/// always appear in stable order.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum TargetSortKey<'a> {
+    Persistent(Uuid, Scope, Uuid),
+    Derived(&'a Anchor),
+}
+
+fn target_sort_key(target: &ClassTarget) -> TargetSortKey<'_> {
+    match target {
+        ClassTarget::Persistent { project, scope, net } => TargetSortKey::Persistent(*project, *scope, *net),
+        ClassTarget::Derived { anchor } => TargetSortKey::Derived(anchor),
+    }
+}
+
 impl Project {
     /// Match each current meaningful net's authored names (label, port and power names, every
     /// alias of a net that has several). Generated numbers and display names never match.
@@ -59,8 +74,8 @@ impl Project {
                 unregistered.push(Unregistered { target: ClassTarget::Derived { anchor: anchor.clone() }, names });
             }
         }
-        candidates.sort_by(|a, b| a.names.cmp(&b.names));
-        unregistered.sort_by(|a, b| a.names.cmp(&b.names));
+        candidates.sort_by(|a, b| a.names.cmp(&b.names).then_with(|| target_sort_key(&a.target).cmp(&target_sort_key(&b.target))));
+        unregistered.sort_by(|a, b| a.names.cmp(&b.names).then_with(|| target_sort_key(&a.target).cmp(&target_sort_key(&b.target))));
         Ok((candidates, unregistered))
     }
 }

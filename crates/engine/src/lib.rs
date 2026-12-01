@@ -191,6 +191,8 @@ enum ParamKind {
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
     Text,
+    /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
+    GlobPattern,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -527,6 +529,12 @@ impl ParamKind {
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
+            Self::GlobPattern => json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": glob::MAX_PATTERN_CHARS,
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            }),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
@@ -1026,6 +1034,7 @@ impl ParamKind {
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
+            Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -1076,6 +1085,7 @@ impl ParamKind {
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
             Self::Name | Self::Text => Err("must be a string"),
+            Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -3289,7 +3299,7 @@ const CATALOG: &[Command] = &[
         summary: "Preview authored net names matching a case-sensitive `*`/`?` pattern and return targets and current classes for explicit edits with nets.set_properties.",
         params: &[Param {
             name: "pattern",
-            kind: ParamKind::Text,
+            kind: ParamKind::GlobPattern,
             required: true,
             summary: "Whole-name pattern of 1–200 characters; `*` matches any run and `?` one character",
         }],

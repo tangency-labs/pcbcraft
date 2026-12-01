@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 /// The longest accepted pattern, in characters, matching the net-name limit.
 pub const MAX_PATTERN_CHARS: usize = 200;
 
+/// Bit-vector words covering every accepted pattern length (200 chars -> 201 states -> 4 words)
+/// on the stack, avoiding per-name heap allocations during preview scans.
+const STACK_WORDS: usize = (MAX_PATTERN_CHARS + 1).div_ceil(64);
+
 /// Accept 1–200 characters without control characters, so a pattern follows the name limits.
 pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
     if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS || pattern.chars().any(char::is_control) {
@@ -86,10 +90,17 @@ impl Glob {
     /// Whether the whole name matches the whole pattern.
     pub(crate) fn matches(&self, name: &str) -> bool {
         let words = self.star.len();
-        let mut active = vec![0; words];
+        let (mut active_stack, mut next_stack) = ([0u64; STACK_WORDS], [0u64; STACK_WORDS]);
+        let (mut active_heap, mut next_heap);
+        let (mut active, mut next): (&mut [u64], &mut [u64]) = if words <= STACK_WORDS {
+            (&mut active_stack[..words], &mut next_stack[..words])
+        } else {
+            active_heap = vec![0; words];
+            next_heap = vec![0; words];
+            (&mut active_heap, &mut next_heap)
+        };
         active[0] = 1;
-        self.skip_stars(&mut active);
-        let mut next = vec![0; words];
+        self.skip_stars(active);
         for c in name.chars() {
             let steps = &self.steps[self.row_of(c).unwrap_or(0) * words..][..words];
             let mut carry = 0;
@@ -100,7 +111,7 @@ impl Glob {
                 carry = step >> 63;
             }
             std::mem::swap(&mut active, &mut next);
-            self.skip_stars(&mut active);
+            self.skip_stars(active);
             if active.iter().all(|word| *word == 0) {
                 return false;
             }
@@ -178,17 +189,37 @@ mod tests {
         assert!(!glob_matches(&late, &format!("{}Y{}", "x".repeat(130), "y".repeat(60))));
         assert!(glob_matches(&"?".repeat(MAX_PATTERN_CHARS), &name));
         assert!(!glob_matches(&"?".repeat(MAX_PATTERN_CHARS), &name[1..]));
+        // Explicit 64-bit word boundary transitions: star or `?` at bit 63 and bit 64.
+        let star_63 = format!("{}*", "a".repeat(63));
+        assert!(glob_matches(&star_63, &"a".repeat(63)));
+        assert!(glob_matches(&star_63, &format!("{}xyz", "a".repeat(63))));
+        assert!(!glob_matches(&star_63, &"a".repeat(62)));
+        let star_63_tail = format!("{}*b", "a".repeat(63));
+        assert!(glob_matches(&star_63_tail, &format!("{}b", "a".repeat(63))));
+        assert!(glob_matches(&star_63_tail, &format!("{}zzz_b", "a".repeat(63))));
+        assert!(!glob_matches(&star_63_tail, &format!("{}c", "a".repeat(63))));
+        let star_64_tail = format!("{}*b", "a".repeat(64));
+        assert!(glob_matches(&star_64_tail, &format!("{}b", "a".repeat(64))));
+        assert!(glob_matches(&star_64_tail, &format!("{}zzz_b", "a".repeat(64))));
+        assert!(!glob_matches(&star_64_tail, &format!("{}b", "a".repeat(63))));
+        let q_63 = format!("{}?", "a".repeat(63));
+        assert!(glob_matches(&q_63, &format!("{}Ω", "a".repeat(63))));
+        assert!(!glob_matches(&q_63, &"a".repeat(63)));
+        let unicode_max = "é".repeat(MAX_PATTERN_CHARS);
+        assert!(glob_matches(&unicode_max, &unicode_max));
+        assert!(!glob_matches(&unicode_max, &"é".repeat(MAX_PATTERN_CHARS - 1)));
     }
 
     /// Patterns are counted in characters, not bytes, and refuse empty, overlong and control input.
     #[test]
     fn pattern_limits_count_characters_and_refuse_controls() {
-        assert!(validate_pattern("").is_err());
-        assert!(validate_pattern(&"x".repeat(MAX_PATTERN_CHARS + 1)).is_err());
-        assert!(validate_pattern(&"é".repeat(MAX_PATTERN_CHARS)).is_ok());
-        assert!(validate_pattern(&"é".repeat(MAX_PATTERN_CHARS + 1)).is_err());
+        let expected = format!("Patterns must contain 1–{MAX_PATTERN_CHARS} characters without control characters.");
+        assert_eq!(validate_pattern(""), Err(expected.clone()));
+        assert_eq!(validate_pattern(&"x".repeat(MAX_PATTERN_CHARS + 1)), Err(expected.clone()));
+        assert_eq!(validate_pattern(&"é".repeat(MAX_PATTERN_CHARS)), Ok(()));
+        assert_eq!(validate_pattern(&"é".repeat(MAX_PATTERN_CHARS + 1)), Err(expected.clone()));
         for c in (0..=0x9f).filter_map(char::from_u32).filter(|c| c.is_control()) {
-            assert!(validate_pattern(&format!("VBUS{c}")).is_err(), "{c:?}");
+            assert_eq!(validate_pattern(&format!("VBUS{c}")), Err(expected.clone()), "{c:?}");
         }
     }
 }
