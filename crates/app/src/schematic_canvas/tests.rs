@@ -39,10 +39,97 @@ fn symbol_body_fill_is_painted_behind_earlier_strokes() {
         })
         .collect();
     let [body, ink] = paths.as_slice() else { panic!("expected symbol body and ink") };
-    let expected_fill = egui::Color32::BLACK.lerp_to_gamma(Tokens::get().text, 0.18);
-    assert_ne!(expected_fill, egui::Color32::BLACK);
-    assert_eq!(body.fill, expected_fill);
+    // Background fill uses the shared symbol-body colour, not the surface under the symbol (#732).
+    assert_eq!(body.fill, Tokens::get().symbol_body);
+    assert_ne!(body.fill, egui::Color32::BLACK);
     assert!(!ink.closed);
+}
+
+/// Lettering over a Solid rectangle is painted in the ink and again in the surface colour,
+/// clipped to the rectangle, so a name that only partly overlaps the fill stays readable on
+/// both sides; lettering beside the fill keeps only the ink where it shows (#732).
+#[test]
+fn lettering_on_a_solid_fill_uses_the_surface_colour() {
+    use pcbcraft_engine::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::TextAlign,
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "OUT".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-2_540_000, -2_540_000), max: point(2_540_000, 2_540_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let (ink, surface) = (egui::Color32::WHITE, egui::Color32::from_rgb(10, 20, 30));
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    // Inside the fill, straddling its right edge, and well beside it.
+    paint_symbol(
+        &ctx.layer_painter(egui::LayerId::background()),
+        vec![solid, text(0), text(2_540_000), text(10_160_000)],
+        pos2(200., 200.),
+        20.,
+        0,
+        false,
+        Stroke::new(1., ink),
+        surface,
+    );
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    // The fill spans 160..240 on screen (two grid steps of 20 points on each side).
+    let fill = Rect::from_min_max(pos2(160., 160.), pos2(240., 240.));
+    let lettering: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) if !path.closed => match path.stroke.color {
+                egui::epaint::ColorMode::Solid(color) => Some((color, shape.clip_rect, Rect::from_points(&path.points))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let (light, dark): (Vec<&(egui::Color32, Rect, Rect)>, Vec<_>) = lettering.iter().partition(|(color, ..)| *color == surface);
+    assert!(dark.iter().all(|(color, ..)| *color == ink));
+    assert!(dark.iter().any(|(.., bounds)| bounds.min.x > fill.max.x), "lettering beside the fill keeps the ink");
+    assert!(!light.is_empty(), "lettering on the fill is repeated in the surface colour");
+    for (_, clip, _) in &light {
+        assert!(fill.expand(0.5).contains_rect(*clip), "surface-coloured lettering is clipped to the fill: {clip:?}");
+    }
+    assert!(
+        light.iter().any(|(.., bounds)| bounds.min.x < fill.max.x && bounds.max.x > fill.max.x),
+        "the straddling name is repeated and clipped, so its part on the fill turns light"
+    );
+}
+
+/// Authored lettering earlier in the drawing still appears above a later Solid circle.
+#[test]
+fn solid_circle_draws_before_earlier_lettering() {
+    use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let text = Shape::Text(origin, "IN".into(), pcbcraft_engine::schematic::TextAlign::Middle);
+    let circle =
+        Shape::Graphic(Graphic { geometry: Geometry::Circle { center: origin, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid });
+    let (ink, surface) = (egui::Color32::WHITE, egui::Color32::from_rgb(10, 20, 30));
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    paint_symbol(&ctx.layer_painter(egui::LayerId::background()), vec![text, circle], pos2(200., 200.), 20., 0, false, Stroke::new(1., ink), surface);
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    let fill = output.shapes.iter().position(|item| matches!(&item.shape, egui::Shape::Path(p) if p.closed && p.fill == ink)).unwrap();
+    let lettering = output
+        .shapes
+        .iter()
+        .position(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == surface))
+        .unwrap();
+    assert!(fill < lettering);
 }
 
 /// The rendered LED labels stay outside its strokes at every quarter turn and at

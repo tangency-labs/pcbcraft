@@ -377,10 +377,10 @@ fn off_paper_drawing_keeps_the_theme_background_and_grid() {
     }
 }
 
-/// A catalog drag paints background-filled artwork against its current surface before drop,
-/// both inside and outside paper, without editing the project.
+/// A catalog drag paints background-filled artwork in the shared symbol-body colour before
+/// drop, both inside and outside paper, without editing the project (#732).
 #[test]
-fn catalog_drag_background_follows_paper_before_drop() {
+fn catalog_drag_background_uses_the_symbol_body_before_drop() {
     use pcbcraft_engine::{
         authoring::{Item, Kind, Primitive},
         library_graphics::{Fill, Geometry, Graphic},
@@ -413,10 +413,7 @@ fn catalog_drag_background_follows_paper_before_drop() {
         egui::DragAndDrop::set_payload(&h.ctx, crate::PartDrag { placement: crate::parts_browser::Placement::new(definition.clone()), source });
         let t = pcbcraft_chrome::Tokens::get();
         let [_, max] = before.page().unwrap().corners();
-        for (point, expected) in [
-            (Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, t.schematic_paper),
-            (Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }, t.canvas),
-        ] {
+        for point in [Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }] {
             let canvas = h.get_by_label("Schematic canvas").rect();
             let screen = h.state().views.active.camera.screen(point, canvas);
             assert!(canvas.contains(screen));
@@ -424,8 +421,8 @@ fn catalog_drag_background_follows_paper_before_drop() {
             h.run();
             assert!(
                 h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                    if path.closed && path.fill == expected.lerp_to_gamma(t.text, 0.18) && egui::Rect::from_points(&path.points).contains(screen))),
-                "catalog preview fill should follow its surface before drop: dark={dark}, point={point:?}"
+                    if path.closed && path.fill == t.symbol_body && egui::Rect::from_points(&path.points).contains(screen))),
+                "catalog preview fill should be the symbol body before drop: dark={dark}, point={point:?}"
             );
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         }
