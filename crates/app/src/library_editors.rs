@@ -8,6 +8,7 @@ mod export_tests;
 mod form;
 mod io;
 pub(super) mod pin_table;
+mod pin_type_labels;
 pub(super) mod publishing;
 pub(super) mod remap;
 #[cfg(test)]
@@ -69,6 +70,8 @@ struct Document {
     courtyard_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
+    /// Symbol pins show their electrical-type labels on the canvas.
+    show_pin_types: bool,
     selected_vertex: Option<usize>,
     draft: Option<form::Draft>,
     /// Validated pin-table plan and source state staged in memory by the preview dialog for symbol
@@ -123,6 +126,12 @@ impl Editors {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn document_revision(&self, id: u64) -> Option<u64> {
         self.parts.get(&id).map(|doc| doc.session.revision()).or_else(|| self.documents.get(&id).map(|doc| doc.session.revision()))
+    }
+
+    /// Whether a definition document shows pin-type labels, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn shows_pin_types(&self, id: u64) -> Option<bool> {
+        self.documents.get(&id).map(|doc| doc.show_pin_types)
     }
     #[cfg(not(target_arch = "wasm32"))]
     /// Retain a host-confirmed destination suggestion on the owning part document.
@@ -321,6 +330,7 @@ impl Editors {
                 courtyard_requested: false,
                 details_requested: false,
                 show_courtyard: true,
+                show_pin_types: true,
                 selected_vertex: None,
                 draft: None,
                 staged_pin_table: None,

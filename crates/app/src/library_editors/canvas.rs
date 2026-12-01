@@ -462,7 +462,8 @@ impl Document {
             }
         }
     }
-    /// Navigation and panel visibility stay local to this definition, as do its grid and camera.
+    /// Navigation, panel visibility and the per-kind display toggle (Courtyard layer for footprints,
+    /// Pin types for symbols) stay local to this definition, as do its grid and camera.
     pub(super) fn view_tools(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon as Icon};
         let mut entries = vec![
@@ -472,6 +473,8 @@ impl Document {
         ];
         if self.session.snapshot().kind == Kind::Footprint {
             entries.push((Icon::Rectangle, "Courtyard layer", "Courtyard layer", self.show_courtyard));
+        } else {
+            entries.push((Icon::Pin, "Pin types", "Pin types", self.show_pin_types));
         }
         let tools: Vec<_> = entries
             .into_iter()
@@ -490,7 +493,8 @@ impl Document {
                 0 => self.camera.request_fit(),
                 1 => self.collapsed[0] ^= true,
                 2 => self.collapsed[1] ^= true,
-                _ => self.set_show_courtyard(!self.show_courtyard),
+                _ if self.session.snapshot().kind == Kind::Footprint => self.set_show_courtyard(!self.show_courtyard),
+                _ => self.show_pin_types ^= true,
             }
         }
         workspace::ribbon_separator(ui);
@@ -1270,6 +1274,9 @@ impl Document {
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
         paint_shown_primitives(&painter, &shown, &self.camera, area);
+        if item.kind == Kind::Symbol && self.show_pin_types {
+            paint_pin_type_labels(&painter, &shown, &self.camera, area);
+        }
         for (id, primitive, _) in &shown {
             let vertices = match id {
                 Some(id) => self.selected == Some(*id) && resized_in_place != Some(*id) && !is_courtyard(primitive),
@@ -1429,6 +1436,27 @@ fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primi
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
         paint(painter, primitive, camera, area, *selected, &fills);
+    }
+}
+
+/// Write each shown pin's electrical type beyond its connection point, scaled with the pin
+/// numbers. Pins without a native lead have no direction to follow and are skipped, as are
+/// labels too small to read at the current zoom.
+fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+    let color = Tokens::get().accent;
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    for (_, primitive, _) in shown {
+        let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
+        let font_size = appearance.number_height_nm as f32 * scale * pin_type_labels::HEIGHT_FRACTION;
+        if font_size < pin_type_labels::MIN_FONT_SIZE {
+            continue;
+        }
+        let text = pcbcraft_engine::authoring::pin_table::electrical_type_label(*electrical_type);
+        let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(font_size), color);
+        let connection = camera.screen(*at, area);
+        if let Some((pos, angle)) = pin_type_labels::layout(connection, camera.screen(appearance.end(*at), area), galley.size()) {
+            painter.add(egui::epaint::TextShape::new(pos, galley, color).with_angle(angle));
+        }
     }
 }
 
@@ -1863,6 +1891,41 @@ mod tests {
         let mut out = Vec::new();
         h.output().shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut out));
         out
+    }
+
+    /// An Input pin is labelled "Input" in the accent colour on the canvas, and the View ribbon's
+    /// Pin types hides the label without changing the symbol.
+    #[test]
+    fn input_pin_shows_a_type_label_until_pin_types_is_switched_off() {
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let (pin, primitive) = app.library_editors.documents[&id]
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
+            .unwrap();
+        let Primitive::Pin { number, name, alternates, at, appearance, .. } = primitive else { panic!("pin expected") };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
+        let revision = app.library_editors.documents[&id].session.revision();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let accent = Tokens::get().accent;
+        let labels = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+            painted(h)
+                .iter()
+                .filter(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Input" && text.fallback_color == accent))
+                .count()
+        };
+        crate::tests::click_tab(&mut h, "View");
+        assert_eq!(labels(&h), 1, "the Input pin is labelled");
+        crate::tests::click(&mut h, "Pin types");
+        assert_eq!(labels(&h), 0, "Pin types hides the label");
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision, "a view setting, not an edit");
     }
 
     /// A closed path filled with the symbol ink, as `Fill::Solid` paints it.

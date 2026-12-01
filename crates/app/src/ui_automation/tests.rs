@@ -1698,6 +1698,24 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// The Symbol Editor's Pin types view toggle is a named target that switches the labels.
+#[test]
+fn named_pin_types_toggle_switches_the_labels() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true), "labels start shown");
+    click_handle(&mut h, "tab:View");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:View:Pin types"})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 1, "{handles}");
+    click_handle(&mut h, "toolbar:View:Pin types");
+    assert_eq!(h.state().library_editors.shows_pin_types(document), Some(false));
+    click_handle(&mut h, "toolbar:View:Pin types");
+    assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
+}
+
 /// Assignment searches and picks a pinned footprint before committing the draft.
 #[test]
 fn named_footprint_assignment_selects_a_pinned_revision() {
