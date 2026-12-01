@@ -7,6 +7,7 @@ pub(super) mod editing;
 mod export_tests;
 mod form;
 mod io;
+pub(super) mod pin_list;
 pub(super) mod pin_table;
 mod pin_type_labels;
 pub(super) mod publishing;
@@ -827,6 +828,7 @@ impl PcbApp {
             Copy,
             Remap,
             PinTable,
+            PinList,
             Undo,
             Redo,
             Focus(u64),
@@ -876,6 +878,9 @@ impl PcbApp {
                 });
                 menu::library(ui, |ui| {
                     if self.library_editors.active_kind() == Some(Kind::Symbol) {
+                        if pcbcraft_chrome::MenuItem::new("Pin table…").named("definition_library:pin_list").enabled(can_save).show(ui) {
+                            intents.borrow_mut().push(Intent::PinList);
+                        }
                         if pcbcraft_chrome::MenuItem::new("Preview pin table…").named("definition_library:pin_table").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::PinTable);
                         }
@@ -957,6 +962,7 @@ impl PcbApp {
                 Intent::Copy => active.ok_or("No active library item.".into()).and_then(|id| self.copy_library_document(&ctx, id)),
                 Intent::Remap => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_remap(id)),
                 Intent::PinTable => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_table(id)),
+                Intent::PinList => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_list(id)),
                 Intent::Save(export) => active.ok_or("No active library item.".into()).and_then(|id| self.library_editors.save(&ctx, id, export)),
                 // Undo earlier in this frame may have made Redo available. An empty history stays silent.
                 Intent::Redo if !active.and_then(|id| self.library_editors.documents.get(&id)).is_some_and(|doc| doc.session.can_redo()) => Ok(()),
@@ -1084,7 +1090,7 @@ impl PcbApp {
                         (ToolIcon::Shared("copy"), "Edit copy", "Edit under a new item identity", can_save),
                         (ToolIcon::Sheet, "Save copy", "Save unfinished draft; does not publish to the catalog", can_save),
                         (ToolIcon::Sheet, "Export", "Export native definition", can_save),
-                        (ToolIcon::Sheet, "Pin table", "Preview and validate a CSV or TSV pin table", can_save && kind == Kind::Symbol),
+                        (ToolIcon::Sheet, "Pin table", "Review and edit the symbol's pins in a table", can_save && kind == Kind::Symbol),
                     ]
                     .map(|(icon, label, description, enabled)| RibbonTool {
                         icon,
@@ -1129,7 +1135,7 @@ impl PcbApp {
                 1 => self.open_library_picker(ui.ctx()).err(),
                 2 => self.begin_library_publish(id).err(),
                 3 => self.copy_library_document(ui.ctx(), id).err(),
-                6 => self.begin_library_pin_table(id).err(),
+                6 => self.begin_library_pin_list(id).err(),
                 _ => self.library_editors.save(ui.ctx(), id, action == 5).err(),
             };
         }

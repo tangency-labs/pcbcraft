@@ -15631,6 +15631,7 @@
                   "insert",
                   "replace",
                   "replace_many",
+                  "edit_pins",
                   "delete",
                   "transform",
                   "duplicate",

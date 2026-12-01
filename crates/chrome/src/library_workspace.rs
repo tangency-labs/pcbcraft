@@ -386,6 +386,116 @@ pub fn sortable_table(
     clicked
 }
 
+/// The fixed layout of an [`edit_table`].
+pub struct EditTable<'a> {
+    /// Stable widget ID of the table and its scroll area.
+    pub id: &'a str,
+    /// Each column's heading and minimum width.
+    pub headers: &'a [(&'a str, f32)],
+    /// Maximum height of the scrolling rows.
+    pub height: f32,
+    /// Label of the add row under the last row.
+    pub add_label: &'a str,
+}
+
+/// What an [`edit_table`] reports after a frame.
+#[derive(Debug, Default)]
+pub struct EditTableOutput {
+    /// A heading click changed the sort; the host reorders its rows now.
+    pub sorted: bool,
+    /// The add row was clicked.
+    pub added: bool,
+    /// The display index of a row whose delete control was clicked.
+    pub deleted: Option<usize>,
+}
+
+/// An editable table with the look of the library item tables: the kit's table with plain
+/// cells, sortable headings and row hover, plus a delete control per row and an add row.
+/// `cell` draws each cell of display row `row` and column `col`; the host shows a value and
+/// swaps in an editor such as [`cell_field`] for the cell being edited. Off-screen rows keep
+/// their space without building cells.
+pub fn edit_table(
+    ui: &mut Ui,
+    layout: EditTable<'_>,
+    sort: &mut ColumnSort,
+    rows: &[String],
+    mut cell: impl FnMut(&mut Ui, usize, usize),
+) -> EditTableOutput {
+    let EditTable { id, headers, height, add_label } = layout;
+    let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
+    columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
+    let mut output = EditTableOutput::default();
+    egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        kit::table_custom(ui, id, &columns, "", |ui, table| {
+            table.headers(ui, |ui, column| {
+                let Some((label, _)) = headers.get(column) else { return false };
+                let mut order = match sort.0 {
+                    Some((current, order)) if current == column => order,
+                    _ => kit::Sort::Listed,
+                };
+                if kit::sort_header(ui, label, &mut order).clicked() {
+                    *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+                    output.sorted = true;
+                }
+                true
+            });
+            for (index, key) in rows.iter().enumerate() {
+                table.row_visible(ui, key, false, false, |row| {
+                    for column in 0..headers.len() {
+                        row.cell(|ui| cell(ui, index, column));
+                    }
+                    row.cell(|ui| {
+                        if kit::bin_button(ui, "Delete row").clicked() {
+                            output.deleted = Some(index);
+                        }
+                    });
+                });
+            }
+            output.added = table.add_prompt(ui, add_label, add_label).clicked();
+        });
+    });
+    output
+}
+
+/// A cell's value as plain text, as in the library tables. Returns true when it was clicked.
+pub fn cell_value(ui: &mut Ui, text: &str, error: bool) -> bool {
+    let text = if error { RichText::new(text).color(Tokens::get().error) } else { RichText::new(text) };
+    let size = vec2(ui.available_width(), Tokens::get().control_height);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click())).clicked() || ui.response().clicked()
+    })
+    .inner
+}
+
+/// The single-line field of the Properties panel in a cell, focused when it opens. Returns the
+/// field's response; the host ends the edit when it loses focus.
+pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool) -> egui::Response {
+    let response = controls::text(ui, value);
+    if open {
+        response.request_focus();
+    }
+    response
+}
+
+/// The dropdown of the Properties panel in a cell. Returns true when another option was picked.
+pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[&str]) -> bool {
+    let before = *selected;
+    let current = options.get(*selected).copied().unwrap_or_default();
+    let response = kit::dropdown_menu(ui, id, current, |ui| {
+        for (index, option) in options.iter().enumerate() {
+            ui.selectable_value(selected, index, *option);
+        }
+    });
+    crate::shell::keep_dropdown_above(ui, &response);
+    *selected != before
+}
+
+/// Compare two cell texts in the natural order the sortable headers use, so `2` comes before `10`.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    kit::natural_cmp(a, b)
+}
+
 /// Section headings retain the existing app's shared semibold face and type scale.
 pub fn heading(ui: &mut Ui, title: &str) {
     let t = Tokens::get();

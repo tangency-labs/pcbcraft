@@ -279,6 +279,32 @@ MCP uses `part_instances.set_pin_function` with `target: {part, terminal}`,
 A stale revision or unknown selection is refused; selecting the current function
 is a no-op.
 
+## Edit pins in a table
+
+In a Symbol Editor, **Library → Pin table…** or the Library ribbon's **Pin table**
+lists every pin of every unit in one table: unit (for multi-unit symbols), number,
+name, electrical type, style, orientation, length, X and Y, with lengths and
+coordinates in millimetres. The header shows the pin count, the number range and
+numbers that repeat within one unit; a number shown in several units is one shared
+terminal, not a duplicate. A click on a value edits it in place with the field or
+dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
+**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
+deletes it. An added pin whose number another unit already shows joins that terminal
+and takes its name and type. A pin without a native lead shows an empty length and
+keeps no lead unless a length is entered.
+
+**OK** applies all changed, added and deleted pins as one library transaction, so
+one Undo reverts the table. Name and electrical type stay the same in every unit
+that shows a terminal. A changed number of an existing pin changes its electrical
+identity, so OK does not apply it: after the other changes, the
+[pin remap review](#review-pin-renumbering) opens with the new numbers entered.
+**Copy CSV** and **Save CSV…** export the displayed rows; **Import…** opens the
+pin-table preview. Live automation submits the same transaction with the
+`edit_pins` action of `app.library_edit`; each change is
+`{"change":"replace","unit","object","primitive"}`, `{"change":"insert","unit","primitive"}`
+or `{"change":"delete","unit","object"}`. A replacement that alters the terminal
+number is refused.
+
 ## Review pin renumbering
 
 In a Symbol Editor, **Library → Remap pins…** opens a private number table.
