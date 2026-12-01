@@ -142,10 +142,24 @@ impl Archive {
         Ok(Self { bytes: zip(outputs)? })
     }
 
+    /// Keep exactly these archive bytes once the Manufacturing reader, `Package::read`, accepts
+    /// them, so what a caller saves is what the review saw. Returns the reader's reason otherwise.
+    pub(crate) fn reviewed(bytes: Vec<u8>) -> Result<Self, String> {
+        review::Package::read(&bytes)?;
+        Ok(Self { bytes })
+    }
+
     /// The complete deterministic ZIP, independent of its destination filename.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// The files of one export and, for a package with assembly layers, the archive the Manufacturing
+/// reader accepted, exactly as a caller saves it.
+struct Captured {
+    fabrication: Fabrication,
+    archive: Option<Archive>,
 }
 
 /// The suggested archive name, using the same portable project-name rules as its members.
@@ -698,8 +712,8 @@ impl BoardView<'_> {
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
     /// A configuration that selects assembly layers appends one Gerber X3 component layer per
     /// populated side, in this frame and under the configuration's file stem. When such a layer
-    /// cannot be generated, or the Manufacturing reader could not open the package, the whole set
-    /// is refused and no file is returned.
+    /// cannot be generated the whole set is refused and no file is returned. Reading the package
+    /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         let layers = self.layers();
         if let Some(content) = selection.0 {
@@ -910,15 +924,8 @@ impl BoardView<'_> {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
-            unique_file_names(&mut files, copper_count);
-            // Manufacturing parses a whole package under one shared budget. Read this one back
-            // through that reader before anything is returned, so a package it could not open is
-            // refused here instead of published.
-            review::Package::check_publishable(&files)
-                .map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))?;
-        } else {
-            unique_file_names(&mut files, copper_count);
         }
+        unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
@@ -1028,8 +1035,23 @@ pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
     zip_selection(outputs, false)
 }
 
+// Test-only count of the archives compressed on this thread, so a test can pin that one export
+// builds its package once.
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Archives compressed on this thread so far.
+#[cfg(test)]
+pub(crate) fn archive_builds() -> usize {
+    ARCHIVE_BUILDS.with(std::cell::Cell::get)
+}
+
 /// Pack outputs with the same member integrity records and an optional selection marker.
 fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    ARCHIVE_BUILDS.with(|count| count.set(count.get() + 1));
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     const MANIFEST_NAME: &str = "manifest.json";
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
@@ -1054,18 +1076,28 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
 impl Session {
     /// Generate the addressed board's fabrication files without editing anything.
     pub fn export_fabrication(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.fabrication(params).map(|fabrication| fabrication.files)
+        self.fabrication(params).map(|captured| captured.fabrication.files)
     }
 
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
+    /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
+    /// that archive is built and reviewed once.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let fabrication = self.fabrication(params)?;
-        let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
-        Ok(Archive { bytes })
+        let captured = self.fabrication(params)?;
+        match captured.archive {
+            Some(archive) => Ok(archive),
+            None => {
+                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
+            }
+        }
     }
 
-    /// Generate the addressed board's fabrication files and the origin they use, without editing.
-    fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
+    /// Generate the addressed board's files and the origin they use, without editing. A package
+    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
+    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
+    /// one shared budget, and one it could not open is refused here with the reader's reason. That
+    /// archive is kept, so the caller saves the bytes the review accepted.
+    fn fabrication(&self, params: &Value) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let board = params.get("board").and_then(Value::as_str);
@@ -1075,13 +1107,23 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)
+        let fabrication = view.fabrication_selection(Selection(content.as_ref())).map_err(CommandError::Unavailable)?;
+        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
+            Some(_) => {
+                let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
+                Some(Archive::reviewed(bytes).map_err(|error| {
+                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
+                })?)
+            }
+            None => None,
+        };
+        Ok(Captured { fabrication, archive })
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
     /// records as the ZIP manifest.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let fabrication = self.fabrication(params)?;
+        let fabrication = self.fabrication(params)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         Ok(json!({
             "files": fabrication.files,

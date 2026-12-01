@@ -3535,3 +3535,34 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
+
+/// A configured export with assembly layers builds its package once: the ZIP the Manufacturing
+/// reader accepts is the archive the caller saves, with the configured selection marker. Without
+/// the switch the archive is the same configured ZIP as before, and the default export is unchanged.
+#[test]
+fn configured_archive_is_built_once_and_reviewed_as_saved() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let before = archive_builds();
+    let capture = s.export_fabrication_archive(&json!({"configuration": on})).unwrap();
+    assert_eq!(archive_builds() - before, 1, "the reviewed archive is the one returned, not a second compression");
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(embedded_manifest(&capture)["selected_outputs"], true);
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    // The file-only paths refuse the same way and also build the package once each.
+    s.export_fabrication(&json!({"configuration": on})).unwrap();
+    s.execute(EXPORT_FABRICATION, &json!({"configuration": on})).unwrap();
+    assert_eq!(archive_builds() - before, 3);
+    // Without the switch, the archive is the configured ZIP exactly as before.
+    let configuration = full_recipe(&s, "kit");
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(archive_builds() - before, 4);
+    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
+    // The default export is the legacy archive, byte for byte.
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+}

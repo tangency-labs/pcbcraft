@@ -218,14 +218,6 @@ impl Package {
         let findings = preflight(&layers, manifest.selected_outputs);
         Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
     }
-
-    /// Read a package the exporter has built but not written, through the same reader and budget
-    /// as [`Self::read`]. Export calls this before publishing a package with assembly layers, so
-    /// one Manufacturing could not open, such as a package beyond the mark budget, is refused
-    /// there and returns the reader's reason.
-    pub(crate) fn check_publishable(outputs: &[super::Output]) -> Result<(), String> {
-        Self::read(&super::zip(outputs)?).map(|_| ())
-    }
 }
 
 /// Check the presence of essential layers and closure of exported outline centerlines.
