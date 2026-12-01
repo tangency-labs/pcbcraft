@@ -2564,3 +2564,20 @@ fn the_issue_report_opens_in_the_initiating_detached_window() {
     assert_eq!(draft.description, "Detached window report");
     h.get_by_label("Continue on GitHub");
 }
+
+/// The navigation bar in a detached window steps the zoom of the view it sits on, through the
+/// child's own input, and leaves the primary window's view where it was.
+#[test]
+fn the_detached_navigation_bar_zooms_only_its_own_view() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let root = h.state().views.active.id();
+    assert_ne!(child, root);
+    let zoom = |h: &Harness<'_, PcbApp>, id: ViewId| h.state().views.view(id).unwrap().camera.zoom();
+    let (before, primary) = (zoom(&h, child), zoom(&h, root));
+    // The child window has one pane, so its bar names the canvas as the canvas itself does.
+    child_click_at(&mut h, &peer, child_rect(&peer, "Zoom in (Schematic canvas)").center());
+    assert!((zoom(&h, child) - before * 1.25).abs() < 1e-4 * before, "{before} -> {}", zoom(&h, child));
+    assert_eq!(zoom(&h, root), primary);
+}

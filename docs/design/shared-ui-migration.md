@@ -54,8 +54,14 @@ The implementation is in the pinned toolkit's
 [`nav_bar.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/nav_bar.rs),
 [`nav_bar_layout.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/nav_bar_layout.rs)
 and [`navigation_bar.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/navigation_bar.rs).
-PCBcraft can adapt these components through `crates/chrome`; this inspection
-does not implement the bar or settle the proposed Search/Checks/Messages drawer.
+`crates/chrome/src/canvas_navigation.rs` adapts these components for the
+fixed bar on schematic and PCB canvases (#773). It installs a four-slot
+catalogue, measures the bar with `nav_bar_layout::measure` and draws it with
+`navigation_surface`, `navigation_button`, `navigation_tooltip` and a
+`NavigationMenuRow` More menu. It does not call `nav_bar::show`, which always
+offers Customise, Hide, Reset and Remove, nor `nav_bar::paint_slots`, whose
+disabled slots still hover, click and read as enabled. The proposed
+Search/Checks/Messages drawer is not settled.
 The bar returns actions, while the host owns results, drawer visibility and
 canvas input. Shared panel surfaces and resize sashes are available in
 `panel_host` for a later drawer composition. The existing toolkit licence and

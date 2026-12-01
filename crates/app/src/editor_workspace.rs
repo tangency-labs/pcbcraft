@@ -1733,6 +1733,14 @@ impl PcbApp {
                     return;
                 }
                 let canvas = ui.available_rect_before_wrap();
+                // A sheet or board gets the navigation bar, centred clear of the floating cards. It
+                // counts as a card itself, so Fit and Zoom to selection frame above it.
+                let navigation = self
+                    .views
+                    .view(id)
+                    .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered)));
+                let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
                     view.canvas_cards = covered.iter().map(|card| card.intersect(canvas)).filter(|card| card.is_positive()).collect();
@@ -1826,6 +1834,17 @@ impl PcbApp {
                             }
                         });
                     });
+                }
+                if let Some(bar) = &navigation
+                    && let Some(view) = self.views.view(id)
+                {
+                    let sheet = view.workspace == Workspace::Schematic;
+                    let surface = if sheet { "Schematic canvas" } else { "PCB canvas" };
+                    let name = if self.views.is_split() || !active { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() };
+                    let id_salt = ui.scope_id().with(("canvas_navigation", id));
+                    if let Some(command) = pcbcraft_chrome::canvas_navigation::show(ui, id_salt, bar, &name, view.any_selected(), sheet) {
+                        self.navigate_view(ui.ctx(), id, command);
+                    }
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.

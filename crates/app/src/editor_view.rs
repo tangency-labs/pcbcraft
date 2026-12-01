@@ -423,6 +423,16 @@ impl EditorView {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
     }
 
+    /// Whether this view has anything Zoom to selection can frame: selected board objects in a
+    /// board view, otherwise selected sheet objects or a selected sheet symbol or label.
+    pub(super) fn any_selected(&self) -> bool {
+        if self.workspace == Workspace::Board {
+            crate::board_clipboard::any_selected(&self.board)
+        } else {
+            !self.schematic.selection.is_empty() || self.schematic.selected_hierarchy.is_some()
+        }
+    }
+
     /// Return a project target only; definition panes and unavailable placeholders grant no project authority.
     pub(super) fn target(&self) -> Option<DocumentTarget> {
         if self.auxiliary() { None } else { self.binding.map(|binding| binding.target) }
