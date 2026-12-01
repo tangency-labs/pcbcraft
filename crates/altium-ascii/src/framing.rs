@@ -321,6 +321,10 @@ impl<R: BufRead> Input<R> {
 /// It yields at each record boundary and stops after the first [`FrameError`]. Apart from the
 /// caller's input buffer, it keeps only one record and enough bytes to recognize a line break
 /// or a record-kind prefix, not a whole physical line.
+///
+/// When a record has an unsupported continuation, the iterator can yield the record's first
+/// physical line before reporting [`FrameError::PropertyWithoutValue`] on the following line.
+/// Callers that require all-or-nothing framing must discard the results if iteration fails.
 pub struct Records<R> {
     input: Input<R>,
     dialect: Dialect,
@@ -467,7 +471,8 @@ impl<R: BufRead> Records<R> {
 impl<R: BufRead> Iterator for Records<R> {
     type Item = Result<Record, FrameError>;
 
-    /// Returns the next complete record, then any error that stopped framing, then `None`.
+    /// Yields the next framed record or the error that stops iteration.
+    /// See [`Records`] for how unsupported continuations can yield a fragment before an error.
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {
             return None;
