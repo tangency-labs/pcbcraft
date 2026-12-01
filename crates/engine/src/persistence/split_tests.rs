@@ -612,3 +612,1008 @@ fn newer_document_formats_are_refused_as_newer() {
     }
     assert_eq!(packed_refusals.0, packed_refusals.1);
 }
+
+/// Drive test encoder steps to completion, returning an error if the call limit is exhausted.
+fn bounded_document_steps(label: &str, max_calls: usize, mut step: impl FnMut() -> Result<Option<Documents>, String>) -> Result<Documents, String> {
+    for _ in 0..max_calls {
+        if let Some(encoded) = step()? {
+            return Ok(encoded);
+        }
+    }
+    Err(format!("{label} did not finish within {max_calls} calls"))
+}
+
+/// An encoder that keeps yielding without completing is rejected at the call limit.
+#[test]
+fn bounded_document_steps_rejects_a_stalled_encoder() {
+    let mut calls = 0;
+    let stalled = bounded_document_steps("stalled save", 3, || {
+        calls += 1;
+        Ok(None)
+    });
+    assert_eq!(stalled, Err("stalled save did not finish within 3 calls".to_owned()));
+    assert_eq!(calls, 3);
+}
+
+/// Generated-leg matching indexes sheet wires and scans legs within the step batch budget,
+/// cancels cleanly mid-leg, and preserves bytes across bounded small and large batches and a
+/// decode round trip.
+#[test]
+fn generated_leg_matching_is_bounded_cancellable_and_byte_exact() {
+    let mut s = session();
+    for index in 0..64_i64 {
+        let y_nm = (index + 100) * 2_540_000;
+        apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":y_nm},"to":{"x_nm":2_540_000,"y_nm":y_nm},"bends":[]}));
+    }
+    let mut snapshot = s.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let sheet_data = &mut Arc::make_mut(&mut project.sheets)[0];
+    let mut legs: Vec<crate::wire::GeneratedLeg> = sheet_data
+        .wires
+        .iter()
+        .filter(|wire| wire.bends().is_some())
+        .map(|wire| {
+            let [other, end] = wire.endpoints();
+            crate::wire::GeneratedLeg { wire: wire.ordinal(), end, other, bends: wire.bends().map(|bends| bends.to_vec()) }
+        })
+        .collect();
+    let live_count = legs.len();
+    assert!(live_count >= 64);
+    let wire_count = sheet_data.wires.len();
+    let sample = legs[0].clone();
+    legs.push(crate::wire::GeneratedLeg { wire: 999_999, end: sample.end, other: sample.other, bends: sample.bends.clone() });
+    legs.push(crate::wire::GeneratedLeg { wire: sample.wire, end: sample.other, other: sample.end, bends: sample.bends });
+    let leg_count = legs.len();
+    sheet_data.generated_legs = Arc::new(legs);
+
+    // Leave headroom for later phases to stream the same records, but bound every full save.
+    let max_calls = 512 + 8 * (wire_count + leg_count);
+    let encode_reference = |label, project| {
+        let mut encoder = DocumentsEncoder::new(project);
+        bounded_document_steps(label, max_calls, || encoder.step(256)).unwrap()
+    };
+    let expected = encode_reference("large-batch reference save", snapshot.clone());
+    let sheet_path = sheet(&expected);
+    let parsed_sheet: Value = serde_json::from_slice(&expected[&sheet_path]).unwrap();
+    assert_eq!(parsed_sheet["generated_legs"].as_array().unwrap().len(), live_count);
+
+    let batch = 8;
+    let mut encoder = DocumentsEncoder::new(snapshot.clone());
+    let mut wire_index_steps = 0_usize;
+    let mut leg_match_steps = 0_usize;
+    let mut prev_wire_cursor = 0_usize;
+    let mut prev_leg_cursor = 0_usize;
+    // Phase 25 drains the wire index one entry per record, so it runs with a one-record budget:
+    // each step must remove exactly one entry, and the phase ends only after the index is empty.
+    let mut budget = batch;
+    let mut draining: Option<usize> = None;
+    let mut drain_steps = 0_usize;
+    let mut drains_finished = 0_usize;
+    let incremental = bounded_document_steps("observed stepped save", max_calls, || {
+        let encoded = encoder.step(budget)?;
+        budget = batch;
+        let progress = encoder.generated_leg_scan_progress();
+        if let Some(remaining) = draining.take() {
+            match progress {
+                Some((25, _, indexed, _)) => {
+                    assert!(remaining > 0, "an empty wire index must end the drain");
+                    assert_eq!(indexed, remaining - 1, "one record drains exactly one wire index entry");
+                }
+                _ => {
+                    assert_eq!(remaining, 0, "the drain ended with wire index entries left");
+                    drains_finished += 1;
+                }
+            }
+        }
+        if encoded.is_some() {
+            return Ok(encoded);
+        }
+        if let Some((phase, cursor, indexed, matched)) = progress {
+            match phase {
+                23 => {
+                    wire_index_steps += 1;
+                    assert!(cursor >= prev_wire_cursor);
+                    assert!(cursor - prev_wire_cursor <= batch);
+                    assert_eq!(indexed, cursor, "each scanned wire adds one index entry");
+                    prev_wire_cursor = cursor;
+                }
+                24 => {
+                    leg_match_steps += 1;
+                    assert!(cursor >= prev_leg_cursor);
+                    assert!(cursor - prev_leg_cursor <= batch);
+                    assert!(matched <= cursor);
+                    assert_eq!(indexed, wire_count, "leg matching keeps the whole wire index");
+                    prev_leg_cursor = cursor;
+                    // Stop at the last leg so the step that enters phase 25 drains nothing.
+                    budget = (leg_count - cursor).clamp(1, batch);
+                }
+                25 => {
+                    if drain_steps == 0 {
+                        assert_eq!(indexed, wire_count, "entering the drain must not remove entries");
+                    }
+                    drain_steps += 1;
+                    assert!(drain_steps <= wire_count + 1, "the wire index drain must end within one step per entry");
+                    draining = Some(indexed);
+                    budget = 1;
+                }
+                phase => panic!("generated-leg scan reported unexpected phase {phase}"),
+            }
+        }
+        Ok(None)
+    })
+    .unwrap();
+    assert!(wire_index_steps >= 6, "wire indexing should span multiple bounded steps");
+    assert!(leg_match_steps >= 6, "generated-leg matching should span multiple bounded steps");
+    assert_eq!(drains_finished, 1, "the wire index drain should finish exactly once");
+    assert_eq!(drain_steps, wire_count + 1, "the drain should take one step per wire index entry");
+    assert_eq!(incremental, expected);
+
+    // Cancel strictly mid-leg during phase 24 and verify a subsequent save is unaffected.
+    let mut cancelled = DocumentsEncoder::new(snapshot.clone());
+    let mut paused_mid_leg = false;
+    for _ in 0..512 {
+        assert!(cancelled.step(4).unwrap().is_none());
+        if let Some((24, cursor, _indexed, matched)) = cancelled.generated_leg_scan_progress()
+            && cursor > 0
+            && cursor < live_count
+            && matched < live_count
+        {
+            paused_mid_leg = true;
+            break;
+        }
+    }
+    assert!(paused_mid_leg, "encoder should yield mid-leg before finishing phase 24");
+    drop(cancelled);
+    assert_eq!(encode_reference("post-cancellation save", snapshot), expected);
+
+    // Decode uses the indexed wire lookup and round-trips byte-for-byte.
+    let reopened = decode_documents(&expected).unwrap();
+    assert_eq!(reopened.sheets[0].generated_legs.len(), live_count);
+    assert_eq!(encode_reference("reopened snapshot save", reopened), expected);
+}
+
+/// Native board copper serialization stays within the caller's step budget across arrays,
+/// can be cancelled mid-tracks or mid-vias without affecting the snapshot, and produces
+/// byte-exact `board.json` output matching the canonical array framing.
+#[test]
+fn board_copper_encoding_is_step_bounded_cancellable_and_byte_exact() {
+    use crate::{ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+
+    const TRACK_COUNT: usize = 64;
+    const VIA_COUNT: usize = 48;
+    const BUDGET: usize = 5;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Copper streaming","create_board":true})).unwrap();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let front = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    for i in 0..TRACK_COUNT {
+        let y = (i as i64) * 2_000_000;
+        apply(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":y},{"x_nm":5_000_000,"y_nm":y}]}));
+    }
+    for i in 0..VIA_COUNT {
+        let x = 10_000_000 + (i as i64) * 2_000_000;
+        apply(&mut s, ADD_VIA, json!({"at":{"x_nm":x,"y_nm":0},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let snapshot = s.snapshot().unwrap();
+    assert_eq!(snapshot.board.tracks.len(), TRACK_COUNT);
+    assert_eq!(snapshot.board.vias.len(), VIA_COUNT);
+
+    let mut encoder = DocumentsEncoder::new(snapshot.clone());
+    let mut track_steps = 0usize;
+    let mut via_steps = 0usize;
+    let mut mid_tracks_seen = false;
+    let mut mid_vias_seen = false;
+    let mut mixed_step_seen = false;
+    let (mut prev_tracks, mut prev_vias) = (0, 0);
+    let incremental = (0..512)
+        .find_map(|_| {
+            // Pause one track before the boundary, then give the next call enough units to begin vias too.
+            let budget = if (TRACK_COUNT - BUDGET..TRACK_COUNT - 1).contains(&prev_tracks) { 1 } else { BUDGET };
+            let docs = encoder.step(budget).unwrap();
+            let (tracks, vias) = encoder.board_copper_progress();
+            assert!(tracks >= prev_tracks && vias >= prev_vias, "copper progress went backwards");
+            let (track_delta, via_delta) = (tracks - prev_tracks, vias - prev_vias);
+            assert!(
+                track_delta + via_delta <= budget,
+                "copper step exceeded budget {budget}: ({prev_tracks} tracks, {prev_vias} vias) -> ({tracks} tracks, {vias} vias)"
+            );
+            track_steps += usize::from(track_delta > 0);
+            via_steps += usize::from(via_delta > 0);
+            mixed_step_seen |= track_delta > 0 && via_delta > 0;
+            mid_tracks_seen |= tracks > 0 && tracks < TRACK_COUNT;
+            mid_vias_seen |= vias > 0 && vias < VIA_COUNT;
+            (prev_tracks, prev_vias) = (tracks, vias);
+            docs
+        })
+        .unwrap();
+    assert_eq!((prev_tracks, prev_vias), (TRACK_COUNT, VIA_COUNT));
+    assert!(mixed_step_seen, "one call must emit both tracks and vias");
+    assert!(mid_tracks_seen, "encoder must yield mid-tracks");
+    assert!(mid_vias_seen, "encoder must yield mid-vias");
+    assert!(track_steps >= TRACK_COUNT / BUDGET, "too few track steps: {track_steps}");
+    assert!(via_steps >= VIA_COUNT / BUDGET, "too few via steps: {via_steps}");
+
+    for (target_kind, target_total) in [("tracks", TRACK_COUNT), ("vias", VIA_COUNT)] {
+        let mut cancelled = DocumentsEncoder::new(snapshot.clone());
+        let cancelled_mid = (0..512).any(|_| {
+            assert!(cancelled.step(BUDGET).unwrap().is_none(), "finished before mid-{target_kind} pause");
+            let (tracks, vias) = cancelled.board_copper_progress();
+            let written = if target_kind == "tracks" { tracks } else { vias };
+            written > 0 && written < target_total
+        });
+        assert!(cancelled_mid, "did not reach mid-{target_kind} state to cancel");
+        drop(cancelled);
+    }
+
+    let reference = encode_documents(snapshot.clone()).unwrap();
+    assert_eq!(incremental, reference);
+    let mut one_by_one = DocumentsEncoder::new(snapshot.clone());
+    let single_step = (0..512).find_map(|_| one_by_one.step(1).unwrap()).unwrap();
+    assert_eq!(single_step, reference);
+    check_board_document_size(&snapshot).unwrap();
+
+    let board_path = snapshot.board_document_path().unwrap();
+    let board_text = std::str::from_utf8(&incremental[&board_path]).unwrap();
+    let mut expected_copper = String::from("  \"tracks\": [\n");
+    for (index, track) in snapshot.board.tracks.iter().enumerate() {
+        if index > 0 {
+            expected_copper.push_str("\n    ,\n");
+        }
+        expected_copper.push_str("    ");
+        expected_copper.push_str(&serde_json::to_string(track).unwrap());
+        expected_copper.push('\n');
+    }
+    expected_copper.push_str("  ],\n  \"vias\": [\n");
+    for (index, via) in snapshot.board.vias.iter().enumerate() {
+        if index > 0 {
+            expected_copper.push_str("\n    ,\n");
+        }
+        expected_copper.push_str("    ");
+        expected_copper.push_str(&serde_json::to_string(via).unwrap());
+        expected_copper.push('\n');
+    }
+    expected_copper.push_str("  ],\n  \"footprints\": [\n");
+    assert!(board_text.contains(&expected_copper), "board.json copper formatting drifted");
+    assert_eq!(encode_documents(decode_documents(&incremental).unwrap()).unwrap(), incremental);
+}
+
+/// Native document encoding meters net-registry graph rebuild, record/lineage validation,
+/// compact 8 MiB byte metering, and Phase 16 `RecordEncoding` emission across budgeted steps,
+/// tolerates mid-validation and mid-record cancellation without mutating the snapshot, and
+/// matches Serde byte-for-byte.
+#[test]
+fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
+    const LINEAGE_LEN: usize = 64;
+    for board in [false, true] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board": board})).unwrap();
+        let mut pins = Vec::new();
+        for index in 0..4 {
+            apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm": index as i64 * 25_400_000, "y_nm": 0}));
+            pins.push(json!({"symbol": s.project().unwrap().symbols().last().unwrap().id(), "terminal": "1"}));
+        }
+        apply(&mut s, crate::CONNECT_PINS, json!({"from": pins[0], "to": pins[1]}));
+        apply(&mut s, crate::CONNECT_PINS, json!({"from": pins[2], "to": pins[3]}));
+        apply(&mut s, crate::nets::PROMOTE, json!({"anchor": pins[0]}));
+        apply(&mut s, crate::nets::PROMOTE, json!({"anchor": pins[2]}));
+
+        let small = s.snapshot().unwrap();
+        let mut large_project = (*small).clone();
+        let registry = Arc::make_mut(&mut large_project.net_registry);
+        assert_eq!(registry.records.len(), 2);
+        let second_id = registry.records[1].id;
+        let anchor = registry.records[0].primary.clone();
+        registry.records[0].lineage = (0..LINEAGE_LEN)
+            .map(|index| crate::nets::Lineage {
+                snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
+                net: (index % 2 == 0).then_some(second_id),
+                anchor: anchor.clone(),
+            })
+            .collect();
+        let large = Arc::new(large_project);
+
+        let mut small_encoder = DocumentsEncoder::new(small);
+        let mut small_steps = 0usize;
+        while small_encoder.step(1).unwrap().is_none() {
+            small_steps += 1;
+        }
+
+        let mut large_encoder = DocumentsEncoder::new(large.clone());
+        let mut large_steps = 0usize;
+        let mut build_graph_steps = 0usize;
+        let mut validate_record_steps = 0usize;
+        let mut meter_record_steps = 0usize;
+        let incremental_1 = loop {
+            if let Some(docs) = large_encoder.step(1).unwrap() {
+                break docs;
+            }
+            match large_encoder.registry_validation_stage() {
+                Some("build_graph") => build_graph_steps += 1,
+                Some("validate_records") => validate_record_steps += 1,
+                Some("meter_records") => meter_record_steps += 1,
+                _ => {}
+            }
+            large_steps += 1;
+        };
+        assert!(build_graph_steps > 1);
+        assert!(validate_record_steps >= 2 * LINEAGE_LEN);
+        assert!(meter_record_steps >= LINEAGE_LEN);
+        assert_eq!(large_steps, small_steps + 4 * LINEAGE_LEN + 4);
+
+        for target_stage in ["validate_records", "meter_records"] {
+            let mut cancelled = DocumentsEncoder::new(large.clone());
+            while cancelled.registry_validation_stage() != Some(target_stage) {
+                assert!(cancelled.step(1).unwrap().is_none());
+            }
+            for _ in 0..10 {
+                assert!(cancelled.step(1).unwrap().is_none());
+                assert_eq!(cancelled.registry_validation_stage(), Some(target_stage));
+            }
+            drop(cancelled);
+        }
+
+        let mut cancelled = DocumentsEncoder::new(large.clone());
+        for _ in 0..large_steps / 2 {
+            assert!(cancelled.step(1).unwrap().is_none());
+        }
+        drop(cancelled);
+
+        let mut resumed = DocumentsEncoder::new(large.clone());
+        let incremental_7 = loop {
+            if let Some(docs) = resumed.step(7).unwrap() {
+                break docs;
+            }
+        };
+
+        let one_shot = encode_documents(large.clone()).unwrap();
+        assert_eq!(incremental_1, one_shot);
+        assert_eq!(incremental_7, one_shot);
+
+        let path = large.instances_document_path().unwrap_or_else(|| ENTRY_POINT.to_owned());
+        let text = std::str::from_utf8(&one_shot[&path]).unwrap();
+        let first_row = serde_json::to_string(&large.net_registry.records[0]).unwrap();
+        let second_row = serde_json::to_string(&large.net_registry.records[1]).unwrap();
+        let expected_pair = format!("    {first_row}\n\n    ,\n    {second_row}\n");
+        assert!(text.contains(&expected_pair));
+
+        let reopened = decode_documents(&incremental_1).unwrap();
+        assert_eq!(reopened.net_registry, large.net_registry);
+        assert_eq!(encode_documents(reopened).unwrap(), one_shot);
+    }
+}
+
+/// A sheet with both live generated legs and free text notes must keep the wire-index drain
+/// on phase 25 separate from the optional `texts` array, yield incrementally for each note,
+/// allow cancellation mid-notes, and round-trip byte-for-byte.
+#[test]
+fn sheet_texts_and_generated_legs_stream_without_phase_collision() {
+    let mut s = session();
+    let sheet_id = s.project().unwrap().sheet_target().id();
+    for index in 0..12_i64 {
+        let y_nm = (index + 100) * 2_540_000;
+        apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":y_nm},"to":{"x_nm":2_540_000,"y_nm":y_nm},"bends":[]}));
+    }
+    for index in 0..8_i64 {
+        apply(&mut s, "schematic.place_text", json!({"sheet":sheet_id,"text":format!("Note {index}"),"x_nm":index * 2_540_000,"y_nm":0}));
+    }
+    let mut snapshot = s.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let sheet_data = &mut Arc::make_mut(&mut project.sheets)[0];
+    let legs: Vec<crate::wire::GeneratedLeg> = sheet_data
+        .wires
+        .iter()
+        .filter(|wire| wire.bends().is_some())
+        .map(|wire| {
+            let [other, end] = wire.endpoints();
+            crate::wire::GeneratedLeg { wire: wire.ordinal(), end, other, bends: wire.bends().map(|bends| bends.to_vec()) }
+        })
+        .collect();
+    let live_count = legs.len();
+    let wire_count = sheet_data.wires.len();
+    assert!(live_count >= 12);
+    sheet_data.generated_legs = Arc::new(legs);
+
+    let max_calls = 512 + 8 * (wire_count + live_count + 8);
+    let mut encoder = DocumentsEncoder::new(snapshot.clone());
+    let mut saw_phase_23 = false;
+    let mut saw_phase_24 = false;
+    let mut drain_steps = 0_usize;
+    let mut text_cursors = Vec::new();
+    let incremental = bounded_document_steps("sheet legs + texts save", max_calls, || {
+        let encoded = encoder.step(1)?;
+        let leg_progress = encoder.generated_leg_scan_progress();
+        let text_progress = encoder.sheet_text_progress();
+        assert!(!(leg_progress.is_some() && text_progress.is_some()), "generated-leg drain and sheet text streaming must use distinct phases");
+        if let Some((phase, _, _, _)) = leg_progress {
+            match phase {
+                23 => saw_phase_23 = true,
+                24 => saw_phase_24 = true,
+                25 => drain_steps += 1,
+                other => panic!("unexpected generated-leg phase {other}"),
+            }
+        }
+        if let Some(cursor) = text_progress {
+            text_cursors.push(cursor);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert!(saw_phase_23 && saw_phase_24, "generated-leg indexing and matching must both run");
+    assert_eq!(drain_steps, wire_count + 1, "phase 25 must drain every wire index entry before writing the sheet header");
+    assert_eq!(text_cursors, (0..=8).collect::<Vec<_>>(), "sheet texts must stream one note per step");
+
+    let mut cancelled = DocumentsEncoder::new(snapshot.clone());
+    let mut paused_mid_texts = false;
+    for _ in 0..max_calls {
+        assert!(cancelled.step(1).unwrap().is_none());
+        if cancelled.sheet_text_progress() == Some(4) {
+            paused_mid_texts = true;
+            break;
+        }
+    }
+    assert!(paused_mid_texts, "encoder should yield mid-texts");
+    drop(cancelled);
+
+    let one_shot = encode_documents(snapshot).unwrap();
+    assert_eq!(incremental, one_shot);
+    let sheet_path = sheet(&one_shot);
+    let parsed: Value = serde_json::from_slice(&one_shot[&sheet_path]).unwrap();
+    assert_eq!(parsed["generated_legs"].as_array().unwrap().len(), live_count);
+    assert_eq!(parsed["texts"].as_array().unwrap().len(), 8);
+    let reopened = decode_documents(&one_shot).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), one_shot);
+}
+
+/// Metered board checks validate pad stacks and select the board write format one footprint
+/// per step, stay cancellable mid-pass, match `check_board_document_size`, and preserve exact bytes.
+#[test]
+fn board_footprint_padstack_and_format_checks_are_step_bounded_and_exact() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Footprint checks","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    const FOOTPRINTS: usize = 10;
+    for index in 0..FOOTPRINTS as i64 {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index * 5_080_000,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        apply(
+            &mut s,
+            PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index * 5_000_000,"y_nm":0}),
+        );
+    }
+
+    let plain = s.snapshot().unwrap();
+    let mut encoder = DocumentsEncoder::new(plain.clone());
+    let mut seen_indices = Vec::new();
+    let plain_docs = bounded_document_steps("plain footprint check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        if let Some(index) = encoder.board_footprint_checks_progress() {
+            seen_indices.push(index);
+        }
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_indices, (0..=FOOTPRINTS).collect::<Vec<_>>(), "phase 31 must check one footprint per step");
+    assert_eq!(plain_docs, encode_documents(plain.clone()).unwrap());
+    let plain_board: Value = serde_json::from_slice(&plain_docs[&board_path(&plain_docs)]).unwrap();
+    assert_eq!(plain_board["format"], CURRENT_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&plain).is_ok());
+
+    let mut cancelled = DocumentsEncoder::new(plain.clone());
+    let mut paused = false;
+    for _ in 0..2048 {
+        assert!(cancelled.step(1).unwrap().is_none());
+        if cancelled.board_footprint_checks_progress() == Some(FOOTPRINTS / 2) {
+            paused = true;
+            break;
+        }
+    }
+    assert!(paused, "encoder should yield mid-footprint validation");
+    drop(cancelled);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let last_id = s.project().unwrap().board_view(target).unwrap().footprints().last().unwrap().id;
+    let mut override_pad = s.project().unwrap().board_view(target).unwrap().pad_properties(&last_id, "1").unwrap().default.clone();
+    override_pad.width_nm += 50_000;
+    apply(&mut s, crate::board::padstack::SET_PAD_PROPERTIES, json!({"footprint":last_id,"pad":"1","properties":override_pad}));
+    let overridden = s.snapshot().unwrap();
+    let overridden_docs = encode_documents(overridden.clone()).unwrap();
+    let overridden_board: Value = serde_json::from_slice(&overridden_docs[&board_path(&overridden_docs)]).unwrap();
+    assert_eq!(overridden_board["format"], super::documents::PAD_OVERRIDE_BOARD_FORMAT);
+    assert!(super::documents::check_board_document_size(&overridden).is_ok());
+    assert_eq!(encode_documents(decode_documents(&overridden_docs).unwrap()).unwrap(), overridden_docs);
+
+    let mut board_only = (*overridden).clone();
+    let last_fp = Arc::make_mut(&mut board_only.board).footprints_mut().last_mut().unwrap();
+    last_fp.board_reference = Some("FID1".into());
+    let board_only = Arc::new(board_only);
+    let board_only_docs = encode_documents(board_only.clone()).unwrap();
+    let board_only_json: Value = serde_json::from_slice(&board_only_docs[&board_path(&board_only_docs)]).unwrap();
+    assert_eq!(board_only_json["format"], super::documents::BOARD_ONLY_FORMAT);
+    assert!(super::documents::check_board_document_size(&board_only).is_ok());
+
+    let mut invalid = (*overridden).clone();
+    let bad_fp = Arc::make_mut(&mut invalid.board).footprints_mut().last_mut().unwrap();
+    bad_fp.pad_overrides.get_mut("1").unwrap().number = "99".into();
+    let invalid = Arc::new(invalid);
+    let expected_err = crate::board::padstack::validate_board(&invalid.board).unwrap_err();
+    assert_eq!(encode_documents(invalid.clone()).unwrap_err(), expected_err);
+    assert_eq!(super::documents::check_board_document_size(&invalid).unwrap_err(), expected_err);
+}
+
+/// Saving a cold-cache no-pairs project with non-empty `net_registry.records` via
+/// `DocumentsEncoder::step(256)` enters phase 39 (`RegistryValidation` -> `GraphBuilder` ->
+/// `borrowed_electrical_connectivity()`), warms `named_graph` incrementally, scales linearly
+/// across project size, omits `pairs`, and matches `encode_documents` byte-for-byte.
+#[test]
+fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
+    use crate::{ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+    use std::time::Instant;
+
+    let measure = |scale: usize| -> (usize, u128, u128) {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"name":"No-pairs scale","create_board":true})).unwrap();
+        apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let front = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+        let sheet_id = s.project().unwrap().sheet_target().id();
+        let mut symbol_ids = Vec::with_capacity(16 * scale);
+        for i in 0..(16 * scale) as i64 {
+            let x = (i % 16) * 10_160_000;
+            let y = (i / 16) * 10_160_000;
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            let symbol = s.project().unwrap().symbols().last().unwrap().id();
+            symbol_ids.push(symbol.clone());
+            apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
+        }
+        for pair in 0..(8 * scale) {
+            let from = json!({"symbol": symbol_ids[pair * 2], "terminal": "1"});
+            let to = json!({"symbol": symbol_ids[pair * 2 + 1], "terminal": "1"});
+            apply(&mut s, CONNECT_PINS, json!({"from": from, "to": to}));
+            apply(&mut s, crate::nets::PROMOTE, json!({"anchor": from}));
+        }
+        for i in 0..(256 * scale) as i64 {
+            let col = i % 32;
+            let row = i / 32;
+            let x0 = col * 5_080_000;
+            let y = (row + 24) * 2_540_000;
+            apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":x0,"y_nm":y},"to":{"x_nm":x0 + 2_540_000,"y_nm":y},"bends":[]}));
+            apply(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":x0,"y_nm":y},{"x_nm":x0 + 2_540_000,"y_nm":y}]}));
+        }
+        for i in 0..(32 * scale) as i64 {
+            let col = i % 32;
+            let row = i / 32;
+            apply(
+                &mut s,
+                "schematic.place_text",
+                json!({"sheet":sheet_id,"text":format!("Note {i}"),"x_nm":col * 5_080_000,"y_nm":-((row + 2) * 2_540_000)}),
+            );
+        }
+
+        let expected = documents(&s);
+        let decoded = decode_documents(&expected).unwrap();
+        let make_cold = || {
+            let mut project = (*decoded).clone();
+            project.named_graph = Arc::default();
+            Arc::new(project)
+        };
+
+        if scale == 1 {
+            let cold_probe = make_cold();
+            assert_eq!(cold_probe.net_registry.records.len(), 8);
+            assert!(cold_probe.net_registry.pairs.is_empty());
+            assert!(cold_probe.named_graph.get().is_none(), "connectivity cache must start cold before Save");
+
+            let mut probe = DocumentsEncoder::new(cold_probe.clone());
+            let mut build_graph_steps = 0_usize;
+            let mut validate_record_steps = 0_usize;
+            let mut meter_record_steps = 0_usize;
+            let mut warmed_during_build_graph = false;
+            let mut entered_build_graph = false;
+            let probe_docs = loop {
+                if let Some(docs) = probe.step(1).unwrap() {
+                    break docs;
+                }
+                match probe.registry_validation_stage() {
+                    Some("build_graph") => {
+                        entered_build_graph = true;
+                        build_graph_steps += 1;
+                        if cold_probe.named_graph.get().is_some() {
+                            warmed_during_build_graph = true;
+                        }
+                    }
+                    Some("validate_records") => validate_record_steps += 1,
+                    Some("meter_records") => meter_record_steps += 1,
+                    _ => {
+                        if !entered_build_graph {
+                            assert!(cold_probe.named_graph.get().is_none(), "named_graph must not warm before phase 39 build_graph");
+                        }
+                    }
+                }
+            };
+            assert!(build_graph_steps > 1, "phase 39 build_graph must span multiple steps");
+            assert!(validate_record_steps >= 8, "phase 39 must validate all promoted net records");
+            assert!(meter_record_steps >= 8, "phase 39 must meter all promoted net records");
+            assert!(warmed_during_build_graph, "phase 39 GraphBuilder must warm the cold connectivity cache");
+            assert!(cold_probe.named_graph.get().is_some());
+            assert_eq!(probe_docs, expected);
+
+            let cold_pre_cancel = make_cold();
+            let mut pre_cancelled = DocumentsEncoder::new(cold_pre_cancel.clone());
+            while pre_cancelled.registry_validation_stage() != Some("scan_records") {
+                assert!(pre_cancelled.step(1).unwrap().is_none());
+            }
+            assert!(pre_cancelled.step(1).unwrap().is_none());
+            drop(pre_cancelled);
+            assert!(cold_pre_cancel.named_graph.get().is_none(), "dropping before build_graph must leave the cold connectivity cache unpopulated");
+            let mut resumed_pre = DocumentsEncoder::new(cold_pre_cancel.clone());
+            let resumed_pre_docs = loop {
+                if let Some(docs) = resumed_pre.step(256).unwrap() {
+                    break docs;
+                }
+            };
+            assert!(cold_pre_cancel.named_graph.get().is_some());
+            assert_eq!(resumed_pre_docs, expected);
+
+            let cold_mid_cancel = make_cold();
+            let mut mid_cancelled = DocumentsEncoder::new(cold_mid_cancel.clone());
+            while mid_cancelled.registry_validation_stage() != Some("build_graph") {
+                assert!(mid_cancelled.step(1).unwrap().is_none());
+            }
+            assert!(cold_mid_cancel.named_graph.get().is_none(), "entering build_graph must not warm named_graph before GraphBuilder phase 0 runs");
+            assert!(mid_cancelled.step(1).unwrap().is_none());
+            assert_eq!(mid_cancelled.registry_validation_stage(), Some("build_graph"));
+            drop(mid_cancelled);
+            assert!(cold_mid_cancel.named_graph.get().is_some(), "GraphBuilder phase 0 initializes named_graph through OnceLock::get_or_init");
+            let mut resumed_mid = DocumentsEncoder::new(cold_mid_cancel.clone());
+            let resumed_mid_docs = loop {
+                if let Some(docs) = resumed_mid.step(256).unwrap() {
+                    break docs;
+                }
+            };
+            assert_eq!(resumed_mid_docs, expected);
+        }
+
+        let cold = make_cold();
+        assert_eq!(cold.net_registry.records.len(), 8 * scale);
+        assert!(cold.net_registry.pairs.is_empty());
+        assert!(cold.named_graph.get().is_none(), "connectivity cache must start cold before step(256) Save");
+
+        let mut encoder = DocumentsEncoder::new(cold.clone());
+        let mut batches = 0_usize;
+        let mut max_batch_us = 0_u128;
+        let start = Instant::now();
+        let encoded = loop {
+            let step_start = Instant::now();
+            let result = encoder.step(256).unwrap();
+            max_batch_us = max_batch_us.max(step_start.elapsed().as_micros());
+            batches += 1;
+            if let Some(docs) = result {
+                break docs;
+            }
+        };
+        let total_us = start.elapsed().as_micros();
+        assert!(cold.named_graph.get().is_some(), "step(256) Save must warm the cold connectivity cache");
+        assert_eq!(encoded, expected);
+        let instances_path = cold.instances_document_path().unwrap_or_else(|| ENTRY_POINT.to_owned());
+        let instances_text = std::str::from_utf8(&encoded[&instances_path]).unwrap();
+        assert!(instances_text.contains("\"net_registry\""));
+        assert!(!instances_text.contains("\"pairs\""));
+        (batches, total_us, max_batch_us)
+    };
+
+    let (batches_1, total_1, max_1) = measure(1);
+    let (batches_4, total_4, max_4) = measure(4);
+    assert!(batches_4 > batches_1, "larger project should span more step(256) batches");
+    assert!(batches_4 <= batches_1 * 5, "step(256) batch count grew super-linearly: {batches_1} -> {batches_4}");
+    eprintln!(
+        "no_pairs_cold_save_step_256 scale=1 batches={batches_1} total_us={total_1} max_batch_us={max_1} | scale=4 batches={batches_4} total_us={total_4} max_batch_us={max_4}"
+    );
+}
+
+#[test]
+fn shared_definition_padstack_scan_runs_once_per_board_pass() {
+    use crate::board::{
+        Footprint,
+        definition::{
+            CURRENT_FORMAT, CopperBinding, FootprintDefinition, LAYER_PADSTACK_FORMAT, MAX_PADS, PadShape, RectPad, Source, take_padstack_scan_visits,
+        },
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
+    };
+    use crate::schematic::Point;
+    use std::time::Instant;
+
+    const PLACEMENTS: usize = 512;
+
+    let ordinary_pads: Vec<RectPad> = (0..MAX_PADS)
+        .map(|i| RectPad {
+            number: (i + 1).to_string(),
+            center: Point { x_nm: (i % 32) as i64 * 1_000_000, y_nm: (i / 32) as i64 * 1_000_000 },
+            width_nm: 400_000,
+            height_nm: 400_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: if i == 0 { CopperBinding::AllCopper } else { CopperBinding::ComponentSide },
+            corner_radius_nm: 0,
+            drill_nm: (i == 0).then_some(200_000),
+            plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
+        })
+        .collect();
+    let ordinary_def = Arc::new(FootprintDefinition {
+        format: CURRENT_FORMAT.into(),
+        library: "custom".into(),
+        id: "bga-1024".into(),
+        revision: 1,
+        name: "Ordinary 1024-pad BGA".into(),
+        license: "CC0-1.0".into(),
+        source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "BGA1024".into() },
+        pads: ordinary_pads,
+        non_plated_holes: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+    });
+    ordinary_def.validate().unwrap();
+
+    let padstack_def = Arc::new(FootprintDefinition {
+        format: LAYER_PADSTACK_FORMAT.into(),
+        library: "custom".into(),
+        id: "th-padstack".into(),
+        revision: 1,
+        name: "Through-hole padstack".into(),
+        license: "CC0-1.0".into(),
+        source: Source { kind: "standard".into(), reference: "IPC-7351B".into(), locator: "TH2".into() },
+        pads: vec![
+            RectPad {
+                number: "1".into(),
+                center: Point { x_nm: 0, y_nm: 0 },
+                width_nm: 1_200_000,
+                height_nm: 1_200_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                copper: CopperBinding::AllCopper,
+                corner_radius_nm: 0,
+                drill_nm: Some(600_000),
+                plated_slot: None,
+                opposite_copper: None,
+                pad_stack: Some(Box::new(PadStack {
+                    copper: vec![CopperOverride {
+                        layer: CopperSelector::Opposite,
+                        feature: LayerFeature::Shape {
+                            land: OffsetLand {
+                                geometry: LandGeometry {
+                                    width_nm: 1_400_000,
+                                    height_nm: 1_400_000,
+                                    rotation: 0,
+                                    shape: PadShape::Circle,
+                                    corner_radius_nm: 0,
+                                },
+                                offset: Point { x_nm: 0, y_nm: 0 },
+                            },
+                        },
+                    }],
+                    ..PadStack::default()
+                })),
+            },
+            RectPad {
+                number: "2".into(),
+                center: Point { x_nm: 2_540_000, y_nm: 0 },
+                width_nm: 1_200_000,
+                height_nm: 1_200_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                copper: CopperBinding::AllCopper,
+                corner_radius_nm: 0,
+                drill_nm: Some(600_000),
+                plated_slot: None,
+                opposite_copper: None,
+                pad_stack: None,
+            },
+        ],
+        non_plated_holes: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+    });
+    padstack_def.validate().unwrap();
+
+    let make_placement = |id: u64, reference: String, def: &FootprintDefinition, index: usize| -> Footprint {
+        let mut fp = Footprint::new(id, 0, 0, Point { x_nm: (index % 40) as i64 * 2_000_000, y_nm: (index / 40) as i64 * 2_000_000 });
+        fp.board_reference = Some(reference);
+        fp.library = Some(def.library.clone());
+        fp.definition = def.id.clone();
+        fp.definition_revision = def.revision;
+        fp.mapping = Some(BTreeMap::new());
+        fp.unconnected_pads = def.pads.iter().map(|pad| pad.number.clone()).collect();
+        assert!(fp.valid(), "constructed board-only placement must satisfy Footprint::valid()");
+        fp
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Shared padstack fast path","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0) + 1;
+    {
+        let board = Arc::make_mut(&mut project.board);
+        board.definitions.insert(ordinary_def.key(), ordinary_def.clone());
+        for i in 0..PLACEMENTS {
+            board.append_saved(make_placement(next_id, format!("U{}", i + 1), &ordinary_def, i)).unwrap();
+            next_id += 1;
+        }
+    }
+    project.numeric_id_high_water = Some(next_id - 1);
+    let ordinary_only = Arc::new(project);
+
+    let _ = take_padstack_scan_visits();
+    let step_start = Instant::now();
+    let mut encoder = DocumentsEncoder::new(ordinary_only.clone());
+    let stepped_docs = loop {
+        if let Some(docs) = encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    let save_step_256_us = step_start.elapsed().as_micros();
+    let step_visits = take_padstack_scan_visits();
+    assert_eq!(step_visits, MAX_PADS, "step(256) Save must scan the 1,024-pad definition once, not per placement");
+
+    let _ = take_padstack_scan_visits();
+    let encoded_docs = encode_documents(ordinary_only.clone()).unwrap();
+    let encode_visits = take_padstack_scan_visits();
+    assert_eq!(encode_visits, MAX_PADS);
+    assert_eq!(stepped_docs, encoded_docs);
+
+    let _ = take_padstack_scan_visits();
+    let size_start = Instant::now();
+    super::documents::check_board_document_size(&ordinary_only).unwrap();
+    let size_check_us = size_start.elapsed().as_micros();
+    let size_visits = take_padstack_scan_visits();
+    assert_eq!(size_visits, MAX_PADS, "check_board_document_size must scan the 1,024-pad definition once");
+
+    let _ = take_padstack_scan_visits();
+    let validate_start = Instant::now();
+    crate::board::padstack::validate_board(&ordinary_only.board).unwrap();
+    let validate_board_us = validate_start.elapsed().as_micros();
+    let validate_visits = take_padstack_scan_visits();
+    assert_eq!(validate_visits, MAX_PADS, "validate_board must scan the 1,024-pad definition once");
+
+    let round_tripped = decode_documents(&encoded_docs).unwrap();
+    assert_eq!(encode_documents(round_tripped).unwrap(), encoded_docs);
+
+    eprintln!(
+        "shared_definition_padstack_scan placements={PLACEMENTS} pads={MAX_PADS} save_step_256_us={save_step_256_us} size_check_us={size_check_us} validate_board_us={validate_board_us} visits={step_visits}/{size_visits}/{validate_visits}"
+    );
+
+    // Mixed board: 512 ordinary placements (one with a valid width override) plus one padstack placement.
+    let mut mixed_project = (*ordinary_only).clone();
+    let mut override_pad = ordinary_def.pads[0].clone();
+    override_pad.width_nm += 50_000;
+    {
+        let board = Arc::make_mut(&mut mixed_project.board);
+        board.definitions.insert(padstack_def.key(), padstack_def.clone());
+        board.footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), override_pad.clone());
+        board.append_saved(make_placement(next_id, "J1".into(), &padstack_def, PLACEMENTS)).unwrap();
+        next_id += 1;
+    }
+    mixed_project.numeric_id_high_water = Some(next_id - 1);
+    let mixed = Arc::new(mixed_project);
+
+    // Expected visits: 1,024 pads for the ordinary definition (no padstack) + 1 pad for th-padstack (first pad matches).
+    let expected_mixed_visits = MAX_PADS + 1;
+
+    let _ = take_padstack_scan_visits();
+    let mut mixed_encoder = DocumentsEncoder::new(mixed.clone());
+    let mixed_stepped = loop {
+        if let Some(docs) = mixed_encoder.step(256).unwrap() {
+            break docs;
+        }
+    };
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    let _ = take_padstack_scan_visits();
+    let mixed_encoded = encode_documents(mixed.clone()).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert_eq!(mixed_stepped, mixed_encoded);
+
+    let _ = take_padstack_scan_visits();
+    super::documents::check_board_document_size(&mixed).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    let _ = take_padstack_scan_visits();
+    crate::board::padstack::validate_board(&mixed.board).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    assert_eq!(encode_documents(decode_documents(&mixed_encoded).unwrap()).unwrap(), mixed_encoded);
+
+    // Cancelling mid-definition-pass leaves the snapshot clean for a subsequent Save.
+    let mut cancelling = DocumentsEncoder::new(mixed.clone());
+    let mut paused_in_defs = false;
+    for _ in 0..2048 {
+        assert!(cancelling.step(1).unwrap().is_none());
+        if cancelling.checking_board_definitions() {
+            paused_in_defs = true;
+            break;
+        }
+    }
+    assert!(paused_in_defs, "encoder must yield between pinned footprint definitions in phase 31");
+    drop(cancelling);
+    assert_eq!(encode_documents(mixed.clone()).unwrap(), mixed_encoded);
+
+    // Missing stackup fails identically across validate_board, encode_documents and check_board_document_size.
+    let mut no_setup = (*mixed).clone();
+    Arc::make_mut(&mut no_setup.board).setup = None;
+    let no_setup = Arc::new(no_setup);
+    let _ = take_padstack_scan_visits();
+    let missing_setup_err = crate::board::padstack::validate_board(&no_setup.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert_eq!(missing_setup_err, "layer-specific pads require a configured copper stackup");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(no_setup.clone()).unwrap_err(), missing_setup_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&no_setup).unwrap_err(), missing_setup_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // An unplaced padstack definition without a configured stackup must not reject ordinary placements.
+    let mut unplaced_padstack = (*ordinary_only).clone();
+    {
+        let board = Arc::make_mut(&mut unplaced_padstack.board);
+        board.setup = None;
+        board.definitions.insert(padstack_def.key(), padstack_def.clone());
+    }
+    let unplaced_padstack = Arc::new(unplaced_padstack);
+    let _ = take_padstack_scan_visits();
+    crate::board::padstack::validate_board(&unplaced_padstack.board).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    super::documents::check_board_document_size(&unplaced_padstack).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    encode_documents(unplaced_padstack).unwrap();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // Per-placement override referencing an inner layer on a 2-layer board still fails on an ordinary definition.
+    let mut bad_stack_override = (*mixed).clone();
+    let mut inner_override = ordinary_def.pads[0].clone();
+    inner_override.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Inner { index: 1 }, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    Arc::make_mut(&mut bad_stack_override.board).footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), inner_override);
+    let bad_stack_override = Arc::new(bad_stack_override);
+    let _ = take_padstack_scan_visits();
+    let stack_err = crate::board::padstack::validate_board(&bad_stack_override.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert!(stack_err.contains("needs a compatible copper stackup"), "unexpected error: {stack_err}");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(bad_stack_override.clone()).unwrap_err(), stack_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&bad_stack_override).unwrap_err(), stack_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+
+    // Invalid pad override on the last ordinary placement still fails identically across all three paths.
+    let mut bad_override = (*mixed).clone();
+    let mut invalid_pad = override_pad;
+    invalid_pad.number = "9999".into();
+    Arc::make_mut(&mut bad_override.board).footprints_mut()[PLACEMENTS - 1].pad_overrides.insert("1".into(), invalid_pad);
+    let bad_override = Arc::new(bad_override);
+    let _ = take_padstack_scan_visits();
+    let override_err = crate::board::padstack::validate_board(&bad_override.board).unwrap_err();
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    assert!(override_err.contains("has an invalid board override for pad 1"), "unexpected error: {override_err}");
+    let _ = take_padstack_scan_visits();
+    assert_eq!(encode_documents(bad_override.clone()).unwrap_err(), override_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+    let _ = take_padstack_scan_visits();
+    assert_eq!(super::documents::check_board_document_size(&bad_override).unwrap_err(), override_err);
+    assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
+}

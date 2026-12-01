@@ -1499,3 +1499,48 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
         save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| panic!("repeat Save must be a no-op")).unwrap();
     }
 }
+
+/// Ordinary edits to a project without adopted lifecycle assessments keep the current project
+/// header, write no lifecycle document and keep desktop byte reuse on unaffected documents.
+#[test]
+fn ordinary_edit_save_keeps_the_current_header_and_unrelated_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ordinary");
+    let mut s = session();
+    let mut initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    let initial_entry: serde_json::Value = serde_json::from_slice(&initial[ENTRY_POINT]).unwrap();
+    assert_eq!(initial_entry["format"], CURRENT_PROJECT_FORMAT);
+    let board_path = s.project().unwrap().board_document_path().unwrap();
+    initial.get_mut(&board_path).unwrap().extend_from_slice(b"\n  ");
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    let loaded = load(&root.join(ENTRY_POINT)).unwrap();
+    s.open_snapshot(loaded.snapshot.clone());
+    let symbol = s.project().unwrap().symbols()[0].id();
+    s.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"10k","expected_revision":s.revision()})).unwrap();
+    save_target(s.snapshot().unwrap(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let after = folder::load(&root).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&after[ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], CURRENT_PROJECT_FORMAT);
+    assert!(!after.contains_key("library/lifecycle.json"));
+    assert_eq!(after[&board_path], initial[&board_path]);
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap().components().next().unwrap().value(), "10k");
+}
+
+/// Desktop folder loading refuses an unrecognized top-level `library/<doc>.json` document,
+/// naming its path whether opened by folder or by `project.json` entry point.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("future-advisory");
+    let s = session();
+    let initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+    let expected = "library/future-advisory.json: unexpected project file";
+    assert_eq!(folder::load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+}

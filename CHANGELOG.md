@@ -2,6 +2,16 @@
 
 ## 0.1.0 (unreleased)
 
+Native libraries can ship revision-specific lifecycle assertions under
+`lifecycle-assertions/`, and projects can pin exact assertion revisions and
+scheme policies through `library.lifecycle_assertion`, `project.adopt_lifecycle`
+and `project.inspect_lifecycle`. Adopted assessments are saved as the optional
+`library/lifecycle.json` document under the current `pcbcraft-project/68`
+header, with no format change: projects without adopted assessments write no
+lifecycle document and keep their byte reuse, removing the last adopted
+assessment removes the document, and an older project header that carries it is
+refused.
+
 - **View → New window** and `view.open_window` now open a new editor window laid out like the one they came from: the same panes and split, cached documents, parked panes and a collapsed split's remembered layout, each pane a new view with its own copy of the camera, so the two windows navigate independently (#746). The new window used to hold a single view of the addressed document. **New window** in the Manufacturing, Parts Library, Symbol Editor and Footprint Editor ribbons still opens one view of that workspace. See the [editor guide](docs/editor-guide.md).
 - Clean up selected schematic wires (#30): select wires and choose **Clean Up Wires…** in the Modify menu, or right-click one wire and choose **Clean Up Wire…**. A review shows the bend and crossing counts and the sheet before and after, and **Clean Up** applies the plan as one undo step; agents use `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` for the same plan. Endpoints, junctions, unselected wires and the netlist stay as they are, routes stay clear of symbols and named-net labels, and a wire keeps its drawing when no route with at most two bends is better. See [wire cleanup](docs/schematic/wire-cleanup.md).
 - Publishing an edited symbol or footprint now offers the generic parts that use the revision it was opened from for review again. The offer only appeared when a drawing was republished without changes, because the check compared the parts against the draft's own next revision, so after an edit **Used by** fell to "No loaded parts" with nothing to review. See [native library sources](docs/libraries/native-library-sources.md).
