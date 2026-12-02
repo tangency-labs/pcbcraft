@@ -130,7 +130,7 @@ impl ConnectionKind {
         }
     }
 
-    /// Stable machine spelling used in reports, commands and project storage.
+    /// Canonical table spelling used to serialize this connection kind.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pin(kind) => kind.as_str(),
@@ -166,7 +166,7 @@ impl ConnectionKind {
         }
     }
 
-    /// Plain display label for reports and documentation.
+    /// Human-readable label for this connection kind.
     pub fn label(self) -> &'static str {
         match self {
             Self::Pin(ElectricalType::Passive) => "Passive",
@@ -235,11 +235,11 @@ impl<'de> Deserialize<'de> for ConnectionKind {
 /// Severity assigned to one cell of the pin-type conflict table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConflictSeverity {
-    /// Connection is allowed and produces no ERC finding.
+    /// The table classifies the pair as allowed.
     Ok,
-    /// Connection is suspicious and produces an ERC warning.
+    /// The table classifies the pair as suspicious.
     Warning,
-    /// Connection is invalid and produces an ERC error.
+    /// The table classifies the pair as invalid.
     Error,
 }
 
@@ -247,7 +247,7 @@ impl ConflictSeverity {
     /// All three severities in ascending order (`ok`, `warning`, `error`).
     pub const ALL: [Self; 3] = [Self::Ok, Self::Warning, Self::Error];
 
-    /// Stable machine spelling used in reports, commands and project storage.
+    /// Canonical table spelling used to serialize this severity: `ok`, `warning`, or `error`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -266,7 +266,7 @@ impl ConflictSeverity {
         }
     }
 
-    /// Advance to the next severity in the editor cycle (`ok` -> `warning` -> `error` -> `ok`).
+    /// Advance to the next severity in cyclic order (`ok` -> `warning` -> `error` -> `ok`).
     pub fn next(self) -> Self {
         match self {
             Self::Ok => Self::Warning,
@@ -318,7 +318,7 @@ impl ConflictPair {
         self.second
     }
 
-    /// Stable text key `<first>:<second>` for diffable project storage and finding metadata.
+    /// Stable text key `<first>:<second>` in canonical table order.
     pub fn key(self) -> String {
         format!("{}:{}", self.first.as_str(), self.second.as_str())
     }
@@ -412,7 +412,6 @@ impl ConflictTable {
     }
 
     /// Return only the cells that differ from [`Self::defaults`], sorted by canonical pair.
-    /// Intended for compact, diffable project-file storage.
     pub fn overrides(&self) -> BTreeMap<ConflictPair, ConflictSeverity> {
         let defaults = Self::defaults();
         self.cells().filter(|&(pair, severity)| defaults.get(pair.first(), pair.second()) != severity).collect()
