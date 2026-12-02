@@ -241,12 +241,17 @@ fn zone_board_cannot_start_or_replace_copper_report() {
     assert_eq!(encode_documents(after).unwrap(), bytes);
 }
 
-/// Authored arcs refuse canonical capture rather than appearing as missing straight copper.
+/// Canonical clearance queries include circular copper, while incremental copper DRC still
+/// refuses arc boards without replacing its prior result or changing the open project.
 #[test]
-fn circular_copper_cannot_prepare_a_canonical_capture() {
+fn circular_copper_cannot_start_or_replace_copper_report() {
     use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
 
     let mut session = routed_fixture();
+    let mut check = CopperCheck::new(capture(&session)).unwrap();
+    let previous = check.report().clone();
+    let authority = check.authority().clone();
+    assert!(authority.is_current(&session));
     let target = view(&session).target;
     let arc = ArcTrack {
         id: Uuid::from_u128(0xa11c),
@@ -258,8 +263,30 @@ fn circular_copper_cannot_prepare_a_canonical_capture() {
         direction: Direction::Clockwise,
     };
     apply(&mut session, SET_ARCS, json!({"board": target.board, "arcs": [arc]}));
-    assert!(matches!(session.clearance_query(target, 200_000), Err(CommandError::Unavailable(_))));
+    assert_eq!(view(&session).arc_tracks().len(), 1);
+    // Leave a meaningful Redo entry as well as the committed arc's Undo entry.
+    apply(&mut session, SET_ARCS, json!({"board": target.board, "arcs": []}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&session).arc_tracks().len(), 1);
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    assert!(history.0 > 0 && history.1 > 0);
     assert!(matches!(session.teardrop_base_query(target), Err(CommandError::Unavailable(_))));
+    assert!(matches!(CopperCheck::new(capture(&session)), Err(CommandError::Unavailable(_))));
+    assert!(matches!(check.update(capture(&session)), Err(CommandError::Unavailable(_))));
+    assert_eq!(check.report(), &previous);
+    assert!(check.authority().same_open_board(&authority));
+    assert_eq!(check.authority().revision(), authority.revision());
+    assert_eq!(check.authority().rules(), authority.rules());
+    assert_eq!(check.authority().clearance_nm(), authority.clearance_nm());
+    assert!(!check.authority().is_current(&session));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    let after = session.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&after, &snapshot));
+    assert_eq!(encode_documents(after).unwrap(), bytes);
 }
 
 /// Removing one member of a listed isolated pair must recover an unlisted pair in a remote
