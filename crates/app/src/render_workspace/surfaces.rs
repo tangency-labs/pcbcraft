@@ -68,7 +68,7 @@ pub(super) fn visit(
             for footprint in &footprints {
                 for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
                     let (core, radius) = land.rounded_core();
-                    openings.push(Regions::rounded_core(&core.map(board1_xy), radius)?);
+                    openings.push(Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?);
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {

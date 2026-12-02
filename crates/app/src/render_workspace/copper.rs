@@ -121,7 +121,7 @@ pub(super) fn visit(
                     return Ok(());
                 }
                 let (core, radius) = land.rounded_core();
-                let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
+                let mut copper = Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 if let Some(slot) = pad.plated_slot {
                     let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
@@ -136,7 +136,7 @@ pub(super) fn visit(
             emit_land(base, &sides)?;
             for (layer, land) in overrides {
                 if let (Some(land), Some(face)) = (land, faces.get(layer)) {
-                    emit_land(*land, std::slice::from_ref(face))?;
+                    emit_land(land.clone(), std::slice::from_ref(face))?;
                 }
             }
         }

@@ -1055,6 +1055,7 @@ fn place_group(
             for pad in &mut footprint.pads {
                 pad.center = transform(pad.center);
                 pad.copper = pad.copper.map(|p| p.map(transform));
+                pad.shape = pad.shape.map_polygon(transform);
                 if let Some(stack) = &mut pad.stack {
                     stack.transform(transform, |layer| layer, false);
                 }
@@ -1370,6 +1371,7 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
     for pad in &mut footprint.pads {
         pad.center = transform(pad.center);
         pad.copper = pad.copper.map(|points| points.map(transform));
+        pad.shape = pad.shape.map_polygon(transform);
         if let Some(stack) = &mut pad.stack {
             let remap = |layer| {
                 if !flip {
@@ -1503,6 +1505,25 @@ pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Optio
     Some((land, color))
 }
 
+/// Map physical pad geometry to the shared board painter without changing its dimensions.
+pub(super) fn pad_ink(
+    shape: &pcbcraft_engine::board::definition::PadShape,
+    corner_radius_nm: i64,
+    scale: f32,
+    at: impl Fn(Point) -> egui::Pos2,
+) -> board::PadContour {
+    use pcbcraft_engine::board::definition::PadShape;
+    match shape {
+        PadShape::Rectangle => board::PadContour::Rectangle,
+        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: corner_radius_nm as f32 * scale },
+        PadShape::Circle => board::PadContour::Circle,
+        PadShape::Oval => board::PadContour::Oval,
+        PadShape::Polygon { points, stroke_nm } => {
+            board::PadContour::Polygon { points: points.iter().copied().map(at).collect(), radius: *stroke_nm as f32 * scale / 2. }
+        }
+    }
+}
+
 /// Project physical geometry without deriving dimensions or copper membership from UI state.
 /// Engine memberships drive pad color/visibility; technical graphics retain their layer-role visibility.
 fn drawing(
@@ -1525,23 +1546,21 @@ fn drawing(
             } else if pad.copper.is_none() && !legacy_visible {
                 return None;
             }
-            let shape = resolved.map_or(pad.shape, |(land, _)| land.shape);
-            let corner_radius = resolved.map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
+            let shape = resolved.as_ref().map_or(&pad.shape, |(land, _)| &land.shape);
+            let corner_radius = resolved.as_ref().map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
             Some(board::PadDrawing {
                 number: pad.number.clone(),
                 center: camera.screen(pad.center, rect),
-                copper: resolved.map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
-                color: resolved.map(|(_, color)| color),
-                contour: match shape {
-                    pcbcraft_engine::board::definition::PadShape::Rectangle => board::PadContour::Rectangle,
-                    pcbcraft_engine::board::definition::PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                        radius: (camera.screen(Point { x_nm: pad.center.x_nm + corner_radius, y_nm: pad.center.y_nm }, rect)
-                            - camera.screen(pad.center, rect))
-                        .length(),
-                    },
-                    pcbcraft_engine::board::definition::PadShape::Circle => board::PadContour::Circle,
-                    pcbcraft_engine::board::definition::PadShape::Oval => board::PadContour::Oval,
-                },
+                copper: resolved.as_ref().map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
+                color: resolved.as_ref().map(|(_, color)| *color),
+                contour: pad_ink(
+                    shape,
+                    corner_radius,
+                    (camera.screen(Point { x_nm: pad.center.x_nm + 1_000_000, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
+                        .length()
+                        / 1_000_000.,
+                    |point| camera.screen(point, rect),
+                ),
                 drill_radius: pad.drill_nm.map(|diameter| {
                     (camera.screen(Point { x_nm: pad.center.x_nm + diameter, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
                         .length()

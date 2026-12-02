@@ -56,6 +56,11 @@ Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
 
+A custom SMD pad with one filled, strictly convex polygon can be imported when
+its circular anchor lies entirely inside the stroked polygon. The converter
+keeps the pad number, outline, stroke, orientation and source layer membership.
+Other custom primitive combinations still stop import with a pad reference.
+
 Board-only logos can carry supported stroke artwork. A footprint with no
 supported pads, holes or artwork reports an error with its reference.
 

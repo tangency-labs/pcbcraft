@@ -139,7 +139,7 @@ pub(super) fn stack_fields(
     let mut stack = editable.pad_stack.take().map_or_else(PadStack::default, |stack| *stack);
     ui.separator();
     ui.label("Layer overrides");
-    let mut land = Some(default);
+    let mut land = Some(default.clone());
     if !layers.is_empty() && pad.plated_slot.is_none() {
         let keys: Vec<_> = layers
             .iter()
@@ -154,19 +154,19 @@ pub(super) fn stack_fields(
         let selector = handle.map(|handle| format!("{handle}:copper_layer"));
         choice(ui, "Copper layer", id.with("copper"), &mut selected, &choices, selector.as_deref());
         let (layer, _) = layers[keys.iter().position(|key| *key == selected).unwrap_or_default()];
-        let previous = stack.copper.iter().find(|entry| entry.layer == *layer).map(|entry| entry.feature);
-        let mut next = previous;
+        let previous = stack.copper.iter().find(|entry| entry.layer == *layer).map(|entry| entry.feature.clone());
+        let mut next = previous.clone();
         let scope = handle.map(|handle| format!("{handle}:copper:{selected}"));
         feature_fields(
             ui,
             id.with(("feature", selected.as_str())),
             ("Copper land", scope.as_deref()),
             &mut next,
-            default,
+            default.clone(),
             unit,
             pad.copper == CopperBinding::AllCopper,
         );
-        land = preview_feature(next, default);
+        land = preview_feature(next.clone(), default.clone());
         if next != previous {
             stack.copper.retain(|entry| entry.layer != *layer);
             if let Some(feature) = next {
@@ -196,15 +196,15 @@ pub(super) fn stack_fields(
         _ => (false, false, &mut stack.mounting_mask),
     };
     let scope = handle.map(|handle| format!("{handle}:opening:{selection}"));
-    feature_fields(ui, aperture_id.with(&selection), ("Opening", scope.as_deref()), feature, default, unit, true);
-    let opening_override = *feature;
+    feature_fields(ui, aperture_id.with(&selection), ("Opening", scope.as_deref()), feature, default.clone(), unit, true);
+    let opening_override = feature.clone();
     let surface = if opposite { CopperSelector::Opposite } else { CopperSelector::Mounting };
     let opening = if opening_override.is_some() {
         preview_feature(opening_override, default)
     } else if (paste && pad.copper == CopperBinding::AllCopper) || (opposite && pad.copper == CopperBinding::ComponentSide) {
         None
     } else {
-        let copper = stack.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature);
+        let copper = stack.copper.iter().find(|entry| entry.layer == surface).map(|entry| entry.feature.clone());
         preview_feature(copper, default)
     };
     ui.data_mut(|data| data.insert_temp(aperture_id, selection));
@@ -260,42 +260,47 @@ fn land_fields(ui: &mut Ui, id: Id, land: &mut OffsetLand, unit: Unit, offset: b
         PadShape::RoundedRectangle => "rounded",
         PadShape::Circle => "circle",
         PadShape::Oval => "oval",
+        PadShape::Polygon { .. } => "polygon",
     };
-    let mut selected = shape.to_owned();
-    let shape_handle = handle.map(|handle| format!("{handle}:shape"));
-    choice(
-        ui,
-        "Shape",
-        id.with("shape"),
-        &mut selected,
-        &[("rect", "Rectangle".into()), ("rounded", "Rounded rectangle".into()), ("circle", "Circle".into()), ("oval", "Obround".into())],
-        shape_handle.as_deref(),
-    );
-    if selected != shape {
-        land.geometry.shape = match selected.as_str() {
-            "rounded" => PadShape::RoundedRectangle,
-            "circle" => PadShape::Circle,
-            "oval" => PadShape::Oval,
-            _ => PadShape::Rectangle,
-        };
-        land.geometry.corner_radius_nm =
-            if land.geometry.shape == PadShape::RoundedRectangle { (land.geometry.width_nm.min(land.geometry.height_nm) / 4).max(1) } else { 0 };
-    }
-    length(ui, "Width", &mut land.geometry.width_nm, unit, false, handle.map(|handle| format!("{handle}:width")).as_deref());
-    if land.geometry.shape == PadShape::Circle {
-        land.geometry.height_nm = land.geometry.width_nm;
+    if shape == "polygon" {
+        ui.label("Polygon");
     } else {
-        length(ui, "Height", &mut land.geometry.height_nm, unit, false, handle.map(|handle| format!("{handle}:height")).as_deref());
-    }
-    if land.geometry.shape == PadShape::RoundedRectangle {
-        length(
+        let mut selected = shape.to_owned();
+        let shape_handle = handle.map(|handle| format!("{handle}:shape"));
+        choice(
             ui,
-            "Corner radius",
-            &mut land.geometry.corner_radius_nm,
-            unit,
-            false,
-            handle.map(|handle| format!("{handle}:corner_radius")).as_deref(),
+            "Shape",
+            id.with("shape"),
+            &mut selected,
+            &[("rect", "Rectangle".into()), ("rounded", "Rounded rectangle".into()), ("circle", "Circle".into()), ("oval", "Obround".into())],
+            shape_handle.as_deref(),
         );
+        if selected != shape {
+            land.geometry.shape = match selected.as_str() {
+                "rounded" => PadShape::RoundedRectangle,
+                "circle" => PadShape::Circle,
+                "oval" => PadShape::Oval,
+                _ => PadShape::Rectangle,
+            };
+            land.geometry.corner_radius_nm =
+                if land.geometry.shape == PadShape::RoundedRectangle { (land.geometry.width_nm.min(land.geometry.height_nm) / 4).max(1) } else { 0 };
+        }
+        length(ui, "Width", &mut land.geometry.width_nm, unit, false, handle.map(|handle| format!("{handle}:width")).as_deref());
+        if land.geometry.shape == PadShape::Circle {
+            land.geometry.height_nm = land.geometry.width_nm;
+        } else {
+            length(ui, "Height", &mut land.geometry.height_nm, unit, false, handle.map(|handle| format!("{handle}:height")).as_deref());
+        }
+        if land.geometry.shape == PadShape::RoundedRectangle {
+            length(
+                ui,
+                "Corner radius",
+                &mut land.geometry.corner_radius_nm,
+                unit,
+                false,
+                handle.map(|handle| format!("{handle}:corner_radius")).as_deref(),
+            );
+        }
     }
     let angle = properties::field(ui, "Angle", |ui| ui.add(egui::DragValue::new(&mut land.geometry.rotation).range(0..=359).suffix("°")));
     if let Some(handle) = handle {

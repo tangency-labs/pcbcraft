@@ -1,6 +1,6 @@
 //! Definition previews share the physical board painter without creating a project placement.
 use pcbcraft_chrome::{board, properties};
-use pcbcraft_engine::board::definition::{CopperBinding, FootprintDefinition, GraphicPurpose, PadShape};
+use pcbcraft_engine::board::definition::{CopperBinding, FootprintDefinition, GraphicPurpose};
 
 /// Preview navigation is local presentation state and never changes a pinned definition.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,12 +153,10 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
             } else {
                 board::copper_color(Some(true))
             }),
-            contour: match pad.shape {
-                PadShape::Rectangle => board::PadContour::Rectangle,
-                PadShape::Circle => board::PadContour::Circle,
-                PadShape::Oval => board::PadContour::Oval,
-                PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: pad.corner_radius_nm as f32 * scale },
-            },
+            contour: crate::board_canvas::pad_ink(&pad.shape, pad.corner_radius_nm, scale, |point| {
+                let (x, y) = pcbcraft_engine::board::rotate(point.x_nm, point.y_nm, pad.rotation);
+                at(pcbcraft_engine::schematic::Point { x_nm: x + pad.center.x_nm, y_nm: y + pad.center.y_nm })
+            }),
             drill_radius: pad.drill_nm.map(|d| d as f32 * scale / 2.0),
             plated_slot: pad
                 .plated_slot

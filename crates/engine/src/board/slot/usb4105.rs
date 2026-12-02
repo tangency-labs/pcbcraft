@@ -81,7 +81,7 @@ fn usb4105_published_shell_slots_place_exactly() {
     let at = |x_nm: i64, y_nm: i64| Point { x_nm: footprint.position.x_nm + x_nm, y_nm: footprint.position.y_nm + y_nm };
     for (number, x_nm, y_nm, slot_length_nm, land_length_nm) in SHELLS {
         let authored = definition.pads.iter().find(|pad| pad.number == number).unwrap();
-        assert_eq!((authored.width_nm, authored.height_nm, authored.shape), (LAND_WIDTH_NM, land_length_nm, PadShape::Oval));
+        assert_eq!((authored.width_nm, authored.height_nm, &authored.shape), (LAND_WIDTH_NM, land_length_nm, &PadShape::Oval));
         let pad = footprint.pads.iter().find(|pad| pad.number == number).unwrap();
         assert_eq!(pad.center, at(x_nm, y_nm));
         assert_eq!(pad.drill_nm, None);
