@@ -9,6 +9,7 @@ use crate::{
     Session,
     board::{
         drc::short_tests::{Bridge, bridged_split, bridged_split_with, shorts},
+        padstack::SET_PAD_PROPERTIES,
         track::tests::{copper_layers, route, routed_fixture, view},
         update as eco,
     },
@@ -820,4 +821,224 @@ fn a_net_locality_metadata_only_copper_edits_commit_in_shorted_relation_island()
         assert!(ops.iter().any(|op| matches!(op, Op::Marked { physical: true, .. })), "{cmd}: {ops:?}");
     }
     assert_eq!(shorts(&s, 0)[0].items, violations[0].items);
+}
+
+/// Polygon pad contour comparison must inspect full vertices rather than the inline anchor core:
+/// - expanding a polygon pad while preserving `points[0]` and `stroke_nm` into another net via ECO
+///   must refuse atomically with `affected_short` (while a clear expansion succeeds);
+/// - replacing a circle with a polygon whose `points[0]` equals the circle center and `stroke_nm`
+///   equals the circle diameter must refuse atomically with `affected_short`;
+/// - shrinking a polygon pad to detach from a pre-existing shorted relation island via
+///   `pcb.set_pad_properties` while preserving `points[0]` and `stroke_nm` must record vanished
+///   copper and refuse atomically with `affected_short`.
+#[test]
+fn a_net_locality_polygon_pad_same_anchor_refuses_affected_short() {
+    use crate::board::{definition::PadShape, geometry::Contour};
+
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    // Direct contour-comparison invariants for polygons, circles, and symmetric rotations.
+    let poly_a = Contour::polygon([pt(-200_000, -200_000), pt(200_000, -200_000), pt(0, 200_000)].into(), 200_000);
+    let poly_a_shifted = Contour::polygon([pt(200_000, -200_000), pt(0, 200_000), pt(-200_000, -200_000)].into(), 200_000);
+    let poly_a_reversed = Contour::polygon([pt(0, 200_000), pt(200_000, -200_000), pt(-200_000, -200_000)].into(), 200_000);
+    let poly_b = Contour::polygon([pt(-200_000, -200_000), pt(1_200_000, -200_000), pt(0, 200_000)].into(), 200_000);
+    let circle_at_p0 = Contour::capsule(pt(-200_000, -200_000), pt(-200_000, -200_000), 100_000.0);
+    assert!(super::islands::same_land_contour(&poly_a, &poly_a));
+    assert!(super::islands::same_land_contour(&poly_a, &poly_a_shifted));
+    assert!(super::islands::same_land_contour(&poly_a, &poly_a_reversed));
+    assert!(!super::islands::same_land_contour(&poly_a, &poly_b));
+    assert!(!super::islands::same_land_contour(&circle_at_p0, &poly_a));
+    assert!(!super::islands::same_land_contour(&poly_a, &circle_at_p0));
+
+    // 1. ECO polygon-to-polygon expansion preserving `points[0]` and `stroke_nm`:
+    //    shorting revision refuses atomically; clear revision commits cleanly.
+    {
+        let mut s = routed_fixture();
+        let i = fp(&s, 1);
+        let f = &s.project().unwrap().board.footprints()[i];
+        let component = f.component;
+        let (fp_id, _) = pad(&s, i, "1");
+        let base_def = s.project().unwrap().board.definitions[&f.key().unwrap()].as_ref().clone();
+
+        let install_rev = |s: &mut Session, rev_offset: u32, points: [Point; 3]| {
+            let mut def = base_def.clone();
+            def.format = crate::board::definition::POLYGON_PAD_FORMAT.into();
+            def.revision += rev_offset;
+            let p1 = def.pads.iter_mut().find(|p| p.number == "1").unwrap();
+            p1.corner_radius_nm = 0;
+            p1.shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+            p1.update_polygon_envelope();
+            assert!(p1.valid(), "polygon fixture must satisfy native pad validation");
+            assert!(def.validate().is_ok(), "polygon definition must validate: {:?}", def.validate());
+            let (library, name, revision) = def.key();
+            let mut p = s.project().unwrap().clone();
+            Arc::make_mut(&mut p.board).definitions.insert(def.key(), Arc::new(def));
+            s.project = Some(Arc::new(p));
+            run(
+                s,
+                crate::ASSIGN_FOOTPRINT,
+                json!({"component":format!("component-{component}"),"library":library,"definition":name,"definition_revision":revision,"mapping":{"1":"2","2":"1"}}),
+            )
+            .unwrap();
+        };
+
+        // Install initial clear polygon pad on `fp(&s, 1)` pad "1" before adding the relation.
+        install_rev(&mut s, 1, [pt(-200_000, -200_000), pt(200_000, -200_000), pt(0, 200_000)]);
+        // Without relations the board update applies lazily, so no checked candidate is retained.
+        let init_report = prepare(&mut s);
+        run(&mut s, eco::APPLY_UPDATE, json!({"plan_token": init_report["plan_token"]})).unwrap();
+        assert!(shorts(&s, 0).is_empty());
+
+        let reference = pick(&mut s, i, "fp.origin", None);
+        add(&mut s, "horizontal", origin(), reference);
+
+        // Expand `points[1]` into pad "2" while keeping `points[0]` and `stroke_nm = 0` identical.
+        install_rev(&mut s, 2, [pt(-200_000, -200_000), pt(1_200_000, -200_000), pt(0, 200_000)]);
+        let saved = bytes(&s);
+        let (err, ops) = trace(|| unchanged(&mut s, |s| run(s, eco::PREVIEW_UPDATE, json!({}))));
+        assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+        assert_eq!(bytes(&s), saved);
+        assert!(shorts(&s, 0).is_empty());
+        let marked = ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Marked { nodes, physical: true, electrical: false }
+                    if nodes.contains(&Key::Land(fp_id.clone(), "1".into())) && nodes.contains(&Key::Land(fp_id.clone(), "2".into()))
+            )
+        });
+        assert!(marked, "{ops:?}");
+
+        // Clean control: expanding `points[1]` slightly while remaining clear of pad "2" succeeds.
+        install_rev(&mut s, 3, [pt(-200_000, -200_000), pt(300_000, -200_000), pt(0, 200_000)]);
+        let (r, ops) = trace(|| run(&mut s, eco::PREVIEW_UPDATE, json!({})).unwrap());
+        assert!(ops.iter().any(|op| matches!(op, Op::Marked { physical: true, .. })), "{ops:?}");
+        let preview = &r["board_update_preview"];
+        let remap = &preview["relation_detail"]["remaps"][0]["id"];
+        run(&mut s, eco::APPLY_UPDATE, json!({"plan_token": preview["plan_token"], "accept_loss": [], "confirm_remaps": [remap]})).unwrap();
+        assert!(shorts(&s, 0).is_empty());
+    }
+
+    // 2. ECO Circle-to-Polygon edit where `points[0]` equals the circle center and `stroke_nm`
+    //    equals the circle diameter must refuse atomically with `affected_short`.
+    {
+        let mut s = routed_fixture();
+        let i = fp(&s, 1);
+        let f = &s.project().unwrap().board.footprints()[i];
+        let component = f.component;
+        let (fp_id, _) = pad(&s, i, "1");
+        let base_def = s.project().unwrap().board.definitions[&f.key().unwrap()].as_ref().clone();
+
+        let mut circle_def = base_def.clone();
+        circle_def.revision += 1;
+        let p1 = circle_def.pads.iter_mut().find(|p| p.number == "1").unwrap();
+        p1.shape = PadShape::Circle;
+        p1.width_nm = 200_000;
+        p1.height_nm = 200_000;
+        p1.corner_radius_nm = 0;
+        assert!(p1.valid());
+        assert!(circle_def.validate().is_ok(), "circle definition must validate: {:?}", circle_def.validate());
+        let (library, name, circle_rev) = circle_def.key();
+        let mut p = s.project().unwrap().clone();
+        Arc::make_mut(&mut p.board).definitions.insert(circle_def.key(), Arc::new(circle_def));
+        s.project = Some(Arc::new(p));
+        run(
+            &mut s,
+            crate::ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":library,"definition":name,"definition_revision":circle_rev,"mapping":{"1":"2","2":"1"}}),
+        )
+        .unwrap();
+        // Without relations the board update applies lazily, so no checked candidate is retained.
+        let init_report = prepare(&mut s);
+        run(&mut s, eco::APPLY_UPDATE, json!({"plan_token": init_report["plan_token"]})).unwrap();
+        assert!(shorts(&s, 0).is_empty());
+
+        let reference = pick(&mut s, i, "fp.origin", None);
+        add(&mut s, "horizontal", origin(), reference);
+
+        let mut poly_def = base_def;
+        poly_def.format = crate::board::definition::POLYGON_PAD_FORMAT.into();
+        poly_def.revision += 2;
+        let p1 = poly_def.pads.iter_mut().find(|p| p.number == "1").unwrap();
+        p1.corner_radius_nm = 0;
+        p1.shape = PadShape::Polygon { points: [pt(0, 0), pt(1_000_000, -100_000), pt(1_000_000, 100_000)].into(), stroke_nm: 200_000 };
+        p1.update_polygon_envelope();
+        assert!(p1.valid());
+        assert!(poly_def.validate().is_ok(), "polygon definition must validate: {:?}", poly_def.validate());
+        let (library, name, poly_rev) = poly_def.key();
+        let mut p = s.project().unwrap().clone();
+        Arc::make_mut(&mut p.board).definitions.insert(poly_def.key(), Arc::new(poly_def));
+        s.project = Some(Arc::new(p));
+        run(
+            &mut s,
+            crate::ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":library,"definition":name,"definition_revision":poly_rev,"mapping":{"1":"2","2":"1"}}),
+        )
+        .unwrap();
+
+        let saved = bytes(&s);
+        let (err, ops) = trace(|| unchanged(&mut s, |s| run(s, eco::PREVIEW_UPDATE, json!({}))));
+        assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+        assert_eq!(bytes(&s), saved);
+        assert!(shorts(&s, 0).is_empty());
+        let marked = ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Marked { nodes, physical: true, electrical: false }
+                    if nodes.contains(&Key::Land(fp_id.clone(), "1".into())) && nodes.contains(&Key::Land(fp_id.clone(), "2".into()))
+            )
+        });
+        assert!(marked, "{ops:?}");
+    }
+
+    // 3. Shrinking a polygon pad via `pcb.set_pad_properties` to detach from a pre-existing
+    //    shorted relation island while keeping `points[0]` and `stroke_nm` identical must mark
+    //    the old polygon vanished and refuse atomically with `affected_short`.
+    {
+        let mut s = bridged_split_with(Bridge::Track, |s, _at| {
+            let f0_idx = fp(s, 0);
+            let f1_idx = fp(s, 1);
+            let f0_id = view(s).footprints().nth(f0_idx).unwrap().id;
+            let f1_pos = view(s).footprints().nth(f1_idx).unwrap().position;
+            // Place `fp(0)` 700_000 nm above `fp(1)` so `fp(0):2` sits above `fp(1):2` (both on ACCEPTED)
+            // and clear of the bridge track at `y = f1_pos.y_nm`.
+            run(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":f0_id,"x_nm":f1_pos.x_nm,"y_nm":f1_pos.y_nm + 700_000,"rotation":0})).unwrap();
+            let mut poly_pad = view(s).pad_properties(&f0_id, "2").unwrap().default.clone();
+            poly_pad.corner_radius_nm = 0;
+            poly_pad.shape = PadShape::Polygon { points: [pt(0, 200_000), pt(-200_000, -450_000), pt(200_000, -450_000)].into(), stroke_nm: 0 };
+            poly_pad.update_polygon_envelope();
+            assert!(poly_pad.valid());
+            run(s, SET_PAD_PROPERTIES, json!({"footprint":f0_id,"pad":"2","properties":poly_pad})).unwrap();
+        });
+        let f0_idx = fp(&s, 0);
+        let f1_idx = fp(&s, 1);
+        let f0_id = view(&s).footprints().nth(f0_idx).unwrap().id;
+        let f1_id = view(&s).footprints().nth(f1_idx).unwrap().id;
+        let initial_shorts = shorts(&s, 0);
+        assert_eq!(initial_shorts.len(), 1);
+        assert!(initial_shorts[0].items.contains(&format!("{f0_id}:2")), "{initial_shorts:?}");
+        assert!(initial_shorts[0].items.contains(&format!("{f1_id}:2")), "{initial_shorts:?}");
+        assert!(initial_shorts[0].items.contains(&format!("{f1_id}:1")), "{initial_shorts:?}");
+
+        let reference = pick(&mut s, f1_idx, "fp.origin", None);
+        add(&mut s, "horizontal", origin(), reference);
+
+        // Shrink `fp(0):2` clear of `fp(1):2` while preserving `points[0]` and `stroke_nm = 0`.
+        let mut shrunk_pad = view(&s).pad_properties(&f0_id, "2").unwrap().default.clone();
+        shrunk_pad.corner_radius_nm = 0;
+        shrunk_pad.shape = PadShape::Polygon { points: [pt(0, 200_000), pt(-200_000, -200_000), pt(200_000, -200_000)].into(), stroke_nm: 0 };
+        shrunk_pad.update_polygon_envelope();
+        assert!(shrunk_pad.valid());
+
+        let saved = bytes(&s);
+        let (err, ops) = trace(|| unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":f0_id,"pad":"2","properties":shrunk_pad}))));
+        assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+        assert_eq!(bytes(&s), saved);
+        let marked = ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Marked { nodes, physical: true, electrical: false }
+                    if nodes.contains(&Key::Land(f1_id.clone(), "1".into())) && nodes.contains(&Key::Land(f1_id.clone(), "2".into()))
+            )
+        });
+        assert!(marked, "{ops:?}");
+    }
 }

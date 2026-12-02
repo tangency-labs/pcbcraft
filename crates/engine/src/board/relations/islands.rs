@@ -9,6 +9,7 @@ use crate::{
         pair_index::{PairIndex, Search},
         track::{self, Track, Via},
     },
+    schematic::Point,
 };
 use serde_json::json;
 use std::{
@@ -83,15 +84,26 @@ impl Vanished {
     }
 }
 
-/// A native pad has a convex integer core expanded by one radius. Corner winding and
-/// start index (e.g. on symmetric quarter turns) do not change its geometry.
-fn same_land_contour(before: &Contour, after: &Contour) -> bool {
-    let ordered = |contour: &Contour| {
-        let mut vertices = contour.core.map(|p| (p.x_nm, p.y_nm));
-        vertices.sort_unstable();
-        vertices
+/// A native pad has a convex integer core expanded by one radius. Corner winding,
+/// start index (e.g. on symmetric quarter turns), and repeated inline vertices on
+/// circles or ovals do not change its convex hull.
+pub(super) fn same_land_contour(before: &Contour, after: &Contour) -> bool {
+    let (Some((before_verts, before_r)), Some((after_verts, after_r))) = (before.rounded_core(), after.rounded_core()) else {
+        return false;
     };
-    before.radius == after.radius && (before.core == after.core || ordered(before) == ordered(after))
+    if before_r != after_r {
+        return false;
+    }
+    if before_verts == after_verts {
+        return true;
+    }
+    let canonical = |verts: &[Point]| {
+        let mut points: Vec<(i64, i64)> = verts.iter().map(|p| (p.x_nm, p.y_nm)).collect();
+        points.sort_unstable();
+        points.dedup();
+        points
+    };
+    canonical(before_verts) == canonical(after_verts)
 }
 
 /// The planar contact model uses occupancy sets, not ordinal stack positions.
