@@ -87,7 +87,8 @@
   automatically. Copper edits that would short nets are refused.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
-  appear in silkscreen output.
+  appear in silkscreen output. Footprints without silkscreen reference lettering show an
+  editor-only label that grows with zoom up to a fixed size.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and

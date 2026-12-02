@@ -479,16 +479,53 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
     bounds.expand(4.0)
 }
 
+/// The editor-only reference label drawn above a footprint without generated silkscreen lettering.
+///
+/// The painter and [`footprint_reference_bounds`] take the same value, so the hover outline, hit
+/// area and visibility cull always match the drawn text. An empty `text` paints nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct EditorReference<'a> {
+    /// The designator to show; empty when the footprint has silkscreen reference lettering.
+    pub text: &'a str,
+    /// Screen offset of the label from its default anchor above the footprint.
+    pub shift: egui::Vec2,
+    /// Font size in points, normally from [`editor_reference_size`].
+    pub size: f32,
+}
+
+impl<'a> EditorReference<'a> {
+    /// A label at the default anchor and the zoom-independent body font size, for previews
+    /// that have no board camera.
+    pub fn fixed(text: &'a str) -> Self {
+        Self { text, shift: egui::Vec2::ZERO, size: Tokens::get().font_body }
+    }
+}
+
+/// Font size of the editor-only reference label at a view scale of `px_per_mm` screen points per
+/// millimetre.
+///
+/// The label grows with zoom so it stays readable next to enlarged pads, never drops below the
+/// body font size and stops at a fixed upper limit. The result is a whole number of points: egui
+/// caches laid-out text by font size, so rounding keeps zoom steps from re-laying out every label.
+pub fn editor_reference_size(px_per_mm: f32) -> f32 {
+    /// Height the label follows while zooming, like lettering of this physical size.
+    const HEIGHT_MM: f32 = 0.5;
+    /// The same ceiling as pad labels, so the reference never outgrows the pad annotations.
+    const MAX_SIZE: f32 = 28.;
+    let body = Tokens::get().font_body;
+    (px_per_mm * HEIGHT_MM).round().clamp(body, MAX_SIZE)
+}
+
 /// Anchor for the editor-only reference on footprints without generated silkscreen lettering.
 fn reference_anchor(bounds: Rect, shift: egui::Vec2) -> Pos2 {
     bounds.center_top() - vec2(0., Tokens::get().space_2) + shift
 }
 
 /// Hit bounds for the editor-only reference, using the same font and anchor as its painter.
-pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, text: &str, shift: egui::Vec2) -> Rect {
+pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, reference: EditorReference<'_>) -> Rect {
     let t = Tokens::get();
-    let size = p.layout_no_wrap(text.to_owned(), FontId::proportional(t.font_body), t.board_ink).size();
-    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, shift), size)
+    let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), t.board_ink).size();
+    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, reference.shift), size)
 }
 
 /// Paint physical land contours and plated drills at their projected dimensions, with separate
@@ -509,7 +546,8 @@ pub fn footprint(
     reference_shift: egui::Vec2,
 ) {
     let bounds = footprint_bounds(pads, graphics, center);
-    footprint_in_bounds(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, reference_shift, bounds, None, None);
+    let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
+    footprint_in_bounds(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, bounds, None, None);
 }
 
 /// A plated slot opening with its pad label and styling as resolved by its own footprint pass,
@@ -552,18 +590,18 @@ pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
 /// Paint the selection frame and editor reference from the caller's shared visible hit bounds.
 /// With `slots`, plated slot openings and their labels are collected for [`slot_opening`]
 /// instead of being painted here; without it, every opening is painted in this pass.
+/// `reference` must be the same value the caller passed to [`footprint_reference_bounds`].
 #[allow(clippy::too_many_arguments)]
 pub fn footprint_in_bounds(
     p: &Painter,
     pads: &[PadDrawing],
     graphics: &[GraphicDrawing],
-    reference: &str,
+    reference: EditorReference<'_>,
     center: Pos2,
     copper: Color32,
     selected: bool,
     highlighted: bool,
     copper_focused: bool,
-    reference_shift: egui::Vec2,
     bounds: Rect,
     reference_overview: Option<egui::Shape>,
     mut slots: Option<&mut Vec<SlotOpening>>,
@@ -619,10 +657,10 @@ pub fn footprint_in_bounds(
         }
     }
     context.text(
-        reference_anchor(bounds, reference_shift),
+        reference_anchor(bounds, reference.shift),
         Align2::CENTER_BOTTOM,
-        reference,
-        FontId::proportional(t.font_body),
+        reference.text,
+        FontId::proportional(reference.size),
         copper_emphasis(t.board_ink, (selected || highlighted).then_some(true)),
     );
 }
@@ -891,6 +929,9 @@ fn outlined_copper_label(text: egui::epaint::TextShape, halo: Color32) -> egui::
 
 #[cfg(test)]
 mod net_label_tests;
+
+#[cfg(test)]
+mod reference_tests;
 
 #[cfg(test)]
 mod stroke_tests;
