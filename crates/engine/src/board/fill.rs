@@ -224,7 +224,7 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 fn zone_fill(
     view: BoardView<'_>,
     zone: &Zone,
-    board: &Regions,
+    inset: &Regions,
     (objects, arcs): (&[Obstacle], &[arcs::ArcObstacle]),
     fill: &mut Fill,
     memo: &Memo,
@@ -233,8 +233,7 @@ fn zone_fill(
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = Regions::polygon(&zone.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-    let inset = board.offset(-(rules.edge_clearance_nm + CLEARANCE_RESERVE_NM)).map_err(|e| e.to_string())?;
-    let base = clip(&outline, &inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
+    let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
     for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
@@ -251,7 +250,20 @@ fn zone_fill(
             cuts.push(Keepout::plane(arc.exclusion(margin)?));
         }
     }
-    for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net) {
+    let peers: Vec<_> = view
+        .zones()
+        .iter()
+        .filter(|other| {
+            other.id != zone.id
+                && other.layer == zone.layer
+                && other.net != zone.net
+                && other.options.priority == zone.options.priority
+                && view.project().zone_net_state(other.net) == "active"
+        })
+        .collect();
+    // Equal-priority foreign outlines already reserve their full clearance below.
+    let peer_ids: std::collections::BTreeSet<_> = peers.iter().map(|z| z.id).collect();
+    for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
         for island in &other.islands {
             check_cancel(canceled)?;
             let margin = clearance.max(other.clearance_nm);
@@ -260,17 +272,11 @@ fn zone_fill(
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| e.to_string())?;
+            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
-    for other in view.zones().iter().filter(|other| {
-        other.id != zone.id
-            && other.layer == zone.layer
-            && other.net != zone.net
-            && other.options.priority == zone.options.priority
-            && view.project().zone_net_state(other.net) == "active"
-    }) {
+    for other in peers {
         check_cancel(canceled)?;
         let polygon = Regions::polygon(&other.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
@@ -306,7 +312,7 @@ fn zone_fill(
             Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
         }
     };
-    let material = cuts.subtract(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
+    let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
     for island in material.islands() {
@@ -393,6 +399,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
         return Ok(Arc::new(fill));
     }
     let board = board_region(view)?;
+    let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
@@ -407,8 +414,15 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 items: Vec::new(),
             });
         } else {
+            let inset = inset
+                .get_or_init(|| {
+                    let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
+                    board.offset(-edge).map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
             let result =
-                zone_fill(view, zone, &board, (&objects, &arcs), &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
+                zone_fill(view, zone, inset, (&objects, &arcs), &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);

@@ -786,8 +786,10 @@ fn local_thermal_calculation_matches_the_whole_plane_boolean() {
     let spokes = [
         rect(3_500_000, 4_900_000, 5_000_000, 5_100_000),
         rect(4_900_000, 4_900_000, 5_700_000, 5_100_000),
-        rect(4_900_000, 4_900_000, 5_100_000, 6_300_000),
+        rect(4_900_000, 4_900_000, 5_100_000, 10_300_000),
         rect(2_500_000, 4_900_000, 4_500_000, 5_100_000),
+        rect(5_100_000, 4_500_000, 5_950_000, 4_700_000),
+        rect(5_100_000, 5_300_000, 6_300_000, 5_500_000),
     ];
     let base = clip(&stock, &Regions::union_all(&foreign).unwrap(), Operation::Difference).unwrap();
     let body = clip(&base, &Regions::union_all(&gaps).unwrap(), Operation::Difference).unwrap();
