@@ -118,7 +118,10 @@ provenance. DRC resolves saved limits; request overrides can tighten authored
 minimums/maximums but cannot weaken them or persist a change. It also reports via
 diameter and drill bounds. Omitted dimensions on track/via creation use the same
 preferred sizes as the GUI. See [board-rules.md](../pcb/board-rules.md) for the full
-property, precedence, compatibility and undo contract.
+property, precedence, compatibility and undo contract. `pcb.check_design` reports
+[versioned finding metadata](../pcb/drc-findings.md): rule/source
+references and typed measured/required nanometres for dimensional checks. Nonnumeric
+findings omit quantities; the command remains read-only.
 
 ## Intentional no-connect targets
 

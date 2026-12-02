@@ -2508,18 +2508,45 @@ fn clipboard_payloads_survive_suppressed_project_inspection() {
     assert_eq!(state["project"]["schematic"]["symbols"][0]["x_nm"], 12_700_000);
 }
 
-/// Suppressing project inspection still returns the DRC report without changing the project,
-/// alongside the clipboard payload exceptions in the shared dispatcher.
+/// Suppressing inspection still returns typed details for copper without a board outline,
+/// without changing the project, revision or history.
 #[test]
 fn design_check_report_survives_suppressed_project_inspection() {
-    let mut server = server();
-    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
     let before = body(&call(&mut server, "inspect_project", json!({})));
     let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"clearance_nm":250_000},"inspect":false}));
     assert_ne!(response["isError"], true, "{response}");
     let result = body(&response);
-    assert_eq!(result["revision"], created["revision"]);
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
     assert_eq!(result["design_check"]["rules"]["clearance_nm"], 250_000);
+    let findings = result["design_check"]["violations"].as_array().unwrap();
+    let outline = findings.iter().find(|finding| finding["kind"] == "no_outline").unwrap();
+    assert_eq!(outline["schema"], "finding/1");
+    assert_eq!(outline["rule_id"], "closed_outline");
+    assert_eq!(outline["rule_source"], json!({}));
+    assert!(outline.get("measured").is_none() && outline.get("required").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 

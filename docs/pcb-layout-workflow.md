@@ -66,6 +66,8 @@ not the identity used to compare memberships. DRC checks the board without editi
 it. A `pcb.check_design` request can override the fixed defaults for that run. Short
 findings include sorted copper references and the involved component-terminal keys,
 grouped by snapshot-local net index. Those indices must not be used as saved bindings.
+[Finding metadata](pcb/drc-findings.md) adds native rule/source references and typed
+measured/required quantities without changing those fields or saving a finding.
 
 ### Set up the board
 

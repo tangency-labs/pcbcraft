@@ -30,6 +30,7 @@ pub struct CheckJob {
     work: usize,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
+    finalizer: Option<ReportFinalizer>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -68,6 +69,7 @@ impl Session {
             work: 0,
             found: Findings::default(),
             courtyards: Vec::new(),
+            finalizer: None,
             report: None,
             zone_worker,
             zone_problems: None,
@@ -130,11 +132,16 @@ impl CheckJob {
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
             _ => 1,
         };
-        CheckProgress { stage: stage[self.phase as usize], completed: self.work.min(total), total }
+        let (completed, total) = if self.phase == 9 {
+            self.finalizer.as_ref().map_or((0, self.found.listed.len()), |f| (f.row, f.report.violations.len()))
+        } else {
+            (self.work.min(total), total)
+        };
+        CheckProgress { stage: stage[self.phase as usize], completed, total }
     }
-    /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
-    /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
-    /// finalization stages yield at phase boundaries and retain supported model/report bounds.
+    /// Advance at most `budget` pair, outline or report-provenance units, yielding at stage boundaries.
+    /// Footprint projection uses ranges of at most 32 placements; other preparation stages
+    /// yield at phase boundaries and retain supported model bounds.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == 10 {
@@ -216,11 +223,11 @@ impl CheckJob {
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
                     if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                        BoardView::add_zone_problems(problems, rules, &mut self.found);
                     } else {
                         let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
                         self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                        BoardView::add_zone_problems(problems, rules, &mut self.found);
                     }
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
@@ -246,13 +253,11 @@ impl CheckJob {
                             let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
                             let mut names = vec![a.name.clone(), b.name.clone()];
                             names.sort();
-                            self.found.push(Violation {
-                                kind: Kind::Clearance,
-                                message,
-                                at: super::clearance_marker(a, b),
-                                items: names,
-                                nets: Vec::new(),
-                            });
+                            self.found.push(Violation::new(Kind::Clearance, message, super::clearance_marker(a, b), names).with_values(
+                                RuleId::ClearanceNm,
+                                metadata::gap_nm(d.gap_nm),
+                                d.clearance_nm,
+                            ));
                         }
                     }
                     if !done {
@@ -265,16 +270,15 @@ impl CheckJob {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
                     for l in r.lines {
-                        self.found.push(Violation {
-                            kind: Kind::Unconnected,
-                            message: "Unrouted connection".into(),
-                            at: midpoint(l.from.position, l.to.position),
-                            items: vec![
+                        self.found.push(Violation::new(
+                            Kind::Unconnected,
+                            "Unrouted connection".into(),
+                            midpoint(l.from.position, l.to.position),
+                            vec![
                                 format!("{}:{}", l.from.footprint, l.from.pad.number.as_str()),
                                 format!("{}:{}", l.to.footprint, l.to.pad.number.as_str()),
                             ],
-                            nets: Vec::new(),
-                        });
+                        ));
                     }
                 }
             }
@@ -314,9 +318,13 @@ impl CheckJob {
                 }
             }
             9 => {
-                let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
-                report.class_rules = self.class_rules.take();
-                self.report = Some(report);
+                let finalizer = self.finalizer.get_or_insert_with(|| {
+                    std::mem::take(&mut self.found).finalize(rules, self.source.effective.sources.clone(), self.class_rules.take())
+                });
+                if !finalizer.step(budget) {
+                    return false;
+                }
+                self.report = self.finalizer.take().map(|f| f.report);
             }
             _ => {}
         }
@@ -406,21 +414,85 @@ mod tests {
         }
     }
 
+    /// One large grouped row yields on item and policy work, not merely between rows.
+    /// Dropping a pending job cancels it; a full run only publishes once and in sorted order.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn grouped_finding_provenance_yields_and_cancels_before_publication() {
+        use crate::board::class_rules::{Applied, Context};
+        const COUNT: usize = 65_536;
+        let session = routed_fixture();
+        let make_job = || {
+            let mut job = session.design_check_job(&json!({})).unwrap();
+            // Isolate finalization from geometry: one already-retained grouped conflict and
+            // two distinct policy references encountered in reverse order, both repeated.
+            job.phase = 9;
+            let items: Vec<_> = (0..COUNT).map(|n| Uuid::from_u128(n as u128 + 1).to_string()).collect();
+            let objects = items.iter().enumerate().filter(|(n, _)| n % 3 != 2).map(|(n, item)| (item.clone(), 1 - n % 3)).collect();
+            let policies = (1..=2_u128)
+                .map(|n| Applied {
+                    nets: Vec::new(),
+                    bindings: Vec::new(),
+                    resolution: crate::net_classes::Resolution {
+                        classes: vec![Uuid::from_u128(n)],
+                        board: None,
+                        values: BTreeMap::new(),
+                        contributions: BTreeMap::new(),
+                        conflicts: Vec::new(),
+                    },
+                })
+                .collect();
+            job.class_rules = Some(Context { objects, policies, ..Context::default() });
+            job.found.push(Violation::new(Kind::NetClassConflict, "grouped copper".into(), Point { x_nm: 0, y_nm: 0 }, items));
+            job
+        };
+        let mut canceled = make_job();
+        let start = std::time::Instant::now();
+        assert!(!canceled.step(1));
+        assert_eq!(canceled.finalizer.as_ref().unwrap().item, 1);
+        assert!(!canceled.step(0));
+        assert_eq!(canceled.finalizer.as_ref().unwrap().item, 1);
+        assert!(canceled.take_report().is_none());
+        drop(canceled);
+        eprintln!("{COUNT} item addresses; one provenance unit and cancel/drop: {:?}", start.elapsed());
+
+        let mut job = make_job();
+        let start = std::time::Instant::now();
+        for visited in (256..=COUNT).step_by(256) {
+            assert!(!job.step(256));
+            assert_eq!(job.finalizer.as_ref().unwrap().item, visited);
+            assert!(job.take_report().is_none());
+        }
+        assert_eq!(job.progress().completed, 0);
+        for expected in [vec![0], vec![0, 1]] {
+            assert!(!job.step(1));
+            assert_eq!(job.finalizer.as_ref().unwrap().report.violations[0].rule_source.class_policies, expected);
+            assert!(job.take_report().is_none());
+        }
+        assert!(job.step(1));
+        let report = job.take_report().unwrap();
+        assert_eq!(report.total, 1);
+        assert_eq!(report.violations[0].items.len(), COUNT);
+        assert_eq!(report.violations[0].rule_source.class_policies, [0, 1]);
+        assert_eq!(report.violations[0].rule_source.baseline, None);
+        assert!(job.take_report().is_none());
+        assert!(job.source().is_current(&session));
+        eprintln!("{COUNT} item lookups, 2 policy emissions, 1 row close in {:?}", start.elapsed());
+    }
+
     /// A high-finding workload retains exactly the canonical first page and complete counts.
     #[test]
     fn findings_retention_is_bounded_and_canonically_ordered() {
         let mut findings = Findings::default();
         for x in (0..10_000).rev() {
-            findings.push(Violation {
-                kind: Kind::Clearance,
-                message: format!("{x}"),
-                at: Point { x_nm: x, y_nm: 0 },
-                items: Vec::new(),
-                nets: Vec::new(),
-            });
+            findings.push(Violation::new(Kind::Clearance, format!("{x}"), Point { x_nm: x, y_nm: 0 }, Vec::new()).with_values(
+                RuleId::ClearanceNm,
+                x,
+                200_000,
+            ));
             assert!(findings.listed.len() <= MAX_LISTED);
         }
-        let report = findings.finish(Rules::default(), BTreeMap::new());
+        let report = findings.finish(Rules::default(), BTreeMap::new(), None);
         assert_eq!(report.total, 10_000);
         assert_eq!(report.counts[&Kind::Clearance], 10_000);
         assert_eq!(report.violations.len(), MAX_LISTED);

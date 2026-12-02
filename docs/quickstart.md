@@ -703,6 +703,12 @@ to center its marker; if it names pads or footprints, their parts are also
 highlighted in open PCB and schematic views. Run the check again before navigating
 from an out-of-date result.
 
+For automation,
+`pcb.check_design` reports [typed finding metadata](pcb/drc-findings.md), including the
+measured nanometres and actual minimum/maximum for dimensional findings; zone-fill
+clearance and edge-clearance findings carry only the required bound. The results
+card and markers keep their existing presentation.
+
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
 rotation and board side. A gap exactly equal to the selected clearance passes;

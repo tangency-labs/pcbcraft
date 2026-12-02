@@ -75,13 +75,7 @@ impl Courtyard {
                 (CONSERVATIVE, Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 })
             }
         };
-        Some(Violation {
-            kind: Kind::CourtyardOverlap,
-            message: message.into(),
-            at,
-            items: vec![self.id.clone(), other.id.clone()],
-            nets: Vec::new(),
-        })
+        Some(Violation::new(Kind::CourtyardOverlap, message.into(), at, vec![self.id.clone(), other.id.clone()]))
     }
 }
 

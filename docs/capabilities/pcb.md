@@ -224,6 +224,10 @@ project or add history. See [setup review](../pcb/board-materials.md#review-a-se
 The detailed review is available to native command clients and live/headless MCP;
 the Board setup form does not yet present it.
 
+DRC reports [versioned finding metadata](../pcb/drc-findings.md) with native property/source
+references and typed measured/required nanometres for dimensional findings; nonnumeric
+findings omit quantities. Existing report fields, counts and listing limits remain.
+
 DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
 share contact and clearance predicates for pads, straight and circular tracks,
 and vias. Queries retain board, snapshot, revision and rule authority, with

@@ -34,6 +34,10 @@ from its built-in value. Board inspection includes `rules.authored` and
 `rules.effective`, whose `values` and per-property `sources` identify `builtin`,
 `board` (with the stable rule UUID), or a diagnostic `request`. The addressed
 board supplies the scope. DRC reports the values and sources it actually used.
+Each dimensional finding also carries the actual measured/required quantities
+(zone-fill clearance and edge-clearance findings carry only the required bound) and
+native rule/source references; see the [finding metadata contract](drc-findings.md)
+for bound direction, contour rounding and nonnumeric absence.
 
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
 a complete object containing the eight `LIMIT_FIELDS` and three
