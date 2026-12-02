@@ -1045,10 +1045,20 @@ impl Builder {
                     .is_some_and(|s| converted.get(s.lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some()))
             };
             let mut ordinary = here.iter().filter(|pin| !power(pin));
-            if let Some((first, _, _)) = ordinary.next()
-                && ordinary.any(|(symbol, _, _)| symbol != first)
+            if let Some((first, _, first_pin)) = ordinary.next()
+                && let Some((second, _, second_pin)) = ordinary.find(|(symbol, _, _)| symbol != first)
             {
-                refusals.add(format!("pins touch without a wire at ({:.2} mm, {:.2} mm)", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6));
+                let reference =
+                    |id| placed.iter().find(|p| p.symbol == id).and_then(|p| schematic.symbols.get(p.source)).map_or("?", |s| s.reference.as_str());
+                refusals.add(format!(
+                    "{} pin {} touches {} pin {} at ({:.2} mm, {:.2} mm). Separate the pins in KiCad and connect them with a wire before importing.",
+                    reference(*first),
+                    first_pin,
+                    reference(*second),
+                    second_pin,
+                    at.x_nm as f64 / 1e6,
+                    at.y_nm as f64 / 1e6
+                ));
             }
         }
         refusals.check()?;

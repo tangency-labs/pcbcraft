@@ -304,7 +304,9 @@ fn what_would_change_connections_refuses_the_whole_file() {
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
     // Two resistors touching pin to pin, with no wire between them.
     let touching = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
-    assert!(refused(&touching).contains("pins touch without a wire"));
+    let reason = refused(&touching);
+    assert!(reason.contains("R1 pin 2 touches R2 pin 1 at (0.00 mm, 3.81 mm)"), "{reason}");
+    assert!(reason.contains("connect them with a wire"), "{reason}");
 }
 
 #[test]

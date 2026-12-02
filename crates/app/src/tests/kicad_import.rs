@@ -147,6 +147,36 @@ fn live_import_starts_the_same_job_and_refuses_an_unsaved_project() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+#[test]
+fn open_and_save_cannot_replace_a_pending_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = source(dir.path(), false);
+    let mut h = harness();
+    new_project(&mut h);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.files.use_stand_in();
+    app.begin_kicad_import(project_files::KiCadInput::Paths { schematic, board: None }, &ctx).unwrap();
+    let operation = app.files.inspect(&app.session)["operation"].clone();
+
+    let error = app.files.open(app.session.revision(), &ctx, false).unwrap_err();
+    assert_eq!(error, "A project file operation is already running");
+    assert_eq!(app.files.inspect(&app.session)["operation"], operation);
+
+    for encoding in [None, Some(SaveFormat::Archive)] {
+        let error = app.files.save(&app.session, encoding, &ctx).unwrap_err();
+        assert_eq!(error, "A project file operation is already running");
+        assert_eq!(app.files.inspect(&app.session)["operation"], operation);
+    }
+
+    finish_file(&mut h);
+    let app = h.state();
+    let last = &app.files.inspect(&app.session)["last"];
+    assert_eq!(last["id"], operation["id"]);
+    assert_eq!(last["status"], "succeeded");
+    assert_eq!(app.session.project().unwrap().name, "Divider");
+}
+
 /// The original routed fixture is also used by the engine's board import tests.
 const ROUTED_BOARD: &str = include_str!("../../../kicad/tests/fixtures/zone-keepout.kicad_pcb");
 

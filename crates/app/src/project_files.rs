@@ -400,6 +400,9 @@ impl ProjectFiles {
 
     /// Start opening a file. The completed result is ignored if the editor changes in the meantime.
     pub(super) fn open(&mut self, revision: u64, ctx: &egui::Context, folder: bool) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -482,8 +485,7 @@ impl ProjectFiles {
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(encoding, Some(SaveFormat::ArchiveFolder { .. })) && self.busy() {
+        if self.busy() {
             return Err("A project file operation is already running".to_owned());
         }
         let snapshot = session.snapshot().ok_or("no project open")?;
