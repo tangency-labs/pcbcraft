@@ -90,6 +90,8 @@ pub struct Zone {
     pub layer: Uuid,
     pub net: Uuid,
     pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Point>>,
     pub options: Options,
 }
 
@@ -135,6 +137,39 @@ pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Validate the authored exterior and holes and build the corresponding planar material.
+pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    use pcbcraft_geometry::{
+        planar::Regions,
+        substrate::{BoardPoint, OutlinePath, planar_outline},
+    };
+    if holes.iter().fold(points.len(), |total, ring| total.saturating_add(ring.len())) > MAX_POINTS {
+        return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
+    }
+    validate_outline(points)?;
+    let outer = Regions::polygon(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    if holes.is_empty() {
+        return Ok(outer);
+    }
+    for hole in holes {
+        validate_outline(hole)?;
+        let start = hole[0];
+        if outer.contains([start.x_nm, start.y_nm]).map_err(|e| e.to_string())? != Some(true) {
+            return Err("Zone holes must be strictly inside the exterior.".into());
+        }
+    }
+    let paths = std::iter::once(points)
+        .chain(holes.iter().map(Vec::as_slice))
+        .map(|ring| OutlinePath { points: ring.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: true })
+        .collect::<Vec<_>>();
+    let material = planar_outline(&paths).map_err(|e| format!("Invalid zone holes: {e}"))?;
+    let boundaries = material.boundaries().map_err(|e| e.to_string())?;
+    if boundaries.len() != 1 || boundaries[0].holes.len() != holes.len() {
+        return Err("Zone holes must be separate and cannot enclose one another.".into());
+    }
+    Ok(material)
+}
+
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
     let mut check = ZoneValidation::default();
@@ -163,7 +198,7 @@ impl ZoneValidation {
 
     /// Check one zone's electrical owner, shape and cumulative point contribution.
     pub(crate) fn row(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
-        self.points += z.points.len();
+        self.points += z.points.len() + z.holes.iter().map(Vec::len).sum::<usize>();
         if self.points > MAX_TOTAL_POINTS {
             return Err("Zone resource limit exceeded.".into());
         }
@@ -179,7 +214,7 @@ impl ZoneValidation {
             return Err("Zone needs a copper layer on its board.".into());
         }
         z.options.validate()?;
-        validate_outline(&z.points)
+        if z.holes.is_empty() { validate_outline(&z.points) } else { material(&z.points, &z.holes).map(|_| ()) }
     }
 }
 impl Project {
@@ -261,6 +296,12 @@ impl Session {
                     layer: serde_json::from_value(params["layer"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
                     net: net.ok_or_else(|| CommandError::InvalidParams("Choose a registered net or a current derived target.".into()))?,
                     points: serde_json::from_value(params["points"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+                    holes: params
+                        .get("holes")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|e| CommandError::InvalidParams(e.to_string()))?
+                        .unwrap_or_default(),
                     options: params
                         .get("options")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -280,6 +321,9 @@ impl Session {
                 }
                 if let Some(v) = params.get("points") {
                     zone.points = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                }
+                if let Some(v) = params.get("holes") {
+                    zone.holes = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 }
                 if let Some(v) = params.get("options") {
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;

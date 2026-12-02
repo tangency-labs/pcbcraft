@@ -3367,6 +3367,35 @@
             "minimum": 0,
             "type": "integer"
           },
+          "holes": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "maxItems": 256,
+              "minItems": 3,
+              "type": "array"
+            },
+            "maxItems": 85,
+            "type": "array"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
@@ -10663,6 +10692,35 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "holes": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "maxItems": 256,
+              "minItems": 3,
+              "type": "array"
+            },
+            "maxItems": 85,
+            "type": "array"
           },
           "layer": {
             "format": "uuid",

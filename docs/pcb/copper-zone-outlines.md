@@ -215,6 +215,14 @@ retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
 a document undo entry.
 
+## Holes in a zone outline
+
+Import preserves enclosed holes in a KiCad zone outline. The canvas shows their
+boundaries and keeps the outline hatch on the surrounding material. Movement
+translates the exterior and holes together. To set or clear holes through MCP,
+pass the optional `holes` array to `pcb.add_zone` or `pcb.set_zone`. Each entry
+is a polygon in board coordinates. Pass an empty array to clear existing holes.
+
 ## Storage and limits
 
 Current board files use [format 59](../formats/native-project-storage.md#current-board-records).

@@ -224,6 +224,14 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     Ok(stock)
 }
 
+/// Keep the simple-polygon fast path for zones with no internal cutouts.
+fn zone_material(zone: &Zone) -> Result<Regions, String> {
+    if zone.holes.is_empty() {
+        return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
+    }
+    super::zones::material(&zone.points, &zone.holes)
+}
+
 /// Generate one zone against an immutable board and already completed higher-priority fills.
 /// Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
 fn zone_fill(
@@ -237,7 +245,7 @@ fn zone_fill(
 ) -> Result<ZoneFill, String> {
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
-    let outline = Regions::polygon(&zone.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
@@ -276,7 +284,7 @@ fn zone_fill(
     }
     for other in peers {
         check_cancel(canceled)?;
-        let polygon = Regions::polygon(&other.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
         cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
     }

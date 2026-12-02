@@ -10,6 +10,7 @@ pub struct Zone {
     pub net: Option<PadNet>,
     pub layers: Vec<String>,
     pub points: Vec<Point>,
+    pub holes: Vec<Vec<Point>>,
     pub priority: u16,
     pub clearance_nm: Option<i64>,
     pub thermal_gap_nm: Option<i64>,
@@ -75,8 +76,18 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     .iter()
     .map(|layer| layer.word().filter(|name| !name.is_empty()).map(str::to_owned).ok_or("invalid layer name"))
     .collect::<Result<Vec<_>, _>>()?;
-    let outline = unique(node, "polygon").map_err(|_| "outline cutouts are unsupported")?.ok_or("missing outline")?;
-    let points = vertices(outline, 256)?;
+    let mut polygons = node.args().iter().filter(|child| child.head() == Some("polygon"));
+    let points = vertices(polygons.next().ok_or("missing outline")?, 256)?;
+    let mut remaining = 256 - points.len();
+    let mut holes = Vec::new();
+    for polygon in polygons {
+        if remaining < 3 {
+            return Err("zone exterior and holes exceed 256 vertices");
+        }
+        let ring = vertices(polygon, remaining)?;
+        remaining -= ring.len();
+        holes.push(ring);
+    }
 
     let net_name = optional_word(node, "net_name")?.filter(|name| !name.is_empty());
     let net = match (read_net(node)?, net_name) {
@@ -119,6 +130,7 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         net,
         layers,
         points,
+        holes,
         priority,
         clearance_nm: dimension(pads, "clearance")?,
         thermal_gap_nm: dimension(fill, "thermal_gap")?,

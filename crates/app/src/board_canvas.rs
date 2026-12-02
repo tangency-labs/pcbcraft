@@ -1645,7 +1645,7 @@ fn geometry_for_box(
         .zones()
         .iter()
         .filter(|z| filters.zones && !state.hidden_layers.contains(&z.layer.to_string()))
-        .filter(|z| stroke(z.points.iter().map(|p| camera.screen(*p, rect)).collect(), true, 0.))
+        .filter(|z| std::iter::once(&z.points).chain(&z.holes).any(|ring| stroke(ring.iter().map(|p| camera.screen(*p, rect)).collect(), true, 0.)))
         .map(|z| z.id)
         .collect();
     let visible_copper = project.layers().iter().any(|l| l.purpose == LayerPurpose::Copper && !state.hidden_layers.contains(&l.id.to_string()));
