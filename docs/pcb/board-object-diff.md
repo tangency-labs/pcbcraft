@@ -69,7 +69,9 @@ and call `compare_design` with `{}`. It returns the same JSON as the CLI.
   absent state means the component occurs only on the other side. A historical
   board part instance with no recoverable UUID appears under
   `unresolved_board_part_instances`; its numeric handle does not establish a
-  cross-revision match.
+  cross-revision match. Baseline formats 1 and 2 compare only stored value text.
+  From format 3, adding or removing a typed quantity also counts as a value
+  change, even if its stored text stays the same.
 - **Connections:** compare complete groups of two or more logical terminals,
   using component UUID plus logical pin number. A changed group's old membership
   is removed and its new membership added. Label text and single-terminal groups

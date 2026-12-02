@@ -152,6 +152,18 @@ fn two_changes_match_the_overlay_screenshot_reference() {
     assert!(changed * 1000 <= 320 * 180, "{changed} pixels differ (limit 0.1%)");
 }
 
+/// Focus each input before typing; neither comparison may start with an empty or swapped path.
+fn enter_paths(harness: &mut Harness<'_, PcbApp>, before: &Path, after: &Path) {
+    for (label, path) in [("Before revision path", before), ("After revision path", after)] {
+        harness.get_by_role_and_label(egui::Role::TextInput, label).click();
+        harness.run();
+        harness.get_by_role_and_label(egui::Role::TextInput, label).type_text(path.to_str().unwrap());
+        harness.run();
+    }
+    assert_eq!(harness.state().board_compare.before, before.to_str().unwrap());
+    assert_eq!(harness.state().board_compare.after, after.to_str().unwrap());
+}
+
 /// Exercise the File menu, both fields, background read, short dialog layout and keyboard close
 /// while the editor has a distinct dirty project with a redo step.
 #[test]
@@ -170,14 +182,7 @@ fn file_menu_comparison_keeps_open_project_history_and_saved_bytes() {
     harness.get_by_label("File").click();
     harness.run();
     crate::tests::click(&mut harness, "Compare Boards…");
-    for (label, path) in [("Before revision path", &pair.before), ("After revision path", &pair.after)] {
-        harness.get_by_role_and_label(egui::Role::TextInput, label).click();
-        harness.run();
-        harness.get_by_role_and_label(egui::Role::TextInput, label).type_text(path.to_str().unwrap());
-        harness.run();
-    }
-    assert_eq!(harness.state().board_compare.before, pair.before.to_str().unwrap());
-    assert_eq!(harness.state().board_compare.after, pair.after.to_str().unwrap());
+    enter_paths(&mut harness, &pair.before, &pair.after);
     crate::tests::click(&mut harness, "Compare saved boards");
     let deadline = Instant::now() + Duration::from_secs(5);
     while harness.state().board_compare.pending.is_some() && Instant::now() < deadline {
@@ -230,16 +235,15 @@ fn file_menu_design_comparison_shows_one_value_change_without_editing() {
     harness.get_by_label("File").click();
     harness.run();
     crate::tests::click(&mut harness, "Compare Boards…");
-    for (label, path) in [("Before revision path", &board), ("After revision path", &schematic)] {
-        harness.get_by_role_and_label(egui::Role::TextInput, label).type_text(path.to_str().unwrap());
-        harness.run();
-    }
+    enter_paths(&mut harness, &board, &schematic);
     crate::tests::click(&mut harness, "Compare board with schematic and library");
     let deadline = Instant::now() + Duration::from_secs(5);
     while harness.state().board_compare.pending.is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
         harness.run();
     }
+    let result = &harness.state().board_compare.result;
+    assert!(matches!(result, Some(Ok(Report::Design(_)))), "{result:?}");
     harness.get_by_label("Component differences: 1");
     harness.get_by_label("Changed: value");
     harness.get_by_label("Copy design comparison JSON");

@@ -153,6 +153,34 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
     }
 }
 
+/// Equal text with a newly typed value is distinguishable only if history could record quantities.
+#[test]
+fn design_comparison_interprets_absent_quantities_using_the_accepted_format() {
+    let mut session = fixture(true);
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let typed = session.snapshot().unwrap();
+    let target = typed.board_target().unwrap();
+    for (version, expected) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+        let mut before = (*typed).clone();
+        let baseline = Arc::make_mut(Arc::make_mut(&mut before.board).baseline.as_mut().unwrap());
+        let part = baseline.components.values_mut().next().unwrap();
+        assert!(part.primary_quantity.take().is_some());
+        baseline.format = format!("pcbcraft-board-baseline/{version}");
+        baseline.validate().unwrap();
+        let report = crate::board::diff::design::compare(&before, &typed, target).unwrap();
+        assert_eq!(report.components.total, expected, "format {version}");
+        if expected == 1 {
+            let row = &report.components.rows[0];
+            assert_eq!(row.fields, ["value"]);
+            assert_eq!(row.before.as_ref().unwrap().value, row.after.as_ref().unwrap().value);
+        }
+    }
+}
+
 /// Requirement edits retain the chosen MPN and expose incompatibility; choosing an unsuitable MPN is refused.
 #[test]
 fn manufacturer_specifications_are_distinct_from_instance_requirements() {

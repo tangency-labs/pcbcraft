@@ -145,6 +145,7 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
         })
         .collect::<Result<_, _>>()?;
     let after: BTreeMap<_, _> = desired.components.iter().map(|(&counter, part)| (after_ids[&counter], (counter, part))).collect();
+    let compare_quantities = accepted.supports_primary_quantity();
     let mut components = Rows::default();
     for id in before.keys().chain(after.keys()).copied().collect::<BTreeSet<_>>() {
         let old = before.get(&id).copied();
@@ -157,7 +158,7 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
         let new = new.map(|(_, part)| part);
         let fields = match (old, new) {
             (Some(old), Some(new)) => {
-                let fields = changed_fields(old, new);
+                let fields = changed_fields(old, new, compare_quantities);
                 if fields.is_empty() {
                     continue;
                 }
@@ -181,14 +182,14 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
     })
 }
 
-/// Compare only the logical authored fields. Typed and plain values with the same display
-/// are distinguished when both captures actually carry comparable typed data.
-fn changed_fields(before: &PartInstanceState, after: &PartInstanceState) -> Vec<&'static str> {
+/// Compare stored text for every baseline. When history could record a primary quantity,
+/// gaining or losing that quantity also changes the value, even with identical text.
+fn changed_fields(before: &PartInstanceState, after: &PartInstanceState, compare_quantities: bool) -> Vec<&'static str> {
     let mut fields = Vec::new();
     if before.reference != after.reference {
         fields.push("reference");
     }
-    if before.value != after.value || matches!((&before.primary_quantity, &after.primary_quantity), (Some(old), Some(new)) if old != new) {
+    if before.value != after.value || (compare_quantities && before.primary_quantity != after.primary_quantity) {
         fields.push("value");
     }
     if (&before.library, &before.definition, before.revision) != (&after.library, &after.definition, after.revision) {

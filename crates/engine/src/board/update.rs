@@ -309,6 +309,11 @@ pub(crate) struct LogicalInput {
 }
 
 impl Baseline {
+    /// In older captures a missing quantity is unknown, not evidence of a plain value.
+    pub(crate) fn supports_primary_quantity(&self) -> bool {
+        matches!(self.format.as_str(), QUANTITY_FORMAT | DISPLAY_FORMAT | NET_ORIGIN_FORMAT)
+    }
+
     /// Create an empty accepted input for a newly created board with no prior forward update.
     pub fn empty(project: Uuid, board: Uuid, source: SourceCapture) -> Result<Self, String> {
         let baseline = Self { format: FORMAT.into(), project, board, source, components: BTreeMap::new(), nets: Vec::new() };

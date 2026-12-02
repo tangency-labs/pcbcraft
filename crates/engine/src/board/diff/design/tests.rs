@@ -85,6 +85,30 @@ fn one_value_change_reports_only_that_part_instance_without_mutation() {
     assert_eq!(persistence::encode_packed(after).unwrap(), after_bytes);
 }
 
+/// Dropping a captured quantity is a value change even when the plain text is canonical.
+#[test]
+fn typed_baseline_and_plain_schematic_with_identical_text_differ() {
+    let mut session = schematic();
+    let symbol = symbol_uuid(session.project().unwrap(), 0);
+    edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"4700 Ohm"}));
+    place(&mut session, "resistor-0402");
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let (_, plain) = packed(&session);
+    let mut before = (*plain).clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut before.board).baseline.as_mut().unwrap());
+    baseline.format = crate::board::update::QUANTITY_FORMAT.into();
+    let part = baseline.components.values_mut().find(|p| p.reference == "R1").unwrap();
+    part.primary_quantity = Some(crate::library::parts::Value::Quantity { value: "4700".into(), unit: "Ohm".into() });
+    baseline.validate().unwrap();
+    let report = compare(&before, &plain, before.board_target().unwrap()).unwrap();
+    assert_eq!(report.components.total, 1);
+    let row = &report.components.rows[0];
+    assert_eq!(row.fields, ["value"]);
+    assert_eq!(row.before.as_ref().unwrap().value, row.after.as_ref().unwrap().value);
+    assert!(row.before.as_ref().unwrap().primary_quantity.is_some());
+    assert!(row.after.as_ref().unwrap().primary_quantity.is_none());
+}
+
 /// A schematic wire creates a group of UUID-addressed terminals; the changed footprint
 /// is separate, and the selected library's missing pin is counted only once.
 #[test]
@@ -296,12 +320,13 @@ fn saved_library_reports_content_drift_and_newer_revision_and_mapping_changes() 
     assert_eq!(renamed.components.total, 1);
     assert_eq!(renamed.components.rows[0].fields, ["reference"]);
 
-    let accepted_part = before.board.baseline.as_ref().unwrap().components.values().next().unwrap();
+    let baseline = before.board.baseline.as_ref().unwrap();
+    let accepted_part = baseline.components.values().next().unwrap();
     let mut swapped = accepted_part.clone();
     let package = swapped.package.as_mut().unwrap();
     let pad_1 = package.mapping["1"].clone();
     let pad_2 = package.mapping["2"].clone();
     package.mapping.insert("1".into(), pad_2);
     package.mapping.insert("2".into(), pad_1);
-    assert_eq!(changed_fields(accepted_part, &swapped), ["mapping"]);
+    assert_eq!(changed_fields(accepted_part, &swapped, baseline.supports_primary_quantity()), ["mapping"]);
 }
