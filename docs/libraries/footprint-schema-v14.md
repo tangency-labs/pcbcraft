@@ -103,11 +103,12 @@ Import takes the finished slot dimensions from the source footprint. The
 plated and non-plated drill files use the straight routing cycle in
 [Ucamco XNC 2021.11, sections 3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=13).
 
-The extended machining records carry the side and the applicable diameter,
-depth, angle or stop layer. Backdrill uses the board-resolved copper selector
-and requires a round plated opening. The checker compares basic hole
-dimensions. The native reader must verify layer reach, remaining material,
-tool geometry and export eligibility against the board stackup.
+Round plated pads retain counterbore and countersink records, including the
+operation's face, diameter, and depth or angle. KiCad import preserves the
+original through drill and the machining operations independently. Physical
+output currently requires a board without these operations. Backdrills,
+non-plated recesses, machined substrate geometry, and manufacturing output
+for the recesses still need runtime support.
 
 ## Process overrides and connectivity
 

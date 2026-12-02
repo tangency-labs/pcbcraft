@@ -72,6 +72,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
             process: None,

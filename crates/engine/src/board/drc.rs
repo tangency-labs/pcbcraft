@@ -317,7 +317,11 @@ impl BoardView<'_> {
     fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
-        let geometry = match self.require_no_teardrops().and_then(|()| BoardGeometry::try_with_arcs(self)) {
+        let geometry = match self
+            .require_post_machining_support()
+            .and_then(|()| self.require_no_teardrops())
+            .and_then(|()| BoardGeometry::try_with_arcs(self))
+        {
             Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
@@ -1044,6 +1048,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {

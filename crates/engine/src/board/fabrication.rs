@@ -826,6 +826,7 @@ impl BoardView<'_> {
     /// cannot be generated the whole set is refused and no file is returned. Reading the package
     /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
+        self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.0 {
             if content.units != Units::Mm {

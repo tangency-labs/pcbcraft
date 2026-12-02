@@ -214,6 +214,13 @@ pub fn import_with_model_files(
                 clearances = process::Clearances::default();
             }
             if pad.kind == PadKind::NonPlated {
+                if pad.machining != source::machining::PostMachining::default() {
+                    imported.report.note(&format!(
+                        "footprint {:?}, pad record {}: non-plated post-machining left out",
+                        footprint.reference,
+                        index + 1
+                    ));
+                }
                 let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
                 if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
                     return Err(pad_error("offset non-plated drills are unsupported"));
@@ -252,6 +259,9 @@ pub fn import_with_model_files(
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
             let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, clearances).map_err(|why| pad_error(&why))?;
+            if !native.machining.is_empty() {
+                imported.report.note("post-machined pad holes retained; physical outputs require machining support");
+            }
             if pad.polygon.as_ref().is_some_and(|shape| !shape.additional.is_empty()) {
                 imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
             }
@@ -348,7 +358,7 @@ pub fn import_with_model_files(
         if !definition.layer_artwork.is_empty()
             || !definition.fields.is_empty()
             || definition.process.is_some()
-            || definition.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
+            || definition.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
@@ -1000,6 +1010,7 @@ fn convert_pad(
         corner_radius_nm: base.corner_radius_nm,
         drill_nm,
         plated_slot,
+        machining: convert_machining(pad.machining, bottom),
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
         process: convert_pad_process(pad.pad_process, bottom),
@@ -1008,6 +1019,21 @@ fn convert_pad(
         return Err("land geometry or finished hole cannot be represented exactly".into());
     }
     Ok(native)
+}
+
+fn convert_machining(source: source::machining::PostMachining, bottom: bool) -> Vec<board::post_machining::Operation> {
+    use board::{post_machining::Operation, user_artwork::LocalSide};
+    use source::machining::Cut;
+    [(source.front, false), (source.back, true)]
+        .into_iter()
+        .filter_map(|(cut, back)| {
+            let side = if back == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
+            Some(match cut? {
+                Cut::Counterbore { diameter_nm, depth_nm } => Operation::Counterbore { side, diameter_nm, depth_nm },
+                Cut::Countersink { diameter_nm, angle_mdeg } => Operation::Countersink { side, diameter_nm, angle_mdeg },
+            })
+        })
+        .collect()
 }
 
 /// Keep the real outline and the anchor at the source location, including on the back face.
@@ -2733,6 +2759,36 @@ mod tests {
         assert!(reopened.components.is_empty());
         assert_eq!(reopened.board.footprints(), board_only);
         assert!(reopened.footprint_assignments().is_empty());
+    }
+
+    #[test]
+    fn plated_post_machining_keeps_the_pilot_drill_and_both_faces() {
+        use board::{post_machining::Operation, user_artwork::LocalSide};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Machined" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")
+              (front_post_machining counterbore (size 1.4) (depth 0.3))
+              (back_post_machining countersink (size 1.6) (angle 90)))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Plated recesses").unwrap(), source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("post-machined pad holes retained")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        let pad = &definition.pads[0];
+        assert_eq!(pad.drill_nm, Some(1_000_000));
+        assert_eq!(
+            pad.machining,
+            [
+                Operation::Counterbore { side: LocalSide::Opposite, diameter_nm: 1_400_000, depth_nm: 300_000 },
+                Operation::Countersink { side: LocalSide::Mounting, diameter_nm: 1_600_000, angle_mdeg: 90_000 },
+            ]
+        );
+        let editor = crate::authoring::Item::from_footprint(definition).unwrap().footprint().unwrap();
+        assert_eq!(editor.pads[0].machining, pad.machining);
+        let board = project.boards().next().unwrap();
+        assert!(board.fabrication_outputs().unwrap_err().contains("post-machined holes"));
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
     #[test]

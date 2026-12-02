@@ -100,7 +100,7 @@ fn reads_footprint_and_pad_clearances_and_reports_graphical_properties() {
 }
 
 #[test]
-fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
+fn reads_post_machining_and_reports_unrepresentable_artwork_independently() {
     for setting in ["(front_post_machining counterbore (size 1.4) (depth 0.3))", "(back_post_machining countersink (size 1.4) (angle 90))"] {
         let source = format!(
             r#"(kicad_pcb (version 20260206)
@@ -112,10 +112,7 @@ fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
         let board = read_board(&source).unwrap();
         assert_eq!(board.footprints[0].artwork.len(), 1);
         assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
-        assert_eq!(
-            board.notes.iter().collect::<Vec<_>>(),
-            [("additional pad manufacturing settings left out", 1), ("footprint \"TP1\": artwork left out", 1)]
-        );
+        assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"TP1\": artwork left out", 1)]);
     }
 }
 

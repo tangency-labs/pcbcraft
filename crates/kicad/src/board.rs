@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 pub mod assets;
 pub mod dimension;
+pub mod machining;
 mod outline;
 mod process;
 mod routing;
@@ -138,6 +139,7 @@ pub struct Pad {
     pub layers: Vec<String>,
     pub roundrect_ratio: Option<f64>,
     pub drill: Option<Drill>,
+    pub machining: machining::PostMachining,
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
@@ -595,10 +597,8 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
 /// Mask margin, paste margin and paste ratio are read separately and produce no omission note here.
 fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
-        matches!(
-            item.head(),
-            Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers" | "front_post_machining" | "back_post_machining")
-        )
+        matches!(item.head(), Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers"))
+            || node.head() != Some("pad") && matches!(item.head(), Some("front_post_machining" | "back_post_machining"))
     })
 }
 
@@ -632,6 +632,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let process_clearances = ProcessClearances::local(node, false)?;
     let pad_process = PadProcess::local(node)?;
+    let machining = machining::PostMachining::read(node)?;
     let altered_shape = ["options", "primitives", "chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some());
     let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
     let straight_corners = read_straight_corners(node, &shape, roundrect_ratio);
@@ -648,6 +649,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         layers,
         roundrect_ratio,
         drill,
+        machining,
         net,
         padstack,
         process_clearances,

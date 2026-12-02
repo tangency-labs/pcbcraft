@@ -110,6 +110,8 @@ pub struct RectPad {
     /// Finished plated obround hole, anchored at the pad centre and independent of the land.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_slot")]
     pub plated_slot: Option<super::slot::PlatedSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machining: Vec<super::post_machining::Operation>,
     /// Concentric land on the side opposite mounting, for a circular plated hole.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
     pub opposite_copper: Option<super::padstack::LandGeometry>,
@@ -411,6 +413,7 @@ impl RectPad {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
             process: None,
@@ -486,7 +489,7 @@ impl RectPad {
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
-        if self.process.is_some_and(|process| !process.valid()) {
+        if self.process.is_some_and(|process| !process.valid()) || !super::post_machining::valid(&self.machining, self.drill_nm) {
             return false;
         }
         if let Some(stack) = &self.pad_stack
@@ -661,7 +664,7 @@ impl FootprintDefinition {
             || !self.assets.is_empty()
             || !self.imported_body_models.is_empty()
             || !self.reference_images.is_empty()
-            || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
+            || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
@@ -669,7 +672,9 @@ impl FootprintDefinition {
             return Ok(());
         }
         if has_format_14_content {
-            return Err(format!("extended footprint artwork, concave pads, outline paths, slots and process rules require {USER_ARTWORK_FORMAT}"));
+            return Err(format!(
+                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
+            ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {

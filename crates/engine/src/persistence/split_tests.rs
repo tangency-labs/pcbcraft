@@ -1337,6 +1337,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             corner_radius_nm: 0,
             drill_nm: (i == 0).then_some(200_000),
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
             process: None,
@@ -1392,6 +1393,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 corner_radius_nm: 0,
                 drill_nm: Some(600_000),
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: Some(Box::new(PadStack {
                     copper: vec![CopperOverride {
@@ -1424,6 +1426,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 corner_radius_nm: 0,
                 drill_nm: Some(600_000),
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,

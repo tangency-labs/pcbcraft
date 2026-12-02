@@ -105,6 +105,7 @@ fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
 fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
+    board.require_post_machining_support().map_err(|why| GeometryError::new(ErrorCode::InvalidParams, why))?;
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });

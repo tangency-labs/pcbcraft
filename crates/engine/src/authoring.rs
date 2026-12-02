@@ -599,6 +599,7 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
@@ -784,7 +785,9 @@ impl Item {
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
-            || self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.process.is_some() || pad.has_concave_polygon()))
+            || self.objects.values().any(
+                |object| matches!(object, Primitive::Pad { pad } if pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty()),
+            )
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
@@ -933,7 +936,7 @@ impl Item {
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
                 || self.process.is_some()
-                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
+                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()

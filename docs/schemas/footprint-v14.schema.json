@@ -267,6 +267,72 @@
     }
   ],
   "$defs": {
+    "machining_operation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "counterbore"
+            },
+            "side": {
+              "enum": [
+                "mounting",
+                "opposite"
+              ]
+            },
+            "depth_nm": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            },
+            "diameter_nm": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            }
+          },
+          "required": [
+            "kind",
+            "side",
+            "depth_nm",
+            "diameter_nm"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "countersink"
+            },
+            "side": {
+              "enum": [
+                "mounting",
+                "opposite"
+              ]
+            },
+            "diameter_nm": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            },
+            "angle_mdeg": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 179999
+            }
+          },
+          "required": [
+            "kind",
+            "side",
+            "diameter_nm",
+            "angle_mdeg"
+          ]
+        }
+      ]
+    },
     "asset": {
       "type": "object",
       "additionalProperties": false,
@@ -1167,6 +1233,12 @@
         "pad_stack": {
           "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
         },
+        "machining": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {"$ref": "#/$defs/machining_operation"}
+        },
         "plated_slot": {
           "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
         },
@@ -1178,6 +1250,7 @@
         }
       },
       "allOf": [
+        {"if": {"required": ["machining"]}, "then": {"required": ["drill_nm"]}},
         {
           "if": {
             "properties": {
