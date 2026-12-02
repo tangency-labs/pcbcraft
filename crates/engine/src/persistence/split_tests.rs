@@ -549,7 +549,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/board.json") => super::documents::BOARD_TEXT_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
-        path if path.starts_with("library/footprints/") => crate::board::definition::POLYGON_PAD_FORMAT,
+        path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
     // Collect every refusal before comparing, so one run reports each document kind.

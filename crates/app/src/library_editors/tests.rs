@@ -773,6 +773,53 @@ fn picker_opens_definition_beside_project_without_changing_project_authority() {
     h.get_by_label("Library canvas");
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 }
+/// The drawing canvas has the navigation bar without Zoom to selection: it steps the zoom about
+/// the canvas and Fit returns to the framed drawing, leaving the drawing's history alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_definition_canvas_navigation_bar_steps_and_fits() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].camera.zoom();
+    let (fitted, revision) = (zoom(&h), h.state().library_editors.documents[&id].session.revision());
+    crate::tests::click(&mut h, "Zoom in (Library canvas)");
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    assert!((zoom(&h) - fitted / 1.25).abs() < 1e-4 * fitted);
+    crate::tests::click(&mut h, "Fit (Library canvas)");
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted);
+    assert!(h.query_by_label("Zoom to selection (Library canvas)").is_none());
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+}
+
+/// In a split, the inactive pane's bar zooms that pane without taking focus, so a gesture in
+/// the focused pane is not cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_inactive_definition_pane_bar_keeps_focus() {
+    let mut h = crate::tests::harness();
+    h.state_mut().run("project.new", &json!({"name":"Library split"}));
+    h.run();
+    choose_workspace(&mut h, "Footprint Editor");
+    crate::tests::click(&mut h, "View");
+    h.get_by_label("Split library workspace").scroll_to_me();
+    h.run();
+    crate::tests::click(&mut h, "Split library workspace");
+    let panes = h.state().views.hosts[&h.state().views.main].layout.visible_views();
+    let active = h.state().views.active.id();
+    let other = *panes.iter().find(|id| **id != active).unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().inspect_library_view(other).unwrap()["zoom_percent"].as_f64().unwrap();
+    let before = zoom(&h);
+    let at = h.get_by_label(&format!("Zoom in (Library canvas {})", other.0 + 1)).rect().center();
+    crate::tests::same_frame_click(&mut h, at);
+    assert_eq!(h.state().views.active.id(), active);
+    assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
 /// Two views share one definition/history while selection, camera, panels and fields stay
 /// independently addressed. Stale definition revisions remain invalid after a sibling edits.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1877,10 +1924,11 @@ fn native_paste_chord_only_arms_the_focused_library_view() {
     // inside the active view's pane — only that canvas receives `active: true`.
     let active_view = h.state().views.active.id();
     let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(view, _)| *view == active_view).map(|(_, rect)| *rect).unwrap();
-    // The detached window renders as an overlay layer above the main host: hover a
-    // canvas spot it does not cover — the uncovered-point gate is what the test checks.
-    let spot = (0..10)
-        .map(|i| egui::pos2(pane.min.x + pane.width() * (i as f32 + 0.5) / 10.0, pane.center().y))
+    // The detached window renders as an overlay layer above the main host, placed after the
+    // layers drawn before it: hover a canvas spot it does not cover — the uncovered-point gate
+    // is what the test checks.
+    let spot = (0..100)
+        .map(|i| egui::pos2(pane.min.x + pane.width() * ((i % 10) as f32 + 0.5) / 10.0, pane.min.y + pane.height() * ((i / 10) as f32 + 0.5) / 10.0))
         .find(|p| h.ctx.layer_id_at(*p).is_none_or(|layer| layer.order == egui::Order::Background))
         .expect("a canvas spot uncovered by the detached window must exist");
     h.hover_at(spot);

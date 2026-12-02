@@ -48,6 +48,18 @@ and review the release notes before publishing the draft. Publishing is a
 separate maintainer action. GitHub creates the version tag at the draft’s target
 commit when it publishes an untagged release.
 
+## Publish the browser app
+
+Publishing the latest stable GitHub release builds and deploys the browser app
+from that release tag. The tag must match the workspace version in the tagged
+commit. Pull requests and branch CI still build the browser app for validation.
+
+After this workflow reaches `main`, open the `github-pages` environment in
+GitHub's repository settings before publishing the first stable release. Under
+**Deployment branches and tags**, add `v*.*.*` as a tag rule and remove the old `main`
+branch rule. The deployment job checks GitHub's latest stable release and the
+tagged commit immediately before deploying the site.
+
 ## Nightly builds
 
 Full CI on `main` continues to update the rolling **PCBcraft Nightly** prerelease
