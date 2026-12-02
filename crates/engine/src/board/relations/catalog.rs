@@ -69,13 +69,13 @@ pub(super) fn footprint(board: &Board, id: u64) -> Option<&Footprint> {
 /// Resolve the effective pad record for this placement: a board-local override when present,
 /// otherwise the currently pinned immutable native definition's pad.
 fn pad<'a>(board: &'a Board, fp: &'a Footprint, number: &str) -> Option<&'a RectPad> {
-    let default = board.definition_for(fp)?.pads.iter().find(|p| p.number == number)?;
+    let default = board.definition_pad(fp, number)?;
     Some(fp.pad_overrides.get(number).unwrap_or(default))
 }
 
 /// Resolve the sole unambiguous physical copper land for layer-unqualified pad features.
-/// Mask/paste-only stacks keep the base land; per-layer copper stacks with differing present
-/// lands or omitted copper offer no single corner/edge feature.
+/// Mask/paste-only stacks keep the base land. Ignore omitted copper layers: the present
+/// lands must agree, and at least one land must remain, to offer a corner or edge.
 fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGeometry)> {
     let base = p.land();
     if p.opposite_copper.is_some_and(|opposite| opposite != base) {
@@ -138,6 +138,42 @@ fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
     Some(Witness::Segment { a: Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, b: Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y } })
 }
 
+/// Project the one effective land once; catalog enumeration and individual picks share eligibility.
+struct PadOutline {
+    corners: [Point; 4],
+    rectangle: bool,
+    edge_radius: Option<i64>,
+}
+
+impl PadOutline {
+    fn of(board: &Board, fp: &Footprint, pad: &RectPad) -> Option<Self> {
+        let (center, land) = pad_land(board, fp, pad)?;
+        let rectangle = land.shape == PadShape::Rectangle;
+        if !rectangle && land.shape != PadShape::RoundedRectangle {
+            return None;
+        }
+        Some(Self {
+            corners: rectangle_points(fp, center, land.width_nm, land.height_nm, land.rotation),
+            rectangle,
+            edge_radius: (fp.rotation.is_multiple_of(90) && land.rotation.is_multiple_of(90)).then_some(land.corner_radius_nm),
+        })
+    }
+
+    fn corner(&self, corner: Corner) -> Option<Witness> {
+        let i = match corner {
+            Corner::Ll => 3,
+            Corner::Lr => 2,
+            Corner::Ur => 1,
+            Corner::Ul => 0,
+        };
+        self.rectangle.then_some(Witness::Point { at: self.corners[i] })
+    }
+
+    fn edge(&self, side: Side) -> Option<Witness> {
+        segment(self.corners, side, self.edge_radius?)
+    }
+}
+
 /// Resolve strictly on the live snapshot, without any saved witness or fallback search.
 pub(super) fn resolve(resolver: &Resolver<'_>, reference: &Reference) -> Option<Witness> {
     let Some((id, key)) = reference.footprint() else {
@@ -148,30 +184,11 @@ pub(super) fn resolve(resolver: &Resolver<'_>, reference: &Reference) -> Option<
     if !key.matches(fp) {
         return None;
     }
-    let corners = |center: Point, land: LandGeometry| rectangle_points(fp, center, land.width_nm, land.height_nm, land.rotation);
     match reference {
         Reference::Origin { .. } => Some(Witness::Point { at: Point { x_nm: fp.x_nm, y_nm: fp.y_nm } }),
         Reference::PadCenter { pad, .. } => Some(Witness::Point { at: fp.pad_position(PinNumber::new(pad)?, board)? }),
-        Reference::PadCorner { pad: number, corner, .. } => {
-            let (center, land) = pad_land(board, fp, pad(board, fp, number)?)?;
-            let index = match corner {
-                Corner::Ll => 3,
-                Corner::Lr => 2,
-                Corner::Ur => 1,
-                Corner::Ul => 0,
-            };
-            (land.shape == PadShape::Rectangle).then(|| Witness::Point { at: corners(center, land)[index] })
-        }
-        Reference::PadEdge { pad: number, side, .. } => {
-            let (center, land) = pad_land(board, fp, pad(board, fp, number)?)?;
-            if !fp.rotation.is_multiple_of(90)
-                || !land.rotation.is_multiple_of(90)
-                || !matches!(land.shape, PadShape::Rectangle | PadShape::RoundedRectangle)
-            {
-                return None;
-            }
-            segment(corners(center, land), *side, land.corner_radius_nm)
-        }
+        Reference::PadCorner { pad: number, corner, .. } => PadOutline::of(board, fp, pad(board, fp, number)?)?.corner(*corner),
+        Reference::PadEdge { pad: number, side, .. } => PadOutline::of(board, fp, pad(board, fp, number)?)?.edge(*side),
         Reference::CourtyardEdge { rect, side, .. } => {
             let (index, graphic) = courtyard(board, fp)?;
             if *rect != index {
@@ -183,28 +200,39 @@ pub(super) fn resolve(resolver: &Resolver<'_>, reference: &Reference) -> Option<
     }
 }
 
-/// List exactly the closed offered feature tags; calling the resolver keeps eligibility in one place.
+/// Enumerate in native pad order, carrying each projected center and effective land through all its picks.
 pub(super) fn features(project: &Project, fp: &Footprint) -> Vec<(Reference, Witness)> {
     let id = fp.id;
     let def = Definition::of(fp);
-    let mut refs = vec![Reference::Origin { fp: id, def: def.clone() }];
+    let board = &project.board;
+    let mut features = vec![(Reference::Origin { fp: id, def: def.clone() }, Witness::Point { at: Point { x_nm: fp.x_nm, y_nm: fp.y_nm } })];
     let sides = [Side::Left, Side::Right, Side::Top, Side::Bottom];
-    for number in project.board.pad_numbers(fp) {
-        let pad = number.as_str().to_owned();
-        refs.push(Reference::PadCenter { fp: id, pad: pad.clone(), def: def.clone() });
-        refs.extend([Corner::Ll, Corner::Lr, Corner::Ur, Corner::Ul].map(|corner| Reference::PadCorner {
-            fp: id,
-            pad: pad.clone(),
-            def: def.clone(),
-            corner,
-        }));
-        refs.extend(sides.map(|side| Reference::PadEdge { fp: id, pad: pad.clone(), def: def.clone(), side }));
+    for (number, at, physical) in fp.projected_pads(board.definition_for(fp)) {
+        #[cfg(test)]
+        super::probes::hit(super::probes::Op::CatalogPad);
+        let pad = number.as_str();
+        features.push((Reference::PadCenter { fp: id, pad: pad.into(), def: def.clone() }, Witness::Point { at }));
+        let Some(outline) = physical.and_then(|p| PadOutline::of(board, fp, p)) else { continue };
+        for corner in [Corner::Ll, Corner::Lr, Corner::Ur, Corner::Ul] {
+            if let Some(w) = outline.corner(corner) {
+                features.push((Reference::PadCorner { fp: id, pad: pad.into(), def: def.clone(), corner }, w));
+            }
+        }
+        for side in sides {
+            if let Some(w) = outline.edge(side) {
+                features.push((Reference::PadEdge { fp: id, pad: pad.into(), def: def.clone(), side }, w));
+            }
+        }
     }
-    if let Some((rect, _)) = courtyard(&project.board, fp) {
-        refs.extend(sides.map(|side| Reference::CourtyardEdge { fp: id, def: def.clone(), rect, side }));
+    if let Some((rect, graphic)) = courtyard(board, fp) {
+        let corners = rectangle_points(fp, graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation);
+        for side in sides {
+            if let Some(w) = segment(corners, side, 0) {
+                features.push((Reference::CourtyardEdge { fp: id, def: def.clone(), rect, side }, w));
+            }
+        }
     }
-    let resolver = Resolver::new(project);
-    refs.into_iter().filter_map(|reference| Some((reference.clone(), resolve(&resolver, &reference)?))).collect()
+    features
 }
 
 /// Return the measurement axis perpendicular to an axis-aligned segment witness,

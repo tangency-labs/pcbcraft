@@ -20,6 +20,8 @@ pub(crate) enum Op {
     VanishedCandidates { removed: usize, queries: usize, candidates: usize },
     FinalPadWork { pads: usize, units: usize, candidates: usize, contacts: usize },
     NativeDatum,
+    CatalogPad,
+    NamedPadLookup,
     Marked { nodes: Vec<super::islands::Key>, physical: bool, electrical: bool },
 }
 
@@ -28,6 +30,7 @@ enum Detail {
     None,
     FinalPads,
     NativeDatum,
+    Catalog,
 }
 
 struct Trace {
@@ -46,6 +49,7 @@ pub(crate) fn hit(op: Op) {
             let collect = match op {
                 Op::FinalPadWork { .. } => trace.detail == Detail::FinalPads,
                 Op::NativeDatum => trace.detail == Detail::NativeDatum,
+                Op::CatalogPad | Op::NamedPadLookup => trace.detail == Detail::Catalog,
                 _ => true,
             };
             if collect {
@@ -68,6 +72,11 @@ pub(super) fn trace_final_pads<T>(command: impl FnOnce() -> T) -> (T, Vec<Op>) {
 /// Opt into counting cache misses (including unavailable) at the native relation datum boundary.
 pub(super) fn trace_native_datum<T>(command: impl FnOnce() -> T) -> (T, Vec<Op>) {
     trace_with(command, Detail::NativeDatum)
+}
+
+/// Count projected catalog rows and single-pad searches on the observed thread.
+pub(super) fn trace_catalog<T>(command: impl FnOnce() -> T) -> (T, Vec<Op>) {
+    trace_with(command, Detail::Catalog)
 }
 
 /// Use one scoped observer with the selected work detail; unwind clears thread-local state.

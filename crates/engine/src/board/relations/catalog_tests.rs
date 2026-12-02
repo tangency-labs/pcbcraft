@@ -515,6 +515,50 @@ fn a_cat_ref_same_position_replacement_is_new_body_and_needs_repick() {
     assert_eq!(s.project().unwrap().board.footprints()[2].x_nm, f.x_nm);
 }
 
+/// Catalog enumeration must carry the selected pad through all nine rectangular features.
+#[test]
+fn feature_catalog_projects_each_pad_once_without_named_searches() {
+    for count in [32_usize, board::definition::MAX_PADS] {
+        let mut s = fixture(false);
+        let old = s.project().unwrap().board.footprints()[0].clone();
+        let mut assignment = board::assignment::Assignment::from_placement(&old).unwrap();
+        let mut d = pin(&s);
+        d.revision += 1;
+        assignment.definition_revision = d.revision;
+        let template = d.pads[0].clone();
+        d.pads = (0..count)
+            .map(|i| {
+                let mut p = template.clone();
+                p.number = (i + 1).to_string();
+                p.shape = PadShape::Rectangle;
+                p.corner_radius_nm = 0;
+                p.center = Point { x_nm: i64::try_from(i % 32).unwrap() * 1_000_000, y_nm: i64::try_from(i / 32).unwrap() * 1_000_000 };
+                p
+            })
+            .collect();
+        d.validate().unwrap();
+        assignment.unconnected_pads = d.pads.iter().skip(2).map(|p| p.number.clone()).collect();
+        run(&mut s, crate::DELETE_FOOTPRINTS, json!({"footprints":[format!("footprint-{}",old.id)]})).unwrap();
+        s.assign_native_footprint(assignment, Arc::new(d)).unwrap();
+        run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{}", old.component),"x_nm":50_000_000,"y_nm":50_000_000}))
+            .unwrap();
+        let id = s.project().unwrap().board.footprints().last().unwrap().id;
+        let (response, ops) = probes::trace_catalog(|| run(&mut s, FEATURES, json!({"fp":format!("footprint-{id}")})).unwrap());
+        assert_eq!(ops.iter().filter(|op| **op == Op::CatalogPad).count(), count);
+        assert!(!ops.contains(&Op::NamedPadLookup));
+        let rows = response["features"].as_array().unwrap();
+        assert_eq!(rows.len(), 1 + 9 * count + 4); // Origin, pads, courtyard.
+        let resolver = catalog::Resolver::new(s.project().unwrap());
+        for i in [0, count / 2, count - 1] {
+            for row in &rows[1 + 9 * i..1 + 9 * (i + 1)] {
+                assert_eq!(row["reference"]["pad"], (i + 1).to_string());
+                let reference = serde_json::from_value(row["reference"].clone()).unwrap();
+                assert_eq!(row["witness"], json!(catalog::resolve(&resolver, &reference).unwrap()));
+            }
+        }
+    }
+}
+
 fn rect_pad_fixture() -> (Session, usize, String) {
     let mut s = fixture(false);
     let mut d = pin(&s);

@@ -325,7 +325,7 @@ impl Footprint {
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
         let local = if self.library.is_some() {
-            board.definition_for(self)?.pads.iter().find(|p| p.number == pad.as_str())?.center
+            board.definition_pad(self, pad.as_str())?.center
         } else {
             let x_nm = match pad.as_str() {
                 "1" => -HALF_PAD_PITCH_NM,
@@ -544,6 +544,12 @@ impl Board {
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
+    }
+    /// Resolve a single pad by name; bulk readers should iterate the pinned definition instead.
+    fn definition_pad(&self, footprint: &Footprint, number: &str) -> Option<&definition::RectPad> {
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::NamedPadLookup);
+        self.definition_for(footprint)?.pads.iter().find(|p| p.number == number)
     }
     /// Whether the board contains placed pads with different copper lands by layer.
     pub(super) fn has_padstacks(&self) -> bool {
