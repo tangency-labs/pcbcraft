@@ -1731,7 +1731,10 @@ mod regeneration {
     /// The move topology matches the authoring oracle for touching polygons, a nested cutout and an open edge.
     #[test]
     fn move_outline_matches_authoring_for_touching_contours() {
-        use crate::board::{drc::MoveOutline, geometry::Contour};
+        use crate::board::{
+            drc::{MoveEdge, MoveOutline},
+            geometry::Contour,
+        };
         use std::sync::Arc;
         let (session, intent) = checked_site();
         let mut project = session.project().unwrap().clone();
@@ -1751,6 +1754,13 @@ mod regeneration {
             closed: false,
             ..template
         });
+        // Same-component cutouts: the left square has the smaller right bound but the
+        // right square has the smaller ID. Both enclose the point (25,25).
+        drawings.push(crate::board::drawing::Drawing {
+            id: Uuid::from_u128(1),
+            points: vec![point(20, 20), point(55, 20), point(55, 55), point(20, 55)],
+            ..drawings[3].clone()
+        });
         let board = project.board_view(intent.board).unwrap();
         let expected = board.outline_edges();
         let mut build = MoveOutline::new(board);
@@ -1759,7 +1769,75 @@ mod regeneration {
             let shape = Contour::capsule(point(x, y), point(x, y), 0.);
             assert_eq!(actual.contains(&shape), on_board);
             assert_eq!(actual.contains(&shape), expected.contains(&shape));
-            assert_eq!(actual.blocking_edge(&shape, !on_board), expected.blocking_edge(&shape, !on_board));
+            let mut decision = MoveEdge::new(&actual);
+            let hit = (0..4096).find_map(|_| decision.step(&actual, &shape).unwrap()).unwrap();
+            assert_eq!(hit.outside, !on_board);
+            assert_eq!(Some(hit.edge), expected.blocking_edge(&shape, !on_board));
+            if (x, y) == (25, 25) {
+                assert_eq!(hit.edge.0, Uuid::from_u128(1));
+            }
+        }
+    }
+
+    /// Drop the private job during final cutout attribution, then compare a complete refusal to authoring.
+    #[test]
+    fn moved_via_steps_final_nested_cutout_decision() {
+        use crate::board::{drc::EDGE_VISITS, geometry::Contour};
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let dx = 10_000_000;
+        let cy = 20_000_000;
+        let core = intent.derive(view(&session)).unwrap().vertices.map(|p| point(p.x_nm + dx, p.y_nm));
+        let shape = Contour { core, radius: 0., arc: None };
+        let mut project = session.project().unwrap().clone();
+        let drawings = &mut Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let template = drawings.pop().unwrap();
+        for i in 0..512u32 {
+            let r = if i == 0 { 15_000_000 } else { 2_000_000 - i64::from(i) * 1000 };
+            drawings.push(crate::board::drawing::Drawing {
+                id: Uuid::from_u128(1 + u128::from(i)),
+                points: vec![point(dx - r, cy - r), point(dx + r, cy - r), point(dx + r, cy + r), point(dx - r, cy + r)],
+                ..template.clone()
+            });
+        }
+        let board = project.board_view(intent.board).unwrap();
+        let block = super::super::command::check_edge(board, &board.outline_edges(), &shape, None).unwrap().unwrap();
+        assert_eq!(block.other_object, Uuid::from_u128(512).to_string());
+        let expected = format!(
+            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
+            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+        );
+        session.open_snapshot(Arc::new(project));
+        session.apply("project.rename", &json!({"name":"Nested outlines"})).unwrap();
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":dx,"dy_nm":0,"expected_revision":revision});
+        for cancel in [true, false] {
+            let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+            EDGE_VISITS.set(0);
+            let mut visited = 0;
+            for _ in 0..500_000 {
+                let done = job.step(if job.progress().stage == "Regenerating teardrops" { 1 } else { 256 });
+                let visits = EDGE_VISITS.replace(0);
+                assert!(visits <= 16);
+                visited += visits;
+                if done || (cancel && visited >= 1024) {
+                    break;
+                }
+            }
+            if cancel {
+                assert!((1024..1040).contains(&visited));
+                assert!(job.take_result().unwrap().is_none());
+            } else {
+                assert_eq!(visited, 4096, "one anchor pass plus one edge selection");
+                assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message == expected));
+            }
+            drop(job);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert_eq!((session.undo.len(), session.redo.len()), history);
         }
     }
 

@@ -159,11 +159,20 @@ pub(super) fn check_edge(
     shape: &Contour,
     policy: Option<&Applied>,
 ) -> Result<Option<RuleBlock>, CommandError> {
+    let outside = !outline.contains(shape);
+    let edge = outline.blocking_edge(shape, outside).ok_or_else(|| CommandError::Unavailable("teardrop outline has no addressable edges".into()))?;
+    Ok(edge_block(board, policy, outside, edge))
+}
+
+/// Classify the selected edge identically for authored and regenerated tapers.
+pub(super) fn edge_block(
+    board: BoardView<'_>,
+    policy: Option<&Applied>,
+    outside: bool,
+    (drawing, actual_nm, crosses): (Uuid, f64, bool),
+) -> Option<RuleBlock> {
     let values = board.effective_rules().values;
     let required_nm = policy.map_or(values, |rules| rules.hard_values(values)).edge_clearance_nm;
-    let outside = !outline.contains(shape);
-    let (drawing, actual_nm, crosses) =
-        outline.blocking_edge(shape, outside).ok_or_else(|| CommandError::Unavailable("teardrop outline has no addressable edges".into()))?;
     let rule = if outside {
         Some(Rule::OutsideBoardOutline)
     } else if crosses {
@@ -173,7 +182,7 @@ pub(super) fn check_edge(
     } else {
         None
     };
-    Ok(rule.map(|rule| RuleBlock { rule, other_object: drawing.to_string(), required_nm, actual_nm }))
+    rule.map(|rule| RuleBlock { rule, other_object: drawing.to_string(), required_nm, actual_nm })
 }
 
 /// A zero-radius convex core is the exact derived teardrop polygon.

@@ -55,9 +55,10 @@ between groups of spatial visits and clearance decisions. The worker collects
 local via net assignments in batches and resolves each distinct target once for
 rule setup. To prepare outline containment, it indexes closed path edges and
 groups paths whose edges actually meet; open paths contribute clearance edges
-but do not change containment. Outline setup can yield during an edge search.
-If a surviving taper
-fails, the edit is refused with the intent, obstacle and rule. Publication
+but do not change containment. Both setup and the final outline check can yield:
+the worker steps through anchor containment and blocking edges before accepting
+a taper. Inside a cutout it reports the innermost enclosing component, breaking
+drawing ties by ID just as when adding a taper. If a surviving taper fails, the edit is refused with the intent, obstacle and rule. Publication
 adopts the checked candidate only if its source snapshot still matches.
 Canceling before publication discards both the candidate copper and any pruned
 intents.

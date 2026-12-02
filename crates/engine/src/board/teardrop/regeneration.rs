@@ -1,7 +1,7 @@
 //! Resumable validation of straight-via intent over an already reconciled private candidate.
 use super::{
     Error as ShapeError, Record,
-    command::{check_edge, contour},
+    command::{contour, edge_block},
     edit::{self, Addition, Rule, RuleBlock},
     spatial::{Hit, Index, Search},
 };
@@ -10,7 +10,7 @@ use crate::{
     board::{
         class_rules::NetRules,
         clearance::BoardGeometry,
-        drc::{MoveOutline, Outline},
+        drc::{MoveEdge, MoveOutline, Outline},
         geometry::Contour,
         view::BoardView,
         work::Source,
@@ -74,6 +74,7 @@ pub(in crate::board) struct Regeneration {
     clearance: i64,
     check_next: usize,
     probe: Option<Probe>,
+    edge: Option<MoveEdge>,
 }
 
 impl Regeneration {
@@ -99,6 +100,7 @@ impl Regeneration {
             clearance,
             check_next: 0,
             probe: None,
+            edge: None,
         }
     }
 
@@ -206,21 +208,27 @@ impl Regeneration {
                 }
             }
         };
-        match self.probe_unit(board, &mut probe)? {
-            false => self.probe = Some(probe),
-            true => {
-                if let Some(block) = probe.spacing {
-                    return Err(blocked(addition.intent.id, block));
-                }
-                let policy = self.rules.as_ref().map(|rules| rules.resolve(&self.project, &probe.members)).transpose()?.flatten();
-                if let Some(block) = check_edge(board, outline, &probe.shape, policy.as_ref())? {
-                    return Err(blocked(addition.intent.id, block));
-                }
-                let layer = addition.copper.layer;
-                self.index.insert(&probe.shape, std::slice::from_ref(&layer), self.geometry.items.len() + self.check_next);
-                self.check_next += 1;
+        if let Some(edge) = &mut self.edge {
+            let Some(decision) = edge.step(outline, &probe.shape)? else {
+                self.probe = Some(probe);
+                return Ok(false);
+            };
+            let policy = self.rules.as_ref().map(|rules| rules.resolve(&self.project, &probe.members)).transpose()?.flatten();
+            if let Some(block) = edge_block(board, policy.as_ref(), decision.outside, decision.edge) {
+                return Err(blocked(addition.intent.id, block));
             }
+            self.index.insert(&probe.shape, std::slice::from_ref(&addition.copper.layer), self.geometry.items.len() + self.check_next);
+            self.check_next += 1;
+            self.edge = None;
+            return Ok(false);
         }
+        if self.probe_unit(board, &mut probe)? {
+            if let Some(block) = probe.spacing.take() {
+                return Err(blocked(addition.intent.id, block));
+            }
+            self.edge = Some(MoveEdge::new(outline));
+        }
+        self.probe = Some(probe);
         Ok(false)
     }
 

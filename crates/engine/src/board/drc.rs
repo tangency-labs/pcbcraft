@@ -158,16 +158,14 @@ impl Findings {
 
 /// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
 fn in_polygon(point: Point, polygon: &[Point]) -> bool {
+    polygon_edges(polygon).fold(false, |inside, (a, b)| inside ^ ray_crosses(point, a, b))
+}
+
+/// The half-open horizontal ray test shared by eager and stepped outline containment.
+fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
     let (x, y) = (point.x_nm as f64, point.y_nm as f64);
-    let mut inside = false;
-    for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
-    }
-    inside
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -912,10 +910,7 @@ impl Outline {
                 let (gap, crosses) = edge.measure(contour);
                 (edge.drawing, gap, crosses)
             })
-            .min_by(|a, b| {
-                let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
-                crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
-            })
+            .min_by(|a, b| edge_order(outside, a, b))
     }
 }
 
@@ -1019,6 +1014,16 @@ pub(crate) mod contour_tests;
 pub(crate) mod short_tests;
 
 mod courtyard;
+/// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
+fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
+    let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
+    crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+}
+
+mod move_edge;
+#[cfg(test)]
+pub(super) use move_edge::EDGE_VISITS;
+pub(super) use move_edge::MoveEdge;
 mod move_outline;
 pub(super) use move_outline::MoveOutline;
 #[cfg(test)]
