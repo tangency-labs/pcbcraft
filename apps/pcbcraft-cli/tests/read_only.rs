@@ -288,17 +288,21 @@ fn snapshot_cli_enforces_size_bounds_and_renders_1x1() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// Key entries by their full path within the tree, so renaming the root does not change the inventory.
 /// Include empty directories, every file name, and the bytes of every file (including locks).
 fn inventory(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let mut entries = BTreeMap::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            entries.insert(path.clone(), None);
-            entries.extend(inventory(&path)?);
-        } else {
-            entries.insert(path.clone(), Some(fs::read(path)?));
+    let mut directories = vec![PathBuf::new()];
+    while let Some(parent) = directories.pop() {
+        for entry in fs::read_dir(root.join(&parent))? {
+            let entry = entry?;
+            let relative = parent.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                directories.push(relative.clone());
+                entries.insert(relative, None);
+            } else {
+                entries.insert(relative, Some(fs::read(entry.path())?));
+            }
         }
     }
     Ok(entries)
