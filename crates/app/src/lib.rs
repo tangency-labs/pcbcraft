@@ -1429,12 +1429,7 @@ impl PcbApp {
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
         let active = &self.views.active;
         let canvas = has_project && !active.auxiliary();
-        let selected = canvas
-            && if schematic {
-                !active.schematic.selection.is_empty() || active.schematic.selected_hierarchy.is_some()
-            } else {
-                board_clipboard::any_selected(&active.board)
-            };
+        let selected = canvas && active.any_selected();
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
         let mut navigate = vec![

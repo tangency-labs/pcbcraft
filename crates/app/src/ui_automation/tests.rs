@@ -2051,3 +2051,19 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
+/// named click, and Zoom to selection reports disabled until the view has a selection.
+#[test]
+fn named_navigation_bar_steps_the_addressed_view() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let base = format!("canvas_navigation:{view}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":base})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 4, "{handles}");
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &format!("{base}:zoom_in"));
+    assert!((h.state().views.active.camera.zoom() - zoom * 1.25).abs() < 1e-4 * zoom);
+    let selection = format!("{base}:zoom_selection");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
+}

@@ -83,6 +83,10 @@ struct Document {
     ribbon_tab: usize,
     error: Option<String>,
     last_change: Option<pcbcraft_engine::authoring::ChangeRecord>,
+    /// The navigation bar the canvas measured this frame, for its pane to draw.
+    navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
+    /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
+    host_cards: Vec<egui::Rect>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -340,6 +344,8 @@ impl Editors {
                 ribbon_tab: 0,
                 error: None,
                 last_change: None,
+                navigation_bar: None,
+                host_cards: Vec::new(),
             },
         );
         self.next_id = id;
