@@ -479,9 +479,14 @@ The minimum must not exceed the maximum; equal values are allowed. Graphics for
 other purposes cannot carry a height band. A footprint may draw several courtyard
 outlines with different bands, for example a low body and a raised part above it.
 
-Design checking reports two same-side courtyards only when their outlines
-overlap in plan and their bands share a positive thickness. Bands that only
-touch, such as one ending at 1 mm and another starting at 1 mm, are allowed.
+For two supported courtyard polygons on the same side of the board, design
+checking reports an exact overlap only when their interiors overlap in plan
+and their height bands share a positive thickness. Bands that only touch at
+1 mm, for example, do not overlap. If no exact pair overlaps, the checker
+compares the combined plan bounds and enclosing height band of any unsupported
+outlines on one footprint with those of the other footprint's entire courtyard.
+This conservative check can report a ring at 1.5–2 mm against outlines at
+0–1 mm and 3–4 mm: their enclosing band spans 0–4 mm, including the gap.
 A finding involving any courtyard with an explicit height bound (including
 `height_min_nm: 0` with no upper bound) names both bands in millimeters; two
 unbanded courtyards keep the plain overlap finding.

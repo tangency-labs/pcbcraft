@@ -158,8 +158,10 @@ library check reports it while it has pads and no courtyard outline. A selected
 courtyard outline, including an existing courtyard rectangle, shows optional
 minimum and maximum heights in millimeters. You can set them without redrawing
 or changing the rectangle's size or rotation. Leaving a field empty keeps the
-board surface or no upper limit. Design checking allows courtyards whose height
-bands do not overlap to share plan area.
+board surface or no upper limit. Two supported courtyard polygons can share
+plan area if their height bands are disjoint or only touch. For unsupported
+shapes such as circles, the checker compares combined plan bounds and enclosing
+height bands instead, so it can warn even when no individual bands overlap.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
