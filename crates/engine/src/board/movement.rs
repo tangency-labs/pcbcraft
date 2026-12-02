@@ -102,7 +102,9 @@ impl MovePlan {
             board.outline = None;
         }
         for z in board.zones.iter_mut().filter(|z| self.items.zones.contains(&z.id)) {
-            z.points = z.points.iter().copied().map(shift).collect::<Result<_, _>>()?;
+            for point in z.points.iter_mut().chain(z.holes.iter_mut().flatten()) {
+                *point = shift(*point)?;
+            }
         }
         for t in &mut board.tracks {
             let selected = self.items.tracks.contains(&t.id);

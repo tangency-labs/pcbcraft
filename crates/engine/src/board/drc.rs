@@ -18,6 +18,7 @@ use super::{
     view::BoardView,
 };
 use crate::{CommandError, Session, schematic::Point};
+use pcbcraft_geometry::planar::Regions;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -774,6 +775,57 @@ impl Outline {
             components[component].push(polygon.as_slice());
         }
         components
+    }
+
+    /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
+    pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
+        use pcbcraft_geometry::planar::Operation;
+        let components = self.closed_components();
+        if components.len() < 2 {
+            let parts = components
+                .into_iter()
+                .flatten()
+                .map(|polygon| Regions::polygon(&polygon.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            return Ok((Regions::union_all(&parts).map_err(|error| error.to_string())?, Regions::default()));
+        }
+        let component_regions = components
+            .into_iter()
+            .map(|component| {
+                let regions = component
+                    .into_iter()
+                    .map(|polygon| Regions::polygon(&polygon.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Regions::union_all(&regions)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let mut nested = Vec::with_capacity(component_regions.len());
+        for (index, polygon) in component_regions.iter().enumerate() {
+            let mut depth = 0;
+            for (other, around) in component_regions.iter().enumerate() {
+                if other != index && polygon.boolean(around, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
+                    depth += 1;
+                }
+            }
+            nested.push((depth, polygon));
+        }
+        if nested.iter().all(|(depth, _)| depth % 2 == 0) {
+            return Ok((Regions::union_all(&component_regions).map_err(|error| error.to_string())?, Regions::default()));
+        }
+        // Shallowest first, so each drawing adds board or removes it inside the ones around it.
+        nested.sort_by_key(|(depth, _)| *depth);
+        let mut board = Regions::union_all(&[]).map_err(|error| error.to_string())?;
+        for (depth, polygon) in &nested {
+            let operation = if depth % 2 == 0 { Operation::Union } else { Operation::Difference };
+            board = board.boolean(polygon, operation).map_err(|error| error.to_string())?;
+        }
+        let holes = Regions::union_all(&component_regions)
+            .map_err(|error| error.to_string())?
+            .boolean(&board, Operation::Difference)
+            .map_err(|error| error.to_string())?;
+        Ok((board, holes))
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when

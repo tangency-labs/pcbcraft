@@ -857,7 +857,12 @@ mod slot_tests {
 /// Short diagonal strokes at the real polygon boundary distinguish zone intent from fill.
 /// Screen-space spacing stays stable while panning; viewport clipping never creates fake edges.
 pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
-    zone_hatch_segments(points, p.clip_rect(), |segment| {
+    zone_hatch_with_holes(p, points, &[], color);
+}
+
+/// Hatch the material between the exterior and any interior zone boundaries.
+pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
+    zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {
         p.line_segment(segment, Stroke::new(0.7, color.gamma_multiply(0.5)));
     });
 }
@@ -865,7 +870,13 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
 /// Scan globally phased 45-degree lines through the polygon, retaining only bounded end strokes.
 /// Pairing half-open edge intersections handles concavity and either winding. Work is bounded
 /// by the visible diagonal range and 512 scan lines, independently of offscreen polygon area.
-fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
+#[cfg(test)]
+fn zone_hatch_segments(points: &[Pos2], clip: Rect, emit: impl FnMut([Pos2; 2])) {
+    zone_hatch_segments_with_holes(points, &[], clip, emit);
+}
+
+/// Pair crossings of the exterior and interior paths in the same scan.
+fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
     const SPACING: f32 = 18.;
     const LENGTH: f32 = 18.;
     if points.len() < 3 {
@@ -881,7 +892,10 @@ fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 
     for index in 0..count {
         let diagonal = first + index as f32 * SPACING;
         intersections.clear();
-        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
+        let edges = std::iter::once(points)
+            .chain(holes.iter().map(Vec::as_slice))
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
+        for (a, b) in edges {
             let (start, end) = (a.x + a.y, b.x + b.y);
             if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
                 intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));

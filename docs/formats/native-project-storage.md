@@ -365,6 +365,12 @@ Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
 physical pad number. Reset removes the override and retains the board's format.
+Boards with an authored copper-zone hole use `pcbcraft-board/63`. It includes
+the fields from board/62 and adds an optional, nonempty `holes` array on each
+zone. Each entry is a closed polygon without a repeated endpoint. Holes must
+be strictly enclosed by the zone exterior, disjoint, and unnested. Boards
+without holes keep the format required by their other records.
+
 Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
 It pins a footprint definition, has an empty terminal mapping, and lists all
