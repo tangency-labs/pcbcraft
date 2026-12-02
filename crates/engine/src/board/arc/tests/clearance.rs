@@ -119,13 +119,13 @@ fn circular_probe_separates_pad_via_and_arc_without_a_chord() {
 #[test]
 fn board_edge_uses_the_sweep_and_arc_width() {
     let mut s = routed_fixture();
-    crate::board::drc::tests::outline_square(&mut s, 90, 90, 15);
+    crate::board::drc::tests::outline_square(&mut s, 90, 92, 15);
     let arc = semicircle(1, copper_layers(&s)[0], 100 * MM, 100 * MM, 5 * MM);
     s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
     let report = view(&s).check_design(crate::board::drc::Rules { edge_clearance_nm: 0, min_track_width_nm: WIDTH + 1, ..Default::default() });
     let name = arc.id.to_string();
     for kind in [Kind::EdgeClearance, Kind::TrackWidth] {
-        assert!(report.violations.iter().any(|finding| finding.kind == kind && finding.items.contains(&name)));
+        assert!(report.violations.iter().any(|finding| finding.kind == kind && finding.items.contains(&name)), "missing {kind:?}: {report:?}");
     }
 }
 
