@@ -153,7 +153,9 @@ shows two units with shared supplies and one complete six-terminal package map.
 
 `schematic.place_symbol` creates a new part and places its first unit, or the
 explicit optional `unit`. `schematic.place_unit` places another unit of an
-existing `component-…` instance from its pinned definition. It requires `unit`,
+existing part instance from its pinned definition, taking `component` as the
+part's permanent UUID under command API 2 (command API 1 and unversioned
+requests also accept its `component-N` display handle). It requires `unit`,
 position, `expected_revision` and an explicit `sheet` in a multi-sheet project.
 A unit can be placed only once per part, across all sheets. Inspection reports
 its unit, part ID, base reference, display reference and remaining available units.
