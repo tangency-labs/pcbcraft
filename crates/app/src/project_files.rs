@@ -41,6 +41,12 @@ mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+/// Check the cancellation flag immediately before starting a native import dialog.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
+}
+
 /// Check a stored header before retaining raw bytes during a save.
 fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
     #[derive(serde::Deserialize)]
@@ -460,9 +466,10 @@ impl ProjectFiles {
                         KiCadInput::Paths { schematic, board } => (schematic, board, None),
                         KiCadInput::Picker => {
                             #[cfg(not(test))]
-                            let path = native::pick_kicad_source(&cancelled);
+                            let pick = native::pick_kicad_source;
                             #[cfg(test)]
-                            let path = picked.0;
+                            let pick = || picked.0;
+                            let path = pick_if_import_active(&cancelled, pick);
                             let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
                                 return Ok(Outcome::Cancelled);
                             };
@@ -470,9 +477,10 @@ impl ProjectFiles {
                                 && !path.with_extension("kicad_sch").try_exists().map_err(|error| format!("{}: {error}", path.display()))?
                             {
                                 #[cfg(not(test))]
-                                let root = native::pick_kicad_schematic(&path);
+                                let pick = || native::pick_kicad_schematic(&path);
                                 #[cfg(test)]
-                                let root = picked.1;
+                                let pick = || picked.1;
+                                let root = pick_if_import_active(&cancelled, pick);
                                 let Some(root) = root else {
                                     return Ok(Outcome::Cancelled);
                                 };
@@ -724,5 +732,19 @@ mod name_tests {
         assert_eq!(download_file_name("Dual LED demo"), "Dual LED demo.pc");
         assert_eq!(download_file_name("Power: 5V/3V3"), "Power- 5V-3V3.pc");
         assert_eq!(download_file_name(" .. "), "project.pc");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod picker_tests {
+    /// Cancellation between the two decisions prevents the companion dialog from opening.
+    #[test]
+    fn abandoned_import_skips_the_followup_picker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = AtomicBool::new(false);
+        let project = std::path::PathBuf::from("Example.kicad_pro");
+        assert_eq!(super::pick_if_import_active(&cancelled, || Some(project.clone())), Some(project));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(super::pick_if_import_active(&cancelled, || panic!("canceled import opened a picker")), None);
     }
 }

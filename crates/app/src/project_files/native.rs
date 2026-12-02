@@ -93,11 +93,7 @@ pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
 
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
-pub(super) fn pick_kicad_source(cancelled: &std::sync::atomic::AtomicBool) -> Option<PathBuf> {
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Relaxed) {
-        return None;
-    }
+pub(super) fn pick_kicad_source() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
 }
 
