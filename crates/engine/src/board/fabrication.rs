@@ -168,7 +168,7 @@ pub fn archive_name(project: &str) -> String {
 }
 
 /// Shape and geometry of an aperture, independent of its use.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Aperture {
     Circle(i64),
     Rectangle(i64, i64),
@@ -178,6 +178,11 @@ enum Aperture {
     Rounded {
         diameter: i64,
         core: RoundedCore,
+        fill: RoundedFill,
+    },
+    Polygon {
+        vertices: Box<[MacroPoint]>,
+        stroke_nm: i64,
         fill: RoundedFill,
     },
 }
@@ -327,7 +332,8 @@ impl Gerber {
     /// A drawn copper obround is deliberately not identified as a fabrication pad (§§5.6.10, 6.4).
     /// Rounded rectangles flash their rounded land core when the macro can represent it and
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
-    fn pad(&mut self, pad: PadLand, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+    fn pad(&mut self, pad: impl std::borrow::Borrow<PadLand>, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+        let pad = pad.borrow();
         let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
             let contour = pad.contour();
@@ -370,7 +376,30 @@ impl Gerber {
         }
         let side = |a: Point, b: Point| (((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)).round() as i64;
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
-        match pad.shape {
+        match &pad.shape {
+            PadShape::Polygon { points, stroke_nm } => {
+                let relative: Vec<_> = points.iter().map(|p| Point { x_nm: p.x_nm - pad.center.x_nm, y_nm: pad.center.y_nm - p.y_nm }).collect();
+                if !PadShape::valid_polygon(&relative, *stroke_nm) {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its projected outline is not strictly convex.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                }
+                let vertices: Box<_> = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
+                let fill = if polygon_outline_is_robust(&vertices) {
+                    RoundedFill::Outline
+                } else if strips_cover_core(&vertices, *stroke_nm) {
+                    RoundedFill::StripsOnly
+                } else {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its outline is too narrow for Gerber and its stroke cannot cover the core.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                };
+                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm, fill }, function);
+            }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
             PadShape::Circle => self.stroke(&[pad.center], w.min(h), Some(function)),
@@ -422,8 +451,10 @@ impl Gerber {
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
         for ((aperture, aperture_function), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
-            if let Aperture::Rounded { diameter, core, fill } = *aperture {
-                write_rounded_macro(&mut text, *code, diameter, core, fill);
+            match aperture {
+                Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
+                Aperture::Polygon { vertices, stroke_nm, fill } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm, *fill),
+                _ => {}
             }
             if let Some(function) = aperture_function {
                 function.set(&mut text);
@@ -442,6 +473,9 @@ impl Gerber {
                 Aperture::Rounded { .. } => {
                     let _ = writeln!(text, "%ADD{code}RoundRect{code}*%");
                 }
+                Aperture::Polygon { .. } => {
+                    let _ = writeln!(text, "%ADD{code}PolyPad{code}*%");
+                }
             }
             if aperture_function.is_some() {
                 text.push_str(DELETE_APERTURE_FUNCTION);
@@ -451,6 +485,39 @@ impl Gerber {
         text.push_str("M02*\n");
         text
     }
+}
+
+/// Check that each vertex stays clear of every nonincident edge under Gerber §4.14.2.
+fn polygon_outline_is_robust(vertices: &[MacroPoint]) -> bool {
+    vertices.iter().enumerate().all(|(i, &vertex)| {
+        vertices
+            .iter()
+            .copied()
+            .zip(vertices.iter().copied().cycle().skip(1))
+            .enumerate()
+            .all(|(j, (a, b))| i == j || i == (j + 1) % vertices.len() || perturbed_edges_separate(vertex, vertex, a, b))
+    })
+}
+
+/// Flash the proven fill and the optional round stroke as one macro.
+fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64, fill: RoundedFill) {
+    let _ = writeln!(text, "%AMPolyPad{code}*");
+    let pair = |(x, y)| format!("{},{}", mm(x, 6), mm(y, 6));
+    if fill == RoundedFill::Outline {
+        let _ = write!(text, "4,1,{}", vertices.len());
+        for &point in vertices.iter().chain(&vertices[..1]) {
+            let _ = write!(text, ",{}", pair(point));
+        }
+        text.push_str(",0*\n");
+    }
+    if stroke_nm > 0 {
+        let diameter = mm(stroke_nm, 6);
+        for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+            let _ = writeln!(text, "20,1,{diameter},{},{},0*", pair(a), pair(b));
+            let _ = writeln!(text, "1,1,{diameter},{},0*", pair(a));
+        }
+    }
+    text.push_str("%\n");
 }
 
 /// Add a strip along each edge and a circle at each vertex, and fill the inner polygon unless
@@ -524,13 +591,12 @@ fn perturbed_edges_separate(a: MacroPoint, b: MacroPoint, c: MacroPoint, d: Macr
 /// They do when every vertex stays strictly within the reduced diameter of some edge's line even
 /// after opposite edges move apart by the full perturbation box projection: each interior point is
 /// then still within half a reduced diameter of its nearest edge, with no gap between opposite strips.
-fn strips_cover_core(points: &[MacroPoint; 4], diameter: i64) -> bool {
+fn strips_cover_core(points: &[MacroPoint], diameter: i64) -> bool {
     let Some(effective_diameter) = diameter.checked_sub(SIZE_TOLERANCE_NM) else {
         return false;
     };
     effective_diameter > OUTLINE_CLEARANCE_NM
-        && (0..4).any(|i| {
-            let (a, b) = (points[i], points[(i + 1) % 4]);
+        && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).any(|(a, b)| {
             let (dx, dy) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
             let margin = i128::from(OUTLINE_CLEARANCE_NM) * (dx.abs() + dy.abs());
             let limit = i128::from(effective_diameter).pow(2) * (dx * dx + dy * dy);
@@ -836,7 +902,7 @@ impl BoardView<'_> {
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, function)
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
@@ -873,7 +939,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
@@ -888,7 +954,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);

@@ -44,6 +44,8 @@ mod hierarchy;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
+mod kicad_import;
+#[cfg(not(target_arch = "wasm32"))]
 mod manufacturing;
 mod mirror;
 mod multiple_sheets;

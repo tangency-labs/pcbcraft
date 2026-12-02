@@ -113,7 +113,7 @@ fn rectangle_form(width: i64, height: i64, rotation: u32) -> (i64, i64, u32) {
 type OpeningForm = (i64, i64, u32);
 
 /// One land, including the shape and orientation of its copper and any plated opening.
-type PadForm = (Doubled, u8, u8, Option<OpeningForm>, i64, (i64, i64, u32));
+type PadForm = (Doubled, u8, u8, Option<OpeningForm>, i64, (i64, i64, u32), Vec<(i64, i64)>);
 
 /// Return every land of the definition turned by `q` quarter turns about the frame's pivot,
 /// sorted by form, with its pad number. Circles and equal-dimension ovals share a contour
@@ -130,6 +130,7 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 PadShape::Circle => CIRCULAR,
                 PadShape::Oval if pad.width_nm == pad.height_nm => CIRCULAR,
                 PadShape::Oval => 3,
+                PadShape::Polygon { .. } => 4,
             };
             let copper = match pad.copper {
                 CopperBinding::ComponentSide => 0,
@@ -144,6 +145,14 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                     Some((width, length, axis))
                 },
             );
+            let polygon = if let PadShape::Polygon { points, stroke_nm } = &pad.shape {
+                let mut projected: Vec<_> = points.iter().map(|p| super::rotate(p.x_nm, p.y_nm, (rotation % 360) as u16)).collect();
+                projected.sort_unstable();
+                projected.push((*stroke_nm, 0));
+                projected
+            } else {
+                Vec::new()
+            };
             let form = (
                 turn(frame.point(pad.center.x_nm, pad.center.y_nm), q),
                 shape,
@@ -151,6 +160,7 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 opening,
                 pad.corner_radius_nm,
                 rectangle_form(pad.width_nm, pad.height_nm, rotation),
+                polygon,
             );
             (form, pad.number.as_str())
         })

@@ -20141,6 +20141,28 @@
       },
       "scope": "window"
     },
+    "file.import_kicad": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.open": {
       "params": {
         "additionalProperties": false,

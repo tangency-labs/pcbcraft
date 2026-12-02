@@ -5,7 +5,7 @@ use egui::{Context, Pos2, Stroke, Ui, Vec2};
 use pcbcraft_chrome::{Tokens, board, controls, properties, shell, units::Unit};
 use pcbcraft_engine::{
     board::{
-        definition::{PadShape, RectPad},
+        definition::RectPad,
         view::{BoardTarget, CopperLayers, FootprintView, PadLand},
     },
     schematic::Point,
@@ -237,12 +237,7 @@ impl Preview {
 
     /// Tessellate draft copper and apertures through the existing PCB pad renderer.
     fn contour(&self, land: PadLand) -> Vec<Pos2> {
-        let contour = match land.shape {
-            PadShape::Rectangle => board::PadContour::Rectangle,
-            PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: land.corner_radius_nm as f32 * self.scale },
-            PadShape::Circle => board::PadContour::Circle,
-            PadShape::Oval => board::PadContour::Oval,
-        };
+        let contour = crate::board_canvas::pad_ink(&land.shape, land.corner_radius_nm, self.scale, |point| self.point(point));
         board::pad_contour(&board::PadDrawing {
             number: String::new(),
             center: self.point(land.center),
@@ -288,7 +283,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     let aperture = draft.opening.and_then(|opening| opening.place(pad.center, &local));
     let slot = pad.plated_slot.and_then(|slot| slot.resolve(pad.center, 0, false));
     let radius = original.width_nm.max(original.height_nm).max(slot.map_or(0, |slot| slot.width_nm())).max(pad.drill_nm.unwrap_or(0)) / 2;
-    let points = land.into_iter().chain(aperture).flat_map(|land| land.corners).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
+    let points = land.iter().chain(aperture.iter()).flat_map(|land| land.corners).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {

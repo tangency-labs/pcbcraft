@@ -221,8 +221,8 @@ impl Camera {
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If a board
-    /// has yet to be framed, each copy fits to its own canvas on first paint.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If the
+    /// document has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
         self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
@@ -477,7 +477,7 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
-    /// Fit a freshly opened board when its canvas is shown, even after switching or splitting.
+    /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
         self.fit_requested = Some(FitRequest::Initial);

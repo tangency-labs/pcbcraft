@@ -1428,12 +1428,21 @@ mod live {
             }],
         },
         WindowCommand {
+            id: "file.import_kicad",
+            title: "Import KiCad Project",
+            summary: "Import a KiCad project file with its companions, or a root KiCad schematic and its child sheets, into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[
+                Param { name: "path", summary: "Absolute path of a .kicad_pro or root .kicad_sch", required: true, kind: Kind::Path },
+                Param { name: "board", summary: "Absolute path of the matching .kicad_pcb", required: false, kind: Kind::Path },
+            ],
+        },
+        WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
-                summary: "The file.operation.id inspect_editor reported for the stalled open; a different running job is left alone",
+                summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
                 required: true,
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
@@ -2310,6 +2319,14 @@ mod live {
                     self.files.save_to(&self.session, format, path, ctx)?;
                     self.message = None;
                     self.file_notice = None;
+                }
+                ("file.import_kicad", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing a KiCad file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    let board = params["board"].as_str().map(std::path::PathBuf::from);
+                    self.begin_kicad_import(crate::project_files::KiCadInput::Paths { schematic: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 ("file.open", _, _) => {

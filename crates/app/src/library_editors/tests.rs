@@ -326,6 +326,50 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     Ok(())
 }
 
+/// The shared toolbar arms a real pad placement and closing the outline commits one insertion.
+#[test]
+fn footprint_editor_draws_a_numbered_polygon_pad() {
+    use pcbcraft_engine::authoring::Primitive;
+    use pcbcraft_engine::schematic::Point;
+
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(8.);
+    crate::tests::click(&mut h, "Polygon pad");
+    assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { kind: canvas::Place::PolygonPad, .. }));
+    let area = h.get_by_label("Library canvas").rect();
+    let corners = [(-600_000, -600_000), (600_000, -600_000), (600_000, 600_000), (-600_000, 600_000)];
+    let click_at = |h: &mut Harness<'_, PcbApp>, (x_nm, y_nm)| {
+        let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
+        crate::tests::same_frame_click(h, position);
+    };
+    for corner in &corners[..3] {
+        click_at(&mut h, *corner);
+    }
+    click_at(&mut h, (300_000, 0));
+    click_at(&mut h, corners[0]);
+    let doc = &h.state().library_editors.documents[&id];
+    assert!(matches!(&doc.tool, canvas::Tool::Polyline { points, .. } if points.len() == 4), "{:?}", doc.tool);
+    assert_eq!(doc.session.revision(), 0);
+    assert!(doc.error.is_some());
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    click_at(&mut h, corners[3]);
+    click_at(&mut h, corners[0]);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.revision(), 1, "{:?}", doc.error);
+    let item = doc.session.snapshot();
+    let Some(Primitive::Pad { pad }) = item.objects.values().find(|obj| matches!(obj, Primitive::Pad { pad } if pad.shape.is_polygon())) else {
+        panic!("expected numbered polygon pad");
+    };
+    assert_eq!(pad.number, "3");
+    assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/10");
+}
+
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
 /// once, and cancels a two-click drawing without consuming history.
 #[test]
@@ -2153,7 +2197,7 @@ fn library_delete_keys_see_the_select_tool_after_rotation() {
                 let object = *doc.session.snapshot().objects.keys().next().unwrap();
                 doc.select(Some(object)).unwrap();
                 let revision = doc.session.revision();
-                doc.tool = canvas::Tool::Polyline { points: vec![Point { x_nm: 0, y_nm: 0 }], revision };
+                doc.tool = canvas::Tool::Polyline { kind: canvas::Place::Polyline, points: vec![Point { x_nm: 0, y_nm: 0 }], revision };
                 let area = h.get_by_label("Library canvas").rect();
                 h.hover_at(area.center());
                 h.run();

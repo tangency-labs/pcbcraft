@@ -96,32 +96,43 @@ pub(crate) fn require_unlocked_placements<'a>(
     }
 }
 
-/// Historical selection-only alignment and distribution envelope, using pad rectangle corners.
+/// Preserve the historical envelope for ordinary pads and use physical copper for polygon lands.
 fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
-    bounds_with_pad_points(
-        footprint,
-        footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper_lands().flat_map(|land| land.corners))),
-    )
+    copper_bounds(footprint, false)
 }
 
-/// The fixed-reference modes bound actual copper on both the anchor and the movers. Round
-/// outward to the enclosing nanometer; project the contour in placement-relative coordinates
-/// so an integer translation cannot change how a fractional core coordinate rounds.
+/// Measure physical copper for reference alignment. Round outwards relative to the footprint
+/// origin so integer translation cannot change how a fractional core coordinate rounds.
 fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
+    copper_bounds(footprint, true)
+}
+
+/// Measure the resolved polygon lands and, for reference alignment, the other copper contours.
+fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool) -> [i64; 4] {
     let origin = footprint.position;
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
         let extrema = pad.copper_lands().flat_map(|land| {
-            let contour =
-                super::geometry::Contour::pad(relative(land.center), land.corners.map(relative), land.shape, land.corner_radius_nm, land.size_nm);
+            if !all_contours && !matches!(land.shape, super::definition::PadShape::Polygon { .. }) {
+                return land.corners;
+            }
+            let contour = super::geometry::Contour::pad(
+                relative(land.center),
+                land.corners.map(relative),
+                land.shape.map_polygon(relative),
+                land.corner_radius_nm,
+                land.size_nm,
+            );
 
             let [left, top, right, bottom] = contour.bounds();
-            [
-                Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 },
-                Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 },
-            ]
+            let min = Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 };
+            let max = Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 };
+            [min, max, min, max]
         });
-        std::iter::once(pad.center).chain(extrema)
+        // Offsets of layer overrides are deliberate. The pad origin may lie outside their copper.
+        let polygon =
+            pad.shape.is_polygon() || pad.copper_overrides().iter().any(|(_, land)| land.as_ref().is_some_and(|land| land.shape.is_polygon()));
+        (!polygon).then_some(pad.center).into_iter().chain(extrema)
     });
     bounds_with_pad_points(footprint, points)
 }

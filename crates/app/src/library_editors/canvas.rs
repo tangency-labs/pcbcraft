@@ -31,6 +31,7 @@ pub(super) enum Place {
     Text,
     Arc,
     Polyline,
+    PolygonPad,
     Courtyard,
 }
 #[derive(Clone, Debug, Default)]
@@ -58,6 +59,7 @@ pub(super) enum Tool {
         initial: std::collections::BTreeSet<u64>,
     },
     Polyline {
+        kind: Place,
         points: Vec<Point>,
         revision: u64,
     },
@@ -285,6 +287,19 @@ impl Document {
         self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
         self.error = None;
     }
+    /// Finish one path with its original revision. A polygon pad closes as copper and
+    /// receives the next free number through the same insertion path as a rectangular pad.
+    fn finish_polyline(&mut self, kind: Place, points: Vec<Point>, closed: bool, revision: u64) -> Result<(), String> {
+        let primitive = if kind == Place::PolygonPad {
+            let snapshot = self.session.snapshot();
+            let number = pcbcraft_engine::authoring::next_number(&snapshot, "0")?;
+            Primitive::Pad { pad: foot::RectPad::polygon(number, &points)? }
+        } else {
+            graphic_object(points, closed, self.session.snapshot().kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)
+        };
+        self.execute(revision, Action::Insert { primitive })
+    }
+
     /// Keep drawing, modification, clipboard/arrays and physical drawing defaults on the shared ribbon.
     pub(super) fn tools(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon as Icon};
@@ -306,6 +321,7 @@ impl Document {
             (Some(Place::Text), "Text", Icon::Text),
         ];
         if item.kind == Kind::Footprint {
+            tools.push((Some(Place::PolygonPad), "Polygon pad", Icon::Pad));
             tools.push((Some(Place::NonPlatedHole), "Non-plated hole", Icon::Circle));
         }
         let buttons = tools
@@ -319,7 +335,7 @@ impl Document {
                 active: match (&self.tool, kind) {
                     (Tool::Select, None) => true,
                     (Tool::Draw { kind: a, .. }, Some(b)) => a == b,
-                    (Tool::Polyline { .. }, Some(Place::Polyline)) => true,
+                    (Tool::Polyline { kind: a, .. }, Some(b)) => a == b,
                     _ => false,
                 },
                 menu_check: Some(CheckKind::Choice),
@@ -747,7 +763,6 @@ impl Document {
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
     pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
-        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let t = Tokens::get();
@@ -783,19 +798,6 @@ impl Document {
             || ui.input(|input| input.key_pressed(egui::Key::Escape) || input.pointer.secondary_pressed()));
         let cancelled_path = path_cancelled.then(|| std::mem::take(&mut self.tool));
         self.show_vertex_menu(&response, &item, area, over && !path_cancelled, active && ui.is_enabled());
-        let drawing_fill = self.drawing_fill;
-        let graphic_object = |points: Vec<Point>, closed: bool, purpose, stroke_nm| {
-            let graphic = Graphic {
-                geometry: Geometry::Polyline { points, closed },
-                stroke_nm,
-                fill: if closed && item.kind == Kind::Symbol { drawing_fill } else { Fill::None },
-            };
-            if item.kind == Kind::Symbol {
-                Primitive::Graphic { graphic }
-            } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } }
-            }
-        };
         let show_courtyard = self.show_courtyard;
         let visible = |p: &Primitive| show_courtyard || !pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
         if over && !path_cancelled && response.drag_started() && selecting_at_start && matches!(self.tool, Tool::Select) && !self.pending() {
@@ -932,7 +934,7 @@ impl Document {
                     if points.last() != Some(&at) {
                         points.push(at);
                     }
-                    vec![graphic_object(points, false, self.drawing_purpose, self.drawing_stroke_nm)]
+                    vec![graphic_object(points, false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)]
                 }
                 _ => Vec::new(),
             };
@@ -1096,26 +1098,30 @@ impl Document {
                             Ok(())
                         }
                     }
-                    Tool::Draw { kind: Place::Polyline, revision, .. } => {
-                        self.tool = Tool::Polyline { points: vec![at], revision };
+                    Tool::Draw { kind: kind @ (Place::Polyline | Place::PolygonPad), revision, .. } => {
+                        self.tool = Tool::Polyline { kind, points: vec![at], revision };
                         Ok(())
                     }
-                    Tool::Polyline { mut points, revision } => {
+                    Tool::Polyline { kind, mut points, revision } => {
                         let closed = points.len() >= 3 && points.first() == Some(&at);
                         if points.last() != Some(&at) && !closed {
                             points.push(at);
                         }
                         if closed || response.double_clicked() {
-                            let result = self.execute(
-                                revision,
-                                Action::Insert { primitive: graphic_object(points, closed, self.drawing_purpose, self.drawing_stroke_nm) },
-                            );
-                            if result.is_ok() {
-                                self.tool = Tool::Draw { kind: Place::Polyline, start: None, revision: self.session.revision() };
+                            match self.finish_polyline(kind, points.clone(), closed, revision) {
+                                Ok(()) => {
+                                    self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
+                                    Ok(())
+                                }
+                                Err(error) if kind == Place::PolygonPad && revision == self.session.revision() => {
+                                    self.tool = Tool::Polyline { kind, points, revision };
+                                    self.error = Some(error);
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
                             }
-                            result
                         } else {
-                            self.tool = Tool::Polyline { points, revision };
+                            self.tool = Tool::Polyline { kind, points, revision };
                             Ok(())
                         }
                     }
@@ -1219,6 +1225,13 @@ impl Document {
                     egui::Key::V if modifiers.command => self.paste(ui.ctx()),
                     egui::Key::D if modifiers.command => self.duplicate(),
                     egui::Key::Delete if selecting => self.delete(),
+                    egui::Key::Backspace
+                        if modifiers.is_none()
+                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
+                    {
+                        points.pop();
+                        self.error = None;
+                    }
                     egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
                     _ => {}
                 }
@@ -1231,14 +1244,11 @@ impl Document {
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 match self.tool.clone() {
-                    Tool::Polyline { points, revision } => {
-                        if let Err(error) = self.execute(
-                            revision,
-                            Action::Insert { primitive: graphic_object(points, false, self.drawing_purpose, self.drawing_stroke_nm) },
-                        ) {
-                            self.error = Some(error);
-                        }
-                    }
+                    Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
+                        Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
+                        Ok(()) => (),
+                        Err(error) => self.error = Some(error),
+                    },
                     Tool::Courtyard { points, revision } => {
                         match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
                             .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
@@ -1370,6 +1380,16 @@ impl Document {
         authoring::origin(&painter, origin);
     }
 }
+/// Build the usual artwork draft from the shared polyline gesture.
+fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: GraphicPurpose, stroke_nm: i64, drawing_fill: Fill) -> Primitive {
+    let graphic = Graphic {
+        geometry: pcbcraft_engine::library_graphics::Geometry::Polyline { points, closed },
+        stroke_nm,
+        fill: if closed && kind == Kind::Symbol { drawing_fill } else { Fill::None },
+    };
+    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } } }
+}
+
 /// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
 /// the Pin and Pad tools refuse only where paste, duplicate and arrays would; object allocation
 /// remains inside the engine.
@@ -1406,7 +1426,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 pad_stack: None,
             },
         },
-        Place::Arc | Place::Polyline | Place::NonPlatedHole | Place::Courtyard => {
+        Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {
             return Err("Choose drawing geometry through its parameterized tool.".into());
         }
         Place::Line => Primitive::Line { from: start, to: end },
@@ -1566,15 +1586,13 @@ fn paint(
                     color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
                     number: pad.number.clone(),
                     center: at(pad.center),
-                    copper: land.map(|land| land.corners.map(at)),
-                    contour: match land.map_or(pad.shape, |land| land.shape) {
-                        PadShape::Rectangle => board::PadContour::Rectangle,
-                        PadShape::Circle => board::PadContour::Circle,
-                        PadShape::Oval => board::PadContour::Oval,
-                        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                            radius: land.map_or(pad.corner_radius_nm, |land| land.corner_radius_nm) as f32 * scale,
-                        },
-                    },
+                    copper: land.as_ref().map(|land| land.corners.map(at)),
+                    contour: crate::board_canvas::pad_ink(
+                        land.as_ref().map_or(&pad.shape, |land| &land.shape),
+                        land.as_ref().map_or(pad.corner_radius_nm, |land| land.corner_radius_nm),
+                        scale,
+                        at,
+                    ),
                     drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
                     plated_slot: pad
                         .plated_slot
