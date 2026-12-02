@@ -6,6 +6,7 @@
 //!
 //! [`framing`] splits a file into records and their `NAME=VALUE` properties, keeping values as
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
+//! [`schematic_nets`] reads net membership from a limited single-sheet schematic subset.
 //!
 //! ```
 //! use pcbcraft_altium_ascii::framing::{Dialect, Limits, Records};
@@ -21,4 +22,5 @@
 //! ```
 
 pub mod framing;
+pub mod schematic_nets;
 pub mod values;
