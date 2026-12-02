@@ -77,9 +77,11 @@ fn retains_unlinked_footprints_even_with_placement_flags() {
     assert_eq!(board.footprints[0].at.position, Point { x_nm: 1_000_000, y_nm: 2_000_000 });
 }
 
+/// Read manufacturing clearances while still reporting unrelated omitted artwork.
 #[test]
-fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() {
+fn reads_footprint_and_pad_clearances_and_reports_graphical_properties() {
     let source = r#"(kicad_pcb (version 20260206)
+        (setup (pad_to_mask_clearance 0) (pad_to_paste_clearance -0.05) (pad_to_paste_clearance_ratio -0.1))
         (footprint "Own:Marker" (layer "F.Cu") (at 1 2)
           (solder_mask_margin 0.2)
           (property "Reference" "TP1" (at 0 1 0) (layer "F.SilkS") (effects (font (size 1 1))))
@@ -90,14 +92,11 @@ fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() 
           (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.1))))"#;
     let board = read_board(source).unwrap();
     assert_eq!(board.footprints[0].reference, "TP1");
-    assert_eq!(
-        board.notes.iter().collect::<Vec<_>>(),
-        [
-            ("additional pad manufacturing settings left out", 1),
-            ("footprint \"TP1\": artwork left out", 1),
-            ("footprint manufacturing settings left out", 1),
-        ]
-    );
+    assert_eq!(board.process_clearances, ProcessClearances { mask_nm: Some(0), paste_nm: Some(-50_000), paste_ratio: Some(-0.1) });
+    assert_eq!(board.footprints[0].process_clearances.mask_nm, Some(200_000));
+    assert_eq!(board.footprints[0].pads[0].process_clearances.mask_nm, None);
+    assert_eq!(board.footprints[1].pads[0].process_clearances.mask_nm, Some(100_000));
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"TP1\": artwork left out", 1)]);
 }
 
 #[test]
