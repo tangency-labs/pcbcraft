@@ -33,6 +33,8 @@ pub struct Board {
     pub version: u32,
     /// Canonical copper layer names in physical order when a layer table is present.
     pub copper_layers: Vec<String>,
+    /// Optional display names for canonical user layers.
+    pub user_layer_names: BTreeMap<String, String>,
     /// Legacy board net codes and their written names.
     pub net_names: BTreeMap<u32, String>,
     pub footprints: Vec<Footprint>,
@@ -216,6 +218,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     }
     let mut version = None;
     let mut copper_layers = None;
+    let mut user_layer_names = BTreeMap::new();
     let mut net_names = BTreeMap::new();
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
@@ -251,6 +254,12 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 copper_layers =
                     Some(item.args().iter().filter_map(|layer| layer.text(0)).filter(|name| name.ends_with(".Cu")).map(str::to_owned).collect());
+                for layer in item.args() {
+                    let Some(name) = layer.text(0).filter(|name| is_user_artwork_layer(name)) else { continue };
+                    if let Some(alias) = layer.text(2).filter(|alias| !alias.is_empty()) {
+                        user_layer_names.entry(name.to_owned()).or_insert_with(|| alias.to_owned());
+                    }
+                }
             }
             Some("footprint") => {
                 if footprints.len() == MAX_FOOTPRINTS {
@@ -340,6 +349,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     Ok(Board {
         version,
         copper_layers: copper_layers.unwrap_or_default(),
+        user_layer_names,
         net_names,
         footprints,
         routes: routes.items,

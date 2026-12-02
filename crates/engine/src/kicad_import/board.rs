@@ -63,6 +63,7 @@ pub fn import_with_model_files(
         return Err(CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into()));
     }
     let setup = stackup::import(&copper, &source.stackup, &mut imported.report)?;
+    let user_layer_names = imported_user_layer_names(&source.footprints, &source.user_layer_names, setup.layers(), &mut imported.report);
     if imported.project.board_target().is_some() {
         return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
     }
@@ -294,9 +295,14 @@ pub fn import_with_model_files(
         let mut omitted_artwork = 0;
         for artwork in &footprint.artwork {
             if source::is_user_artwork_layer(&artwork.layer) {
-                if let Some((layer, item)) =
-                    convert_user_artwork(artwork, footprint.at.position, rotation, bottom, footprint.private_layers.contains(&artwork.layer))
-                {
+                if let Some((layer, item)) = convert_user_artwork(
+                    artwork,
+                    footprint.at.position,
+                    rotation,
+                    bottom,
+                    footprint.private_layers.contains(&artwork.layer),
+                    &user_layer_names,
+                ) {
                     if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
                         imported.report.note("footprint dimension presentation converted to native reference style");
                     }
@@ -337,7 +343,8 @@ pub fn import_with_model_files(
                 let private = footprint.private_layers.contains(&artwork.layer);
                 let converted = if source::is_fabrication_artwork_layer(&artwork.layer) {
                     convert_technical_artwork(artwork, footprint.at.position, rotation, bottom)
-                } else if let Some((layer, item)) = convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private) {
+                } else if let Some((layer, item)) = convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private, &user_layer_names)
+                {
                     bind_user_layer(&mut definition, &mut board, target.board, layer)?;
                     Some(item)
                 } else {
@@ -688,6 +695,70 @@ fn convert_technical_artwork(
     convert_layer_artwork(source, LayerRef::Technical { purpose, side }, origin, rotation, bottom)
 }
 
+fn canonical_user_layer_name(name: &str) -> &str {
+    match name {
+        "Dwgs.User" | "User.Drawings" => "User Drawings",
+        "Cmts.User" | "User.Comments" => "User Comments",
+        "Eco1.User" | "User.Eco1" => "User ECO 1",
+        "Eco2.User" | "User.Eco2" => "User ECO 2",
+        name => name,
+    }
+}
+
+/// Preserve written names across placements while giving layer IDs a canonical source key.
+fn imported_user_layer_names<'a>(
+    footprints: &'a [source::Footprint],
+    aliases: &'a BTreeMap<String, String>,
+    existing: &[board::setup::Layer],
+    report: &mut super::Report,
+) -> BTreeMap<&'a str, &'a str> {
+    let used = footprints
+        .iter()
+        .flat_map(|footprint| footprint.artwork.iter().chain(footprint.fields.iter().filter_map(|field| field.artwork.as_ref())))
+        .map(|artwork| artwork.layer.as_str())
+        .filter(|name| source::is_user_artwork_layer(name))
+        .map(canonical_user_layer_name)
+        .collect::<BTreeSet<_>>();
+    let mut taken: BTreeSet<_> = existing.iter().map(|layer| layer.name.to_lowercase()).collect();
+    let mut names = BTreeMap::new();
+    let skipped = |report: &mut super::Report, layer: &str, alias: &str| {
+        report.note(&format!("user layer {layer:?}: the custom name {alias:?} is invalid or duplicates another layer name"));
+    };
+    for (layer, alias) in aliases {
+        let canonical = canonical_user_layer_name(layer);
+        if !used.contains(canonical) || alias == canonical {
+            continue;
+        }
+        if alias.trim() != alias
+            || alias.chars().count() > 64
+            || alias.chars().any(char::is_control)
+            || names.contains_key(canonical)
+            || !taken.insert(alias.to_lowercase())
+        {
+            skipped(report, layer, alias);
+        } else {
+            names.insert(canonical, alias.as_str());
+        }
+    }
+    // A rejected alias puts its canonical name back into use. Recheck the remaining
+    // aliases so each canonical fallback stays unambiguous.
+    loop {
+        let previous = names.len();
+        let fallback: BTreeSet<_> = used.iter().filter(|name| !names.contains_key(**name)).map(|name| name.to_lowercase()).collect();
+        names.retain(|layer, alias| {
+            let available = !fallback.contains(&alias.to_lowercase());
+            if !available {
+                skipped(report, layer, alias);
+            }
+            available
+        });
+        if names.len() == previous {
+            break;
+        }
+    }
+    names
+}
+
 /// Preserve literal user-layer lettering and shared outline geometry under a stable local layer ID.
 fn convert_user_artwork(
     source: &source::Artwork,
@@ -695,16 +766,12 @@ fn convert_user_artwork(
     rotation: u16,
     bottom: bool,
     private: bool,
+    names: &BTreeMap<&str, &str>,
 ) -> Option<(board::user_artwork::Layer, board::user_artwork::Artwork)> {
     use board::user_artwork as user;
-    let name = match source.layer.as_str() {
-        "Dwgs.User" | "User.Drawings" => "User Drawings",
-        "Cmts.User" | "User.Comments" => "User Comments",
-        "Eco1.User" | "User.Eco1" => "User ECO 1",
-        "Eco2.User" | "User.Eco2" => "User ECO 2",
-        name => name,
-    };
-    let id = name.to_ascii_lowercase().replace([' ', '.'], "-");
+    let canonical = canonical_user_layer_name(&source.layer);
+    let name = names.get(canonical).copied().unwrap_or(canonical);
+    let id = canonical.to_ascii_lowercase().replace([' ', '.'], "-");
     let address = user::LayerRef::User { id: id.clone() };
     let layer = user::Layer { id, name: name.into(), visibility: if private { user::Visibility::FootprintOnly } else { user::Visibility::Board } };
     let item = convert_layer_artwork(source, address, origin, rotation, bottom)?;
@@ -2596,7 +2663,13 @@ mod tests {
             (fp_text user "Private" (at 0 5 0) (layer "User.1") (effects (font (size 0.5 0.5) (thickness 0.1))))
             (fp_arc (start 1 0) (mid 0 1) (end -1 0) (stroke (width 0.1) (type default)) (layer "F.Fab"))"#,
         );
+        let source = source.replace(
+            "(version 20260206)",
+            r#"(version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)
+                (36 "User.Drawings" user "Mechanical notes") (38 "User.Comments" user "Top") (41 "User.1" user "Footprint details"))"#,
+        );
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Artwork").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("duplicates another layer name")));
         assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork left out") || note.contains("artwork on an unsupported layer")));
         let packed = encode_packed(imported.project).unwrap();
         let reopened = decode_packed(&packed).unwrap().project;
@@ -2620,6 +2693,8 @@ mod tests {
             .sum();
         assert_eq!(doubled_area, 6_000_000_000_000);
         assert_eq!(definition.user_layers.len(), 3);
+        assert!(definition.user_layers.iter().any(|layer| layer.id == "user-1" && layer.name == "Footprint details"));
+        assert!(definition.user_layers.iter().any(|layer| layer.id == "user-drawings" && layer.name == "Mechanical notes"));
         assert!(matches!(definition.artwork[0].graphic.geometry, Geometry::Arc { sweep_degrees: 180, .. }));
         let draft = crate::authoring::Item::from_footprint(definition).unwrap();
         let edited = crate::authoring::Item::decode(&draft.encode().unwrap()).unwrap();
@@ -2635,9 +2710,9 @@ mod tests {
 
         let board = reopened.boards().next().unwrap();
         let layers = board.layers();
-        let drawings = layers.iter().find(|layer| layer.name == "User Drawings").unwrap().id;
+        let drawings = layers.iter().find(|layer| layer.name == "Mechanical notes").unwrap().id;
         let comments = layers.iter().find(|layer| layer.name == "User Comments").unwrap().id;
-        assert!(!layers.iter().any(|layer| layer.name == "User.1"));
+        assert!(!layers.iter().any(|layer| layer.name == "Footprint details"));
         let part = board.footprints().find(|part| part.reference == "R1").unwrap();
         let fill = part.user_graphics.iter().find(|path| !path.triangles.is_empty()).unwrap();
         assert_eq!(fill.layer, comments);
