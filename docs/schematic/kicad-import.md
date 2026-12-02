@@ -75,12 +75,14 @@ hand-written boards, including the two file versions at the zero-override
 boundary. The importer uses independently implemented geometry.
 
 A custom SMD pad with one filled, strictly convex polygon can be imported when
-its circular anchor lies entirely inside the stroked polygon. The converter
-keeps the pad number, outline, stroke, orientation and source layer membership.
-Other custom primitive combinations still stop import with a pad reference.
+its circular or rectangular anchor lies entirely inside the stroked polygon.
+The converter keeps the pad number, outline, stroke, orientation and source
+layer membership. Mask and paste use the resolved process clearances. Other
+custom primitive combinations still stop import with a pad reference.
 
 Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes or artwork reports an error with its reference.
+supported pads, holes, artwork or outline paths reports an error with its
+reference.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the

@@ -515,8 +515,8 @@ fn convert_pad(
     }
     let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
     let base = if let Some(polygon) = &pad.polygon {
-        if pad.kind != PadKind::Surface || pad.padstack.is_some() || pad.size_nm[0] != pad.size_nm[1] {
-            return Err("custom polygon requires a circular surface anchor and one shared land".into());
+        if pad.kind != PadKind::Surface || pad.padstack.is_some() {
+            return Err("custom polygon requires a surface anchor and one shared land".into());
         }
         let points: std::sync::Arc<[_]> =
             polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
@@ -524,8 +524,18 @@ fn convert_pad(
             return Err("custom pad polygon must be simple and strictly convex".into());
         }
         let contour = crate::board::geometry::Contour::polygon(points.clone(), polygon.stroke_nm);
-        if contour.boundary_margin_nm(ZERO) < pad.size_nm[0] as f64 / 2. {
-            return Err("the custom pad anchor extends beyond its polygon".into());
+        let [width, height] = pad.size_nm;
+        let anchor_covered = match polygon.anchor {
+            source::CustomPadAnchor::Circle => width == height && contour.boundary_margin_nm(ZERO) >= width as f64 / 2.,
+            source::CustomPadAnchor::Rectangle => {
+                // Test an enclosing integer rectangle when a half-width falls between nanometres.
+                let x = (width + 1) / 2;
+                let y = (height + 1) / 2;
+                [(-x, -y), (-x, y), (x, -y), (x, y)].into_iter().all(|(x_nm, y_nm)| contour.boundary_margin_nm(Point { x_nm, y_nm }) >= 0.)
+            }
+        };
+        if !anchor_covered {
+            return Err("the custom pad anchor is not fully covered by its polygon".into());
         }
         polygon_land(points, polygon.stroke_nm, rotation)
     } else if pad.straight_corners == Some(source::StraightCorners::Trapezoid { delta_nm: [0, 0] }) {
@@ -794,6 +804,31 @@ mod tests {
             let anchor = format!("X{}Y{}D03*", pad.center.x_nm, -pad.center.y_nm);
             assert!(gerber.contains(&anchor), "{suffix}");
         }
+    }
+
+    #[test]
+    fn rectangular_custom_anchor_uses_the_polygon_and_resolves_mask_margin() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Test:Polygon" (attr board_only) (layer "F.Cu") (at 10 10) (property "Reference" "U7")
+            (pad "1" smd custom (at 0 0) (size 0.4 0.6) (layers "F.Cu" "F.Mask" "F.Paste")
+              (solder_mask_margin 0.075)
+              (options (clearance outline) (anchor rect))
+              (primitives (gr_poly (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1)) (width 0) (fill yes)))))
+          (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts")))"#;
+        let schematic = || super::super::import(MECHANICAL_SCHEMATIC, "Polygon anchor").unwrap();
+        let project = import(schematic(), source).unwrap().project;
+        let reopened = decode_packed(&encode_packed(project).unwrap()).unwrap().project;
+        let definition = reopened.board.definitions.values().next().unwrap();
+        let pad = &definition.pads[0];
+        assert!(matches!(pad.shape, PadShape::Polygon { stroke_nm: 0, .. }));
+        let stack = pad.pad_stack.as_ref().unwrap();
+        let Some(LayerFeature::Shape { land }) = &stack.mounting_mask else { panic!("expected mask expansion") };
+        assert!(matches!(land.geometry.shape, PadShape::Polygon { stroke_nm: 150_000, .. }));
+
+        let outside = source.replace("(size 0.4 0.6)", "(size 3 0.6)");
+        let error = import(schematic(), &outside).unwrap_err();
+        assert!(error.to_string().contains("not fully covered"));
     }
 
     /// Compare the native contour to the source copper plot for two straight-corner lands.

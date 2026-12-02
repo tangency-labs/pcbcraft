@@ -114,7 +114,7 @@ pub struct Pad {
     pub shape: String,
     /// Whether this land carries additional primitives or corner alterations.
     pub altered_shape: bool,
-    /// A supported custom land uses one filled polygon and a circular anchor.
+    /// A supported custom land uses one filled polygon with its authored anchor.
     pub polygon: Option<CustomPolygon>,
     pub straight_corners: Option<StraightCorners>,
     pub at: Pose,
@@ -132,8 +132,16 @@ pub struct Pad {
 /// Pad-local polygon geometry, including the authored closed boundary stroke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomPolygon {
+    pub anchor: CustomPadAnchor,
     pub points: Vec<Point>,
     pub stroke_nm: i64,
+}
+
+/// The base copper shape under the custom primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomPadAnchor {
+    Circle,
+    Rectangle,
 }
 
 /// A land whose modified edges have a straight, convex outline.
@@ -597,9 +605,14 @@ fn read_straight_corners(node: &Node<'_>, shape: &str, roundrect_ratio: Option<f
 /// the unsupported-geometry diagnostic at the conversion boundary.
 fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
     let options = unique(node, "options").ok()??;
-    if required_word(options, "anchor").ok()? != "circle" || node.child("chamfer").is_some() || node.child("rect_delta").is_some() {
+    if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
         return None;
     }
+    let anchor = match required_word(options, "anchor").ok()? {
+        "circle" => CustomPadAnchor::Circle,
+        "rect" => CustomPadAnchor::Rectangle,
+        _ => return None,
+    };
     let primitives = unique(node, "primitives").ok()??;
     let [polygon] = primitives.args() else { return None };
     if polygon.head()? != "gr_poly" || required_word(polygon, "fill").ok()? != "yes" || polygon.args().len() != 3 {
@@ -615,7 +628,7 @@ fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
         .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
         .collect::<Option<Vec<_>>>()?;
     let stroke_nm = nm(required_word(polygon, "width").ok()?.parse().ok()?)?;
-    (stroke_nm >= 0).then_some(CustomPolygon { points, stroke_nm })
+    (stroke_nm >= 0).then_some(CustomPolygon { anchor, points, stroke_nm })
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.
