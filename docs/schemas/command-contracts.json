@@ -499,6 +499,28 @@
     "library.check_land_pattern_deviation": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "definition": false,
+              "definition_revision": false,
+              "library": false
+            },
+            "required": [
+              "item"
+            ]
+          },
+          {
+            "properties": {
+              "item": false
+            },
+            "required": [
+              "library",
+              "definition",
+              "definition_revision"
+            ]
+          }
+        ],
         "properties": {
           "definition": {
             "maxLength": 64,
@@ -512,6 +534,22 @@
           },
           "input": {
             "additionalProperties": false,
+            "else": {
+              "properties": {
+                "nominal_length_nm": false
+              },
+              "required": [
+                "pitch_nm",
+                "pin_count"
+              ]
+            },
+            "if": {
+              "properties": {
+                "family": {
+                  "const": "chip"
+                }
+              }
+            },
             "properties": {
               "body_width": {
                 "additionalProperties": false,
@@ -581,6 +619,7 @@
               "pin_count": {
                 "maximum": 1024,
                 "minimum": 2,
+                "multipleOf": 2,
                 "type": "integer"
               },
               "pitch_nm": {
@@ -643,6 +682,16 @@
               "fabrication_tolerance_nm",
               "placement_tolerance_nm"
             ],
+            "then": {
+              "properties": {
+                "body_width": false,
+                "pin_count": false,
+                "pitch_nm": false
+              },
+              "required": [
+                "nominal_length_nm"
+              ]
+            },
             "type": "object"
           },
           "item": {

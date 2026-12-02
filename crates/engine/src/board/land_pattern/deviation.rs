@@ -2,6 +2,7 @@
 //! shared read-only `library.check_land_pattern_deviation` command handler.
 
 use super::{Land, LandPattern, LandPatternInput, STANDARD_EDITION, calculate, validate};
+use crate::board::assembly_profile::{integer, normalize_number};
 use crate::board::definition::{CopperBinding, FootprintDefinition, MAX_OFFSET_NM, MAX_PADS, RectPad};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -166,6 +167,9 @@ pub(crate) fn input_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
+        "if": {"properties": {"family": {"const": "chip"}}},
+        "then": {"required": ["nominal_length_nm"], "properties": {"pitch_nm": false, "pin_count": false, "body_width": false}},
+        "else": {"required": ["pitch_nm", "pin_count"], "properties": {"nominal_length_nm": false}},
         "required": [
             "family",
             "density",
@@ -184,7 +188,7 @@ pub(crate) fn input_schema() -> Value {
             "terminal_width": limits_schema(),
             "body_width": limits_schema(),
             "pitch_nm": { "type": "integer", "minimum": 1, "maximum": MAX_OFFSET_NM },
-            "pin_count": { "type": "integer", "minimum": 2, "maximum": MAX_PADS },
+            "pin_count": { "type": "integer", "minimum": 2, "maximum": MAX_PADS, "multipleOf": 2 },
             "fabrication_tolerance_nm": { "type": "integer", "minimum": 0, "maximum": MAX_OFFSET_NM },
             "placement_tolerance_nm": { "type": "integer", "minimum": 0, "maximum": MAX_OFFSET_NM }
         }
@@ -200,7 +204,21 @@ pub(crate) fn validate_input_value(value: &Value) -> Result<LandPatternInput, St
             return Err(format!("{key} must not be null; omit optional fields instead"));
         }
     }
-    let input: LandPatternInput = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+    let mut normalized = object.clone();
+    for (key, value) in &mut normalized {
+        match key.as_str() {
+            "nominal_length_nm" | "pitch_nm" | "pin_count" | "fabrication_tolerance_nm" | "placement_tolerance_nm" => normalize_number(value),
+            "lead_span" | "terminal_length" | "terminal_width" | "body_width" => {
+                for bound in ["min_nm", "max_nm"] {
+                    if let Some(number) = value.get_mut(bound) {
+                        normalize_number(number);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let input: LandPatternInput = serde_json::from_value(Value::Object(normalized)).map_err(|error| error.to_string())?;
     validate(&input)?;
     Ok(input)
 }
@@ -248,28 +266,34 @@ pub(crate) fn check_from_params(params: &Value, libraries: &crate::library::sour
     if has_item && has_any_ref {
         return Err("provide either `item` or `library`, `definition` and `definition_revision`, not both".into());
     }
-    let definition = if has_item {
+    if has_item {
         let bytes = serde_json::to_vec(&params["item"]).map_err(|error| error.to_string())?;
         let item = crate::authoring::Item::decode(&bytes)?;
-        if item.kind != crate::authoring::Kind::Footprint {
-            return Err("only footprint items can be checked against a land pattern".into());
-        }
-        item.footprint()?
-    } else if has_library && has_definition && has_revision {
+        return check_authoring_item(&item, &params["input"], params.get("tolerance_nm"));
+    }
+    if has_library && has_definition && has_revision {
         let library = params["library"].as_str().unwrap_or_default();
         let id = params["definition"].as_str().unwrap_or_default();
-        let revision = params["definition_revision"].as_u64().and_then(|value| u32::try_from(value).ok()).ok_or("Invalid footprint revision.")?;
+        let revision = integer(&params["definition_revision"]).and_then(|value| u32::try_from(value).ok()).ok_or("Invalid footprint revision.")?;
         let resolved = libraries.footprint(library, id, revision).ok_or_else(|| format!("Unavailable Footprint {library}/{id} r{revision}."))?;
-        (*resolved).clone()
-    } else {
-        return Err("provide either `item` or all of `library`, `definition` and `definition_revision`".into());
-    };
-    let input = validate_input_value(&params["input"])?;
-    let tolerance_nm = params
-        .get("tolerance_nm")
-        .map(|value| value.as_i64().filter(|&n| n >= 0).ok_or("tolerance_nm must be a non-negative integer"))
-        .transpose()?;
-    let result = check_footprint(&definition, &input, tolerance_nm)?;
+        return check_values(&resolved, &params["input"], params.get("tolerance_nm"));
+    }
+    Err("provide either `item` or all of `library`, `definition` and `definition_revision`".into())
+}
+
+/// Check an already decoded authoring snapshot through the same handler used by the item command.
+/// Unlike a request to save the item, inspection does not require recorded provenance.
+pub fn check_authoring_item(item: &crate::authoring::Item, input: &Value, tolerance: Option<&Value>) -> Result<Value, String> {
+    if item.kind != crate::authoring::Kind::Footprint {
+        return Err("only footprint items can be checked against a land pattern".into());
+    }
+    check_values(&item.footprint()?, input, tolerance)
+}
+
+fn check_values(definition: &FootprintDefinition, input: &Value, tolerance: Option<&Value>) -> Result<Value, String> {
+    let input = validate_input_value(input)?;
+    let tolerance_nm = tolerance.map(|value| integer(value).filter(|&n| n >= 0).ok_or("tolerance_nm must be a non-negative integer")).transpose()?;
+    let result = check_footprint(definition, &input, tolerance_nm)?;
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 

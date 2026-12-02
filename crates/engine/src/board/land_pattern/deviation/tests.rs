@@ -61,6 +61,8 @@ fn fixture_footprint_reports_per_land_deviation() -> Result<(), Box<dyn std::err
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
         },
     };
     let mut editor = AuthoringSession::new(Item::new(Kind::Footprint)?, false)?;
@@ -259,6 +261,19 @@ fn shared_command_refuses_invalid_sources_and_inputs() -> Result<(), Box<dyn std
     let symbol_item: Value = serde_json::from_slice(&Item::new(Kind::Symbol)?.encode()?)?;
     let fp_item: Value = serde_json::from_slice(&Item::from_footprint(&basic_components("resistor-0603").unwrap())?.encode()?)?;
 
+    let before = (session.inspect(), session.revision());
+    let mut decimal_input = chip_input.clone();
+    decimal_input["lead_span"]["min_nm"] = json!(1500000.0);
+    let params =
+        json!({"input":decimal_input,"library":"basic-components","definition":"resistor-0603","definition_revision":4.0,"tolerance_nm":1.0});
+    assert_eq!(session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &params)?["tolerance_nm"], 1);
+    let mut fractional = params.clone();
+    fractional["tolerance_nm"] = json!(1.5);
+    assert!(session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &fractional).is_err());
+    let mut chip_with_pitch = params;
+    chip_with_pitch["input"]["pitch_nm"] = json!(123);
+    assert!(session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &chip_with_pitch).is_err());
+
     // Missing footprint source
     assert!(matches!(session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "input": chip_input })), Err(CommandError::InvalidParams(_))));
     // Partial library reference
@@ -319,6 +334,7 @@ fn shared_command_refuses_invalid_sources_and_inputs() -> Result<(), Box<dyn std
         session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": fp_item, "input": reversed })),
         Err(CommandError::InvalidParams(message)) if message.contains("exceeds its maximum")
     ));
+    assert_eq!((session.inspect(), session.revision()), before);
     Ok(())
 }
 

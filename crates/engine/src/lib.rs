@@ -760,7 +760,7 @@ impl ParamKind {
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
             Self::LandPatternInput if board::land_pattern::deviation::validate_input_value(value).is_ok() => Ok(()),
             Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
-            Self::LandPatternTolerance if value.as_i64().is_some_and(|n| n >= 0) => Ok(()),
+            Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
             Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
@@ -1159,6 +1159,12 @@ impl Command {
         }
         let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
+        if self.id == library::sources::CHECK_LAND_PATTERN_DEVIATION {
+            schema["oneOf"] = json!([
+                {"required":["item"],"properties":{"library":false,"definition":false,"definition_revision":false}},
+                {"required":["library","definition","definition_revision"],"properties":{"item":false}}
+            ]);
+        }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
@@ -5940,6 +5946,11 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
         }
         let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+        } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
+            board::assembly_profile::integer(value)
+                .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
+                .map(|_| ())
+                .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::LandPatternInput) {

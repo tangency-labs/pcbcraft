@@ -179,8 +179,11 @@ an optional non-negative `tolerance_nm`. It returns `standard_edition`,
 changing any document or history, including in read-only sessions and live or
 headless MCP with `inspect: false`. In the Footprint Editor, **Library → Check
 land pattern…**, the Library ribbon **Land pattern** action, and the Footprint
-Properties **Land pattern** section open the read-only dialog backed by this
-command.
+Properties **Land pattern** section open the read-only dialog. It checks the
+current editor snapshot on open using the command’s item handler; saving is
+not required. Changing inputs or editing the footprint hides the old result.
+Select **Run check** to compare again. The maximum deviation and pass/fail
+limit are shown in exact nanometers.
 
 ## Definition and placement contract
 

@@ -1,7 +1,6 @@
 //! Footprint Editor read-only dialog for checking surface pads against IPC-7351 computed lands.
 //!
-//! Every calculation and validation runs through the shared `library.check_land_pattern_deviation`
-//! engine command against the active footprint snapshot. Opening, editing inputs, switching
+//! Uses the `library.check_land_pattern_deviation` item handler against the active editor snapshot. Opening, editing inputs, switching
 //! presets, paginating or closing this dialog never mutates footprint geometry, document revision
 //! or undo history.
 
@@ -11,7 +10,8 @@ use pcbcraft_chrome::{
     library_workspace::{self, TableEntry},
     shell, units,
 };
-use pcbcraft_engine::library::sources;
+use pcbcraft_engine::board::land_pattern::check_authoring_item;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// Number of matched land deviation rows shown per table page.
 const ROWS_PER_PAGE: usize = 25;
@@ -20,7 +20,7 @@ const DIALOG_WIDTH: f32 = 880.0;
 /// Maximum unmatched pad numbers printed inline before summarizing the remainder.
 const MAX_INLINE_UNMATCHED: usize = 16;
 
-/// Cache key covering the footprint revision and every form field so idle frames do zero work.
+/// Cache key covering the footprint revision and every form field so stale results are never displayed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CacheKey {
     doc_revision: u64,
@@ -114,6 +114,8 @@ impl ReportView {
     }
 }
 
+type ReportResult = Result<ReportView, String>;
+
 /// Dialog-owned state for the read-only IPC-7351 land pattern deviation checker.
 #[derive(Debug)]
 pub(crate) struct Draft {
@@ -135,7 +137,9 @@ pub(crate) struct Draft {
     placement_tol_mm: String,
     tolerance_mm: String,
     page: usize,
-    cache: Option<(CacheKey, Result<ReportView, String>)>,
+    cache: Option<(CacheKey, ReportResult)>,
+    pending: Option<(CacheKey, Receiver<ReportResult>)>,
+    initial: bool,
 }
 
 impl Draft {
@@ -163,6 +167,8 @@ impl Draft {
             tolerance_mm: String::new(),
             page: 0,
             cache: None,
+            pending: None,
+            initial: true,
         };
         if pad_count > 2 {
             draft.apply_soic8_preset();
@@ -236,7 +242,7 @@ impl Draft {
     }
 
     /// Build the canonical JSON parameter object for `library.check_land_pattern_deviation`.
-    fn build_command_params(&self, item_json: Value) -> Result<Value, String> {
+    fn build_command_params(&self) -> Result<Value, String> {
         let mm = |label: &str, text: &str| units::parse_length(text, units::Unit::Mm).map_err(|error| format!("{label}: {error}"));
         let mut input = serde_json::Map::new();
         input.insert("family".into(), json!(self.family));
@@ -288,7 +294,6 @@ impl Draft {
         }
 
         let mut params = serde_json::Map::new();
-        params.insert("item".into(), item_json);
         params.insert("input".into(), Value::Object(input));
         if !self.tolerance_mm.trim().is_empty() {
             let tol_nm = mm("Max deviation limit (mm)", &self.tolerance_mm)?;
@@ -300,22 +305,52 @@ impl Draft {
         Ok(Value::Object(params))
     }
 
-    /// Recompute the report through `library.check_land_pattern_deviation` only when the footprint
-    /// revision or form fields changed; idle frames return the cached report immediately.
-    fn refresh(&mut self, session: &mut pcbcraft_engine::Session, doc: &Document) {
+    /// Run once on open and thereafter only by request. Editing invalidates both successful
+    /// reports and errors. At most one immutable snapshot is being checked per dialog.
+    fn refresh(&mut self, ctx: &Context, doc: &Document, requested: bool) {
         let key = self.cache_key(doc.session.revision());
-        if self.cache.as_ref().is_some_and(|(cached, _)| *cached == key) {
+        if self.cache.as_ref().is_some_and(|(cached, _)| *cached != key) {
+            self.cache = None;
+        }
+        if let Some((started, receiver)) = &self.pending {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Footprint check stopped before returning a report.".into()),
+            };
+            if *started == key {
+                self.cache = Some((key.clone(), result));
+            }
+            self.pending = None;
+        }
+        if !std::mem::take(&mut self.initial) && !requested {
             return;
         }
-        let result = doc
-            .session
-            .snapshot()
-            .encode()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()))
-            .and_then(|item_json| self.build_command_params(item_json))
-            .and_then(|params| session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &params).map_err(|error| error.to_string()))
-            .and_then(|reply| ReportView::from_reply(&reply));
-        self.cache = Some((key, result));
+        let params = match self.build_command_params() {
+            Ok(params) => params,
+            Err(message) => {
+                self.cache = Some((key, Err(message)));
+                return;
+            }
+        };
+        self.cache = None;
+        let snapshot = doc.session.snapshot();
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        let run = move || {
+            let result =
+                check_authoring_item(&snapshot, &params["input"], params.get("tolerance_nm")).and_then(|reply| ReportView::from_reply(&reply));
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(error) = std::thread::Builder::new().name("check-land-pattern".into()).spawn(run) {
+            self.cache = Some((key, Err(error.to_string())));
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        run();
+        self.pending = Some((key, receiver));
     }
 
     /// Read the most recently computed result without cloning on idle frames.
@@ -343,10 +378,6 @@ fn format_signed_mm(nm: i64) -> String {
 /// Format an unsigned nanometer magnitude in millimeters with 4 decimal places.
 fn format_mag_mm(nm: u64) -> String {
     format!("{:.4}", nm as f64 / 1_000_000.0)
-}
-
-fn plural<'a>(count: usize, singular: &'a str, plural_word: &'a str) -> &'a str {
-    if count == 1 { singular } else { plural_word }
 }
 
 /// Format a bounded list of unmatched pad numbers, returning `(inline_summary, full_tooltip)`.
@@ -407,15 +438,8 @@ impl Document {
     /// Render the compact Land pattern summary section inside Footprint Definition properties
     /// (when no individual primitive is selected).
     pub(super) fn land_pattern_summary_section(&mut self, ui: &mut Ui, scope: &str) {
-        let item = self.session.snapshot();
-        let pad_count = item.objects.values().filter(|p| matches!(p, pcbcraft_engine::authoring::Primitive::Pad { .. })).count();
         properties::section(ui, "Land pattern");
-        let summary = if pad_count == 0 {
-            "No pads in footprint".to_owned()
-        } else {
-            format!("{pad_count} {} · IPC-7351 (February 2005)", plural(pad_count, "pad", "pads"))
-        };
-        ui.label(shell::dim(summary));
+        ui.label(shell::dim("Compare surface pads · IPC-7351 (February 2005)"));
         if controls::named_button(ui, !self.pending(), "Check land pattern…", format!("{scope}:land_pattern")).clicked() {
             self.land_pattern_requested = true;
         }
@@ -585,15 +609,21 @@ impl PcbApp {
             ));
             ui.add_space(tokens.space_4);
 
-            // Evaluate via the shared `library.check_land_pattern_deviation` command (cached by revision + fields).
-            if let Some(doc) = self.library_editors.documents.get(&draft.document) {
-                draft.refresh(&mut self.session, doc);
-            }
+            let Some(doc) = self.library_editors.documents.get(&draft.document) else {
+                ui.label(shell::error("The footprint document is no longer open."));
+                return;
+            };
+            let requested = controls::named_button(ui, draft.pending.is_none(), "Run check", format!("{scope}:run")).clicked();
+            draft.refresh(ctx, doc, requested);
 
             let mut page = draft.page;
             match draft.report() {
                 None => {
-                    ui.label(shell::error("The footprint document is no longer open."));
+                    ui.label(shell::dim(if draft.pending.is_some() {
+                        "Checking footprint…"
+                    } else {
+                        "Inputs changed. Run check for a new report."
+                    }));
                 }
                 Some(Err(message)) => {
                     ui.label(shell::error(message));
@@ -607,7 +637,7 @@ impl PcbApp {
                         format_mm(report.inner_nm),
                         format_mm(report.land_width_nm),
                     ));
-                    let max_summary = report.largest_deviation_nm.map_or_else(|| "none".to_owned(), |nm| format!("{} mm", format_mag_mm(nm)));
+                    let max_summary = report.largest_deviation_nm.map_or_else(|| "none".to_owned(), |nm| format!("{nm} nm"));
                     ui.label(format!(
                         "{} matched · {} missing · {} extra · Max Δ {}",
                         report.lands.len(),
@@ -618,9 +648,9 @@ impl PcbApp {
 
                     if let (Some(limit_nm), Some(within)) = (report.tolerance_nm, report.within_tolerance) {
                         let status_text = if within {
-                            format!("Pass: all pads matched and within {} limit.", format_mm(limit_nm))
+                            format!("Pass: all pads matched and within {limit_nm} nm limit.")
                         } else {
-                            format!("Exceeds {} limit (or unmatched pads present).", format_mm(limit_nm))
+                            format!("Exceeds {limit_nm} nm limit (or unmatched pads present).")
                         };
                         if within {
                             ui.label(shell::dim(status_text));
@@ -705,11 +735,32 @@ mod tests {
         assert_eq!(after.2, before.2);
     }
 
+    fn await_report(h: &mut Harness<'_, PcbApp>) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            h.step();
+            if matches!(&h.state().dialog, Dialog::LibraryLandPattern(draft) if draft.report().is_some()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "no checker reply");
+            std::thread::yield_now();
+        }
+    }
+
+    fn rerun(h: &mut Harness<'_, PcbApp>) {
+        h.step();
+        assert!(matches!(&h.state().dialog, Dialog::LibraryLandPattern(draft) if draft.report().is_none() && draft.pending.is_none()));
+        click(h, "Run check");
+        await_report(h);
+    }
+
     fn open_builtin_footprint(id: &str) -> (Harness<'static, PcbApp>, u64) {
         let mut app = PcbApp::default();
         let revision = if id == "resistor-0603" { 4 } else { 1 };
         let definition = app.session.libraries().footprint("basic-components", id, revision).unwrap();
-        let item = Item::from_footprint(&definition).unwrap();
+        let mut item = Item::from_footprint(&definition).unwrap();
+        item.license = "Not recorded".into();
+        assert!(item.encode().is_err());
         let doc_id = app.library_editors.open(item, false).unwrap();
         app.place_library_document(&Context::default(), doc_id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
         app.begin_library_land_pattern(doc_id).unwrap();
@@ -717,7 +768,7 @@ mod tests {
             .with_size(egui::vec2(1100.0, 900.0))
             .with_context_setup(pcbcraft_chrome::install)
             .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-        h.run();
+        await_report(&mut h);
         (h, doc_id)
     }
 
@@ -739,27 +790,51 @@ mod tests {
         assert_eq!(report.largest_deviation_nm, Some(171_135));
         assert!(report.missing.is_empty() && report.extra.is_empty());
 
-        // Switching tolerance updates pass/fail via the same shared command.
+        let mut params = draft.build_command_params().unwrap();
+        params["item"] = serde_json::to_value(before.1.as_ref()).unwrap();
+        let reply = h.state_mut().session.execute(pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION, &params).unwrap();
+        assert_eq!(report, ReportView::from_reply(&reply).unwrap());
+
+        // Editing hides the old result until the next check, even for valid inputs.
         if let Dialog::LibraryLandPattern(draft) = &mut h.state_mut().dialog {
-            draft.tolerance_mm = "0.20".into();
+            draft.tolerance_mm = "0.171135".into();
         }
-        h.run();
+        rerun(&mut h);
+        h.get_by_label("Pass: all pads matched and within 171135 nm limit.");
+        h.get_by_label("2 matched · 0 missing · 0 extra · Max Δ 171135 nm");
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.within_tolerance, Some(true));
         }
 
         if let Dialog::LibraryLandPattern(draft) = &mut h.state_mut().dialog {
-            draft.tolerance_mm = "0.05".into();
+            draft.tolerance_mm = "0.171134".into();
         }
-        h.run();
+        rerun(&mut h);
+        h.get_by_label("Exceeds 171134 nm limit (or unmatched pads present).");
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.within_tolerance, Some(false));
         }
 
+        // An older worker reply arriving after a field edit cannot restore the old report.
+        if let Dialog::LibraryLandPattern(draft) = &mut h.state_mut().dialog {
+            let (old_key, old_result) = draft.cache.take().unwrap();
+            let (tx, rx) = channel();
+            draft.pending = Some((old_key, rx));
+            draft.tolerance_mm = "-".into();
+            tx.send(old_result).unwrap();
+        }
+        rerun(&mut h);
+        assert!(matches!(&h.state().dialog, Dialog::LibraryLandPattern(draft) if matches!(draft.report(), Some(Err(_)))));
+        assert_history_unchanged(&h, doc_id, &before);
+        if let Dialog::LibraryLandPattern(draft) = &mut h.state_mut().dialog {
+            draft.tolerance_mm.clear();
+        }
+
         // Switching to SOIC-8 preset updates the report cleanly (6 missing pads on a 2-pad chip).
         click(&mut h, "SOIC-8 example");
+        rerun(&mut h);
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.table, "3-2");
@@ -776,7 +851,8 @@ mod tests {
     /// Invalid dimensions and uncomparable pads surface clear errors instead of silently succeeding.
     #[test]
     fn invalid_inputs_and_angled_pads_report_errors() {
-        let (mut h, _doc_id) = open_builtin_footprint("soic8");
+        let (mut h, doc_id) = open_builtin_footprint("soic8");
+        let before = history_fingerprint(&h, doc_id);
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.lands.len(), 8);
@@ -788,7 +864,8 @@ mod tests {
             draft.lead_span_min_mm = "7.00".into();
             draft.lead_span_max_mm = "6.00".into();
         }
-        h.run();
+        rerun(&mut h);
+        assert_history_unchanged(&h, doc_id, &before);
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let err = draft.report().unwrap().as_ref().unwrap_err();
             assert!(err.contains("exceeds its maximum"), "{err}");
@@ -810,6 +887,8 @@ mod tests {
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                opposite_copper: None,
+                pad_stack: None,
             },
         };
         let rev = app.library_editors.documents.get(&doc_id).unwrap().session.revision();
@@ -819,7 +898,7 @@ mod tests {
             .with_size(egui::vec2(1100.0, 900.0))
             .with_context_setup(pcbcraft_chrome::install)
             .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-        h.run();
+        await_report(&mut h);
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let err = draft.report().unwrap().as_ref().unwrap_err();
             assert!(err.contains("45°"), "{err}");
@@ -834,30 +913,17 @@ mod tests {
         let sym_id = app.library_editors.active.unwrap();
         assert!(app.begin_library_land_pattern(sym_id).is_err());
 
-        app.new_library_item(Kind::Footprint);
-        let fp_id = app.library_editors.active.unwrap();
-        let mut primitives = std::collections::BTreeMap::new();
-        for i in 1..=60u64 {
-            primitives.insert(
-                i,
-                pcbcraft_engine::authoring::Primitive::Pad {
-                    pad: RectPad {
-                        number: i.to_string(),
-                        center: Point { x_nm: if i <= 30 { -3_000_000 } else { 3_000_000 }, y_nm: (i as i64) * 500_000 },
-                        width_nm: 1_500_000,
-                        height_nm: 300_000,
-                        rotation: 0,
-                        shape: PadShape::Rectangle,
-                        copper: CopperBinding::ComponentSide,
-                        corner_radius_nm: 0,
-                        drill_nm: None,
-                        plated_slot: None,
-                    },
-                },
-            );
-        }
-        let rev = app.library_editors.documents.get(&fp_id).unwrap().session.revision();
-        app.library_editors.edit(fp_id, rev, Action::ReplaceMany { primitives }).unwrap();
+        let mut definition = (*app.session.libraries().footprint("basic-components", "soic8", 1).unwrap()).clone();
+        let template = definition.pads[0].clone();
+        definition.pads = (1..=60)
+            .map(|i| RectPad {
+                number: i.to_string(),
+                center: Point { x_nm: if i <= 30 { -3_000_000 } else { 3_000_000 }, y_nm: i64::from(i) * 500_000 },
+                ..template.clone()
+            })
+            .collect();
+        let fp_id = app.library_editors.open(Item::from_footprint(&definition).unwrap(), false).unwrap();
+        app.place_library_document(&Context::default(), fp_id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
         app.begin_library_land_pattern(fp_id).unwrap();
         if let Dialog::LibraryLandPattern(draft) = &mut app.dialog {
             draft.pin_count = "60".into();
@@ -869,7 +935,7 @@ mod tests {
             .with_size(egui::vec2(1100.0, 900.0))
             .with_context_setup(pcbcraft_chrome::install)
             .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-        h.run();
+        await_report(&mut h);
         h.get_by_label("Page 1 of 3 · 60 matched");
         click(&mut h, "Next");
         h.get_by_label("Page 2 of 3 · 60 matched");

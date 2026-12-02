@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::definition::{MAX_OFFSET_NM, MAX_PADS};
 
 pub(crate) mod deviation;
-pub use deviation::{CheckedFootprint, DeviationError, DeviationReport, LandDeviation, LandPatternDeviationCheck, deviation};
+pub use deviation::{CheckedFootprint, DeviationError, DeviationReport, LandDeviation, LandPatternDeviationCheck, check_authoring_item, deviation};
 
 /// The edition whose equations and goal tables this calculator implements.
 pub const STANDARD_EDITION: &str = "IPC-7351 (February 2005)";
