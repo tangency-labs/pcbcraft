@@ -152,6 +152,7 @@ pub struct CustomPolygon {
     pub anchor: CustomPadAnchor,
     pub points: Vec<Point>,
     pub stroke_nm: i64,
+    pub additional: Vec<Vec<Point>>,
 }
 
 /// The base copper shape under the custom primitives.
@@ -693,8 +694,8 @@ fn read_straight_corners(node: &Node<'_>, shape: &str, roundrect_ratio: Option<f
     }
 }
 
-/// Recognize one filled polygon with its original stroke. Other custom primitives keep
-/// the unsupported-geometry diagnostic at the conversion boundary.
+/// Recognize filled straight-edged pieces in pad coordinates. A compound with a curved
+/// or stroked piece stays unsupported until every piece can be represented.
 fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
     let options = unique(node, "options").ok()??;
     if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
@@ -706,21 +707,51 @@ fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
         _ => return None,
     };
     let primitives = unique(node, "primitives").ok()??;
-    let [polygon] = primitives.args() else { return None };
-    if polygon.head()? != "gr_poly" || required_word(polygon, "fill").ok()? != "yes" || polygon.args().len() != 3 {
+    let (first, rest) = primitives.args().split_first()?;
+    if rest.len() >= 32 {
         return None;
     }
-    let vertices = unique(polygon, "pts").ok()??;
-    if !(3..=32).contains(&vertices.args().len()) {
+    let (points, stroke_nm) = pad_polygon_piece(first)?;
+    if !rest.is_empty() && (stroke_nm != 0 || !matches!(optional_word(options, "clearance").ok()?, None | Some("outline"))) {
         return None;
     }
-    let points = vertices
-        .args()
-        .iter()
-        .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
-        .collect::<Option<Vec<_>>>()?;
-    let stroke_nm = nm(required_word(polygon, "width").ok()?.parse().ok()?)?;
-    (stroke_nm >= 0).then_some(CustomPolygon { anchor, points, stroke_nm })
+    let additional =
+        rest.iter().map(|piece| pad_polygon_piece(piece).and_then(|(points, stroke)| (stroke == 0).then_some(points))).collect::<Option<Vec<_>>>()?;
+    Some(CustomPolygon { anchor, points, stroke_nm, additional })
+}
+
+fn pad_polygon_piece(piece: &Node<'_>) -> Option<(Vec<Point>, i64)> {
+    if required_word(piece, "fill").ok()? != "yes" {
+        return None;
+    }
+    let stroke_nm = nm(required_word(piece, "width").ok()?.parse().ok()?)?;
+    if stroke_nm < 0 {
+        return None;
+    }
+    let points = match piece.head()? {
+        "gr_poly" if piece.args().len() == 3 => {
+            let vertices = unique(piece, "pts").ok()??;
+            if !(3..=32).contains(&vertices.args().len()) {
+                return None;
+            }
+            vertices
+                .args()
+                .iter()
+                .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
+                .collect::<Option<Vec<_>>>()?
+        }
+        "gr_rect" if piece.args().len() == 4 => {
+            let corner = |key| unique(piece, key).ok().flatten().filter(|at| at.args().len() == 2).and_then(point);
+            let start = corner("start")?;
+            let end = corner("end")?;
+            if start.x_nm == end.x_nm || start.y_nm == end.y_nm {
+                return None;
+            }
+            vec![start, Point { x_nm: end.x_nm, y_nm: start.y_nm }, end, Point { x_nm: start.x_nm, y_nm: end.y_nm }]
+        }
+        _ => return None,
+    };
+    Some((points, stroke_nm))
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.

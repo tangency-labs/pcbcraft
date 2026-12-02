@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+mod compound;
 mod outline;
 mod process;
 mod routing;
@@ -251,6 +252,9 @@ pub fn import_with_model_files(
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
             let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, clearances).map_err(|why| pad_error(&why))?;
+            if pad.polygon.as_ref().is_some_and(|shape| !shape.additional.is_empty()) {
+                imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
+            }
             if !pad.number.is_empty()
                 && let Some(net) = net
                 && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
@@ -876,8 +880,12 @@ fn convert_pad(
         if pad.kind != PadKind::Surface || pad.padstack.is_some() {
             return Err("custom polygon requires a surface anchor and one shared land".into());
         }
-        let points: std::sync::Arc<[_]> =
-            polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
+        let points = if polygon.additional.is_empty() {
+            polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm }).collect()
+        } else {
+            compound::straight_outline(polygon, pad.size_nm)?
+        };
+        let points: std::sync::Arc<[_]> = points.into_iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
         if !PadShape::valid_polygon(&points, polygon.stroke_nm) {
             return Err("custom pad outline must be simple, and a concave outline must have zero stroke".into());
         }
@@ -1703,6 +1711,34 @@ mod tests {
         let front = package.layers.iter().find(|layer| layer.role == LayerRole::TopCopper).unwrap();
         assert!(front.marks.iter().any(|mark| matches!(mark, Mark::Polygon(points) if points.len() == 6
             && points.contains(&Point { x_nm: 10_500_000, y_nm: -10_500_000 }))));
+    }
+
+    #[test]
+    fn compound_straight_pad_preserves_the_exact_copper_outline() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Compound" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd custom (at 0 0) (size 0.3 0.3) (layers "F.Cu" "F.Mask")
+              (options (clearance outline) (anchor rect))
+              (primitives
+                 (gr_rect (start -1 -1) (end 2 0.5) (width 0) (fill yes))
+                 (gr_poly (pts (xy -1 0) (xy 0.5 0) (xy 0.5 2) (xy -1 2)) (width 0) (fill yes))))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Straight compound pad").unwrap();
+        let imported = import(fresh(), source).unwrap();
+        assert!(imported.report.notes().any(|(note, count)| note.contains("pieces merged into a single copper outline") && count == 1));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let land = board.footprints().next().unwrap().pads[0].default_copper_land().unwrap();
+        let shape = land.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).unwrap();
+        assert_eq!(shape.area().unwrap().value_nm2.round() as i64, 6_750_000_000_000);
+        assert_eq!(shape.contains([10_800_000, 11_000_000]).unwrap(), Some(false));
+        assert_eq!(shape.contains([10_000_000, 11_000_000]).unwrap(), Some(true));
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+
+        let disjoint = source.replace("(xy -1 0) (xy 0.5 0) (xy 0.5 2) (xy -1 2)", "(xy -1 3) (xy 0.5 3) (xy 0.5 4) (xy -1 4)");
+        let error = import(fresh(), &disjoint).unwrap_err().to_string();
+        assert!(error.contains("continuous outline"), "{error}");
     }
 
     #[test]

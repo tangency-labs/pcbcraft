@@ -85,8 +85,11 @@ positions. The native implementation must resolve their union against the pad
 anchor and the complete hole and use the resolved outline consistently for
 routing, DRC, pours and fabrication. A single simple concave outline with
 zero stroke is supported in format 14. Its cut-in corners remain open in
-layout, pours and fabrication. Existing convex polygon and ordinary shape
-records retain their meaning.
+layout, pours and fabrication. KiCad import can merge multiple filled,
+unstroked straight-edged primitives and a rectangular anchor into a single
+native outline when the result is continuous, has no holes and retains its
+corners at whole-nanometre precision. The report identifies this conversion.
+Existing convex polygon and ordinary shape records retain their meaning.
 
 `mechanical_slots` carries non-plated obround openings independent of the
 electrical pads. The centre, width, length and rotation of a finished slot are
