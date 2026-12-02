@@ -17,6 +17,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/6` | [Version 6](../schemas/symbol-v6.schema.json) | Exact pin coordinates and units that may have no terminals |
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
+| `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | At least one explicit pin or gate swap group; optional alternate functions |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -37,8 +38,9 @@ library revision do not determine the pinned identity.
 
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
-for new definitions, with either one or several units. Editing or copying a
-version-6, version-7 or version-8 definition retains its format. The schema supports optional category,
+for new definitions without swap groups, and `pcbcraft-symbol/9` for definitions
+with them, in either case with one or several units. Editing or copying a
+version-6, version-7 or version-8 definition without swap groups retains its format. The schemas support optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
@@ -49,7 +51,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–8 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–9 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -70,6 +72,9 @@ Versions 1–7 keep the 100 mm reach, and builds that predate version 8 refuse
 version-8 files. The KiCad import writes version 8 only for a
 symbol with a pin beyond 100 mm, such as a tall single-unit microcontroller.
 
+Version 9 is version 8 plus the required
+[pin and gate swap groups](#pin-and-gate-swap-groups), so it keeps the 500 mm
+reach, exact pin coordinates, pinless units and shared contacts.
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
 letters have no separate lock. Inspection includes false explicitly, and
@@ -92,11 +97,43 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
 editing version 8 uses `pcbcraft-library-item/8`. All three retain alternate functions.
+Editing a definition with swap groups uses `pcbcraft-library-item/15`, which
+also retains alternate functions. Native export and publication use version 9
+whenever groups are declared.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
 The current project format stores alternate choices and designator locks
 independently. Project/56 remains readable for older projects that combine them.
+
+## Pin and gate swap groups
+
+Version 9 requires `swap_groups`, with `pins`, `gates`, or both. For example:
+
+```json
+"swap_groups": {
+  "pins": [["2", "3"]],
+  "gates": [[
+    {"unit": "a", "terminals": ["1", "2", "3", "7"]},
+    {"unit": "b", "terminals": ["4", "5", "6", "7"]}
+  ]]
+}
+```
+
+A pin group declares at least two logical terminal IDs of the same primary
+ electrical type and with the same unit appearances. Each terminal belongs to at
+most one pin group. A gate group declares at least two unit IDs, and each unit
+belongs to at most one gate group. Each unit row lists every terminal of that
+unit exactly once, in corresponding electrical role order. Matching roles
+need the same primary type. Shared terminals stay mapped to themselves in the
+same role, as terminal `7` does above. There can be up to 512 pin groups and
+16 gate groups, with at most 32 units in a gate group and up to 1,024 terminals in
+each unit row.
+
+Eligibility uses only the authored declarations. It does not rewire nets or
+confirm package mappings. Pinned copies and clipboards carry the declarations;
+editing or forking an existing grouped symbol preserves them using
+`pcbcraft-library-item/15`. There is no group editor or board swap action.
 
 ## Explicit category defaults
 
@@ -176,10 +213,12 @@ a hierarchy subtree, allocates that part only once.
 The symbol editor can add and select units through the shared authoring actions.
 It retains source unit order, inactive drawings and globally unique primitive IDs in
 the editable library item. Shared terminal name, type and alternate-list edits
-propagate to other appearances, and native export uses format 5 for any unit
-count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
-changes only the authored definition, including its shared terminal appearances;
-it adds no saved fields. It does not swap terminals/gates in placed instances or
+propagate to other appearances. Native export uses `pcbcraft-symbol/9` with swap
+groups, `pcbcraft-symbol/5` for new definitions without them, and preserves format
+6, 7 or 8 when editing an existing definition in that format without swap groups.
+Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
+changes only the authored definition: shared terminal appearances and swap-group
+terminal IDs follow the same renumbering. It adds no saved fields. It does not swap terminals/gates in placed instances or
 update their native package mappings. Alternative symbol definitions for a part,
 repeated circuit occurrences, high-pin-count geometry and a new BOM/ERC subsystem
 remain separate work. Existing single-unit files keep their original

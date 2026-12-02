@@ -193,7 +193,9 @@ The editable JSON envelope has its own versions. Plain single-unit and multi-uni
 symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
-keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
+keeps that version. Opening or forking a symbol with [swap groups](symbol-schema.md#pin-and-gate-swap-groups)
+uses `pcbcraft-library-item/15` and preserves both the groups and any alternate
+functions. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
 plated slots. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record)
@@ -216,9 +218,11 @@ leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+published revisions use [`pcbcraft-symbol/9`](symbol-schema.md) for symbols with
+swap groups and `pcbcraft-symbol/5` for symbols without them; an edited version-6,
+version-7 or version-8 definition without swap groups keeps its format. Footprints use
+[`pcbcraft-footprint/7`](footprint-schema.md), including after optional records
+are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

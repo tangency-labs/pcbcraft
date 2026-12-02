@@ -1572,8 +1572,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             return Err(format!("{ENTRY_POINT}: component {} has an invalid definition identity", component.id));
         }
         if used.insert(path.clone()) {
-            let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
+            let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing project document"))?;
+            let value = crate::library::parse_symbol_json(bytes).or_else(|error| {
+                refuse_newer_tag(&path, bytes, crate::library::SWAP_GROUP_FORMAT)?;
+                Err(format!("{path}: {error}"))
+            })?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SWAP_GROUP_FORMAT)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition

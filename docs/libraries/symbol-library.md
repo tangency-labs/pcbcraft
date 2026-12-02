@@ -158,7 +158,7 @@ The native parser and placement commands support:
   with exclusive pad ownership. Multiple pads may map to one terminal, and other
   pads can be explicitly unconnected;
   the starter NPN uses three SOT-23 pads.
-- **1 to 32 units in formats 4–8**, including shared supply-terminal appearances.
+- **1 to 32 units in formats 4–9**, including shared supply-terminal appearances.
   Each unit is placed once per part, and units on different sheets retain one
   reference, Value and physical package. Formats 1–3 retain one unit and therefore hold at most 441 terminals. See the
   [multi-unit contract](symbol-schema.md#multiple-schematic-units).
@@ -166,7 +166,7 @@ The native parser and placement commands support:
   symbol origin on each axis. Formats 6 and 7 store exact nanometer coordinates
   within 100 mm of the origin. Format 7 allows distinct terminals to share a
   contact in the same unit. Format 8 extends the range of pins, pin leads and
-  drawings to 500 mm. A placement must keep its pins within the sheet bounds.
+  drawings to 500 mm, and format 9 keeps that reach while adding swap groups. A placement must keep its pins within the sheet bounds.
 
 ## Native sources
 
@@ -200,7 +200,10 @@ identity, instance behavior and removal of the old power-marker representation.
 ## Published schemas and explicit categories (`pcbcraft-symbol/3`)
 
 [The symbol schema contract](symbol-schema.md) publishes machine-readable schemas
-for versions 1–5. New exports and published revisions use version 5. Version 3 adds an explicit default category and optional primary
+for versions 1–9. New exports and published revisions normally use version 5,
+or version 9 when [swap groups](symbol-schema.md#pin-and-gate-swap-groups) are declared.
+Exports and published revisions of edited version-6, version-7 or version-8 symbols keep
+that format when no swap groups are declared. Version 3 adds an explicit default category and optional primary
 quantity-field binding, retained by native loading, authoring export and pinned
 symbol save/reopen. Versions 1–2 reject that field and preserve their existing
 encodings. Category lookup uses exact native identities; names/drawings never

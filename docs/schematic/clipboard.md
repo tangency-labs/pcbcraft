@@ -94,7 +94,9 @@ never grants authority to write a file or execute a command.
 
 A schematic fragment that pins a part with [device supply ranges](../libraries/part-schema.md#device-supply-range)
 uses `pcbcraft-clipboard/8`, or `/10` when the fragment also carries plated slots.
-Both allow flat or rooted hierarchy content and can carry designator locks.
+A fragment that pins a symbol with swap groups uses `pcbcraft-clipboard/15`,
+including when it also carries holes or ratings. These formats allow flat or
+rooted hierarchy content and can carry designator locks.
 
 GUI and MCP use `schematic.copy`, `schematic.cut` and `schematic.paste`.
 Copy/Cut take `items` and `expected_revision`; `Session::execute` returns
@@ -139,14 +141,14 @@ ordinary Undo recovers it.
 one selected root and its complete reachable child tree, addressed by an explicit
 `root_sheet` UUID independently of native display order, with optional `cut_sheets`
 metadata. Orphan payload sheets/components, board owners, invalid
-records and oversized input are rejected. Without locks, pinned holes or rated
-parts, flat schematic exports retain version 1 and hierarchy exports retain version 2;
-older clients reject versions they do not recognize. Copying does not change the source
-project's saved format. Clipboard metadata suggests
+records and oversized input are rejected. Without locks, pinned holes, rated
+parts or pinned symbols with swap groups, flat schematic exports retain version 1
+and hierarchy exports retain version 2. Older clients reject versions they do not
+recognize. Copying does not change the source project's saved format. Clipboard metadata suggests
 relocation but never bypasses live ownership, cycle, revision or geometry checks.
 
 A schematic fragment uses `pcbcraft-clipboard/3` when designator locks alone
-require a newer envelope. The formats for [pinned holes and ratings](#pcb-canvas)
+require a newer envelope. The formats for [pinned holes, ratings and swap groups](#pcb-canvas)
 can also carry locks in their native document map. These envelopes use the
 closed-tree contract of version 2 when `root_sheet` is a non-nil UUID. An
 omitted or null root selects flat scope like version 1. The same size,
@@ -238,7 +240,10 @@ with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
 targets, which require `pcbcraft-clipboard/4` and can also carry copper locks.
 A board fragment whose circuit embeds a rated schematic fragment uses the board
 format `pcbcraft-clipboard/9`, or `/11` when it also carries plated slots.
-Both formats can carry the previously supported board content.
+If the circuit pins a symbol with swap groups, the board fragment uses
+`pcbcraft-clipboard/15`, which can also carry the previously supported board content
+including filled drawings and board text. Without swap groups, text uses `/13`
+(with or without filled drawings); filled drawings without text use `/12`.
 Older readers do not support the newer envelopes. Via assignments are scoped to
 the source board; a foreign destination refuses the whole paste. See
 [via net assignments](../pcb/via-net-assignments.md).
@@ -296,8 +301,8 @@ fragment per source sheet. It includes wiring internal to selected components,
 connected named-net boundaries and related excluded native power annotations;
 it does not flatten sheets or carry unrelated components. Source and destination
 projects need no shared library installation. The same 8 MiB bound applies.
-Pinned footprint geometry and device supply ranges select the clipboard format
-in each editor.
+Pinned footprint geometry, device supply ranges, and [swap groups](../libraries/symbol-schema.md#pin-and-gate-swap-groups)
+select the clipboard format in each editor.
 
 | Copied features | Schematic | Board |
 | --- | --- | --- |
@@ -305,9 +310,11 @@ in each editor.
 | Plated slots, with optional circular non-plated holes | `pcbcraft-clipboard/7` | `pcbcraft-clipboard/8` |
 | Device supply ranges, with optional circular non-plated holes | `pcbcraft-clipboard/8` | `pcbcraft-clipboard/9` |
 | Device supply ranges and plated slots, with optional circular non-plated holes | `pcbcraft-clipboard/10` | `pcbcraft-clipboard/11` |
+| Pinned symbols with swap groups, with or without the above records, filled board drawings or board text | `pcbcraft-clipboard/15` | `pcbcraft-clipboard/15` |
 
-Paste restores the holes as part of the pinned footprint and the ratings as
-part of the pinned device definition.
+Paste restores holes, device ratings and swap groups on the copied definitions.
+The swap-group envelopes require a grouped symbol in the copied content. Lock
+and hierarchy rules are unchanged.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

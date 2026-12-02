@@ -27,6 +27,7 @@ const NPTH_FORMAT: &str = "pcbcraft-clipboard/6";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/15";
 
 /// Capability of the copied footprint definitions, ordered by the envelope they require.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +40,11 @@ mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
 pub use preview::SchematicPastePreview;
+
+/// Whether a captured part pins a symbol with authored pin or gate exchange groups.
+pub(crate) fn has_swap_groups(project: &crate::Project) -> bool {
+    project.components.values().any(|part| !part.definition.swap_groups().is_empty())
+}
 
 /// Wire format uses the native codecs for definition qualification and whole-fragment validation.
 #[derive(Serialize, Deserialize)]
@@ -252,17 +258,19 @@ impl Fragment {
     /// Decode bounded native text: version 1 is flat; version 2 contains a closed hierarchy tree
     /// or root interfaces. Version 3 requires locked parts; version 6 requires pinned non-plated
     /// holes, version 7 plated slots, version 8 device supply ranges, and version 10 both supply
-    /// ranges and slots. These feature envelopes permit locks and use flat scope when
-    /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
-    /// invalid records before destination edits or identity allocation.
+    /// ranges and slots. Version 15 requires pinned swap groups and permits all prior records.
+    /// These feature envelopes permit locks and use flat scope when `root_sheet` is omitted or
+    /// null. All versions reject board owners, orphan scope and invalid records before edits.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
         }
         let envelope: Envelope =
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
-        let lock_capable =
-            matches!(envelope.format.as_str(), DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT);
+        let lock_capable = matches!(
+            envelope.format.as_str(),
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | SWAP_GROUP_FORMAT
+        );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
             || !crate::wire::valid_point(&envelope.anchor)
@@ -271,10 +279,14 @@ impl Fragment {
         }
         let documents = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
+        let grouped = envelope.format == SWAP_GROUP_FORMAT;
+        if grouped != has_swap_groups(&project) {
+            return Err(invalid("clipboard swap-group format must match its pinned symbols"));
+        }
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8 or 10, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10 or 15, and format 3 requires at least one locked part instance.",
             ));
         }
         let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
@@ -317,8 +329,16 @@ impl Fragment {
         content
     }
 
-    /// Use the schematic envelope for the copied ratings, holes, locks and hierarchy.
+    /// Determine whether a copied circuit contains explicit swap groups on pinned symbols.
+    pub(crate) fn has_swap_groups(&self) -> bool {
+        has_swap_groups(&self.project)
+    }
+
+    /// Use the schematic envelope for the copied swap groups, ratings, holes, locks and hierarchy.
     fn native_format(&self, hierarchical: bool) -> &'static str {
+        if self.has_swap_groups() {
+            return SWAP_GROUP_FORMAT;
+        }
         match (self.has_rated_parts(), self.hole_content()) {
             (true, HoleContent::Slot) => RATED_SLOT_FORMAT,
             (true, _) => RATED_PART_FORMAT,
@@ -331,7 +351,7 @@ impl Fragment {
     }
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
-    /// Feature envelopes preserve ratings and hole definitions, including their combination.
+    /// Feature envelopes preserve swap groups, ratings and hole definitions, including combinations.
     pub fn to_text(&self) -> Result<String, CommandError> {
         let documents = crate::persistence::encode_documents(self.project.clone())
             .map_err(invalid)?

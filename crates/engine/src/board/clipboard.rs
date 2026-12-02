@@ -29,8 +29,9 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/15";
 
-/// Select the board format for the ratings and hole definitions carried by its circuits.
+/// Select the board format for ratings and hole definitions when no copied symbol has swap groups.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
     use crate::clipboard::HoleContent;
     let rated = circuits.iter().any(|circuit| circuit.fragment.has_rated_parts());
@@ -476,11 +477,19 @@ impl BoardFragment {
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if text != (envelope.format == TEXT_DRAWING_FORMAT)
-            || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+        let grouped_format = envelope.format == SWAP_GROUP_FORMAT;
+        let wrong_drawing_format =
+            text != (envelope.format == TEXT_DRAWING_FORMAT) || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT));
+        if (!grouped_format && wrong_drawing_format)
             || (!matches!(
                 envelope.format.as_str(),
-                TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
+                    | SWAP_GROUP_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -524,7 +533,11 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        let has_swap = circuits.iter().any(|circuit| circuit.fragment.has_swap_groups());
+        if grouped_format != has_swap {
+            return Err(invalid("board clipboard swap-group format must match its copied circuits"));
+        }
+        if !has_swap && !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -635,7 +648,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
+            format: if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
+                SWAP_GROUP_FORMAT
+            } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.filled) {
                 FILLED_DRAWING_FORMAT

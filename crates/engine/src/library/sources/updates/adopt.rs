@@ -145,6 +145,7 @@ fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> boo
         && old.reference_prefix == next.reference_prefix
         && old.pins == next.pins
         && old.units == next.units
+        && old.swap_groups == next.swap_groups
 }
 
 /// Include only text that actually changes; exact from/to pins describe a revision-only update.

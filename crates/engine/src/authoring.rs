@@ -12,7 +12,7 @@ pub mod remap;
 use crate::{
     board::definition as footprint,
     library,
-    schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
+    schematic::{ElectricalType, Point, Shape, SwapGroups, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
 pub use operations::{next_number, number_in_use};
@@ -36,6 +36,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-library-item/15";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -250,6 +251,8 @@ pub struct Item {
     pub defaults: Option<library::Defaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<library::parts::CategoryBinding>,
+    #[serde(default, skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: SwapGroups,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -476,6 +479,7 @@ impl Item {
             behavior: None,
             defaults: None,
             category: None,
+            swap_groups: SwapGroups::default(),
             unit: "main".into(),
             unit_order: Vec::new(),
             other_units: BTreeMap::new(),
@@ -588,6 +592,7 @@ impl Item {
         item.behavior = definition.behavior.clone();
         item.defaults = definition.defaults.clone();
         item.category = definition.category.clone();
+        item.swap_groups = definition.swap_groups().clone();
         item.allocation.object = 0;
         for unit in &definition.units {
             let mut consumed = std::collections::BTreeSet::new();
@@ -625,12 +630,16 @@ impl Item {
         if !item.other_units.is_empty() {
             item.format = MULTI_UNIT_FORMAT.into();
         }
-        match definition.format() {
-            library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
-            library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
-            library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
-            library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
-            _ => {}
+        if !item.swap_groups.is_empty() {
+            item.format = SWAP_GROUP_FORMAT.into();
+        } else {
+            match definition.format() {
+                library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
+                library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
+                library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
+                library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
+                _ => {}
+            }
         }
         if !fork {
             item.library = definition.library.clone();
@@ -791,6 +800,7 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                SWAP_GROUP_FORMAT => library::SWAP_GROUP_FORMAT,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
@@ -806,6 +816,9 @@ impl Item {
             }
             if let Some(category) = &self.category {
                 value["category"] = json!(category);
+            }
+            if !self.swap_groups.is_empty() {
+                value["swap_groups"] = json!(self.swap_groups);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -868,7 +881,9 @@ impl Item {
     /// Maximum primitives permitted in each drawing for this document kind and format.
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
-            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) => {
+            Kind::Symbol
+                if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SWAP_GROUP_FORMAT) =>
+            {
                 MAX_EXACT_SYMBOL_OBJECTS
             }
             Kind::Symbol => MAX_SYMBOL_OBJECTS,
@@ -880,6 +895,7 @@ impl Item {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
         let limit = self.max_objects();
+        let grouped = self.format == SWAP_GROUP_FORMAT;
         if !matches!(
             self.format.as_str(),
             FORMAT
@@ -891,10 +907,15 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
-        ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+                | SWAP_GROUP_FORMAT
+        ) || grouped == self.swap_groups.is_empty()
+            || (grouped && self.kind != Kind::Symbol)
+            || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
-            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
-                && self.has_alternate_functions())
+            || (!matches!(
+                self.format.as_str(),
+                PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SWAP_GROUP_FORMAT
+            ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
                 && (self.unit_order.len() != self.other_units.len() + 1
@@ -929,6 +950,10 @@ impl Item {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("Library item exceeds the 1 MiB limit.".into());
+        }
+        let raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if let Some(swap_groups) = raw.get("swap_groups") {
+            crate::library::validate_swap_groups_json(swap_groups)?;
         }
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
@@ -1129,7 +1154,10 @@ impl Session {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
                             return Err("A new symbol unit needs an unused portable identity.".into());
                         }
-                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) {
+                        if !matches!(
+                            next.format.as_str(),
+                            PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SWAP_GROUP_FORMAT
+                        ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
                         if next.unit_order.is_empty() {
@@ -1289,7 +1317,10 @@ impl Session {
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
+                if !matches!(
+                    next.format.as_str(),
+                    PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SWAP_GROUP_FORMAT
+                )
                     && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
