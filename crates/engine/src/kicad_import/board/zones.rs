@@ -141,7 +141,10 @@ pub(super) fn import(
     Ok(())
 }
 
-/// Preserve the copper-pour portion of rule areas before comparing cached fill.
+/// Replace the board's pour keepouts with the supported areas from a nonempty source.
+/// Return the number of fully represented source records for the cached-fill comparison.
+/// An area stored with omitted restrictions contributes zero. A missing board setup or
+/// a failure validating the resulting collection returns an error.
 pub(super) fn import_pour_keepouts(
     project: &mut Project,
     source: &[pcbcraft_kicad::board::PourKeepout],

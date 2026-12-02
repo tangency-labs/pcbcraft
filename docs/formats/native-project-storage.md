@@ -370,11 +370,11 @@ Boards with copper-pour keepouts use `pcbcraft-board/64` and a nonempty
 polygon, and optional interior holes. These board-local rule areas apply
 to derived zone copper on the stated layers.
 
-Boards with an authored copper-zone hole use `pcbcraft-board/63`. It includes
-the fields from board/62 and adds an optional, nonempty `holes` array on each
-zone. Each entry is a closed polygon without a repeated endpoint. Holes must
-be strictly enclosed by the zone exterior, disjoint, and unnested. Boards
-without holes keep the format required by their other records.
+Boards with authored copper-zone holes use `pcbcraft-board/63`, or
+`pcbcraft-board/64` if they also have a copper-pour keepout. Both formats allow an
+optional, nonempty `holes` array on each zone. Each entry is a closed polygon
+without a repeated endpoint. Holes must be strictly enclosed by the zone
+exterior, disjoint, and unnested.
 
 Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
