@@ -1,8 +1,8 @@
 # KiCad schematic import
 
 PCBcraft can import a KiCad schematic as a new, editable project
-([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The command line
-loads the root `.kicad_sch` and its child sheets, including repeated
+([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
+load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
 self-contained sheet. Board import is tracked separately.
 
@@ -13,6 +13,12 @@ out and listed.
 
 ## Running it
 
+- **Desktop:** choose **File → Import → KiCad Schematic…** or **Import KiCad
+  Schematic…** on Home, then pick the root `.kicad_sch`. The editor asks about
+  unsaved work before opening the picker. When the import finishes, it opens a
+  new unsaved project and shows the import report. Use **Save As** to choose its
+  native location. Canceling or a refusal leaves the previous project open.
+  Live MCP can use `file.import_kicad` with an absolute path to the root schematic.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -132,12 +138,10 @@ covers contacts and connections for this snapshot and the geometry actually
 compared. Clearance and manufacturing checks are separate. The source polygons
 and temporary native pour are both discarded.
 
-An open editor doesn't offer the import: live MCP and the in-app Assistant
-leave it out of their command lists and refuse it. In an editor the import
-would block the window while it runs, and a request can expire before it
-finishes; a live request may also be at most 64 KiB. Offering it there needs the import prepared off the window's thread
-and checked again against the request, the project and unsaved work before it
-replaces anything. There is no desktop menu entry yet.
+The desktop and CLI resolve child sheets from the local filesystem. Use the
+CLI’s `--board` option to import a matching routed board. The browser editor
+does not open KiCad projects. The synchronous headless import command remains
+limited to a self-contained sheet.
 
 A symbol pin placed directly on a sheet pin or hierarchical port requires a
 wire between separate endpoints before import. The importer reports the source

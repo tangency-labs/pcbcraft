@@ -135,6 +135,8 @@ pub(super) struct ProjectFiles {
     /// In tests, the next open fails before a worker starts, without taking a job.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) open_setup_fault: Option<String>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) kicad_import_source: Option<std::path::PathBuf>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -226,6 +228,8 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported(pcbcraft_engine::kicad_import::Imported),
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +240,8 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported(pcbcraft_engine::kicad_import::Report),
     Message(String),
     Error(String),
 }
@@ -413,6 +419,40 @@ impl ProjectFiles {
         Ok(())
     }
 
+    /// Pick and convert a KiCad hierarchy on a worker. The result can be adopted only at the
+    /// captured revision, and the caller can abandon the job without writing any file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_kicad(&mut self, path: Option<std::path::PathBuf>, revision: u64, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        let (send, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let destination = path.as_ref().map(|path| path.display().to_string());
+        #[cfg(test)]
+        let path = path.or_else(|| self.kicad_import_source.take());
+        std::thread::Builder::new()
+            .name("pcbcraft-import-kicad".to_owned())
+            .spawn(move || {
+                #[cfg(not(test))]
+                let source = path
+                    .or_else(|| rfd::FileDialog::new().set_title("Import KiCad Schematic").add_filter("KiCad schematic", &["kicad_sch"]).pick_file());
+                #[cfg(test)]
+                let source = path;
+                let result = match source {
+                    Some(path) => pcbcraft_storage::kicad::import_schematic(&path)
+                        .map(Outcome::Imported)
+                        .map_err(|error| format!("Could not import {}: {error}", path.display())),
+                    None => Ok(Outcome::Cancelled),
+                };
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
+        self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
+        Ok(())
+    }
+
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
@@ -567,6 +607,16 @@ impl ProjectFiles {
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Imported(imported)) if session.revision() == revision => {
+                session.open_snapshot(imported.project);
+                self.release_project();
+                Some(Update::Imported(imported.report))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Imported(_)) => {
+                Some(Update::Error("The current project changed during import. Import the schematic again to open it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Saved(mut saved, original)) => {
