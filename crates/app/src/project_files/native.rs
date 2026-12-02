@@ -91,6 +91,32 @@ pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
     load(&path).map(Outcome::Opened)
 }
 
+/// Ask for the root and, when requested, the matching board. Dismissing either picker
+/// cancels the whole import before any conversion starts.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_sources(include_board: bool, cancelled: &std::sync::atomic::AtomicBool) -> Option<(PathBuf, Option<PathBuf>)> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let schematic = rfd::FileDialog::new().set_title("Choose the root KiCad schematic").add_filter("KiCad schematic", &["kicad_sch"]).pick_file()?;
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let board = if include_board {
+        Some(
+            rfd::FileDialog::new()
+                .set_title("Choose the matching KiCad board")
+                .set_directory(schematic.parent().unwrap_or(Path::new(".")))
+                .add_filter("KiCad board", &["kicad_pcb"])
+                .pick_file()?,
+        )
+    } else {
+        None
+    };
+    Some((schematic, board))
+}
+
 /// Load a project from a chosen path without changing the active editor. Resolve nameless
 /// directories (`..`, filesystem roots and Windows drive/share roots) on this worker, where
 /// filesystem lookup may block. Named targets keep the ordinary parent normalization.

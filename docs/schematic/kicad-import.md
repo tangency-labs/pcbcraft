@@ -14,11 +14,13 @@ out and listed.
 ## Running it
 
 - **Desktop:** choose **File → Import → KiCad Schematic…** or **Import KiCad
-  Schematic…** on Home, then pick the root `.kicad_sch`. The editor asks about
+  Schematic…** on Home, then pick the root `.kicad_sch`. Enable **Include
+  matching PCB** to select a `.kicad_pcb` after the schematic. The editor asks about
   unsaved work before opening the picker. When the import finishes, it opens a
   new unsaved project and shows the import report. Use **Save As** to choose its
   native location. Canceling or a refusal leaves the previous project open.
-  Live MCP can use `file.import_kicad` with an absolute path to the root schematic.
+  Live MCP can use `file.import_kicad` with an absolute `path` to the root
+  schematic and an optional absolute `board` path.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -138,8 +140,8 @@ covers contacts and connections for this snapshot and the geometry actually
 compared. Clearance and manufacturing checks are separate. The source polygons
 and temporary native pour are both discarded.
 
-The desktop and CLI resolve child sheets from the local filesystem. Use the
-CLI’s `--board` option to import a matching routed board. The browser editor
+The desktop and CLI resolve child sheets from the local filesystem and can
+import a matching routed board at the same time. The browser editor
 does not open KiCad projects. The synchronous headless import command remains
 limited to a self-contained sheet.
 

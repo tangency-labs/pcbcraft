@@ -62,6 +62,7 @@ fn desktop_entry_points_import_single_and_nested_sheets_and_save_as() {
             assert_handle(&mut h, "file:import:kicad");
             click_handle(&mut h, "file:import:kicad");
         }
+        click_handle(&mut h, "file:import:kicad:choose");
         finish_file(&mut h);
         assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
         let project = h.state().session.project().unwrap();
@@ -102,19 +103,20 @@ fn canceled_failed_and_stale_imports_preserve_the_open_project() {
     h.state_mut().request_kicad_import(&ctx);
     h.run();
     h.state_mut().files.kicad_import_source = Some(dir.path().join("Missing.kicad_sch"));
-    queue_click(&mut h, "Don't Save");
+    click(&mut h, "Don't Save");
+    queue_click(&mut h, "Choose Files…");
     h.run_steps(2);
     finish_file(&mut h);
     assert!(matches!(&h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed(error)) if error.contains("Missing.kicad_sch")));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     click(&mut h, "Close");
 
-    h.state_mut().begin_kicad_import(Some(path.clone()), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic: path.clone(), board: None }, &ctx).unwrap();
     h.state_mut().stop_waiting_for_file(None).unwrap();
     finish_file(&mut h);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 
-    h.state_mut().begin_kicad_import(Some(path), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic: path, board: None }, &ctx).unwrap();
     h.state_mut().session.apply("project.rename", &json!({"name":"Newer project"})).unwrap();
     let edited = h.state().session.snapshot().unwrap();
     finish_file(&mut h);
@@ -142,5 +144,67 @@ fn live_import_starts_the_same_job_and_refuses_an_unsaved_project() {
     let before = h.state().session.snapshot().unwrap();
     let error = h.state_mut().run_window_command(&ctx, "file.import_kicad", &json!({"path":path})).unwrap_err();
     assert!(error.contains("Save"));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The original routed fixture is also used by the engine's board import tests.
+const ROUTED_BOARD: &str = include_str!("../../../kicad/tests/fixtures/zone-keepout.kicad_pcb");
+
+#[test]
+fn desktop_optional_board_import_preserves_copper_and_outline() {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = source(dir.path(), false);
+    let board_path = dir.path().join("Divider.kicad_pcb");
+    std::fs::write(&board_path, ROUTED_BOARD).unwrap();
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().files.kicad_import_source = Some(schematic);
+    h.state_mut().files.kicad_import_board = Some(board_path.clone());
+    h.state_mut().show_home();
+    h.run();
+    click_handle(&mut h, "home:import_kicad");
+    click_handle(&mut h, "file:import:kicad:include_board");
+    click_handle(&mut h, "file:import:kicad:choose");
+    finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let board = snapshot.boards().next().unwrap();
+    assert!(!board.tracks().is_empty());
+    assert!(board.outline_bounds().is_some());
+    assert!(!board.zones().is_empty());
+    assert_eq!(std::fs::read_to_string(&board_path).unwrap(), ROUTED_BOARD);
+
+    let ctx = h.ctx.clone();
+    click(&mut h, "Close");
+    h.state_mut().files.use_stand_in();
+    h.state_mut().save_project_file(Some(SaveFormat::Archive), &ctx);
+    let archive = dir.path().join("Routed.pc");
+    h.state_mut().files.finish_stand_in(archive.clone());
+    finish_file(&mut h);
+    let reopened = pcbcraft_storage::open(&archive).unwrap();
+    let reopened_board = reopened.boards().next().unwrap();
+    assert_eq!(reopened_board.tracks(), board.tracks());
+    assert_eq!(reopened_board.outline_bounds(), board.outline_bounds());
+}
+
+#[test]
+fn canceling_the_board_picker_or_refusing_board_keeps_the_open_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = source(dir.path(), false).canonicalize().unwrap();
+    let invalid_board = dir.path().join("Invalid.kicad_pcb");
+    std::fs::write(&invalid_board, "not a KiCad board").unwrap();
+    let mut h = harness();
+    new_project(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().files.kicad_import_source = Some(schematic.clone());
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker { include_board: true }, &ctx).unwrap();
+    finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic, board: Some(invalid_board) }, &ctx).unwrap();
+    finish_file(&mut h);
+    assert!(matches!(&h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed(error)) if error.contains("Invalid.kicad_pcb")));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

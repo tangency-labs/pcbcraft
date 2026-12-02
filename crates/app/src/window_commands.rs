@@ -1429,9 +1429,12 @@ mod live {
         },
         WindowCommand {
             id: "file.import_kicad",
-            title: "Import KiCad Schematic",
-            summary: "Import the root KiCad schematic and its child sheets into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
-            params: &[Param { name: "path", summary: "Absolute path of the root .kicad_sch", required: true, kind: Kind::Path }],
+            title: "Import KiCad Project",
+            summary: "Import the root KiCad schematic and child sheets, optionally with the matching routed board, into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[
+                Param { name: "path", summary: "Absolute path of the root .kicad_sch", required: true, kind: Kind::Path },
+                Param { name: "board", summary: "Absolute path of the matching .kicad_pcb", required: false, kind: Kind::Path },
+            ],
         },
         WindowCommand {
             id: "file.abandon",
@@ -2322,7 +2325,8 @@ mod live {
                         return Err("Save the open project's changes before importing a KiCad schematic.".into());
                     }
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
-                    self.begin_kicad_import(Some(path), ctx)?;
+                    let board = params["board"].as_str().map(std::path::PathBuf::from);
+                    self.begin_kicad_import(crate::project_files::KiCadInput::Paths { schematic: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 ("file.open", _, _) => {

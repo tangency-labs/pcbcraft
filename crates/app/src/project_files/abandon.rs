@@ -45,6 +45,12 @@ impl ProjectFiles {
             return Err("Too many earlier opens or imports are still stalled. Wait for one to end, or restart PCBCraft.".into());
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if operation == "import_kicad"
+            && let Some(cancel) = self.import_cancel.take()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.stalled.push(receiver);
         let notice = if operation == "import_kicad" {
             "KiCad import canceled. The current project is unchanged."

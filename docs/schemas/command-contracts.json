@@ -16738,6 +16738,11 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "board": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "maxLength": 4096,
             "minLength": 1,

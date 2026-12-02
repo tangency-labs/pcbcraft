@@ -85,15 +85,7 @@ fn main() -> ExitCode {
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
 fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
-    let mut imported = pcbcraft_storage::kicad::import_schematic(source)?;
-    if let Some(board) = board {
-        use pcbcraft_engine::kicad_import::board::{MAX_TEXT_BYTES, import};
-        use std::io::Read;
-        let mut text = String::new();
-        let file = std::fs::File::open(board).map_err(|error| format!("{}: {error}", board.display()))?;
-        file.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(|error| format!("{}: {error}", board.display()))?;
-        imported = import(imported, &text).map_err(|error| format!("{}: {error}", board.display()))?;
-    }
+    let imported = pcbcraft_storage::kicad::import_project(source, board)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {
