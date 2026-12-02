@@ -261,6 +261,10 @@ enum ParamKind {
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
+    /// Requested current in exact amperes for the track-capacity analysis.
+    CurrentAmpere,
+    /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
+    TemperatureKelvin,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -446,6 +450,8 @@ impl ParamKind {
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
+            Self::CurrentAmpere => board::power::current_schema(),
+            Self::TemperatureKelvin => board::power::temperature_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -846,6 +852,8 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::CurrentAmpere => board::power::validate_current(value),
+            Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -2843,6 +2851,27 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::power::TRACK_CAPACITY,
+        title: "Analyze Track Capacity",
+        summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "temperature_rise",
+                required: true,
+                summary: "Allowed temperature rise for the capacity method",
+                kind: ParamKind::TemperatureKelvin,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -4162,6 +4191,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::power::TRACK_CAPACITY
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4444,6 +4474,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::power::TRACK_CAPACITY {
+            self.validate_project_command(id, params)?;
+            return self.track_capacity_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4622,17 +4656,21 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// settings, and placements with their references and positions). Track capacity reads the
+    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
+    /// boards; design checking, zone refill, removal and status support circular tracks the
+    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
+    /// the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
+            && !matches!(
+                id,
+                board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL | board::power::TRACK_CAPACITY
+            )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -4685,6 +4723,7 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::power::TRACK_CAPACITY
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -5069,6 +5108,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::power::TRACK_CAPACITY => {
+                self.track_capacity_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

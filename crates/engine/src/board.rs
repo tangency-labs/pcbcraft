@@ -41,6 +41,7 @@ pub mod outline;
 pub mod output_recipe;
 pub mod padstack;
 mod pair_index;
+pub mod power;
 pub mod ratsnest;
 pub mod reference;
 pub mod route;
