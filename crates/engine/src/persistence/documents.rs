@@ -2182,6 +2182,12 @@ impl DocumentsEncoder {
         }
     }
 
+    /// Last component ordinal and actual document bytes written during the component phase.
+    #[cfg(test)]
+    pub(crate) fn component_encoding_progress(&self) -> Option<(u64, usize)> {
+        (self.phase == 1).then_some((self.cursor, self.bytes.len()))
+    }
+
     /// Number of grouped rows checked before writing the first component.
     #[cfg(test)]
     pub(crate) fn grouped_rows_checked(&self) -> Option<usize> {

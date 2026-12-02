@@ -137,12 +137,17 @@ impl RenameJob {
         Progress { stage: "Checking reference rename", completed, total }
     }
 
-    /// Advance native save checks in the same record batches as the split-document writer.
+    #[cfg(test)]
+    pub(super) fn component_encoding_progress(&self) -> Option<(u64, usize)> {
+        self.encoder.as_ref()?.component_encoding_progress()
+    }
+
+    /// Yield to the scheduler after each candidate row or native writer unit.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.done || budget == 0 {
             return self.done;
         }
-        match self.advance(budget) {
+        match self.advance() {
             Ok(done) => self.done = done,
             Err(error) => {
                 self.error = Some(error);
@@ -152,9 +157,11 @@ impl RenameJob {
         self.done
     }
 
-    fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+    fn advance(&mut self) -> Result<bool, CommandError> {
         if let Some(encoder) = &mut self.encoder {
-            return Ok(encoder.step(budget).map_err(CommandError::InvalidParams)?.is_some());
+            // A single component record can contain 64 dense fields. Return control to the
+            // browser's clock and cancellation checks before serializing the next record.
+            return Ok(encoder.step(1).map_err(CommandError::InvalidParams)?.is_some());
         }
         let project = &self.source.snapshot;
         if let Some(copy) = &mut self.copy {

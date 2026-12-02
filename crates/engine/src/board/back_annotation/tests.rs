@@ -82,6 +82,51 @@ fn abandoning_reference_rename_between_component_copies_leaves_no_candidate() {
     assert_eq!(session.revision(), revision);
 }
 
+/// Inspect the actual encoder cursor and bytes before abandoning a dense browser preview.
+#[test]
+fn dense_reference_preview_yields_between_encoded_components() {
+    use schematic::fields::Field;
+    let (mut session, board, footprint, _) = fixture();
+    for i in 1..30 {
+        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
+    }
+    let mut project = session.project().unwrap().clone();
+    let value = "🦀".repeat(2048);
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("F{index}"), value: value.clone() });
+        }
+    }
+    session.open_snapshot(Arc::new(project));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
+    let mut job = session.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    // Seek past candidate copying and the native header to the real component-writing phase.
+    for _ in 0..1024 {
+        if job.component_encoding_progress().is_some() {
+            break;
+        }
+        assert!(!job.step(256));
+    }
+    let (cursor, mut bytes) = job.component_encoding_progress().expect("reached components");
+    assert_eq!(cursor, 0);
+    for expected in snapshot.components.keys().take(15) {
+        assert!(!job.step(256));
+        let (id, next) = job.component_encoding_progress().unwrap();
+        assert_eq!(id, *expected);
+        let payload = 64 * value.len();
+        assert!((payload..payload * 2).contains(&(next - bytes)));
+        bytes = next;
+        assert!(job.take_result().unwrap().is_none());
+    }
+    drop(job);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert!(!session.available("edit.undo"));
+    assert!(!session.available("edit.redo"));
+}
+
 /// At the native entry boundary the escaped quote costs two bytes, not one. Both commands
 /// must reject the next byte before publishing, while the last fitting proposal reopens.
 #[test]
