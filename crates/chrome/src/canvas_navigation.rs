@@ -49,11 +49,12 @@ fn describe(id: &str, sheet: bool) -> (Command, &'static str, Option<&'static st
     }
 }
 
-/// Use the shared theme-matched tooltip surface, anchored beyond the bar or overflow row.
-fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, shortcut: Option<&str>) {
+/// Anchor the themed tooltip beyond its trigger, with a hint when the canvas has no selection.
+fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, shortcut: Option<&str>, missing_selection: bool) {
     let ctx = &response.ctx;
     let delay_id = response.id.with("nav_tooltip_delay");
-    if !response.hovered() {
+    let disabled_hover = missing_selection && response.contains_pointer() && !ctx.input(|input| input.pointer.any_down());
+    if !(response.hovered() || disabled_hover) {
         ctx.data_mut(|data| data.remove::<f64>(delay_id));
         return;
     }
@@ -82,6 +83,9 @@ fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, 
                     .show(ui, |ui| ui.monospace(key));
             }
         });
+        if missing_selection {
+            ui.label("Select items first");
+        }
     });
 }
 
@@ -109,8 +113,8 @@ pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
 /// `id` must differ per pane, and each button, More and each More row is published as the live
 /// automation target `{scope}:{slot}` (`{scope}:more` for More). Zoom to selection is disabled
 /// without a `selection`, and a `sheet` shows the + and − shortcuts. A disabled button, on the
-/// bar or in More, is drawn faded, takes no hover or click and is reported as disabled. A
-/// disabled `ui` disables the whole bar and closes an open More.
+/// bar or in More, is drawn faded, reports itself as disabled and explains the missing selection on hover.
+/// A disabled `ui` blocks the whole bar and closes an open More.
 pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
     if !bar.rect.is_positive() {
         return None;
@@ -150,7 +154,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                     .inner;
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                 crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
-                tooltip(&response, bar.rect, prefs.edge, label, key);
+                tooltip(&response, bar.rect, prefs.edge, label, key, ui.is_enabled() && !enabled(slot));
                 if response.clicked() {
                     clicked = Some(command);
                 }
@@ -168,7 +172,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                 let more = solidcraft_ui_kit::navigation_button(ui, bar.more, button);
                 more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("More ({canvas})")));
                 crate::automation::publish(ui, &more, format!("{scope}:more"));
-                tooltip(&more, bar.rect, prefs.edge, "More", None);
+                tooltip(&more, bar.rect, prefs.edge, "More", None, false);
                 let inset = 2.0 * (f32::from(solidcraft_ui_kit::NAV_POPUP_PADDING) + solidcraft_ui_kit::NAV_BORDER);
                 Container::new(ui.ctx(), Surface::Popup)
                     .menu(&more)
@@ -193,7 +197,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                             }
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                             crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
-                            tooltip(&response, response.rect, NavigationEdge::Bottom, label, key);
+                            tooltip(&response, response.rect, NavigationEdge::Bottom, label, key, ui.is_enabled() && !enabled(slot));
                             if response.clicked() {
                                 clicked = Some(command);
                                 // Keyboard activation does not close the menu by itself.
@@ -258,7 +262,8 @@ mod tests {
     /// nodes it published and the shapes it painted.
     fn run(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>, enabled: bool) -> (Option<Command>, Nodes, Vec<egui::epaint::ClippedShape>) {
         let mut command = None;
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.))), events, focused: true, ..Default::default() };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2((2.0 * bar.rect.center().x).max(130.), 600.));
+        let input = RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
             if !enabled {
                 ui.disable();
@@ -344,6 +349,30 @@ mod tests {
             shows(&nodes, "Zoom in") && shows(&nodes, "+")
         });
         assert!(tip, "no tooltip with the shortcut on a More row");
+    }
+
+    /// Zoom to selection explains the disabled state on the bar and in More without taking clicks.
+    #[test]
+    fn disabled_zoom_to_selection_explains_what_it_needs() {
+        crate::ribbon_icons::install();
+        for width in [130., 320.] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.)), true);
+            frame(&ctx, &bar, Vec::new());
+            if bar.more.is_positive() {
+                click(&ctx, &bar, bar.more.center());
+            }
+            let (target, disabled) = rect(&frame(&ctx, &bar, Vec::new()).1, "Zoom to selection (Canvas)").unwrap();
+            assert!(disabled);
+            frame(&ctx, &bar, vec![Event::PointerMoved(target.center())]);
+            let hint_shown = |nodes: &Nodes| {
+                nodes.iter().any(|(_, node)| node.label() == Some("Select items first") || node.value() == Some("Select items first"))
+            };
+            assert!((0..120).any(|_| hint_shown(&frame(&ctx, &bar, Vec::new()).1)), "missing disabled hint at width {width}");
+            assert_eq!(click(&ctx, &bar, target.center()), None);
+            assert!(!hint_shown(&run(&ctx, &bar, Vec::new(), false).1));
+        }
     }
 
     /// A hovered action uses the standard tooltip surface in both themes, including after a theme switch.

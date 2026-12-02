@@ -79,7 +79,8 @@ layout those keys change the active layer. Each schematic and PCB canvas also ha
 a navigation bar at the bottom with **Zoom out**, **Zoom in**, **Fit** and
 **Zoom to selection**. The bar acts on its own canvas, also in a split or a
 separate window, without moving focus there; on a narrow canvas the buttons that
-do not fit are under **More**, where hovering a row shows its shortcut. **Fit**
+do not fit are under **More**, where hovering a row shows its shortcut. Hovering
+**Zoom to selection** with an empty selection shows a short hint. **Fit**
 and **Zoom to selection** frame the drawing above the bar. The symbol and
 footprint editors, the Manufacturing canvas and the 3D view have the same bar
 without **Zoom to selection**; the Parts Library previews have none. These
