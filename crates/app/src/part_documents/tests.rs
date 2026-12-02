@@ -1477,3 +1477,42 @@ fn catalog_edit_of_an_open_part_switches_to_it() {
         assert_eq!(app.library_editors.notice(), Some("Switched to the open part; its edits were kept."));
     }
 }
+
+/// An orderable button on the part form opens the orderable's editor; pressing it again while
+/// that orderable is open (with unsaved edits) shows the open document instead of failing. The
+/// egui button click only sets the record that `edit_orderable_document` receives, so the test
+/// drives that function with the record the button would pass.
+#[test]
+fn orderable_button_of_an_open_orderable_switches_to_it() {
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let part = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, part.clone()).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic test maker".into();
+    m.mpn = "TEST-2PIN".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    // Unsaved edit on top of the published orderable.
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.mpn = "TEST-2PIN-EDITED".into();
+    let revision = app.library_editors.parts[&orderable].session.revision();
+    app.replace_part_document(orderable, revision, record).unwrap();
+    let before = app.library_editors.parts[&orderable].session.inspect();
+    // The record the part form's button builds from the catalog entry.
+    let listed = app.session.libraries().manufacturers_for(&part).first().cloned().expect("published orderable is listed");
+    let button = Record::Orderable((*listed).clone());
+    for _ in 0..2 {
+        assert_eq!(app.edit_orderable_document(button.clone()), Ok(orderable));
+        assert_eq!(app.library_editors.parts.len(), 2);
+        assert_eq!(app.library_editors.parts[&orderable].session.inspect(), before);
+        assert!(app.library_editors.parts[&orderable].dirty());
+        assert_eq!(app.library_editors.notice(), Some("Switched to the open orderable; its edits were kept."));
+        assert_eq!(app.message, None);
+    }
+}
