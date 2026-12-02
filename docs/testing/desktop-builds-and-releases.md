@@ -39,7 +39,7 @@ alongside the platform checks. Main pushes, the scheduled CI run and manual
 full runs on `main` can all produce these nightlies. Download the
 `pcbcraft-nightly-<commit>-<platform>` artifacts from the CI run within 14 days.
 The app bar shows the version and Git's abbreviated commit hash, for example
-`v0.2.0 nightly (a1b2c3d)`. Manual preview artifacts are also available for
+`v0.1.1 nightly (a1b2c3d)`. Manual preview artifacts are also available for
 selected revisions.
 
 When all checks and all three platform package builds succeed and the commit
