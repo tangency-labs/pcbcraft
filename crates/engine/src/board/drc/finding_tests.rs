@@ -322,6 +322,7 @@ mod draft2020_12 {
         root.get("$defs").and_then(Value::as_object).and_then(|defs| defs.get(name)).unwrap_or_else(|| panic!("missing $ref target: {pointer}"))
     }
 
+    /// Check nested schemas and reject keywords the fixture validator cannot enforce.
     fn check_node(root: &Value, node: &Value) {
         if node.is_boolean() {
             return;
@@ -362,6 +363,7 @@ mod draft2020_12 {
         }
     }
 
+    /// Interpret signed, unsigned and integral floating-point JSON numbers for schema comparisons.
     fn as_i128(value: &Value) -> Option<i128> {
         let number = value.as_number()?;
         if let Some(n) = number.as_i64() {
@@ -374,6 +376,7 @@ mod draft2020_12 {
         }
     }
 
+    /// Compare equivalent integer representations by value when checking enum or uniqueness constraints.
     fn json_equal(a: &Value, b: &Value) -> bool {
         if let (Some(x), Some(y)) = (as_i128(a), as_i128(b)) {
             return x == y;
@@ -390,10 +393,12 @@ mod draft2020_12 {
             && Uuid::parse_str(text).is_ok()
     }
 
+    /// Validate a serialized finding against the root schema, starting at the document path.
     pub fn validate(root: &Value, instance: &Value) -> Result<(), String> {
         validate_node(root, root, instance, "$")
     }
 
+    /// Apply each supported constraint at the current path, following nested schemas and local references.
     fn validate_node(root: &Value, schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
         if let Some(allowed) = schema.as_bool() {
             return if allowed { Ok(()) } else { Err(format!("{path}: forbidden by false schema")) };
@@ -552,17 +557,21 @@ fn serialized_command_findings_validate_against_draft_2020_12_schema() {
                 panic!("{error}: {row}");
             }
             covered.insert(row["kind"].as_str().unwrap().to_owned());
-            let reject = |mutated: Value| assert!(draft2020_12::validate(&schema, &mutated).is_err(), "unexpectedly accepted {mutated}");
+            let reject = |mutated: Value, expected: &str| {
+                let error = draft2020_12::validate(&schema, &mutated).expect_err("invalid mutation must be rejected");
+                assert!(error.starts_with(expected), "unexpected failure {error:?} for {mutated}");
+            };
+            let no_kind_matches = "$: matched 0 oneOf branches";
             let mut extra = row.clone();
             extra["unexpected_field"] = json!(true);
-            reject(extra);
+            reject(extra, "$: unexpected additional property \"unexpected_field\"");
             if row.get("measured").is_some() {
                 let mut missing = row.clone();
                 missing.as_object_mut().unwrap().remove("measured");
-                reject(missing);
+                reject(missing, no_kind_matches);
                 let mut marked = row.clone();
                 marked["bound_basis"] = json!("zone_region");
-                reject(marked);
+                reject(marked, no_kind_matches);
                 if matches!(finding.kind, Kind::Clearance | Kind::EdgeClearance) {
                     ordinary_gaps.insert(finding.kind);
                 }
@@ -570,39 +579,39 @@ fn serialized_command_findings_validate_against_draft_2020_12_schema() {
                 zone_bounds.insert(finding.kind);
                 let mut missing = row.clone();
                 missing.as_object_mut().unwrap().remove("bound_basis");
-                reject(missing);
+                reject(missing, no_kind_matches);
                 let mut wrong_rule = row.clone();
                 wrong_rule["rule_source"]["baseline"] = json!({"kind":"builtin"});
-                reject(wrong_rule);
+                reject(wrong_rule, no_kind_matches);
                 let mut measured_bound = row.clone();
                 measured_bound["measured"] = json!({"value":0,"unit":"nm"});
-                reject(measured_bound);
+                reject(measured_bound, no_kind_matches);
             } else {
                 let mut unexpected = row.clone();
                 unexpected["required"] = json!({"value":0,"unit":"nm","comparator":"min"});
-                reject(unexpected);
+                reject(unexpected, no_kind_matches);
             }
             if let Some(required) = finding.required {
                 let mut missing = row.clone();
                 missing.as_object_mut().unwrap().remove("required");
-                reject(missing);
+                reject(missing, no_kind_matches);
                 let mut wrong_unit = row.clone();
                 wrong_unit["required"]["unit"] = json!("mm");
-                reject(wrong_unit);
+                reject(wrong_unit, "$.required.unit: expected const \"nm\"");
                 let mut wrong_direction = row.clone();
                 wrong_direction["required"]["comparator"] = json!(if required.comparator == Comparator::Min { "max" } else { "min" });
-                reject(wrong_direction);
+                reject(wrong_direction, no_kind_matches);
             }
             if row["rule_source"]["baseline"]["kind"] == "board" {
                 let mut bad_uuid = row.clone();
                 bad_uuid["rule_source"]["baseline"]["rule"] = json!("not-a-uuid");
-                reject(bad_uuid);
+                reject(bad_uuid, "$.rule_source.baseline: matched 0 oneOf branches");
             }
             if !finding.rule_source.class_policies.is_empty() {
                 let mut duplicate = row.clone();
                 let first = duplicate["rule_source"]["class_policies"][0].clone();
                 duplicate["rule_source"]["class_policies"].as_array_mut().unwrap().push(first);
-                reject(duplicate);
+                reject(duplicate, "$.rule_source.class_policies: duplicate array item");
             }
         }
     }
