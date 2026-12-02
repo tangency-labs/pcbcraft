@@ -11,13 +11,11 @@ pub(crate) struct Comparison {
 /// Compare a complete, bounded cache to a native calculation without altering authored
 /// connectivity or saving either derived result. Contact means positive-area overlap.
 pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -> Result<Comparison, String> {
-    view.require_linear_copper()?;
-    let lands = super::super::track::lands(view);
-    if lands.len() + view.tracks().len() + view.vias().len() > 1024 {
+    view.require_no_teardrops()?;
+    if super::super::track::lands(view).len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len() > 1024 {
         return Err("routed copper exceeds the import verification budget".into());
     }
-    let (copper, members) = super::super::track::islands(&lands, view.tracks(), view.vias());
-    let geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     let native = compute(view)?;
     let mut contours = BTreeMap::new();
@@ -28,19 +26,23 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         for piece in material.islands() {
             let bounds = piece.bounds_nm().ok_or("cached fill contains an empty island")?;
             let mut contacts = Vec::new();
-            for (index, item) in geometry
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.layers.contains(&zone.layer) && near(bounds, item.contour.bounds(), cuts::BOUND_RESERVE_NM))
-            {
+            for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| {
+                !item.mechanical && item.layers.contains(&zone.layer) && near(bounds, item.contour.bounds(), cuts::BOUND_RESERVE_NM)
+            }) {
+                if !piece.may_intersect_box(item.contour.bounds()).map_err(|e| e.to_string())? {
+                    continue;
+                }
+                if let Some(arc) = item.contour.arc_geometry() {
+                    if arcs::intersects(&piece, arc, 0)? {
+                        contacts.push(index);
+                    }
+                    continue;
+                }
                 let shape = match contours.entry(index) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => entry.insert(region(&item.contour, 0)?),
                 };
-                if piece.may_intersect_box(item.contour.bounds()).map_err(|e| e.to_string())?
-                    && !clip(&piece, shape, Operation::Intersection)?.is_empty()
-                {
+                if !clip(&piece, shape, Operation::Intersection)?.is_empty() {
                     contacts.push(index);
                 }
             }
@@ -57,6 +59,6 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         }
         source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
     }
-    join_contacts(&geometry, &mut source, None)?;
+    join_contacts(&geometry.members, |node| geometry.items[node].island, &mut source, None)?;
     Ok(Comparison { changed_zones, copper_matches: source.copper == native.copper })
 }

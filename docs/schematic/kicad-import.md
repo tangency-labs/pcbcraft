@@ -104,8 +104,8 @@ The import carries authored intent. Cached KiCad fill, minimum fill thickness
 and outline smoothing are reported when omitted. When every imported zone layer
 has a usable cached polygon and the board fits the verification limits, the
 importer recalculates a temporary native pour with PCBcraft's own
-[fill rules](../pcb/copper-zone-outlines.md). It compares the pad, track and via
-contacts per island and the resulting physical copper connections. It names
+[fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and
+circular tracks, along with the resulting physical copper connections. It names
 zones when the comparison is unavailable or differs. The importer
 reports whether it collapsed contour edges up to 10 nm long to make the
 reference usable by the geometry kernel. A match

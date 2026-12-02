@@ -742,6 +742,30 @@ mod tests {
         assert_eq!(no_pour.pads.values().copied().collect::<BTreeSet<_>>().len(), 4);
     }
 
+    /// Compare copper that meets the middle of an arc away from either end cap.
+    #[test]
+    fn compares_cached_zone_contacts_at_a_circular_track_sweep() {
+        let fixture = format!(
+            r#"{}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Arc pour")
+              (connect_pads yes (clearance 0.25))
+              (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3))
+              (polygon (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))
+              (filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let import_fixture = |source: &str| import(super::super::import(SCHEMATIC, "Arc reference fill").unwrap(), source).unwrap();
+        let matched = import_fixture(&fixture);
+        assert!(matched.report.notes().any(|(note, _)| note.contains("native refill matches cached KiCad island contact sets")));
+
+        let shrunk = fixture.replace(
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))"#,
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 8.5) (xy 10.8 8.5)))"#,
+        );
+        let mismatch = import_fixture(&shrunk);
+        assert!(mismatch.report.notes().any(|(note, _)| note.contains("Arc pour") && note.contains("native refill differs")));
+    }
+
     const STACKUP: &str = r#"
         (general (thickness 1.36))
         (setup (stackup

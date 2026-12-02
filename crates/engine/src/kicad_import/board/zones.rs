@@ -152,12 +152,6 @@ fn compare_fill(project: &Project, references: &BTreeMap<Uuid, (&SourceZone, &st
         return;
     }
     let Some(view) = project.boards().next() else { return };
-    if view.require_linear_copper().is_err() {
-        for (zone, layer) in references.values() {
-            report.note(&format!("{} on {layer}: native refill comparison unavailable on a board with circular tracks", zone.label));
-        }
-        return;
-    }
     let mut material = BTreeMap::new();
     let mut normalized = false;
     for (&id, &(zone, layer)) in references {
