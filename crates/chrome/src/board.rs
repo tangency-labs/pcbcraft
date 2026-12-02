@@ -464,7 +464,8 @@ pub struct SlotOpening {
 ///
 /// Each adjacent pair is drawn as its own segment at exactly `width`, and a disc of half that
 /// width fills each vertex once. A multi-point egui stroke would miter its joins, leaving a
-/// corner outside the swept stroke. A closed path also joins its last vertex to the first.
+/// corner outside the swept stroke. A closed path also joins its last vertex to the first. A
+/// one-point path draws just its disc, so dots such as those of `i` and `j` survive.
 pub fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
     let stroke = Stroke::new(width, color);
     for pair in points.windows(2) {
