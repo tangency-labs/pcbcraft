@@ -21,6 +21,7 @@ use std::{
 };
 
 mod outline;
+mod process;
 mod routing;
 mod silkscreen;
 mod stackup;
@@ -137,6 +138,20 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             if owner.is_none() && net.is_some() {
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
+            let mut clearances =
+                process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances);
+            if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
+                if clearances.affects(&pad.layers) {
+                    let reference: String = footprint.reference.chars().take(64).collect();
+                    let number: String = pad.number.chars().take(32).collect();
+                    let kind = if pad.kind == PadKind::NonPlated { "non-plated hole" } else { "layered pad stack" };
+                    imported.report.note(&format!(
+                        "footprint {reference:?}, pad {number:?} (record {}): mask or paste clearance on a {kind} left out",
+                        index + 1
+                    ));
+                }
+                clearances = process::Clearances::default();
+            }
             if pad.kind == PadKind::NonPlated {
                 let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
                 if drill.oval || drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
@@ -151,7 +166,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             } else {
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
-            let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper).map_err(|why| pad_error(&why))?;
+            let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, clearances).map_err(|why| pad_error(&why))?;
             if !pad.number.is_empty()
                 && let Some(net) = net
                 && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
@@ -355,8 +370,16 @@ fn degrees(angle: i32) -> Result<u16, &'static str> {
     Ok((angle.rem_euclid(360_000) / 1_000) as u16)
 }
 
-/// Convert the land's written geometry and the independent finished hole.
-fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bottom: bool, copper: &[String]) -> Result<RectPad, String> {
+/// Convert the written copper, finished hole and resolved process clearances in the same pad frame.
+fn convert_pad(
+    pad: &source::Pad,
+    number: String,
+    center: Point,
+    angle: i32,
+    bottom: bool,
+    copper: &[String],
+    clearances: process::Clearances,
+) -> Result<RectPad, String> {
     if pad.altered_shape && pad.polygon.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
     }
@@ -443,8 +466,12 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
         let copper_present = has_layer(layer, "*.Cu");
         let face = &layer[..1];
         let geometry = resolved_lands.get(layer).cloned().unwrap_or_else(|| base.clone());
-        let mask = aperture(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry.clone());
-        let paste = aperture(has_layer(&format!("{face}.Paste"), "*.Paste"), copper_present && !plated, geometry);
+        let mask = clearances
+            .mask(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry.clone())
+            .map_err(|why| format!("{face}.Mask opening: {why}"))?;
+        let paste = clearances
+            .paste(has_layer(&format!("{face}.Paste"), "*.Paste"), copper_present && !plated, geometry)
+            .map_err(|why| format!("{face}.Paste opening: {why}"))?;
         if is_mounting {
             stack.mounting_mask = mask;
             stack.mounting_paste = paste;
@@ -474,15 +501,6 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
         return Err("land geometry or finished hole cannot be represented exactly".into());
     }
     Ok(native)
-}
-
-/// Preserve an explicit opening or omission only where the native default would differ.
-fn aperture(present: bool, inherited: bool, geometry: LandGeometry) -> Option<LayerFeature> {
-    match (present, inherited) {
-        (true, false) => Some(shape(geometry)),
-        (false, true) => Some(LayerFeature::Omitted),
-        _ => None,
-    }
 }
 
 /// Make a centered override of the supplied shape.
