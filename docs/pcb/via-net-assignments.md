@@ -16,7 +16,9 @@ intended nets is refused without a partial edit.
 
 A via placed without a chosen net inside authored zone outlines takes the
 zones' net as an explicit assignment when every zone containing its center, on
-any copper layer, belongs to one active net. Copper the via touches decides
+any copper layer, belongs to one active net. Cutouts are outside the zone. The
+inherited net class supplies the default diameter and drill, and preset sizes
+must still meet the class limits. Copper the via touches decides
 first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
 is refused with the net names and nothing changes; choose the via net in the
