@@ -348,6 +348,12 @@ impl Validation {
             if object.contour.track_centerline().is_some() && object.contour.radius * 2. < rules.min_track_width_nm as f64 {
                 return Err(CommandError::InvalidParams("The compound route violates a minimum track width.".into()));
             }
+            use crate::board::footprint_rule_area::Restriction;
+            if let Some(restriction) = Restriction::for_copper(object.kind)
+                && let Some(area) = query.authority().restricted_area(&object.contour, &object.layers, restriction)?
+            {
+                return Err(CommandError::InvalidParams(format!("The compound route violates {area}.")));
+            }
             if !outline.allows_copper(&object.contour, rules.edge_clearance_nm) {
                 return Err(CommandError::InvalidParams("The compound route violates the Board Outline clearance.".into()));
             }

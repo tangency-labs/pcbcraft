@@ -155,7 +155,7 @@
       "type": "array",
       "minItems": 1,
       "maxItems": 128,
-      "items": {"$ref": "#/$defs/pour_rule_area"}
+      "items": {"$ref": "#/$defs/rule_area"}
     }
   },
   "required": [
@@ -242,7 +242,7 @@
     }
   ],
   "$defs": {
-    "pour_rule_area": {
+    "rule_area": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -258,7 +258,10 @@
           "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
           "items": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"}
         },
-        "disallow": {"const": ["pours"]}
+        "disallow": {
+          "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true,
+          "items": {"enum": ["pours", "tracks", "vias", "pads", "footprints"]}
+        }
       },
       "required": ["id", "boundary", "layers", "disallow"]
     },

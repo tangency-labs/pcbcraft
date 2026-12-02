@@ -551,7 +551,16 @@ fn convert_footprint_keepouts(
             boundary: source.points.iter().copied().map(at).collect(),
             holes: source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect(),
             layers,
-            disallow: [Restriction::Pours],
+            disallow: [
+                source.pours.then_some(Restriction::Pours),
+                source.tracks.then_some(Restriction::Tracks),
+                source.vias.then_some(Restriction::Vias),
+                source.pads.then_some(Restriction::Pads),
+                source.footprints.then_some(Restriction::Footprints),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         };
         let area_points = footprint_rule_area::point_count(&area);
         if points + area_points > MAX_TOTAL_POINTS {
@@ -2187,7 +2196,7 @@ mod tests {
             r#"{}{OUTLINE}
             (footprint "Original:RuleArea" (layer "F.Cu") (at 12 12 90) (attr board_only) (property "Reference" "H1")
               (zone (net 0) (layer "F.Cu") (name "Body opening")
-                (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+                (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
                 (polygon (pts (xy 14 7) (xy 17 7) (xy 17 11) (xy 14 11)))
                 (polygon (pts (xy 15.6 8) (xy 16.4 8) (xy 16.4 9) (xy 15.6 9)))))
             (zone (net "joined") (layer "F.Cu") (name "Front pour") (priority 3)
@@ -2197,7 +2206,7 @@ mod tests {
             ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
         );
         let imported = import(super::super::import(SCHEMATIC, "Footprint rule area").unwrap(), &source).unwrap();
-        assert!(imported.report.notes().any(|(note, _)| note.contains("additional keepout restrictions left out (tracks)")));
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("additional keepout restrictions")));
         let bytes = crate::persistence::encode_packed(imported.project).unwrap();
         let project = crate::persistence::decode_packed(&bytes).unwrap().project;
         assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
@@ -2239,6 +2248,103 @@ mod tests {
         assert!(covered(moved, [15_000_000, 8_500_000]));
         assert!(!covered(moved, [19_000_000, 8_500_000]));
         assert!(covered(moved, [20_000_000, 8_500_000]));
+    }
+
+    #[test]
+    fn footprint_track_and_via_keepout_is_reported_and_blocks_front_routing() {
+        use board::{
+            drc::Kind,
+            footprint_rule_area::Restriction,
+            route::{FixedCopper, Mode, Outcome, Posture, Request},
+        };
+        let source = format!(
+            r#"{}{OUTLINE}
+            (footprint "Original:Rules" (layer "F.Cu") (at 10 10 90) (attr board_only) (property "Reference" "H1")
+              (zone (net 0) (layer "F.Cu") (name "Track and via exclusion")
+                (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))
+                (polygon (pts (xy 9.5 8) (xy 12.5 8) (xy 12.5 10.6) (xy 9.5 10.6))))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Copper keepout").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("keepout restrictions left out")));
+        let definition = imported.project.board.definitions.values().find(|definition| !definition.rule_areas.is_empty()).unwrap();
+        assert_eq!(definition.rule_areas[0].disallow, [Restriction::Tracks, Restriction::Vias]);
+        let mut session = crate::Session::default();
+        session.open_snapshot(imported.project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let report = view.check_design(board::drc::Rules::default());
+        assert_eq!(report.counts.get(&Kind::RuleArea), Some(&2), "{:#?}", report.violations);
+        let mut job = session.design_check_job(&serde_json::json!({"board":view.target.board})).unwrap();
+        while !job.step(1) {}
+        let incremental = job.take_report().unwrap();
+        assert_eq!(
+            report.violations.iter().filter(|violation| violation.kind == Kind::RuleArea).collect::<Vec<_>>(),
+            incremental.violations.iter().filter(|violation| violation.kind == Kind::RuleArea).collect::<Vec<_>>()
+        );
+
+        // Arc DRC is supported on this branch. Interactive routing still refuses boards with arcs.
+        let routed = source.replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1);
+        let project = import(super::super::import(SCHEMATIC, "Track keepout routing").unwrap(), &routed).unwrap().project;
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let query = session.clearance_query_with_rules(view.target, &serde_json::json!({})).unwrap();
+        let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let request = Request {
+            mode: Mode::Highlight,
+            merge_same_net: false,
+            fixed: Vec::new(),
+            head: point(8_000_000, 8_300_000),
+            target: point(11_000_000, 8_300_000),
+            layer: layers[0],
+            origin: None,
+            width_nm: 200_000,
+            posture: Posture::Diagonal,
+            flipped: false,
+            previous: Vec::new(),
+        };
+        let plan = session.plan_route(&query, &request, 1_024, &|| false).unwrap();
+        assert!(matches!(plan.outcome, Outcome::Blocked { .. }));
+        let back = Request { layer: *layers.last().unwrap(), ..request.clone() };
+        assert_eq!(session.plan_route(&query, &back, 1_024, &|| false).unwrap().outcome, Outcome::Reached);
+        let fixed = Request { fixed: vec![FixedCopper::Via { at: request.target, diameter_nm: 600_000 }], ..back };
+        let refusal = session.plan_route(&query, &fixed, 1_024, &|| false).unwrap_err();
+        assert!(refusal.to_string().contains("Track and via exclusion"), "{refusal}");
+    }
+
+    #[test]
+    fn footprint_pad_and_courtyard_restrictions_keep_their_distinct_scopes() {
+        use board::drc::Kind;
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+          (footprint "Original:H1" (layer "F.Cu") (at 6 6) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (fp_rect (start -1 -1) (end 1 1) (layer "F.CrtYd") (stroke (width 0.05) (type solid)))
+            (zone (net 0) (layer "F.Cu") (name "Crowding")
+              (keepout (tracks allowed) (vias allowed) (pads not_allowed) (copperpour allowed) (footprints not_allowed))
+              (polygon (pts (xy 4 4) (xy 8 4) (xy 8 8) (xy 4 8)))))
+          (footprint "Original:H2" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H2")
+            (fp_rect (start -3 -3) (end -1 -1) (layer "F.CrtYd") (stroke (width 0.05) (type solid))))
+          (footprint "Original:H3" (layer "F.Cu") (at 11 11) (attr board_only) (property "Reference" "H3")
+            (pad "1" smd circle (at -4.5 -5) (size 0.4 0.4) (layers "F.Cu")))
+          (footprint "Original:H4" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "H4")
+            (fp_rect (start -3 -3) (end -1 -1) (layer "B.CrtYd") (stroke (width 0.05) (type solid)))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Footprint placement rules").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("keepout restrictions left out")));
+        let mut session = crate::Session::default();
+        session.open_snapshot(imported.project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprints: BTreeMap<_, _> = view.footprints().map(|footprint| (footprint.reference, footprint.id)).collect();
+        let report = view.check_design(board::drc::Rules::default());
+        let items: BTreeSet<_> = report.violations.iter().filter(|v| v.kind == Kind::RuleArea).map(|v| v.items[1].clone()).collect();
+        assert_eq!(items, BTreeSet::from([format!("{}:1", footprints["H1"]), footprints["H2"].clone(), format!("{}:1", footprints["H3"])]));
+        let mut job = session.design_check_job(&serde_json::json!({"board":view.target.board})).unwrap();
+        while !job.step(1) {}
+        let incremental = job.take_report().unwrap();
+        assert_eq!(
+            report.violations.iter().filter(|v| v.kind == Kind::RuleArea).collect::<Vec<_>>(),
+            incremental.violations.iter().filter(|v| v.kind == Kind::RuleArea).collect::<Vec<_>>()
+        );
     }
 
     /// Refill an imported thermal zone after reopening its board with an enclosed cutout.

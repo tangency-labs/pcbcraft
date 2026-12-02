@@ -162,6 +162,12 @@ impl Motion {
                 return Ok(false);
             }
             let old = &query.objects()[i];
+            use crate::board::footprint_rule_area::Restriction;
+            if let Some(rule) = Restriction::for_copper(old.kind)
+                && query.authority().restricted_area(shape, &old.layers, rule)?.is_some()
+            {
+                return Ok(false);
+            }
             let probe = query
                 .probe_membership_excluding(shape, &old.layers, &old.intended_nets, |j| moved.contains_key(&j) || self.contours.contains_key(&j))?;
             let rules = probe.probe_rules.as_ref().map_or(baseline, |p| p.hard_values(baseline));

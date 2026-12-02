@@ -2,6 +2,7 @@
 //! contact/separation predicates; the exhaustive path is a reference for later spatial indexes.
 use super::{
     arc::geometry::ArcGeometry,
+    footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     pair_index::{PairStep, PairWalk},
     track::{Copper, Land, Via, islands, lands, with_pad_contacts},
@@ -49,6 +50,7 @@ pub struct Authority {
     clearance_nm: i64,
     rules: super::rules::Effective,
     class_rules: Option<Arc<super::class_rules::Context>>,
+    route_keepouts: Arc<OnceLock<Result<CopperKeepouts, String>>>,
 }
 
 impl Authority {
@@ -77,6 +79,22 @@ impl Authority {
     /// The captured board, for engine consumers that need more of the same snapshot than copper.
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
+    }
+    /// Prepare footprint routing restrictions once for each captured geometry authority.
+    fn route_keepouts(&self) -> Result<&CopperKeepouts, CommandError> {
+        self.route_keepouts
+            .get_or_init(|| self.view().ok_or_else(|| "The captured board is no longer available.".into()).and_then(CopperKeepouts::new))
+            .as_ref()
+            .map_err(|why| CommandError::Unavailable(why.clone()))
+    }
+    /// Return the first authored area the proposed copper would violate.
+    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+        self.route_keepouts()?
+            .matches(contour, layers, restriction, None)
+            .next()
+            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .transpose()
+            .map_err(CommandError::Unavailable)
     }
     /// Reject another session, reopen, Undo/Redo, authored edits or explicit pour changes.
     /// Rule overrides are immutable inputs: a different override requires a new query.
@@ -281,6 +299,7 @@ impl ClearanceQuery {
                 clearance_nm,
                 rules,
                 class_rules,
+                route_keepouts: Arc::new(OnceLock::new()),
             },
             geometry,
             trace_chains: std::sync::Mutex::new(super::track::chains::Cache::default()),
@@ -302,10 +321,12 @@ impl ClearanceQuery {
             revision: self.authority.revision,
             effective: self.authority.rules.clone(),
         };
-        Self::from_geometry(
+        let mut query = Self::from_geometry(
             &source,
             Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), fill_unknown_nodes: Vec::new(), index: OnceLock::new() }),
-        )
+        )?;
+        query.authority.route_keepouts = self.authority.route_keepouts.clone();
+        Ok(query)
     }
 
     /// Share immutable inputs with a topology continuation without retaining the

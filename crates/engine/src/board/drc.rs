@@ -11,6 +11,7 @@
 //! and solder mask checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
+    footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     track::Land,
     update::TerminalKey,
@@ -74,6 +75,7 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    RuleArea,
 }
 
 /// Intended membership participating in a short. `net` is snapshot-local accepted or logical
@@ -358,12 +360,39 @@ impl BoardView<'_> {
             }
         }
 
+        let keepouts = CopperKeepouts::new(self);
+        match &keepouts {
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Err(message) => Self::rule_area_error(message.clone(), &mut found),
+        }
         Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
-        self.check_courtyards(&mut found);
+        self.check_courtyards(keepouts.as_ref().ok(), &mut found);
 
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
         report
+    }
+
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
+        for item in items {
+            let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+                match hit {
+                    Ok((owner, name)) => found.push(Violation {
+                        kind: Kind::RuleArea,
+                        message: format!("Restricted copper overlaps {name}."),
+                        at: item.at,
+                        items: vec![owner.into(), item.name.clone()],
+                        nets: Vec::new(),
+                    }),
+                    Err(message) => Self::rule_area_error(message, found),
+                }
+            }
+        }
+    }
+
+    fn rule_area_error(message: String, found: &mut Findings) {
+        found.push(Violation { kind: Kind::UnsupportedGeometry, message, at: Point { x_nm: 0, y_nm: 0 }, items: Vec::new(), nets: Vec::new() });
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
@@ -656,9 +685,12 @@ impl BoardView<'_> {
     /// Report same-side footprints whose courtyard interiors overlap, through the checker shared
     /// with the resumable job. Touching courtyards pass; unsupported geometry is compared by its
     /// bounds and reported as conservative. Pairs follow placement order.
-    fn check_courtyards(self, found: &mut Findings) {
+    fn check_courtyards(self, keepouts: Option<&CopperKeepouts>, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
         for (i, a) in courtyards.iter().enumerate() {
+            if let Some(keepouts) = keepouts {
+                a.check_rule_areas(self, keepouts, found);
+            }
             for b in &courtyards[i + 1..] {
                 if let Some(violation) = a.overlap(b) {
                     found.push(violation);

@@ -135,7 +135,7 @@ fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
 }
 
 /// Test the actual copper boundary, including a circular track's authored end cap.
-fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
+pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
     if let Some(arc) = contour.arc_geometry() {
         return arcs::intersects(island, arc, margin);
     }
@@ -397,7 +397,9 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
-    let footprint_keepouts = super::footprint_rule_area::placed(view)?;
+    use super::footprint_rule_area::Restriction;
+    let footprint_keepouts: Vec<_> =
+        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();

@@ -23,7 +23,7 @@ pub struct RuleArea {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Vec<Point>>,
     pub layers: Vec<CopperSelector>,
-    pub disallow: [Restriction; 1],
+    pub disallow: Vec<Restriction>,
 }
 
 impl RuleArea {
@@ -34,10 +34,14 @@ impl RuleArea {
 }
 
 /// Copper exclusion evaluated by the native zone geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Restriction {
     Pours,
+    Tracks,
+    Vias,
+    Pads,
+    Footprints,
 }
 
 pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
@@ -52,6 +56,8 @@ pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
                 .name
                 .as_ref()
                 .is_some_and(|name| name.trim() != name || name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control))
+            || area.disallow.is_empty()
+            || area.disallow.iter().collect::<BTreeSet<_>>().len() != area.disallow.len()
             || area.layers.is_empty()
             || area.layers.len() > 64
             || area.layers.iter().copied().collect::<BTreeSet<_>>().len() != area.layers.len()
@@ -124,7 +130,7 @@ pub(super) fn validate_topology_change(
 }
 
 /// Resolve each footprint's own exclusions on the board where it is placed.
-pub(super) fn placed(view: BoardView<'_>) -> Result<Vec<PourKeepout>, String> {
+pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) -> Result<Vec<PlacedArea>, String> {
     let board = &view.project().board;
     if !board.definitions.values().any(|definition| !definition.rule_areas.is_empty()) {
         return Ok(Vec::new());
@@ -134,7 +140,7 @@ pub(super) fn placed(view: BoardView<'_>) -> Result<Vec<PourKeepout>, String> {
     let mut vertices = 0;
     for footprint in board.footprints() {
         let Some(definition) = board.definition_for(footprint) else { continue };
-        for area in &definition.rule_areas {
+        for area in definition.rule_areas.iter().filter(|area| includes(area)) {
             vertices += point_count(area);
             if vertices > zones::MAX_TOTAL_POINTS {
                 return Err("Placed footprint rule areas exceed the board keepout geometry limit.".into());
@@ -147,8 +153,94 @@ pub(super) fn placed(view: BoardView<'_>) -> Result<Vec<PourKeepout>, String> {
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| format!("{name} requires a compatible copper stackup."))?;
             let project = |ring: &[Point]| ring.iter().copied().map(|point| footprint.point(point)).collect();
-            result.push(PourKeepout { name, layers, points: project(&area.boundary), holes: area.holes.iter().map(|ring| project(ring)).collect() });
+            result.push(PlacedArea {
+                owner: format!("footprint-{}", footprint.id),
+                disallow: area.disallow.clone(),
+                area: PourKeepout { name, layers, points: project(&area.boundary), holes: area.holes.iter().map(|ring| project(ring)).collect() },
+            });
         }
     }
     Ok(result)
+}
+
+pub(super) struct PlacedArea {
+    pub area: PourKeepout,
+    pub owner: String,
+    disallow: Vec<Restriction>,
+}
+
+/// Prebuild only the non-pour areas needed by the design checker or a route search.
+#[derive(Debug)]
+pub(super) struct CopperKeepouts(Vec<CopperKeepout>);
+
+#[derive(Debug)]
+struct CopperKeepout {
+    owner: String,
+    name: String,
+    layers: Vec<uuid::Uuid>,
+    disallow: Vec<Restriction>,
+    region: pcbcraft_geometry::planar::Regions,
+    bounds: [f64; 4],
+}
+
+impl CopperKeepouts {
+    pub(super) fn new(view: BoardView<'_>) -> Result<Self, String> {
+        let areas = placed(view, |area| area.disallow.iter().any(|rule| *rule != Restriction::Pours))?;
+        let mut parsed = Vec::with_capacity(areas.len());
+        for placed in areas {
+            let area = placed.area;
+            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
+            parsed.push(CopperKeepout { owner: placed.owner, name: area.name, layers: area.layers, disallow: placed.disallow, region, bounds });
+        }
+        Ok(Self(parsed))
+    }
+
+    pub(super) fn has(&self, restriction: Restriction) -> bool {
+        self.0.iter().any(|area| area.disallow.contains(&restriction))
+    }
+
+    /// Return all physically intersected restricted areas on the specified layers.
+    pub(super) fn matches<'area, 'probe>(
+        &'area self,
+        contour: &'probe super::geometry::Contour,
+        layers: &'probe [uuid::Uuid],
+        restriction: Restriction,
+        exclude_owner: Option<&'probe str>,
+    ) -> impl Iterator<Item = Result<(&'area str, &'area str), String>> + 'probe
+    where
+        'area: 'probe,
+    {
+        let bounds = self.0.first().map(|_| contour.bounds());
+        self.0.iter().filter_map(move |area| {
+            let [sx, sy, ex, ey] = bounds?;
+            let [ax, ay, bx, by] = area.bounds;
+            if ex < ax
+                || sx > bx
+                || ey < ay
+                || sy > by
+                || !area.disallow.contains(&restriction)
+                || exclude_owner == Some(area.owner.as_str())
+                || !area.layers.iter().any(|layer| layers.contains(layer))
+            {
+                return None;
+            }
+            match super::fill::intersects_copper(&area.region, contour, 0) {
+                Ok(true) => Some(Ok((area.owner.as_str(), area.name.as_str()))),
+                Ok(false) => None,
+                Err(error) => Some(Err(format!("{}: {error}", area.name))),
+            }
+        })
+    }
+}
+
+impl Restriction {
+    pub(super) fn for_copper(kind: super::clearance::ObjectKind) -> Option<Self> {
+        match kind {
+            super::clearance::ObjectKind::Track => Some(Self::Tracks),
+            super::clearance::ObjectKind::Via => Some(Self::Vias),
+            super::clearance::ObjectKind::Pad => Some(Self::Pads),
+            _ => None,
+        }
+    }
 }

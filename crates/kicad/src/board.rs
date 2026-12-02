@@ -426,7 +426,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             continue;
         }
         let label = format!("footprint {reference:?} rule area {}", index + 1);
-        match zones::read_keepout(item, label.clone()) {
+        match zones::read_footprint_keepout(item, label.clone()) {
             Ok(area) => pour_keepouts.push(area),
             Err(why) => notes.add(&format!("{label}: {why}; area left out")),
         }
