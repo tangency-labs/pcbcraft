@@ -432,7 +432,7 @@ mod tests {
         let curves = solidcore_convert::loop2(&square)
             .segs
             .iter()
-            .map(|segment| profile::curve_on_frame(&mut kernel, &frame, 0., segment))
+            .map(|segment| profile::curve_on_frame(&kernel, &frame, 0., segment))
             .collect::<Result<Vec<_>>>()
             .unwrap();
         let mut square_body = create_planar_faces(&mut kernel, &curves).unwrap();

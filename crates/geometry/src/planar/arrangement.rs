@@ -274,6 +274,7 @@ pub(super) fn union(inputs: &[Regions]) -> Option<Regions> {
     guard("analytic batch union", || Ok(many(first, &inputs.collect::<Vec<_>>(), Operation::Union))).ok().flatten()
 }
 
+/// Overlay supported boundaries within the work budget, returning refusal on ambiguity.
 fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
     let stock_bounds = stock.bounds_nm().map(|b| b.map(|value| value / 1e6));
     if cuts.len() > MAX_LOOPS {
@@ -328,7 +329,7 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
     for operand in &mut operands {
         for boundary in &mut operand.boundaries {
             for (cuts, &segment) in boundary.cuts.iter_mut().zip(&boundary.segments) {
-                cuts.order(segment);
+                cuts.order(segment)?;
             }
         }
     }
@@ -338,8 +339,10 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
         let boundary = &operands[source].boundaries[boundary];
         let classify = |point, shared: &[SharedSpan], work: &mut usize| many_direction(source, point, shared, &operands, &operand_index, op, work);
         if boundary.cuts.iter().all(|cuts| cuts.parameters.is_empty()) {
-            if let Some(reverse) = classify(at(boundary.segments[0], 0.5), &[], &mut work)? {
-                pieces.extend(boundary.segments.iter().map(|&segment| slice(segment, 0.0, 1.0, reverse)));
+            if let Some(reverse) = classify(at(boundary.segments[0], 0.5)?, &[], &mut work)? {
+                for &segment in &boundary.segments {
+                    pieces.push(slice(segment, 0.0, 1.0, reverse)?);
+                }
             }
         } else {
             for (&segment, cuts) in boundary.segments.iter().zip(&boundary.cuts) {
@@ -350,14 +353,14 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
                     let middle = (lo + hi) * 0.5;
                     spend(&mut work, cuts.shared.len())?;
                     let shared = cuts.shared.iter().filter(|span| span.lo < middle && middle < span.hi).copied().collect::<Vec<_>>();
-                    let decision = match classify(at(segment, middle), shared.as_slice(), &mut work) {
+                    let decision = match classify(at(segment, middle)?, shared.as_slice(), &mut work) {
                         Some(decision) => decision,
                         None => {
                             // A containment ray grazing a vertex can be indeterminate.
                             // The intersection events establish constant membership on this
                             // span. Require agreement of two other interior witnesses.
-                            let left = classify(at(segment, lo + (hi - lo) * 0.25), shared.as_slice(), &mut work)?;
-                            let right = classify(at(segment, lo + (hi - lo) * 0.75), shared.as_slice(), &mut work)?;
+                            let left = classify(at(segment, lo + (hi - lo) * 0.25)?, shared.as_slice(), &mut work)?;
+                            let right = classify(at(segment, lo + (hi - lo) * 0.75)?, shared.as_slice(), &mut work)?;
                             if left != right {
                                 return None;
                             }
@@ -365,10 +368,10 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
                         }
                     };
                     if let Some(reverse) = decision {
-                        if distance(at(segment, lo), at(segment, hi)) <= TOLERANCE_MM {
+                        if distance(at(segment, lo)?, at(segment, hi)?) <= TOLERANCE_MM {
                             return None;
                         }
-                        pieces.push(slice(segment, lo, hi, reverse));
+                        pieces.push(slice(segment, lo, hi, reverse)?);
                     }
                 }
             }
@@ -483,7 +486,7 @@ fn intersect_false_line_overlap(first: Seg2, second: Seg2) -> Option<Option<(f64
     if t < -JOIN_MM / lu || t > 1.0 + JOIN_MM / lu || s < -JOIN_MM / lv || s > 1.0 + JOIN_MM / lv {
         return Some(None);
     }
-    (distance(at(first, t), at(second, s)) <= JOIN_MM).then_some(Some((t.clamp(0.0, 1.0), s.clamp(0.0, 1.0))))
+    (distance(a + u * t, c + v * s) <= JOIN_MM).then_some(Some((t.clamp(0.0, 1.0), s.clamp(0.0, 1.0))))
 }
 
 fn spend(work: &mut usize, amount: usize) -> Option<()> {
@@ -495,20 +498,22 @@ fn distance(a: Vec2, b: Vec2) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
-fn at(seg: Seg2, t: f64) -> Vec2 {
-    match seg {
+/// Evaluate a supported analytic segment, propagating refusal for other curves.
+fn at(seg: Seg2, t: f64) -> Option<Vec2> {
+    Some(match seg {
         Seg2::Line { a, b } => a + (b - a) * t,
         Seg2::Arc { center, radius, start, sweep } => {
             let angle = start + sweep * t;
             center + Vec2::new(angle.cos(), angle.sin()) * radius
         }
-        _ => unreachable!("overlay only accepts lines and circular arcs"),
-    }
+        _ => return None,
+    })
 }
 
+/// Locate a point within the join tolerance of a supported segment.
 fn parameter(seg: Seg2, point: Vec2) -> Option<f64> {
     for t in [0.0, 1.0] {
-        if distance(at(seg, t), point) <= JOIN_MM {
+        if distance(at(seg, t)?, point) <= JOIN_MM {
             return Some(t);
         }
     }
@@ -524,7 +529,7 @@ fn parameter(seg: Seg2, point: Vec2) -> Option<f64> {
         }
         _ => return None,
     };
-    ((0.0..1.0).contains(&t) && distance(at(seg, t), point) <= JOIN_MM).then_some(t)
+    ((0.0..1.0).contains(&t) && distance(at(seg, t)?, point) <= JOIN_MM).then_some(t)
 }
 
 impl SegmentCuts {
@@ -533,22 +538,30 @@ impl SegmentCuts {
         self.shared.push(SharedSpan { lo: a.min(b), hi: a.max(b), same_direction, other });
     }
 
-    fn order(&mut self, segment: Seg2) {
+    /// Order and merge duplicate intersection events, refusing unsupported segments.
+    fn order(&mut self, segment: Seg2) -> Option<()> {
         if !self.parameters.is_empty() {
             self.parameters.extend([0.0, 1.0]);
             self.parameters.sort_unstable_by(f64::total_cmp);
-            self.parameters.dedup_by(|a, b| {
-                let p = at(segment, *a);
-                let q = at(segment, *b);
-                // Intersections from different operand pairs can report the same
-                // event at slightly different floating-point positions.
+            let mut retained = 1;
+            let mut q = at(segment, self.parameters[0])?;
+            // Intersections from different operand pairs can report the same
+            // event at slightly different floating-point positions.
+            for i in 1..self.parameters.len() {
+                let t = self.parameters[i];
+                let p = at(segment, t)?;
                 let roundoff = 64.0 * f64::EPSILON * p.x.abs().max(p.y.abs()).max(q.x.abs()).max(q.y.abs()).max(1.0);
-                distance(p, q) <= roundoff.max(JOIN_MM / 16.0)
-            });
-            if let Some(last) = self.parameters.last_mut() {
-                *last = 1.0;
+                if distance(p, q) <= roundoff.max(JOIN_MM / 16.0) {
+                    continue;
+                }
+                self.parameters[retained] = t;
+                retained += 1;
+                q = p;
             }
+            self.parameters.truncate(retained);
+            self.parameters[retained - 1] = 1.0;
         }
+        Some(())
     }
 }
 
@@ -567,29 +580,31 @@ fn same_support(first: Seg2, second: Seg2) -> bool {
     }
 }
 
-fn slice(segment: Seg2, lo: f64, hi: f64, reverse: bool) -> Seg2 {
+/// Retain the original line or circle support when extracting a directed span.
+fn slice(segment: Seg2, lo: f64, hi: f64, reverse: bool) -> Option<Seg2> {
     let (lo, hi) = if reverse { (hi, lo) } else { (lo, hi) };
-    match segment {
-        Seg2::Line { .. } => Seg2::Line { a: at(segment, lo), b: at(segment, hi) },
+    Some(match segment {
+        Seg2::Line { a, b } => Seg2::Line { a: a + (b - a) * lo, b: a + (b - a) * hi },
         Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep * lo, sweep: sweep * (hi - lo) },
-        _ => unreachable!("overlay only accepts lines and circular arcs"),
-    }
+        _ => return None,
+    })
 }
 
 fn cell(p: Vec2) -> (i64, i64) {
     ((p.x / JOIN_MM).floor() as i64, (p.y / JOIN_MM).floor() as i64)
 }
 
+/// Join supported pieces into closed loops when each join has a unique continuation.
 fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
     let mut starts = BTreeMap::new();
     for (i, &piece) in pieces.iter().enumerate() {
-        let p = at(piece, 0.0);
+        let p = at(piece, 0.0)?;
         starts.entry(cell(p)).or_insert_with(Vec::new).push((p, i));
     }
     let mut incoming = vec![false; pieces.len()];
     let mut outgoing = Vec::with_capacity(pieces.len());
     for &piece in &pieces {
-        let end = at(piece, 1.0);
+        let end = at(piece, 1.0)?;
         let (x, y) = cell(end);
         let mut next = None;
         for dx in -1..=1 {
