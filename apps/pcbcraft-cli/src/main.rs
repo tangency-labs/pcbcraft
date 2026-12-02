@@ -213,13 +213,13 @@ fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcb
 /// changing the archive or adding files to the input's split project folder.
 fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32; 2], output: &Path) -> Result<(), String> {
     pcbcraft_board_3d::render::check_size(size).map_err(|error| error.to_string())?;
-    let (opened, folder_root) =
-        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
-    if !output.file_name().is_some_and(pcbcraft_storage::ordinary_filename) {
+    if pcbcraft_storage::output_filename(output).is_none() {
         return Err("snapshot output must have an ordinary filename".to_owned());
     }
+    let (opened, folder_root) =
+        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
     let destination = folder_root
-        .as_deref()
+        .as_ref()
         .map(|root| pcbcraft_storage::ExternalOutput::bind(output, root))
         .transpose()
         .map_err(|error| format!("could not select {}: {error}", output.display()))?;
@@ -282,15 +282,14 @@ mod tests {
         }
     }
 
-    /// An extracted Windows leaf may have different path semantics when parsed on its own.
+    /// Directory and stream syntax must not become ordinary output filenames on Windows.
     #[cfg(windows)]
     #[test]
     fn snapshot_filename_requires_a_single_windows_file_component() {
-        use pcbcraft_storage::ordinary_filename;
-        use std::ffi::OsStr;
-        assert!(ordinary_filename(OsStr::new("board.png")));
-        for name in ["C:board.png", "board.png:metadata", r"nested\board.png", ".."] {
-            assert!(!ordinary_filename(OsStr::new(name)), "{name}");
+        use pcbcraft_storage::output_filename;
+        assert_eq!(output_filename(Path::new(r"nested\board.png")), Some("board.png".as_ref()));
+        for name in ["C:board.png", "board.png:metadata", r"nested\board.png\", ".."] {
+            assert!(output_filename(Path::new(name)).is_none(), "{name}");
         }
     }
 

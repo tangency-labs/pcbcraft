@@ -45,9 +45,16 @@ pcbcraft-cli snapshot board.pc iso iso.png --size 800x600
 
 `snapshot` opens the project as a preview, without a lock, and writes an 8-bit
 RGBA PNG to a new file. It refuses an existing output path without changing it.
+Give a filename, not a directory path ending in a separator or `/.`.
 For a split project, choose a destination outside the project folder even when
-opening it through its `project.json` entry point. Each side may be 1 to 4096
-pixels; the default is 800 × 600.
+opening it through its `project.json` entry point. Snapshot retains the folder
+it read and checks the selected destination against that identity again before
+creating the PNG. Windows pins the destination ancestors. On Unix it checks
+the ancestry of the open destination directory, then creates the file relative
+to that directory. Unix does not lock directory topology: use a destination
+whose ancestry is not being rearranged concurrently and which is not a mount
+alias of an input subdirectory. Each side may be 1 to 4096 pixels; the default
+is 800 × 600.
 
 The committed goldens in `crates/board-3d/tests/snapshots/` are 240 × 160
 snapshots of a command-built fixture. A snapshot matches its golden when no

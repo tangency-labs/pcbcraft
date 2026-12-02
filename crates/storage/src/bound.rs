@@ -330,6 +330,21 @@ impl Directory {
     }
 }
 
+/// The directory retained by a split preview, also used to confirm its decoded payloads.
+#[derive(Debug)]
+pub struct PreviewFolder(pub(super) Directory);
+
+impl PreviewFolder {
+    /// Windows uses paths for child opens, so keep every ancestor pinned during bound reads.
+    pub(super) fn open(resolved: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let root = ExternalOutput::walk(resolved, None)?;
+        #[cfg(not(windows))]
+        let root = Directory::open(resolved)?;
+        Ok(Self(root))
+    }
+}
+
 /// A new output selected outside a split project. Retain the directory, not just its spelling,
 /// while the caller prepares the output bytes.
 #[derive(Debug)]
@@ -343,25 +358,24 @@ pub struct ExternalOutput {
 impl ExternalOutput {
     /// Resolve existing aliases once, walk the resolved components without following new links,
     /// and refuse the project directory (by identity) anywhere on that walk.
-    pub fn bind(output: &Path, project_folder: &Path) -> io::Result<Self> {
-        let name = output
-            .file_name()
-            .filter(|name| ordinary_filename(name))
-            .ok_or_else(|| io::Error::other("snapshot output must have an ordinary filename"))?;
+    pub fn bind(output: &Path, project_folder: &PreviewFolder) -> io::Result<Self> {
+        let name = output_filename(output).ok_or_else(|| io::Error::other("snapshot output must have an ordinary filename"))?;
         let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let resolved = std::fs::canonicalize(parent)?;
-        let excluded = Directory::open(&std::fs::canonicalize(project_folder)?)?;
-        let parent = Self::walk(&resolved, &excluded)?;
+        let excluded = project_folder.0.clone();
+        let parent = Self::walk(&resolved, Some(&excluded))?;
         Ok(Self { parent, resolved, name: name.to_owned(), excluded })
     }
 
-    fn walk(resolved: &Path, excluded: &Directory) -> io::Result<Directory> {
-        let excluded = excluded.identity()?;
+    fn walk(resolved: &Path, excluded: Option<&Directory>) -> io::Result<Directory> {
+        let excluded = excluded.map(Directory::identity).transpose()?;
         let mut chain: Vec<_> = resolved.ancestors().collect();
         let root = chain.pop().ok_or_else(|| io::Error::other("Missing filesystem root"))?;
         let mut directory = Directory::open_with(root, false)?;
         loop {
-            if directory.identity()? == excluded {
+            if let Some(excluded) = &excluded
+                && &directory.identity()? == excluded
+            {
                 return Err(io::Error::other("snapshot output must be outside the input project folder"));
             }
             let Some(path) = chain.pop() else { return Ok(directory) };
@@ -371,19 +385,53 @@ impl ExternalOutput {
         }
     }
 
+    /// Check upwards from the held destination, independently of the walk down its spelling.
+    /// Bound the walk by the selected path depth and fail closed if a move makes it deeper.
+    #[cfg(unix)]
+    fn check_parent_chain(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |file: &File| -> io::Result<_> {
+            let metadata = file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let excluded = identity(&self.excluded.file)?;
+        let mut directory = self.parent.file.try_clone()?;
+        for _ in self.resolved.ancestors() {
+            let here = identity(&directory)?;
+            if here == excluded {
+                return Err(io::Error::other("snapshot output must be outside the input project folder"));
+            }
+            let up = File::from(rustix::fs::openat(&directory, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+            if identity(&up)? == here {
+                return Ok(());
+            }
+            directory = up;
+        }
+        Err(io::Error::other("snapshot output ancestry changed"))
+    }
+
     /// Verify the directory selection is still current, then create through the bound parent.
     /// On Unix creation uses openat; on Windows the handles pin the whole ancestor chain.
     pub fn create_new(self) -> io::Result<File> {
-        let current = Self::walk(&self.resolved, &self.excluded)?;
+        let current = Self::walk(&self.resolved, Some(&self.excluded))?;
         if current.identity()? != self.parent.identity()? {
             return Err(io::Error::other("snapshot output directory changed"));
         }
+        #[cfg(unix)]
+        self.check_parent_chain()?;
         self.parent.create_component(&self.name)
     }
 }
 
+/// Accept a literal filename at the end of the supplied path. `file_name` alone normalizes
+/// directory syntax such as `image.png/` and `image.png/.` before returning a leaf.
+pub fn output_filename(output: &Path) -> Option<&OsStr> {
+    let last = output.as_os_str().as_encoded_bytes().rsplit(|&b| b == b'/' || (cfg!(windows) && b == b'\\')).next()?;
+    output.file_name().filter(|name| name.as_encoded_bytes() == last && ordinary_filename(name))
+}
+
 /// Reject an extracted filename that gains a prefix, stream, or other path syntax on its own.
-pub fn ordinary_filename(name: &OsStr) -> bool {
+fn ordinary_filename(name: &OsStr) -> bool {
     let mut parts = Path::new(name).components();
     matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
         && parts.next().is_none()

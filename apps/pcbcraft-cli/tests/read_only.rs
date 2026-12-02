@@ -108,7 +108,21 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
     let selected = dir.path().join("exports");
     let moved = dir.path().join("moved-exports");
     fs::create_dir(&selected)?;
-    let bound = pcbcraft_storage::ExternalOutput::bind(&selected.join("frame.png"), &folder)?;
+    let (_, source) = pcbcraft_storage::preview_with_folder_root(&folder)?;
+    let source = source.ok_or("split preview did not retain its folder")?;
+    #[cfg(unix)]
+    {
+        let renamed = dir.path().join("renamed-project");
+        fs::rename(&folder, &renamed)?;
+        fs::create_dir(&folder)?;
+        assert!(pcbcraft_storage::ExternalOutput::bind(&renamed.join("sheets/frame.png"), &source).is_err());
+        assert_eq!(inventory(&renamed)?, split_before);
+        fs::remove_dir(&folder)?;
+        fs::rename(&renamed, &folder)?;
+    }
+    #[cfg(windows)]
+    assert!(fs::rename(&folder, dir.path().join("renamed-project")).is_err());
+    let bound = pcbcraft_storage::ExternalOutput::bind(&selected.join("frame.png"), &source)?;
     #[cfg(unix)]
     {
         fs::rename(&selected, &moved)?;
@@ -128,6 +142,14 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
         Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(source).arg(view).arg(destination).args(["--size", size]).output()
     };
     let run = |source: &Path, destination: &Path| run_view(source, "top", destination, "64x48");
+    for input in [&archive, &folder] {
+        for spelling in ["not-a-file.png/", "not-a-file.png/."] {
+            let reply = run(input, &dir.path().join(spelling))?;
+            assert!(!reply.status.success());
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("ordinary filename"));
+            assert!(!dir.path().join("not-a-file.png").try_exists()?);
+        }
+    }
     let png_matches = |source: &Path, view: &str, output: &Path, expected: &Image| -> Result<Image, Box<dyn std::error::Error>> {
         let reply = run_view(source, view, output, "64x48")?;
         assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));

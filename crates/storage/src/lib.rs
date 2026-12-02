@@ -11,7 +11,7 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, ordinary_filename};
+pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
 mod folder;
 pub mod layout;
@@ -78,29 +78,33 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    let (project, _) = read_project_with(path, load)?;
+    let (project, _) = read_project_with(path, |root| Ok((load(root)?, ())))?;
     pcbcraft_engine::persistence::prepare_opened(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
-    preview_with_folder_root(path).map(|(project, _)| project)
+    let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
+    pcbcraft_engine::persistence::prepare_opened(project)
 }
 
 /// Preview a project and return the folder the storage reader used, if it was a split project.
 /// Packed archives do not have a folder root, even if the archive is named `project.pc`.
-pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
-    let (project, folder_root) = read_project_with(path, folder::preview)?;
+pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
     Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
 /// Detect the native layout and decode its bounded documents, using the caller's folder I/O policy.
-fn read_project_with(
+fn read_project_with<T>(
     path: &Path,
-    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
-) -> Result<(Arc<Project>, Option<PathBuf>), String> {
-    let split = |root: PathBuf| decode_documents(&folder(&root)?).map(|project| (project, Some(root)));
+    folder: impl Fn(&Path) -> Result<(pcbcraft_engine::persistence::Documents, T), String>,
+) -> Result<(Arc<Project>, Option<T>), String> {
+    let split = |root: PathBuf| {
+        let (documents, binding) = folder(&root)?;
+        decode_documents(&documents).map(|project| (project, Some(binding)))
+    };
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Canonical so the desktop and CLI agree on one path, then plain where Windows reads it the
