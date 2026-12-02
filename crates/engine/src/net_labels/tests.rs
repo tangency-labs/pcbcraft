@@ -120,6 +120,26 @@ fn wire_contacts_and_moving_pins_rebuild_named_connectivity() {
     assert_eq!(s.project().unwrap().connectivity().nets.len(), n - 1);
 }
 
+/// Differently named markers at one empty coordinate stay separate until a route touches both.
+#[test]
+fn coincident_markers_require_a_physical_contact() {
+    let mut s = session();
+    for name in ["A", "B"] {
+        apply(&mut s, ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":0}));
+    }
+    let together = |p: &Project| {
+        let ends = p.net_labels().iter().map(|l| WireEndpoint::NetLabel(l.id)).collect::<Vec<_>>();
+        for graph in [p.electrical_connectivity(), p.sheet_local_named_connectivity()] {
+            let a = graph.net_index_for_endpoint(ends[0]).unwrap();
+            let b = graph.net_index_for_endpoint(ends[1]).unwrap();
+            assert_eq!(a == b, !p.wires().is_empty());
+        }
+    };
+    together(s.project().unwrap());
+    apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":-5*G,"y_nm":0},"to":{"x_nm":5*G,"y_nm":0},"bends":[]}));
+    together(s.project().unwrap());
+}
+
 /// Adding a named anchor updates the watermark and the owning sheet. Other documents
 /// stay byte-identical, and the current format round-trips in folders and archives.
 #[test]

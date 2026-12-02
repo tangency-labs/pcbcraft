@@ -150,7 +150,9 @@ of `schematic.run_erc` using the default table:
   never enumerate pin pairs.
 - **Whole-project pin pairs and sheet-side interfaces:** `pin x pin` cells are
   evaluated on whole-project electrical nets (deduplicating logical terminals
-  drawn across multiple units of a part). `pin x interface` and
+  drawn across multiple units of a part). Each terminal uses the name and
+  electrical type of its selected pin function, or its primary function if no
+  alternate is selected. `pin x interface` and
   `interface x interface` cells use only connectivity on their own sheet
   (`from_sheet_pin` on parent sheets, `from_hierarchical_label` on child
   sheets). A remote-only join does not combine separate local groups.

@@ -199,6 +199,7 @@ impl Project {
         // Sheet-local pins and hierarchical interfaces, populated only for sheets with hierarchy.
         let mut sheet_nets: BTreeMap<(Uuid, usize), SheetNetData> = BTreeMap::new();
 
+        let mut pin_indices: BTreeMap<u64, BTreeMap<&str, usize>> = BTreeMap::new();
         for sheet in self.sheets() {
             let sheet_target = sheet.target;
             let Some(view) = self.for_sheet(sheet_target) else {
@@ -215,7 +216,10 @@ impl Project {
                     let Some(net_index) = electrical.net_index_for(terminal) else {
                         continue;
                     };
-                    let Some(pin_index) = part.definition.pin_index(terminal.number()) else {
+                    let indices = pin_indices
+                        .entry(symbol.component)
+                        .or_insert_with(|| part.definition.pins().iter().enumerate().map(|(index, pin)| (pin.number.as_str(), index)).collect());
+                    let Some(&pin_index) = indices.get(terminal.number()) else {
                         continue;
                     };
                     let appearance = Appearance { sheet: sheet_target, symbol: symbol.id(), at };
@@ -391,13 +395,14 @@ impl Project {
     fn pin_member(&self, part_ordinal: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
         let part = self.components.get(&part_ordinal)?;
         let pin = part.definition.pins().get(pin_index)?;
+        let (name, electrical_type) = self.effective_pin(part, pin);
         Some(Member {
-            kind: ConnectionKind::Pin(pin.electrical_type),
+            kind: ConnectionKind::Pin(electrical_type),
             endpoint: Endpoint::Pin {
                 part: part.id(),
                 reference: part.reference().to_owned(),
                 terminal: pin.number.clone(),
-                name: pin.name.clone(),
+                name: name.map(str::to_owned),
                 appearances,
             },
         })
