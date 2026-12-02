@@ -1060,6 +1060,55 @@ mod command {
             assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
         }
 
+        /// A tap landing within half a width of an arc's end still splits at the
+        /// junction: the sub-arc beyond it carries no current. Endpoint absorption
+        /// within the width would inflate the drop by the leftover sliver.
+        #[test]
+        fn a_tap_within_half_a_width_of_an_arcs_end_still_splits() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000005),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // The tap lands 50 µm of arc before the end: within the half-width
+            // endpoint absorption of the old rule, but a real split.
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let sliver = 50_000_f64;
+            let angle = -(sliver / radius);
+            let landing = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,landing],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            let swept_before_split = std::f64::consts::PI * radius - sliver;
+            let expected = 0.5 * (ohms(swept_before_split) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-6, "drop was {drop}, expected {expected}");
+        }
+
         /// A comb of one thousand teeth splits the spine at every contact and the
         /// shared listing budget reports the totals with the omitted remainder.
         #[test]

@@ -185,10 +185,20 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
     }
     if member_items.len() > MAX_NET_COPPER {
+        // Pad membership survives the cap — the request's pads are still on the
+        // net — so the cap refusal is reported instead of a pad lookup failure.
+        let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
+        let mut pads = BTreeMap::new();
+        for &index in &member_items {
+            let item = &geometry.items[index];
+            if item.kind == ObjectKind::Pad {
+                pads.insert(item.name.clone(), builder.node(NodeKey::Pad(item.name.clone())));
+            }
+        }
         return Ok(RoutedGraph {
-            node_count: 0,
+            node_count: builder.parent.len(),
             edges: Vec::new(),
-            pads: BTreeMap::new(),
+            pads,
             refusals: vec![format!("the net has more than {MAX_NET_COPPER} copper objects for this analysis")],
             reasons: Vec::new(),
         });
@@ -473,22 +483,80 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
 /// the exact circle; genuine width-only overlaps sit further out.
 const CENTERLINE_MEET_NM: f64 = 25.;
 
-/// The junction point of one overlapping pair, exact where centerlines meet.
+/// The closest pair of points on two core segments, as float coordinates: the
+/// intersection when the centerlines meet, otherwise each segment's nearest
+/// point, with the distance between them.
+fn core_pair(a: (Point, Point), b: (Point, Point)) -> ((f64, f64), (f64, f64), f64) {
+    let project = |point: Point, (start, end): (Point, Point)| -> (f64, f64) {
+        let (dx, dy) = (end.x_nm - start.x_nm, end.y_nm - start.y_nm);
+        let length_squared = (i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64;
+        let along = if length_squared == 0. {
+            0.
+        } else {
+            (((point.x_nm - start.x_nm) as f64 * dx as f64 + (point.y_nm - start.y_nm) as f64 * dy as f64) / length_squared).clamp(0., 1.)
+        };
+        (start.x_nm as f64 + along * dx as f64, start.y_nm as f64 + along * dy as f64)
+    };
+    // Centerline intersection: crossing, touching and collinear overlaps meet.
+    let (ax, ay) = (a.0.x_nm as f64, a.0.y_nm as f64);
+    let (bx, by) = (a.1.x_nm as f64, a.1.y_nm as f64);
+    let (cx, cy) = (b.0.x_nm as f64, b.0.y_nm as f64);
+    let (dx, dy) = (b.1.x_nm as f64, b.1.y_nm as f64);
+    let (rx, ry) = (bx - ax, by - ay);
+    let (sx, sy) = (dx - cx, dy - cy);
+    let denominator = rx * sy - ry * sx;
+    if denominator.abs() > 0. {
+        let t = ((cx - ax) * sy - (cy - ay) * sx) / denominator;
+        let u = ((cx - ax) * ry - (cy - ay) * rx) / denominator;
+        if (0. ..=1.).contains(&t) && (0. ..=1.).contains(&u) {
+            let meet = (ax + t * rx, ay + t * ry);
+            return (meet, meet, 0.);
+        }
+    }
+    // Otherwise the closest of the endpoint projections decides.
+    let float = |point: Point| (point.x_nm as f64, point.y_nm as f64);
+    [(float(a.0), project(a.0, b)), (float(a.1), project(a.1, b)), (project(b.0, a), float(b.0)), (project(b.1, a), float(b.1))]
+        .into_iter()
+        .map(|(on_a, on_b)| (on_a, on_b, (on_a.0 - on_b.0).hypot(on_a.1 - on_b.1)))
+        .min_by(|left, right| left.2.total_cmp(&right.2))
+        .unwrap_or(((ax, ay), (cx, cy), f64::INFINITY))
+}
+
+/// The junction of one overlapping pair on each item's own core, with the gap
+/// between the two cores.
 ///
-/// Straight and land pairs use the contour machinery's shared core point, which is
-/// the exact intersection for crossing or touching centerlines. A pair involving
-/// an arc projects the other item's core witnesses onto the arc by angle, clamped
-/// to the sweep, keeping the closest projection; the returned witness gap tells a
-/// centerline meet (about zero) from a width-only overlap.
+/// Straight pairs use the closest core-segment pair: the exact intersection when
+/// the centerlines meet, and each segment's own nearest point for a width-only
+/// overlap — the DRC display helper's boundary shift is never consulted. A pair
+/// involving an arc projects the other item's core witnesses onto the arc by
+/// angle, clamped to the sweep: the arc's junction is that projection and the
+/// other item's is its own witness, with the witness gap between them.
 fn junction(
     left: &crate::board::clearance::Object,
     right: &crate::board::clearance::Object,
     tracks: &BTreeMap<Uuid, &Track>,
     arcs: &BTreeMap<Uuid, &ArcTrack>,
-) -> (Point, f64) {
+) -> ((Point, Point), f64) {
     let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
+    if left_arc.is_none() && right_arc.is_none() {
+        let straight = |item: &crate::board::clearance::Object| -> Option<(Point, Point)> {
+            let id = item.name.parse::<Uuid>().ok()?;
+            tracks.get(&id).map(|track| (track.start, track.end))
+        };
+        if let (Some(a), Some(b)) = (straight(left), straight(right)) {
+            let ((ax, ay), (bx, by), gap) = core_pair(a, b);
+            let to_point = |(x, y): (f64, f64)| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+            return ((to_point((ax, ay)), to_point((bx, by))), gap);
+        }
+        // Lands and other contours fall back to the shared display point; pads
+        // and vias join at their own nodes regardless of the contact position.
+        let shared = left.contour.gap_midpoint(&right.contour);
+        return ((shared, shared), 0.);
+    }
     let Some(arc) = left_arc.or(right_arc) else {
-        return (left.contour.gap_midpoint(&right.contour), 0.);
+        // Unreachable: the straight pair returned before this arm.
+        let shared = left.contour.gap_midpoint(&right.contour);
+        return ((shared, shared), 0.);
     };
     let other = if left_arc.is_some() { right } else { left };
     let (cx, cy) = arc.center();
@@ -523,18 +591,27 @@ fn junction(
         },
         _ => vec![(other.at.x_nm as f64, other.at.y_nm as f64)],
     };
-    let mut best: Option<(f64, (f64, f64))> = None;
+    /// One candidate junction: the gap from the witness to its projection.
+    struct Witness {
+        gap: f64,
+        projected: (f64, f64),
+        point: (f64, f64),
+    }
+    let mut best: Option<Witness> = None;
     for (wx, wy) in witnesses {
         let angle = (wy - cy).atan2(wx - cx);
         let clamped = clamp_to_sweep(arc, angle);
         let projected = arc.point_at_angle(clamped);
         let gap = (projected.0 - wx).hypot(projected.1 - wy);
-        if best.as_ref().is_none_or(|(best_gap, _)| gap < *best_gap) {
-            best = Some((gap, projected));
+        if best.as_ref().is_none_or(|best| gap < best.gap) {
+            best = Some(Witness { gap, projected, point: (wx, wy) });
         }
     }
-    let (gap, (px, py)) = best.unwrap_or((0., (cx, cy)));
-    (Point { x_nm: px.round() as i64, y_nm: py.round() as i64 }, gap)
+    let Witness { gap, projected, point } = best.unwrap_or(Witness { gap: 0., projected: (cx, cy), point: (cx, cy) });
+    let ((px, py), (wx, wy)) = (projected, point);
+    let arc_point = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
+    let witness = Point { x_nm: wx.round() as i64, y_nm: wy.round() as i64 };
+    if left_arc.is_some() { ((arc_point, witness), gap) } else { ((witness, arc_point), gap) }
 }
 
 /// Clamp an angle into the arc's swept range, keeping the nearer end.
@@ -567,7 +644,7 @@ fn join_pair(
     arcs: &BTreeMap<Uuid, &ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
-    let (contact, witness_gap) = junction(left, right, tracks, arcs);
+    let ((left_point, right_point), witness_gap) = junction(left, right, tracks, arcs);
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
         match item.kind {
@@ -576,15 +653,21 @@ fn join_pair(
             ObjectKind::Track => {
                 let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
                 let layer = item.layers[0];
-                let (start, end, width_nm) = match (tracks.get(&id), arcs.get(&id)) {
-                    (Some(track), _) => (track.start, track.end, track.width_nm),
-                    (_, Some(arc)) => (arc.start, arc.end, arc.width_nm),
+                let (start, end) = match (tracks.get(&id), arcs.get(&id)) {
+                    (Some(track), _) => (track.start, track.end),
+                    (_, Some(arc)) => (arc.start, arc.end),
                     _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
                 };
+                // This item's junction is on its own core: the exact meet point or
+                // its own nearest core point for a width-only overlap. Endpoints
+                // join within coordinate tolerance; every other on-core junction
+                // splits exactly there, so a contact near an endpoint never
+                // inflates the sub-segment beyond it.
+                let contact = if item_index == a { left_point } else { right_point };
                 let near = |point: Point| {
                     let dx = contact.x_nm - point.x_nm;
                     let dy = contact.y_nm - point.y_nm;
-                    (i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64 <= (width_nm as f64 / 2.).powi(2)
+                    (i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64 <= CENTERLINE_MEET_NM * CENTERLINE_MEET_NM
                 };
                 if near(start) {
                     return Ok(Some(builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm })));
@@ -610,20 +693,19 @@ fn join_pair(
                     builder.splits.entry(item_index).or_default().push(Split { parameter: offset, node });
                     return Ok(Some(node));
                 }
-                // Split the straight track at the contact: place the point on the
-                // segment and record it with its own node.
-                let direction = (end.x_nm - start.x_nm, end.y_nm - start.y_nm);
-                let length_squared = (i128::from(direction.0).pow(2) + i128::from(direction.1).pow(2)) as f64;
+                // Split the straight track at its own core point.
+                let (dx, dy) = (end.x_nm - start.x_nm, end.y_nm - start.y_nm);
+                let length_squared = (i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64;
                 let parameter = if length_squared == 0. {
                     0.
                 } else {
-                    ((contact.x_nm - start.x_nm) as f64 * direction.0 as f64 + (contact.y_nm - start.y_nm) as f64 * direction.1 as f64)
-                        / length_squared
+                    ((contact.x_nm - start.x_nm) as f64 * dx as f64 + (contact.y_nm - start.y_nm) as f64 * dy as f64) / length_squared
                 };
                 let node = builder.node(NodeKey::Point { layer, x: contact.x_nm, y: contact.y_nm });
                 builder.splits.entry(item_index).or_default().push(Split { parameter, node });
                 Ok(Some(node))
             }
+
             ObjectKind::Other => Ok(None),
         }
     };
