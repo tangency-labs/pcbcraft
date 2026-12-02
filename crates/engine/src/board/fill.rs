@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+pub(crate) mod reference;
 mod templates;
 pub mod worker;
 pub(crate) use cache::Cache;
