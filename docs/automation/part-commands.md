@@ -29,9 +29,11 @@ checks path shape and requires `library.json` for nonempty document maps. Use
 [check library items](../libraries/native-library-sources.md#check-library-items).
 
 `schematic.place_symbol` accepts an optional `unit` for a new part, while
-`schematic.place_unit` adds an unplaced unit to an existing `component-…` part
-using its project-pinned definition. Supply `component`, `unit`, `x_nm`, `y_nm`,
-`expected_revision` and `sheet` when the project contains multiple sheets.
+`schematic.place_unit` adds an unplaced unit to an existing part using its
+project-pinned definition. Supply `component` (the part's permanent UUID from
+project inspection; command API 1 and unversioned requests also accept its
+`component-N` display handle), `unit`, `x_nm`, `y_nm`, `expected_revision` and
+`sheet` when the project contains multiple sheets.
 Schematic inspection reports `available_units` and `display_reference`; the
 base `reference` stays shared by the part. The library authoring transaction
 accepts `select_unit` and `add_unit` actions. See the

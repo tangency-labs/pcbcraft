@@ -152,9 +152,11 @@ closed-tree contract of version 2 when `root_sheet` is a non-nil UUID. An
 omitted or null root selects flat scope like version 1. The same size,
 identity, ownership and revision checks apply.
 
-Copy/Cut additionally accept optional `objects`, a unique array of root
-`sheet-symbol-N` and `label-N` IDs. `items` still supplies symbol/wire arrays,
-which may both be empty for a hierarchy-only selection. Paste accepts optional
+Copy/Cut additionally accept optional `objects`, a unique array of permanent UUIDs
+for root sheet symbols and hierarchical labels (command API 1 and unversioned
+requests also accept `sheet-symbol-N` and `label-N` display handles). `items`
+still supplies symbol/wire arrays, which may both be empty for a hierarchy-only
+selection. Paste accepts optional
 `reuse_sheets: true`; its command default remains independent duplication.
 Hierarchical sheet symbols and interfaces retain their orientation. Their
 previews cache document creation and remapping once, with stable transient IDs;

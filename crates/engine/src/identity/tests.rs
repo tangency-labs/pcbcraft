@@ -214,3 +214,57 @@ fn parse_handle_requires_canonical_positive_display_handles() {
         assert_eq!(Kind::Symbol.parse_handle(malformed), None, "{malformed}");
     }
 }
+
+/// With no project open, valid schematic UUIDs and derived net-anchor UUIDs return `unavailable`
+/// under both API 1 and API 2 (matching display handles under API 1), while API 2 still refuses
+/// display handles and counter-owned anchors with `invalid_params`.
+#[test]
+fn no_project_uuid_and_net_anchor_commands_return_unavailable() {
+    use crate::{DELETE_WIRE, Session, nets};
+    use serde_json::json;
+
+    let uuid = Uuid::from_u128(1).to_string();
+    let project_id = Uuid::from_u128(2).to_string();
+    let scope_id = Uuid::from_u128(3).to_string();
+    let occurrence_id = Uuid::from_u128(4).to_string();
+    let anchor = |object: serde_json::Value| {
+        json!({
+            "target": {
+                "kind": "derived",
+                "anchor": {
+                    "kind": "terminal",
+                    "project": project_id,
+                    "scope": {"kind": "schematic", "id": scope_id},
+                    "occurrence": occurrence_id,
+                    "object": object,
+                    "terminal": "1"
+                }
+            }
+        })
+    };
+
+    for mode in [AddressMode::HandleOrUuid, AddressMode::UuidOnly] {
+        let mut session = Session::default();
+        let before = session.inspect();
+        session.set_address_mode(mode);
+
+        let wire_uuid = session.apply(DELETE_WIRE, &json!({"wire": uuid, "expected_revision": 0})).unwrap_err();
+        assert!(matches!(wire_uuid, CommandError::Unavailable(_)), "mode {mode:?}: {wire_uuid:?}");
+        assert_eq!(wire_uuid.code().as_str(), "unavailable");
+
+        let net_uuid = session.execute(nets::INSPECT_APPEARANCE, &anchor(json!(uuid))).unwrap_err();
+        assert!(matches!(net_uuid, CommandError::Unavailable(_)), "mode {mode:?}: {net_uuid:?}");
+        assert_eq!(net_uuid.code().as_str(), "unavailable");
+
+        let wire_handle = session.apply(DELETE_WIRE, &json!({"wire": "wire-1", "expected_revision": 0})).unwrap_err();
+        let net_counter = session.execute(nets::INSPECT_APPEARANCE, &anchor(json!(1))).unwrap_err();
+        if mode == AddressMode::HandleOrUuid {
+            assert!(matches!(wire_handle, CommandError::Unavailable(_)), "mode {mode:?}: {wire_handle:?}");
+            assert!(matches!(net_counter, CommandError::Unavailable(_)), "mode {mode:?}: {net_counter:?}");
+        } else {
+            assert!(matches!(wire_handle, CommandError::InvalidParams(_)), "mode {mode:?}: {wire_handle:?}");
+            assert!(matches!(net_counter, CommandError::InvalidParams(_)), "mode {mode:?}: {net_counter:?}");
+        }
+        assert_eq!(session.inspect(), before);
+    }
+}

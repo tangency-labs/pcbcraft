@@ -119,8 +119,10 @@ historical source captures and accepted physical baselines retain their identity
 ## Commands and inspection
 
 Both commands require `expected_revision` and `anchor`. An anchor can be a
-terminal endpoint (`{"symbol":"symbol-1","terminal":"1"}`), a net-label or
-hierarchical-port endpoint, or the complete typed anchor returned by inspection.
+terminal endpoint (`{"symbol":"<symbol UUID>","terminal":"1"}`), a net-label or
+hierarchical-port endpoint, or the complete typed anchor returned by inspection
+(command API 1 and unversioned requests also accept `symbol-N` / `net-label-N` /
+`label-N` display handles).
 `sheet` is required when the project has multiple sheets; an optional `board`
 must match the current physical owner. `nets.resolve_ambiguity` also requires
 the ambiguous source UUID as `net`. The selected endpoint must belong to one

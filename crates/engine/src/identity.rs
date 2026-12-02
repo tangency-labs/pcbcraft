@@ -434,12 +434,12 @@ impl Project {
 
     /// Resolve the owner of a typed public net address without changing its project/scope keys.
     pub(crate) fn resolve_net_anchor_owner(&self, value: &Value) -> Result<u64, CommandError> {
-        let kind: crate::nets::AnchorKind =
-            serde_json::from_value(value["kind"].clone()).map_err(|_| CommandError::InvalidParams("invalid net anchor kind".into()))?;
-        let uuid = value["object"]
-            .as_str()
-            .and_then(parse_uuid)
-            .ok_or_else(|| CommandError::InvalidParams("expected a permanent UUID for the net anchor owner".into()))?;
+        let (kind, uuid) = parse_net_anchor_owner(value)?;
+        self.resolve_parsed_net_anchor_owner(kind, uuid)
+    }
+
+    /// Resolve a syntax-checked net anchor owner UUID against this project's object index.
+    fn resolve_parsed_net_anchor_owner(&self, kind: crate::nets::AnchorKind, uuid: Uuid) -> Result<u64, CommandError> {
         let (owner, counter) =
             self.resolve_object_uuid(uuid).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {uuid}")))?;
         if owner != kind.owner_kind() {
@@ -475,8 +475,8 @@ impl Project {
 /// on a backend that still serves version 1 clients, may also name an object by its display
 /// handle (`symbol-3`); both forms of one object give the same result. In-process callers get
 /// the version 1 window by default. Every MCP or live request runs under the mode of its stated
-/// version, on each path that resolves addresses: direct execution, deferred copper edits and
-/// design checks, deferred zone work and window selections.
+/// version, on each path that resolves addresses: direct execution, deferred copper edits,
+/// footprint updates, design checks and window selections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AddressMode {
     /// A display handle or a permanent UUID.
@@ -484,6 +484,17 @@ pub enum AddressMode {
     HandleOrUuid,
     /// Permanent UUIDs only; a display handle is refused.
     UuidOnly,
+}
+
+/// Validate a net anchor's kind discriminator and permanent owner UUID without consulting a project.
+fn parse_net_anchor_owner(value: &Value) -> Result<(crate::nets::AnchorKind, Uuid), CommandError> {
+    let kind: crate::nets::AnchorKind =
+        serde_json::from_value(value["kind"].clone()).map_err(|_| CommandError::InvalidParams("invalid net anchor kind".into()))?;
+    let uuid = value["object"]
+        .as_str()
+        .and_then(parse_uuid)
+        .ok_or_else(|| CommandError::InvalidParams("expected a permanent UUID for the net anchor owner".into()))?;
+    Ok((kind, uuid))
 }
 
 /// Resolve public UUID addresses while leaving ordinary strings and other fields alone. Under
@@ -505,9 +516,8 @@ pub(crate) fn resolve_uuid_params<'a>(
                 return Ok(None);
             }
             let id = parse_uuid(text).ok_or_else(|| CommandError::InvalidParams("expected a permanent schematic UUID".into()))?;
-            let key = project
-                .and_then(|project| project.resolve_object_uuid(id))
-                .ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
+            let project = project.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+            let key = project.resolve_object_uuid(id).ok_or_else(|| CommandError::NotFound(format!("no schematic object has UUID {id}")))?;
             if !kinds.contains(&key.0) {
                 return Err(CommandError::InvalidParams(format!("schematic UUID {id} names an object of the wrong kind")));
             }
@@ -517,12 +527,94 @@ pub(crate) fn resolve_uuid_params<'a>(
             if handles && value["object"].is_u64() {
                 return Ok(None);
             }
-            let project = project.ok_or_else(|| CommandError::NotFound("No project is open.".into()))?;
-            let counter = project.resolve_net_anchor_owner(value)?;
+            let (kind, uuid) = parse_net_anchor_owner(value)?;
+            let project = project.ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+            let counter = project.resolve_parsed_net_anchor_owner(kind, uuid)?;
             let mut resolved = value.clone();
             resolved["object"] = serde_json::json!(counter);
             Ok(Some(resolved))
         },
+    )
+}
+
+/// The schematic address schema for window selection commands that accept permanent UUIDs.
+fn window_selection_schema(command: &str) -> Option<(&'static str, Value)> {
+    let handle = |prefix: &str| serde_json::json!({"type":"string","pattern":format!("^{prefix}[1-9][0-9]*$")});
+    match command {
+        "view.select" => Some((
+            "items",
+            serde_json::json!({"type":"object","properties":{
+                "symbols":{"type":"array","items":handle(Kind::Symbol.prefix())},
+                "wires":{"type":"array","items":handle(Kind::Wire.prefix())},
+                "net_labels":{"type":"array","items":handle(Kind::NetLabel.prefix())},
+                "no_connects":{"type":"array","items":{"oneOf":[
+                    {"type":"object","properties":{"part":handle(Kind::PartInstance.prefix())}},
+                    {"type":"object","properties":{"junction":handle(Kind::Junction.prefix())}}]}}}}),
+        )),
+        "view.select_inspection" => Some((
+            "targets",
+            serde_json::json!({"type":"array","items":{"oneOf":[
+                {"type":"object","properties":{"symbol":handle(Kind::Symbol.prefix())}}]}}),
+        )),
+        _ => None,
+    }
+}
+
+/// Validate schematic address vocabulary in `view.select` or `view.select_inspection` without
+/// consulting a project, rewriting valid UUIDs to distinct canonical placeholder handles so
+/// structural parsers can run before project, view, revision and ownership checks.
+///
+/// # Errors
+/// Under [`AddressMode::UuidOnly`], any non-UUID string at a schematic address slot fails with
+/// `invalid_params`.
+pub fn check_window_selection_addresses<'a>(command: &str, params: &'a Value, mode: AddressMode) -> Result<Cow<'a, Value>, CommandError> {
+    let Some((name, schema)) = window_selection_schema(command) else {
+        return Ok(Cow::Borrowed(params));
+    };
+    let handles = mode == AddressMode::HandleOrUuid;
+    let mut used = BTreeSet::new();
+    if handles {
+        match map_address_params::<Infallible>(
+            params,
+            |param| (param == name).then(|| schema.clone()),
+            |text, kinds| {
+                if parse_uuid(text).is_none()
+                    && let Some(counter) = kinds.iter().find_map(|kind| kind.parse_handle(text))
+                {
+                    used.insert(counter);
+                }
+                Ok(None)
+            },
+            |_| Ok(None),
+        ) {
+            Ok(_) => {}
+            Err(never) => match never {},
+        }
+    }
+    let mut assigned = BTreeMap::new();
+    let mut next = 1_u64;
+    map_address_params(
+        params,
+        |param| (param == name).then(|| schema.clone()),
+        |text, kinds| {
+            if handles && parse_uuid(text).is_none() {
+                return Ok(None);
+            }
+            let id = parse_uuid(text).ok_or_else(|| CommandError::InvalidParams("expected a permanent schematic UUID".into()))?;
+            let Some(&kind) = kinds.first() else {
+                return Ok(None);
+            };
+            let counter = *assigned.entry((kind, id)).or_insert_with(|| {
+                while used.contains(&next) {
+                    next += 1;
+                }
+                let value = next;
+                next += 1;
+                value
+            });
+            Ok(Some(handle((kind, counter))))
+        },
+        |_| Ok(None),
     )
 }
 
@@ -536,20 +628,9 @@ impl Project {
     /// A UUID that names no object, or an object of another kind, is refused, and so is a handle
     /// under [`AddressMode::UuidOnly`].
     pub fn window_selection_handles<'a>(&self, command: &str, params: &'a Value, mode: AddressMode) -> Result<Cow<'a, Value>, CommandError> {
-        let handle = |prefix: &str| serde_json::json!({"type":"string","pattern":format!("^{prefix}[1-9][0-9]*$")});
-        let schema = match command {
-            "view.select" => serde_json::json!({"type":"object","properties":{
-                "symbols":{"type":"array","items":handle(Kind::Symbol.prefix())},
-                "wires":{"type":"array","items":handle(Kind::Wire.prefix())},
-                "net_labels":{"type":"array","items":handle(Kind::NetLabel.prefix())},
-                "no_connects":{"type":"array","items":{"oneOf":[
-                    {"type":"object","properties":{"part":handle(Kind::PartInstance.prefix())}},
-                    {"type":"object","properties":{"junction":handle(Kind::Junction.prefix())}}]}}}}),
-            "view.select_inspection" => serde_json::json!({"type":"array","items":{"oneOf":[
-                {"type":"object","properties":{"symbol":handle(Kind::Symbol.prefix())}}]}}),
-            _ => return Ok(Cow::Borrowed(params)),
+        let Some((name, schema)) = window_selection_schema(command) else {
+            return Ok(Cow::Borrowed(params));
         };
-        let name = if command == "view.select" { "items" } else { "targets" };
         resolve_uuid_params(Some(self), params, mode, |param| (param == name).then(|| schema.clone()))
     }
 }

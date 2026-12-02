@@ -227,6 +227,8 @@ pub trait Editor {
     fn inspect(&self) -> Value;
     /// Run one window command through the handlers the editor's own controls use. A failure
     /// leaves the windows as they were. Editable local preferences may enter runtime history.
+    /// Window selections (`view.select`, `view.select_inspection`) resolve schematic addresses
+    /// under `self.session().address_mode()` after checking project, view and revision state.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure>;
 }
 
@@ -416,14 +418,7 @@ fn dispatch_editor(
                 };
             }
             check_window_version(editor, id, &params["version"])?;
-            let mode = editor.session().address_mode();
-            let addressed = match editor.session().project() {
-                Some(project) if matches!(id, "view.select" | "view.select_inspection") => {
-                    project.window_selection_handles(id, &params["params"], mode).map_err(Failure::from)?
-                }
-                _ => std::borrow::Cow::Borrowed(&params["params"]),
-            };
-            editor.run_window_command(id, addressed.as_ref())?;
+            editor.run_window_command(id, &params["params"])?;
             if params["inspect"].as_bool() == Some(false) { Ok(json!({"revision": editor.session().revision()})) } else { Ok(editor.inspect()) }
         }
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`"))),

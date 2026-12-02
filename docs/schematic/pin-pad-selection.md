@@ -47,13 +47,16 @@ replacement mode clear inspection and ordinary selection. Optional `mode` is
     "kind": "terminal",
     "project": "<project UUID>",
     "sheet": "<sheet UUID>",
-    "symbol": "symbol-2",
+    "symbol": "<symbol UUID>",
     "terminal": "1"
   }]
 }
 ```
 
-A pad target uses `kind: "pad"`, `project`, `board`, `footprint` and `pad`.
+Under command API 2, a terminal target names the placed symbol by its permanent
+UUID (`symbol` from project inspection); command API 1 and unversioned requests
+also accept its `symbol-N` display handle. A pad target uses `kind: "pad"`,
+`project`, `board`, `footprint` and `pad`.
 Ownership, existence, filter and physical visibility validation completes before
 selection changes. Foreign, missing, incompatible, closed-view and obsolete
 revision/opening requests are refused atomically. `inspect_editor.views` reports

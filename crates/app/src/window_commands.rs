@@ -1855,6 +1855,77 @@ mod live {
             self.bind_editor_host(self.views.main);
         }
 
+        /// Run one live window command with catalog validation and request-scoped schematic UUID
+        /// resolution for `view.select` and `view.select_inspection`. Syntax and command-API
+        /// address-mode checks run first without consulting a project; project openness, view
+        /// availability, revision/opening checks and target ownership then run before UUID
+        /// existence lookup so stale or foreign requests match API 1 refusals.
+        pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
+            use pcbcraft_engine::board::correspondence::Source;
+            if !matches!(id, "view.select" | "view.select_inspection") {
+                check_command(id, params)?;
+                return self.run_window_command(ctx, id, params).map_err(pcbcraft_mcp::Failure::from);
+            }
+            let mode = self.session.address_mode();
+            let syntax = pcbcraft_engine::identity::check_window_selection_addresses(id, params, mode).map_err(pcbcraft_mcp::Failure::from)?;
+            check_command(id, syntax.as_ref())?;
+            if self.session.project().is_none() {
+                return Err(pcbcraft_mcp::Failure::from("No project is open. Open or create one first."));
+            }
+            let view = ViewId(params["view"].as_u64().unwrap_or_default());
+            self.view_window(view).map_err(pcbcraft_mcp::Failure::from)?;
+            if self.views.view(view).is_some_and(|v| v.auxiliary()) {
+                return Err(pcbcraft_mcp::Failure::from("Use app.library_view for definition selection and navigation."));
+            }
+            if id == "view.select" {
+                if self.views.view(view).map(|v| v.workspace) != Some(Workspace::Schematic) {
+                    return Err(pcbcraft_mcp::Failure::from(format!(
+                        "View {} shows the PCB layout. Use view.select_footprints, or view.set_workspace to show its schematic.",
+                        view.0
+                    )));
+                }
+            } else {
+                if params["expected_revision"].as_u64() != Some(self.session.revision())
+                    || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                {
+                    return Err(pcbcraft_mcp::Failure::from("Inspection selection requires the current project revision and opening"));
+                }
+                self.views.sync(&self.session);
+                let targets = crate::inspection_selection::parse(&syntax["targets"]).map_err(pcbcraft_mcp::Failure::from)?;
+                let state = self.views.view(view).ok_or_else(|| pcbcraft_mcp::Failure::from("The addressed view closed"))?;
+                let project = self.session.project().ok_or_else(|| pcbcraft_mcp::Failure::from("No project is open. Open or create one first."))?;
+                for target in &targets {
+                    let owned = match *target {
+                        Source::Terminal(target) => {
+                            state.workspace == Workspace::Schematic
+                                && state.filters.pins
+                                && state.target() == Some(crate::editor_view::DocumentTarget::Sheet(target.sheet))
+                                && project.for_sheet(target.sheet).is_some()
+                        }
+                        Source::Pad(target) => {
+                            state.workspace == Workspace::Board
+                                && state.filters.pads
+                                && state.target() == Some(crate::editor_view::DocumentTarget::Board(target.board))
+                                && project.board_view(target.board).is_some()
+                        }
+                    };
+                    if !owned {
+                        return Err(pcbcraft_mcp::Failure::from(
+                            "Inspection target is unavailable, hidden, filtered or belongs to another view document",
+                        ));
+                    }
+                }
+            }
+            let addressed = self
+                .session
+                .project()
+                .ok_or_else(|| pcbcraft_mcp::Failure::from("No project is open. Open or create one first."))?
+                .window_selection_handles(id, params, mode)
+                .map_err(pcbcraft_mcp::Failure::from)?;
+            check_command(id, addressed.as_ref())?;
+            self.run_window_command(ctx, id, addressed.as_ref()).map_err(pcbcraft_mcp::Failure::from)
+        }
+
         /// Validate and run one window command through the handler its control uses. Call it on
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
@@ -2749,6 +2820,141 @@ mod live {
             call(&mut app, "view.select_inspection", 2, params).unwrap();
             assert_eq!(app.views.active.inspection, by_handle);
             assert_eq!(app.session.inspect(), before);
+        }
+
+        /// With no project open, `view.select` and `view.select_inspection` still enforce API 2
+        /// UUID-only syntax on display handles while returning `unavailable` (not `invalid_params`)
+        /// for valid permanent UUIDs, matching API 1 handle parity.
+        #[test]
+        fn live_window_selections_refuse_no_project_and_keep_version_two_uuid_checks() {
+            let mut app = PcbApp::default();
+            let ctx = egui::Context::default();
+            let view = app.views.active.id();
+            let uuid = "00000000-0000-0000-0000-000000000001";
+            let project_id = "00000000-0000-0000-0000-000000000002";
+            let sheet_id = "00000000-0000-0000-0000-000000000003";
+            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
+                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
+            };
+            let select = |symbol: &str| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
+            let inspect = |symbol: &str| {
+                json!({
+                    "view": view.0,
+                    "expected_revision": 0,
+                    "history_root_revision": 0,
+                    "targets": [{"kind":"terminal","project":project_id,"sheet":sheet_id,"symbol":symbol,"terminal":"1"}]
+                })
+            };
+
+            for (command, by_uuid, by_handle) in
+                [("view.select", select(uuid), select("symbol-2")), ("view.select_inspection", inspect(uuid), inspect("symbol-2"))]
+            {
+                let v2_uuid = call(&mut app, command, 2, by_uuid.clone()).unwrap_err();
+                assert_eq!(v2_uuid.code(), "unavailable", "{command} API 2 UUID: {v2_uuid}");
+                let v2_handle = call(&mut app, command, 2, by_handle.clone()).unwrap_err();
+                assert_eq!(v2_handle.code(), "invalid_params", "{command} API 2 handle: {v2_handle}");
+                assert!(v2_handle.message().contains("permanent schematic UUID"), "{v2_handle}");
+                let v1_uuid = call(&mut app, command, 1, by_uuid).unwrap_err();
+                assert_eq!(v1_uuid.code(), "unavailable", "{command} API 1 UUID: {v1_uuid}");
+                let v1_handle = call(&mut app, command, 1, by_handle).unwrap_err();
+                assert_eq!(v1_handle.code(), "unavailable", "{command} API 1 handle: {v1_handle}");
+            }
+            assert!(app.views.active.schematic.selection.is_empty());
+            assert!(app.views.active.inspection.is_empty());
+        }
+
+        /// Live `view.select_inspection` checks revision/opening and target ownership before UUID
+        /// existence lookup so stale deleted-symbol and foreign-project requests match API 1
+        /// `unavailable` refusals instead of returning `not_found`, while missing UUIDs on the
+        /// current view's sheet still report `not_found` and mixed API 1 duplicates fail atomically.
+        #[test]
+        fn live_inspection_selection_checks_revision_and_ownership_before_uuid_lookup() {
+            use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
+            let mut app = PcbApp::default();
+            app.session.apply("project.new", &json!({})).unwrap();
+            let revision = app.session.revision();
+            app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+            let ctx = egui::Context::default();
+            let view = app.views.active.id();
+            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
+            let inspected = app.session.inspect();
+            let symbol = &inspected["project"]["schematic"]["symbols"][0];
+            let (handle, uuid) = (symbol["id"].clone(), symbol["uuid"].clone());
+            let (stale_revision, history_root) = (app.session.revision(), app.session.history_root_revision());
+            let target = {
+                let project = app.session.project().unwrap();
+                let terminal = project.symbols()[0].terminals()[0];
+                Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal }).inspect()
+            };
+            let mut uuid_target = target.clone();
+            uuid_target["symbol"] = uuid.clone();
+            let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
+                let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
+            };
+
+            // Mixed API 1 duplicate representing the same live symbol fails atomically.
+            let dup = call(&mut app, "view.select", 1, json!({"view":view.0,"items":{"symbols":[&handle, &uuid],"wires":[]}})).unwrap_err();
+            assert_eq!(dup.code(), "invalid_params", "{dup}");
+            assert!(app.views.active.schematic.selection.is_empty());
+
+            // Delete the symbol so its UUID no longer exists at the current revision.
+            app.session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":&uuid,"expected_revision":stale_revision})).unwrap();
+            let current_revision = app.session.revision();
+            assert_ne!(current_revision, stale_revision);
+
+            // Stale expected_revision with deleted symbol UUID matches API 1 revision refusal.
+            for (version, item) in [(1, &target), (2, &uuid_target)] {
+                let stale = call(
+                    &mut app,
+                    "view.select_inspection",
+                    version,
+                    json!({"view":view.0,"targets":[item],"expected_revision":stale_revision,"history_root_revision":history_root}),
+                )
+                .unwrap_err();
+                assert_eq!(stale.code(), "unavailable", "version {version}: {stale}");
+                assert!(stale.message().contains("current project revision and opening"), "version {version}: {stale}");
+            }
+
+            // Stale history_root_revision at the current revision also refuses before UUID lookup.
+            let reopened = call(
+                &mut app,
+                "view.select_inspection",
+                2,
+                json!({"view":view.0,"targets":[uuid_target],"expected_revision":current_revision,"history_root_revision":history_root + 1}),
+            )
+            .unwrap_err();
+            assert_eq!(reopened.code(), "unavailable", "{reopened}");
+            assert!(reopened.message().contains("current project revision and opening"), "{reopened}");
+
+            // Foreign-project target at the current revision fails ownership check before UUID lookup.
+            let mut foreign_handle = target.clone();
+            foreign_handle["project"] = json!("00000000-0000-0000-0000-000000000099");
+            let mut foreign_uuid = uuid_target.clone();
+            foreign_uuid["project"] = json!("00000000-0000-0000-0000-000000000099");
+            for (version, item) in [(1, &foreign_handle), (2, &foreign_uuid)] {
+                let foreign = call(
+                    &mut app,
+                    "view.select_inspection",
+                    version,
+                    json!({"view":view.0,"targets":[item],"expected_revision":current_revision,"history_root_revision":history_root}),
+                )
+                .unwrap_err();
+                assert_eq!(foreign.code(), "unavailable", "version {version}: {foreign}");
+                assert!(foreign.message().contains("another view document"), "version {version}: {foreign}");
+            }
+
+            // Current revision and current view sheet with a deleted symbol UUID reports not_found.
+            let missing = call(
+                &mut app,
+                "view.select_inspection",
+                2,
+                json!({"view":view.0,"targets":[uuid_target],"expected_revision":current_revision,"history_root_revision":history_root}),
+            )
+            .unwrap_err();
+            assert_eq!(missing.code(), "not_found", "{missing}");
+            assert!(app.views.active.inspection.is_empty());
         }
 
         /// Omitted and null parameters keep the empty-map convention; required keys still apply.

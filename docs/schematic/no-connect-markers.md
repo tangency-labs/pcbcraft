@@ -60,8 +60,10 @@ cannot silently drop or retarget a marker to accept a new connection. A net
 name elsewhere on the net does not terminate its physical open end. An exact
 named contact at an unmarked endpoint already supplies an electrical termination.
 
-`schematic.set_no_connect` takes `target: {part, terminal}` or
-`target: {junction: "junction-N"}`, plus `marked` and `expected_revision`.
+`schematic.set_no_connect` takes `target: {part, terminal}` (with the part's
+permanent UUID) or `target: {junction: "<junction UUID>"}`, plus `marked` and
+`expected_revision` (command API 1 and unversioned requests also accept
+`component-N` and `junction-N` display handles).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and

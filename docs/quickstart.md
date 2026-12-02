@@ -411,8 +411,9 @@ renumbers the new instance's reference.
 GUI, headless MCP and the live connection share `schematic.set_symbol_fields`.
 Include `symbol`, `reference`, `value`, current `expected_revision`, and optional
 boolean `designator_locked` (omit it to retain the current lock). Include `sheet`
-when several sheets exist. `symbol` takes the placed unit's `symbol-N` address,
-not its owner's `component-N` inspection address. `dry_run: true` validates the
+when several sheets exist. `symbol` takes the placed unit's permanent UUID, not
+its owner's part UUID (command API 1 and unversioned requests also accept its
+`symbol-N` display handle). `dry_run: true` validates the
 ordinary transaction first, then encodes the original and candidate, and returns `{revision, provisional: true, changes}` without changing project state
 or undo. Each change contains `path` and the complete proposed native UTF-8
 texts `before` and `after` (null for an absent document). An unchanged preview
