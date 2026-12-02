@@ -86,6 +86,25 @@ The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
 placements that use them. The project carries the definitions for offline use.
 
+Supported footprint lines, rectangles, circles, polygons, arcs and stroke
+text on user layers stay on the footprint. Standalone `${REFERENCE}` and
+`${VALUE}` text follows the placement’s live designator or value. Closed
+shapes can retain a solid fill without an outline stroke. Board-visible artwork
+creates corresponding user layers in PCB Layout, while private artwork stays
+in the Footprint Editor. Footprint arcs use the native whole-degree arc
+representation.
+
+Closed cutouts written on a footprint's KiCad `Edge.Cuts` layer follow the
+footprint onto **Board Outline**. Line segments and converted curves use the
+same contour assembly as board-level outline geometry. A cutout's complete
+contour must stay inside the board profile for copper pours, 3D, and
+fabrication to use it.
+
+Single-axis trapezoids and pads with straight chamfers retain their copper
+contours as native polygons. Those contours also carry through to inherited
+mask and paste openings. Pads with both rounded and chamfered corners still
+require mixed curve support.
+
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
 The converter preserves straight tracks, circular tracks and through vias with

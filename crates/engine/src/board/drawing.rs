@@ -77,7 +77,7 @@ pub(crate) struct Drawings {
 }
 
 /// Derive only compatibility/presentation identities, never identities for newly authored items.
-fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
+pub(super) fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(domain);

@@ -64,6 +64,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
     } else {
         scratch.open_project()?.clone()
     };
+    let target = project.board_target().expect("scratch import created a board");
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
         .components
@@ -118,6 +119,20 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             },
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
+            user_layers: Vec::new(),
+            layer_artwork: Vec::new(),
+            outline_cutouts: outline::contours(&footprint.edges, &mut imported.report)
+                .map_err(|why| error(why.to_string()))?
+                .into_iter()
+                .map(|mut ring| {
+                    if bottom {
+                        for point in &mut ring {
+                            point.x_nm = -point.x_nm;
+                        }
+                    }
+                    ring
+                })
+                .collect(),
             graphics: Vec::new(),
             artwork: Vec::new(),
             silkscreen: Vec::new(),
@@ -197,7 +212,24 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         }
         let mut omitted_artwork = 0;
         for artwork in &footprint.artwork {
-            if let Some(artwork) = convert_artwork(artwork, bottom) {
+            if source::is_user_artwork_layer(&artwork.layer) {
+                if let Some((layer, item)) = convert_user_artwork(artwork, rotation, bottom, footprint.private_layers.contains(&artwork.layer)) {
+                    if layer.visibility == board::user_artwork::Visibility::Board
+                        && let Some(setup) = board.setup.as_mut()
+                    {
+                        let uuid = board::user_artwork::board_layer_id(target.board, &layer.id);
+                        if !setup.layers().iter().any(|existing| existing.id == uuid) {
+                            *setup = setup.with_technical_layer_id(uuid, layer.name.clone(), board::setup::LayerPurpose::User, None)?;
+                        }
+                    }
+                    if !definition.user_layers.iter().any(|existing| existing.id == layer.id) {
+                        definition.user_layers.push(layer);
+                    }
+                    definition.layer_artwork.push(item);
+                } else {
+                    omitted_artwork += 1;
+                }
+            } else if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
             } else {
                 omitted_artwork += 1;
@@ -209,12 +241,20 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 omitted_artwork,
             );
         }
-        if definition.pads.iter().any(RectPad::has_polygon) {
+        if !definition.layer_artwork.is_empty() || !definition.outline_cutouts.is_empty() {
+            definition.format = definition::USER_ARTWORK_FORMAT.into();
+        } else if definition.pads.iter().any(RectPad::has_polygon) {
             definition.format = definition::POLYGON_PAD_FORMAT.into();
         } else if definition.has_padstacks() {
             definition.format = definition::LAYER_PADSTACK_FORMAT.into();
         }
-        if owner.is_none() && definition.pads.is_empty() && definition.non_plated_holes.is_empty() && definition.artwork.is_empty() {
+        if owner.is_none()
+            && definition.pads.is_empty()
+            && definition.non_plated_holes.is_empty()
+            && definition.artwork.is_empty()
+            && definition.layer_artwork.is_empty()
+            && definition.outline_cutouts.is_empty()
+        {
             return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
         }
         definition.validate().map_err(error)?;
@@ -238,6 +278,12 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
     outline::import(&mut project, &source.edges, &mut imported.report)?;
+    if source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
+        && let Some(view) = project.boards().next()
+        && let Err(error) = view.profile_drawings()
+    {
+        imported.report.note(&error);
+    }
     silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
     let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
@@ -326,7 +372,6 @@ fn verify_nets(
 
 /// Copy mounting-side technical art through the same local transform as the pads.
 fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
-    use source::ArtworkShape;
     let (face, layer) = source.layer.split_once('.')?;
     if face != if bottom { "B" } else { "F" } {
         return None;
@@ -337,6 +382,14 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
         "CrtYd" => GraphicPurpose::Courtyard,
         _ => return None,
     };
+    let graphic = convert_artwork_shape(source, bottom)?;
+    graphic.validate(definition::MAX_OFFSET_NM).ok()?;
+    Some(Artwork { purpose, graphic })
+}
+
+/// Decode a parametric drawing in the canonical footprint-local frame.
+fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graphic> {
+    use source::ArtworkShape;
     let at = |point| local(point, bottom);
     let geometry = match &source.shape {
         ArtworkShape::Line(a, b) => Geometry::Line { from: at(*a), to: at(*b) },
@@ -356,11 +409,75 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
                 radius_nm: ((end.x_nm as f64 - center.x_nm as f64).hypot(end.y_nm as f64 - center.y_nm as f64)).round() as i64,
             }
         }
+        ArtworkShape::Arc(start, mid, end) => {
+            let pair = |point| {
+                let point = at(point);
+                (point.x_nm, point.y_nm)
+            };
+            let ((x_nm, y_nm), radius_nm, start, sweep) = super::symbols::arc(pair(*start), pair(*mid), pair(*end), definition::MAX_OFFSET_NM)?;
+            Geometry::Arc { center: Point { x_nm, y_nm }, radius_nm, start_degrees: start as i16, sweep_degrees: sweep as i16 }
+        }
         ArtworkShape::Polygon(points) => Geometry::Polyline { points: points.iter().copied().map(at).collect(), closed: true },
+        ArtworkShape::Text(_) => return None,
     };
-    let graphic = Graphic { geometry, stroke_nm: source.stroke_nm, fill: Fill::None };
-    graphic.validate(definition::MAX_OFFSET_NM).ok()?;
-    Some(Artwork { purpose, graphic })
+    Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
+}
+
+/// Preserve literal user-layer lettering and shared outline geometry under a stable local layer ID.
+fn convert_user_artwork(
+    source: &source::Artwork,
+    rotation: u16,
+    bottom: bool,
+    private: bool,
+) -> Option<(board::user_artwork::Layer, board::user_artwork::Artwork)> {
+    use board::user_artwork as user;
+    let name = match source.layer.as_str() {
+        "Dwgs.User" | "User.Drawings" => "User Drawings",
+        "Cmts.User" | "User.Comments" => "User Comments",
+        "Eco1.User" | "User.Eco1" => "User ECO 1",
+        "Eco2.User" | "User.Eco2" => "User ECO 2",
+        name => name,
+    };
+    let id = name.to_ascii_lowercase().replace([' ', '.'], "-");
+    let address = user::LayerRef::User { id: id.clone() };
+    let layer = user::Layer { id, name: name.into(), visibility: if private { user::Visibility::FootprintOnly } else { user::Visibility::Board } };
+    let item = if let source::ArtworkShape::Text(text) = &source.shape {
+        use crate::schematic::TextAlign;
+        use board::drawing::VerticalAlign;
+        let rotation_mdeg = (text.rotation_mdeg + 360_000 - u32::from(rotation) * 1_000) % 360_000;
+        user::Artwork::Text {
+            layer: address,
+            text: user::Text {
+                at: local(text.at, bottom),
+                content: match text.content.as_str() {
+                    "${REFERENCE}" => user::Content::Reference,
+                    "${VALUE}" => user::Content::Value,
+                    value => user::Content::Literal { value: value.to_owned() },
+                },
+                style: user::TextStyle {
+                    width_nm: text.width_nm,
+                    height_nm: text.height_nm,
+                    stroke_nm: text.thickness_nm,
+                    rotation_mdeg: if bottom { (360_000 - rotation_mdeg) % 360_000 } else { rotation_mdeg },
+                    horizontal: Some(match text.horizontal {
+                        -1 => TextAlign::Start,
+                        1 => TextAlign::End,
+                        _ => TextAlign::Middle,
+                    }),
+                    vertical: Some(match text.vertical {
+                        -1 => VerticalAlign::Top,
+                        1 => VerticalAlign::Bottom,
+                        _ => VerticalAlign::Middle,
+                    }),
+                    mirrored: text.mirrored ^ bottom,
+                },
+            },
+        }
+    } else {
+        user::Artwork::Shape { layer: address, shape: convert_artwork_shape(source, bottom)? }
+    };
+    item.validate().ok()?;
+    Some((layer, item))
 }
 
 /// Undo KiCad's already-flipped local coordinates for native mirror-on-placement.
@@ -386,7 +503,7 @@ fn convert_pad(
     copper: &[String],
     clearances: process::Clearances,
 ) -> Result<RectPad, String> {
-    if pad.altered_shape && pad.polygon.is_none() {
+    if pad.altered_shape && pad.polygon.is_none() && pad.straight_corners.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
     }
     let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
@@ -403,14 +520,14 @@ fn convert_pad(
         if contour.boundary_margin_nm(ZERO) < pad.size_nm[0] as f64 / 2. {
             return Err("the custom pad anchor extends beyond its polygon".into());
         }
-        let axis_span = |axis: fn(&Point) -> i64| 2 * points.iter().map(|point| axis(point).abs()).max().unwrap_or_default() + polygon.stroke_nm;
-        LandGeometry {
-            width_nm: axis_span(|p| p.x_nm),
-            height_nm: axis_span(|p| p.y_nm),
-            rotation,
-            shape: PadShape::Polygon { points, stroke_nm: polygon.stroke_nm },
-            corner_radius_nm: 0,
+        polygon_land(points, polygon.stroke_nm, rotation)
+    } else if pad.straight_corners == Some(source::StraightCorners::Trapezoid { delta_nm: [0, 0] }) {
+        land("rect", pad.size_nm, None, rotation)?
+    } else if let Some(corners) = pad.straight_corners {
+        if pad.padstack.is_some() {
+            return Err("altered outlines with explicit per-layer pad stacks are unsupported".into());
         }
+        straight_corner_land(corners, pad.size_nm, rotation, bottom)?
     } else {
         land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?
     };
@@ -507,6 +624,66 @@ fn convert_pad(
         return Err("land geometry or finished hole cannot be represented exactly".into());
     }
     Ok(native)
+}
+
+/// Keep the real outline and the anchor at the source location, including on the back face.
+fn polygon_land(points: std::sync::Arc<[Point]>, stroke_nm: i64, rotation: u16) -> LandGeometry {
+    let axis_span = |axis: fn(&Point) -> i64| 2 * points.iter().map(|point| axis(point).abs()).max().unwrap_or_default() + stroke_nm;
+    LandGeometry {
+        width_nm: axis_span(|p| p.x_nm),
+        height_nm: axis_span(|p| p.y_nm),
+        rotation,
+        shape: PadShape::Polygon { points, stroke_nm },
+        corner_radius_nm: 0,
+    }
+}
+
+/// Lower straight-sided pads to the same native contour used by routing and fabrication.
+fn straight_corner_land(corners: source::StraightCorners, [width, height]: [i64; 2], rotation: u16, bottom: bool) -> Result<LandGeometry, String> {
+    let point = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm: if bottom { -y_nm } else { y_nm } };
+    let mut points = match corners {
+        source::StraightCorners::Trapezoid { delta_nm: [dx, dy] } => {
+            if dx != 0 && dy != 0 || dx.abs() >= height || dy.abs() >= width {
+                return Err("trapezoid delta would collapse or alter more than one axis of the land".into());
+            }
+            vec![
+                point((-width + dy) / 2, (-height - dx) / 2),
+                point((width - dy) / 2, (-height + dx) / 2),
+                point((width + dy) / 2, (height - dx) / 2),
+                point((-width - dy) / 2, (height + dx) / 2),
+            ]
+        }
+        source::StraightCorners::Chamfered { ratio, corners } => {
+            let (x, y) = (width / 2, height / 2);
+            let cut = (ratio * width.min(height) as f64).round() as i64;
+            let mut points = Vec::new();
+            for (((x, y), (incoming, outgoing)), cut_here) in [
+                ((-x, -y), ((0, cut), (cut, 0))),
+                ((x, -y), ((-cut, 0), (0, cut))),
+                ((x, y), ((0, -cut), (-cut, 0))),
+                ((-x, y), ((cut, 0), (0, -cut))),
+            ]
+            .into_iter()
+            .zip(corners)
+            {
+                if cut_here && cut > 0 {
+                    points.push(point(x + incoming.0, y + incoming.1));
+                    points.push(point(x + outgoing.0, y + outgoing.1));
+                } else {
+                    points.push(point(x, y));
+                }
+            }
+            points
+        }
+    };
+    points.dedup();
+    if points.first() == points.last() {
+        points.pop();
+    }
+    if !PadShape::valid_polygon(&points, 0) {
+        return Err("modified pad outline is outside the native limits".into());
+    }
+    Ok(polygon_land(points.into(), 0, rotation))
 }
 
 /// Make a centered override of the supplied shape.
@@ -609,6 +786,51 @@ mod tests {
             assert!(gerber.contains("20,1,0.090000,") && gerber.contains("1,1,0.090000,"), "{suffix}");
             let anchor = format!("X{}Y{}D03*", pad.center.x_nm, -pad.center.y_nm);
             assert!(gerber.contains(&anchor), "{suffix}");
+        }
+    }
+
+    /// Compare the native contour to the source copper plot for two straight-corner lands.
+    #[test]
+    fn imports_straight_corner_pads_with_their_plotted_shape() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Test:Land" (attr board_only) (layer "F.Cu") (at 10 10) (property "Reference" "T1")
+            (pad "1" smd trapezoid (at 0 0) (size 4 2) (rect_delta 1 0) (layers "F.Cu" "F.Mask" "F.Paste"))
+            (pad "2" smd trapezoid (at 10 0) (size 4 2) (rect_delta 0 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
+            (pad "3" smd roundrect (at 20 0) (size 4 2) (roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer top_left bottom_right)
+              (layers "F.Cu" "F.Mask" "F.Paste")))
+          (gr_rect (start 0 0) (end 40 20) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), source).unwrap();
+        let reopened = decode_packed(&encode_packed(imported.project).unwrap()).unwrap().project;
+        let board = reopened.boards().next().unwrap();
+        let footprint = board.footprints().find(|part| part.reference == "T1").unwrap();
+        let expected: [&[(i64, i64)]; 3] = [
+            &[(-2000, -1500), (2000, -500), (2000, 500), (-2000, 1500)],
+            &[(-1750, -1000), (1750, -1000), (2250, 1000), (-2250, 1000)],
+            &[(-2000, -500), (-1500, -1000), (2000, -1000), (2000, 500), (1500, 1000), (-2000, 1000)],
+        ];
+        for (pad, expected) in footprint.pads.iter().zip(expected) {
+            let contour = pad.copper_contour().unwrap();
+            let (points, radius) = contour.rounded_core().unwrap();
+            assert_eq!(radius, 0.);
+            let reference: BTreeSet<_> = expected.iter().map(|&(x, y)| (pad.center.x_nm + x * 1_000, pad.center.y_nm + y * 1_000)).collect();
+            assert_eq!(points.iter().map(|p| (p.x_nm, p.y_nm)).collect::<BTreeSet<_>>(), reference);
+        }
+        let outputs = board.fabrication_outputs().unwrap();
+        for suffix in ["-Top.gbr", "-Mask_Top.gbr", "-Paste_Top.gbr"] {
+            let gerber = &outputs.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
+            assert_eq!(gerber.matches("%AMPolyPad").count(), 3, "{suffix}");
+        }
+        let no_delta = source.replace("(rect_delta 1 0)", "");
+        let no_delta = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &no_delta).unwrap();
+        let board = no_delta.project.boards().next().unwrap();
+        assert_eq!(board.footprints().next().unwrap().pads[0].shape, PadShape::Rectangle);
+        for (bad, expected) in [
+            (source.replace("(rect_delta 1 0)", "(rect_delta 2 0)"), "trapezoid delta"),
+            (source.replace("(roundrect_rratio 0)", "(roundrect_rratio 0.2)"), "altered pad corners"),
+        ] {
+            let error = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &bad).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
@@ -1078,6 +1300,89 @@ mod tests {
         assert_eq!(material.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
     }
 
+    #[test]
+    fn footprint_cutout_follows_its_owner_and_contributes_to_the_board_profile() {
+        use crate::{
+            DELETE_FOOTPRINTS, SET_FOOTPRINT_TRANSFORM,
+            persistence::{decode_packed, encode_packed},
+        };
+        use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 60 60) (layer "Edge.Cuts"))
+          (footprint "Original:Cutout" (layer "F.Cu") (at 15 20) (attr board_only) (property "Reference" "H9")
+            (fp_rect (start 2 3) (end 6 8) (layer "Edge.Cuts"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Cutout").unwrap(), source).unwrap();
+        let bytes = encode_packed(imported.project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), bytes);
+        let view = project.boards().next().unwrap();
+        assert_eq!(view.drawings().len(), 1);
+        let footprint = view.footprints().next().unwrap();
+        let cuts: Vec<_> = view.footprint_cutouts().collect();
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(footprint.user_graphics[0].points, cuts[0].points);
+        let definition = project.board.definitions.values().next().unwrap();
+        let item = crate::authoring::Item::from_footprint(definition).unwrap();
+        let native = crate::authoring::Item::decode(&item.encode().unwrap()).unwrap().footprint().unwrap();
+        assert_eq!(native.outline_cutouts, definition.outline_cutouts);
+
+        let profile = |view: board::view::BoardView<'_>| {
+            let paths: Vec<_> = view
+                .profile_drawings()
+                .unwrap()
+                .into_iter()
+                .map(|drawing| OutlinePath {
+                    points: drawing.points.into_iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(),
+                    closed: drawing.closed,
+                })
+                .collect();
+            planar_outline(&paths).unwrap()
+        };
+        let old_void = [19_000_000, 25_000_000];
+        assert_eq!(profile(view).contains(old_void).unwrap(), Some(false));
+        let files = view.fabrication_outputs().unwrap();
+        let gerber = &files.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap().contents;
+        assert_eq!(gerber.matches("D02*").count(), 2);
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        for (x_nm, y_nm) in [(35_000_000, 35_000_000), (70_000_000, 70_000_000)] {
+            session
+                .apply(
+                    SET_FOOTPRINT_TRANSFORM,
+                    &json!({
+                        "footprint":footprint.id,"x_nm":x_nm,"y_nm":y_nm,"side":"back","rotation":90,"expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+            let changed = session.snapshot().unwrap();
+            let view = changed.boards().next().unwrap();
+            let moved = view.footprint_cutouts().next().unwrap();
+            assert_eq!(moved.id, cuts[0].id);
+            assert!(moved.points.contains(&Point { x_nm: x_nm + 3_000_000, y_nm: y_nm + 2_000_000 }));
+            if x_nm < 60_000_000 {
+                let material = profile(view);
+                assert_eq!(material.contains(old_void).unwrap(), Some(true));
+                assert_eq!(material.contains([x_nm + 5_000_000, y_nm + 4_000_000]).unwrap(), Some(false));
+            } else {
+                assert!(view.profile_drawings().unwrap_err().contains("Invalid footprint cutout placement"));
+                assert!(view.fabrication_outputs().unwrap_err().contains("Invalid footprint cutout placement"));
+                let drc = session.check_design(&json!({})).unwrap();
+                assert!(
+                    drc["violations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|finding| { finding["message"].as_str().is_some_and(|message| message.contains("Invalid footprint cutout placement")) })
+                );
+            }
+        }
+        session.apply(DELETE_FOOTPRINTS, &json!({"footprints":[footprint.id],"expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.boards().next().unwrap().profile_drawings().unwrap().len(), 1);
+    }
+
     /// Multiple authored polygons describe a zone exterior and a separate enclosed hole.
     #[test]
     fn imported_zone_outline_hole_survives_reopen_and_refill() {
@@ -1221,6 +1526,150 @@ mod tests {
             (pad "" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
         (footprint "Original:Logo" (attr board_only) (layer "B.Cu") (at 35 25) (property "Reference" "LOGO1")
             (fp_line (start 0 0) (end 1 2) (stroke (width 0.12) (type solid)) (layer "B.SilkS"))))"#;
+
+    /// Preserve two independent user layers, private text, solid fills and an ordinary footprint arc.
+    #[test]
+    fn footprint_user_artwork_follows_placement_and_reopens() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let source = MECHANICAL_BOARD.replace(
+            "(property \"Reference\" \"R1\")",
+            r#"(property "Reference" "R1")
+            (private_layers "User.1")
+            (fp_line (start 0 1) (end 2 1) (stroke (width 0.12) (type solid)) (layer "Dwgs.User"))
+            (fp_text user "PCB Edge" (at 0 2 0) (layer "Dwgs.User") (effects (font (size 0.5 0.5) (thickness 0.1))))
+            (fp_line (start 1 3) (end 2 3) (stroke (width 0.12) (type default)) (layer "Cmts.User"))
+            (fp_poly (pts (xy 0 6) (xy 2 6) (xy 2 7) (xy 1 7) (xy 1 8) (xy 0 8))
+                (stroke (width 0) (type default)) (fill solid) (layer "Cmts.User"))
+            (fp_circle (center 0 0) (end 1 0) (fill yes) (layer "User.1"))
+            (fp_text user "Private" (at 0 5 0) (layer "User.1") (effects (font (size 0.5 0.5) (thickness 0.1))))
+            (fp_arc (start 1 0) (mid 0 1) (end -1 0) (stroke (width 0.1) (type default)) (layer "F.Fab"))"#,
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Artwork").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork left out") || note.contains("artwork on an unsupported layer")));
+        let packed = encode_packed(imported.project).unwrap();
+        let reopened = decode_packed(&packed).unwrap().project;
+        assert_eq!(encode_packed(reopened.clone()).unwrap(), packed);
+        let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
+        assert_eq!(definition.format, "pcbcraft-footprint/14");
+        assert_eq!(definition.layer_artwork.len(), 6);
+        let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
+        assert_eq!(fills.len(), 2);
+        let [polygon, circle] = fills.as_slice() else { unreachable!() };
+        assert_eq!(polygon.stroke_nm, 0);
+        assert_eq!(polygon.triangles.len(), 4);
+        assert_eq!(circle.stroke_nm, 0);
+        let doubled_area: i128 = polygon
+            .triangles
+            .iter()
+            .map(|face| {
+                let [a, b, c] = face.map(|index| polygon.points[index as usize]);
+                (i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - a.x_nm)).abs()
+            })
+            .sum();
+        assert_eq!(doubled_area, 6_000_000_000_000);
+        assert_eq!(definition.user_layers.len(), 3);
+        assert!(matches!(definition.artwork[0].graphic.geometry, Geometry::Arc { sweep_degrees: 180, .. }));
+        let draft = crate::authoring::Item::from_footprint(definition).unwrap();
+        let edited = crate::authoring::Item::decode(&draft.encode().unwrap()).unwrap();
+        let output: FootprintDefinition = serde_json::from_value(edited.native().unwrap()).unwrap();
+        assert_eq!(output.layer_artwork, definition.layer_artwork);
+        assert_eq!(output.user_layers, definition.user_layers);
+        let mut edit = crate::authoring::Session::new(edited, true).unwrap();
+        let clear = crate::authoring::Action::SetUserArtwork { user_layers: Vec::new(), layer_artwork: Vec::new() };
+        edit.execute(edit.revision(), clear).unwrap();
+        assert!(edit.snapshot().layer_artwork.is_empty());
+        edit.execute(edit.revision(), crate::authoring::Action::Undo).unwrap();
+        assert_eq!(edit.snapshot().layer_artwork, definition.layer_artwork);
+
+        let board = reopened.boards().next().unwrap();
+        let layers = board.layers();
+        let drawings = layers.iter().find(|layer| layer.name == "User Drawings").unwrap().id;
+        let comments = layers.iter().find(|layer| layer.name == "User Comments").unwrap().id;
+        assert!(!layers.iter().any(|layer| layer.name == "User.1"));
+        let part = board.footprints().find(|part| part.reference == "R1").unwrap();
+        let fill = part.user_graphics.iter().find(|path| !path.triangles.is_empty()).unwrap();
+        assert_eq!(fill.layer, comments);
+        assert_eq!(fill.triangles, polygon.triangles);
+        assert_eq!(part.user_graphics.iter().filter(|path| !path.triangles.is_empty()).count(), 1);
+        assert!(part.user_graphics.iter().filter(|path| path.layer == drawings).count() > 1);
+        assert_eq!(part.user_graphics[0].points[1], Point { x_nm: 12_000_000, y_nm: 11_000_000 });
+        let mut session = crate::Session::default();
+        session.open_snapshot(reopened.clone());
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint":part.id,"x_nm":30_000_000,"y_nm":40_000_000,"rotation":90,"side":"back","expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let changed = session.snapshot().unwrap();
+        let moved = changed.boards().next().unwrap().footprints().find(|part| part.reference == "R1").unwrap();
+        assert_eq!(moved.user_graphics[0].layer, drawings);
+        let moved_fill = moved.user_graphics.iter().find(|path| !path.triangles.is_empty()).unwrap();
+        assert_eq!(moved_fill.layer, comments);
+        assert_eq!(moved_fill.triangles, fill.triangles);
+        assert_ne!(moved_fill.points, fill.points);
+        assert_eq!(moved.user_graphics[0].points[1], Point { x_nm: 31_000_000, y_nm: 42_000_000 });
+    }
+
+    #[test]
+    fn footprint_user_artwork_tracks_live_reference_and_value_after_reopen() {
+        use crate::{
+            SET_SYMBOL_FIELDS,
+            board::user_artwork as user,
+            persistence::{decode_packed, encode_packed},
+        };
+        let source = MECHANICAL_BOARD.replace(
+            "(property \"Reference\" \"R1\")",
+            r#"(property "Reference" "R1")
+            (fp_text user "${REFERENCE}" (at 0 2) (layer "Dwgs.User") (effects (font (size 0.5 0.5) (thickness 0.1))))
+            (fp_text user "${VALUE}" (at 0 5) (layer "Cmts.User") (effects (font (size 0.5 0.5) (thickness 0.1))))"#,
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Footprint lettering").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork")));
+        let reopened = decode_packed(&encode_packed(imported.project).unwrap()).unwrap().project;
+        let definition = reopened.board.definitions.values().find(|definition| !definition.layer_artwork.is_empty()).unwrap();
+        let [user::Artwork::Text { text: reference, .. }, user::Artwork::Text { text: value, .. }] = definition.layer_artwork.as_slice() else {
+            panic!("expected reference and value artwork")
+        };
+        assert_eq!(reference.content, user::Content::Reference);
+        assert_eq!(value.content, user::Content::Value);
+        let board = reopened.boards().next().unwrap();
+        let original = board.footprints().find(|part| part.reference == "R1").unwrap();
+        assert!(!original.user_graphics.is_empty());
+        let mut session = crate::Session::default();
+        session.open_snapshot(reopened.clone());
+        session
+            .apply(
+                SET_SYMBOL_FIELDS,
+                &json!({
+                    "symbol":reopened.symbols()[0].id(),"reference":"R123","value":"10k","expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let updated = session.snapshot().unwrap();
+        let board = updated.boards().next().unwrap();
+        let part = board.footprints().find(|part| part.reference == "R123").unwrap();
+        assert_eq!(part.rotation, 0);
+        for (artwork, name, expected_content) in
+            [(&definition.layer_artwork[0], "User Drawings", "R123"), (&definition.layer_artwork[1], "User Comments", "10k")]
+        {
+            let layer = board.layers().iter().find(|layer| layer.name == name).unwrap().id;
+            let mut literal = artwork.clone();
+            let user::Artwork::Text { text, .. } = &mut literal else { unreachable!() };
+            text.content = user::Content::Literal { value: expected_content.into() };
+            let expected: Vec<Vec<_>> = literal
+                .paths()
+                .map(|path| path.points.into_iter().map(|p| Point { x_nm: part.position.x_nm + p.x_nm, y_nm: part.position.y_nm + p.y_nm }).collect())
+                .collect();
+            let on_layer = |part: &board::view::FootprintView<'_>| {
+                part.user_graphics.iter().filter(|path| path.layer == layer).map(|path| path.points.clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(on_layer(&part), expected);
+            assert_ne!(on_layer(&original), expected);
+        }
+    }
 
     /// Import separate mechanical geometry, then remove a real part through Update PCB.
     #[test]

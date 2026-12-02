@@ -31,6 +31,7 @@ original formats and addresses.
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
 | Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
+| Footprint definition with user-layer artwork | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -60,6 +61,9 @@ pattern check also uses Node.js when available.
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_footprint_schemas.py'
 ```
+
+The [format 14 contract](footprint-schema-v14.md) adds named user layers and their
+artwork. It also describes proposed pad, manufacturing and asset records.
 
 ## Ownership and identity
 

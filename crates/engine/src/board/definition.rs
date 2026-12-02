@@ -33,9 +33,20 @@ pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
 pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 /// Format for definitions with polygonal copper lands.
 pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
+/// Footprint-local named user layers with shapes and literal stroke text.
+pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 8] =
-    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, POLYGON_PAD_FORMAT];
+pub(crate) const FORMATS: [&str; 9] = [
+    LEGACY_FORMAT,
+    NPTH_FORMAT,
+    SLOT_FORMAT,
+    MIXED_HOLES_FORMAT,
+    CURRENT_FORMAT,
+    PADSTACK_FORMAT,
+    LAYER_PADSTACK_FORMAT,
+    POLYGON_PAD_FORMAT,
+    USER_ARTWORK_FORMAT,
+];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -266,6 +277,13 @@ pub struct FootprintDefinition {
     /// Authored mechanical openings, separate from the electrical pad namespace.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty_mechanical_holes")]
     pub non_plated_holes: Vec<CircularNpth>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_layers: Vec<super::user_artwork::Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_artwork: Vec<super::user_artwork::Artwork>,
+    /// Closed through-cutouts in footprint coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_cutouts: Vec<Vec<Point>>,
     pub graphics: Vec<GraphicRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artwork: Vec<Artwork>,
@@ -608,6 +626,13 @@ impl FootprintDefinition {
     /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
+        let has_format_14_content = !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty();
+        if self.format == USER_ARTWORK_FORMAT {
+            return Ok(());
+        }
+        if has_format_14_content {
+            return Err(format!("footprint user artwork and cutouts require {USER_ARTWORK_FORMAT}"));
+        }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
             return Err("footprint format does not match its polygon pad geometry".into());
@@ -658,6 +683,8 @@ impl FootprintDefinition {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
         self.validate_format()?;
+        super::user_artwork::validate(&self.user_layers, &self.layer_artwork)?;
+        super::cutouts::validate(&self.outline_cutouts)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
@@ -674,7 +701,10 @@ impl FootprintDefinition {
             || (!draft
                 && self.pads.is_empty()
                 && self.non_plated_holes.is_empty()
-                && (self.format != CURRENT_FORMAT || (self.artwork.is_empty() && self.silkscreen.is_empty())))
+                && self.outline_cutouts.is_empty()
+                && (self.layer_artwork.is_empty()
+                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
+                        || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())

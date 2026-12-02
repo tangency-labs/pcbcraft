@@ -142,6 +142,7 @@ struct NetOverride {
 pub(super) struct FootprintColors {
     technical: Vec<(LayerPurpose, Side, Option<egui::Color32>)>,
     copper: BTreeMap<Uuid, egui::Color32>,
+    pub(super) user: BTreeMap<Uuid, egui::Color32>,
     active: Option<Uuid>,
     component: egui::Color32,
     through: egui::Color32,
@@ -164,7 +165,13 @@ impl FootprintColors {
             .map(|layer| (layer.id, appearance.color(view, layer)))
             .collect();
         let active = copper.keys().find(|id| active == Some(id.to_string().as_str())).copied();
-        Self { technical, copper, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
+        let user = view
+            .layers()
+            .into_iter()
+            .filter(|layer| matches!(layer.purpose, LayerPurpose::User | LayerPurpose::Outline) && !hidden.contains(&layer.id.to_string()))
+            .map(|layer| (layer.id, appearance.color(view, &layer)))
+            .collect();
+        Self { technical, copper, user, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
     }
 
     /// Preserve component-side fallback and membership order; active visible copper wins.

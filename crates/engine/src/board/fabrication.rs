@@ -832,14 +832,8 @@ impl BoardView<'_> {
             .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
             .collect();
         let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
-        let closed_outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| {
-                drawing.closed
-                    && layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline && selection.layer(layer.id))
-            })
-            .collect();
+        let closed_outline: Vec<_> =
+            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
         if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }

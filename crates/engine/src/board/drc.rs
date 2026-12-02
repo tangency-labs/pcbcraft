@@ -12,7 +12,6 @@
 use super::{
     clearance::{BoardGeometry, Object as Item},
     geometry::Contour,
-    setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
     view::BoardView,
@@ -359,7 +358,7 @@ impl BoardView<'_> {
             }
         }
 
-        self.check_outline(items, rules, class_rules.as_ref(), &mut found);
+        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(&mut found);
 
         let mut report = found.finish(rules, effective.sources);
@@ -585,9 +584,17 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(self, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
-        let outline = self.outline_edges();
-        let Outline { drawn, polygons, ambiguous, edges, .. } = &outline;
+    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
+        if let Some((at, ids, message)) = &outline.cutout_error {
+            found.push(Violation {
+                kind: Kind::AmbiguousOutline,
+                message: message.clone(),
+                at: *at,
+                items: ids.iter().map(Uuid::to_string).collect(),
+                nets: Vec::new(),
+            });
+        }
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
                 found.push(Violation {
@@ -683,6 +690,7 @@ pub(super) struct Outline {
     /// Multi-polygon components whose boundaries meet: marker point and sorted drawing UUIDs.
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
+    cutout_error: Option<(Point, Vec<Uuid>, String)>,
 }
 
 pub(super) struct OutlineEdge {
@@ -763,6 +771,9 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 impl Outline {
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
+        if self.cutout_error.is_some() {
+            return false;
+        }
         if self.polygons.is_empty() {
             return true;
         }
@@ -782,6 +793,9 @@ impl Outline {
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
     pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
         use pcbcraft_geometry::planar::Operation;
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
         let components = self.closed_components();
         if components.len() < 2 {
             let parts = components
@@ -834,7 +848,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        outline_anchors(contour).all(|point| self.on_board(point))
+        self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -924,12 +938,15 @@ impl BoardView<'_> {
     /// Collect Board Outline drawings shared by DRC and route planning. Open paths contribute
     /// edges only; closed drawings contribute a polygon and their closing edge.
     pub(super) fn outline_edges(self) -> Outline {
-        let layers = self.layers();
-        let outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
-            .collect();
+        let mut outline = self.authored_outline();
+        let cutouts: Vec<_> = self.footprint_cutouts().collect();
+        let cutout_error = match Self::check_footprint_cutouts(&outline, &cutouts) {
+            Ok(()) => {
+                outline.extend(cutouts);
+                None
+            }
+            Err(error) => Some((cutouts[0].points[0], cutouts.iter().map(|drawing| drawing.id).collect(), error)),
+        };
         let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
         let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
         let edges = outline
@@ -976,7 +993,7 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges }
+        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
     }
 }
 

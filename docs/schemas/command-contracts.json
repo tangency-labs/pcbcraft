@@ -15906,6 +15906,8 @@
                   "paste",
                   "array",
                   "metadata",
+                  "set_user_artwork",
+                  "set_outline_cutouts",
                   "generate_courtyard",
                   "undo",
                   "redo"

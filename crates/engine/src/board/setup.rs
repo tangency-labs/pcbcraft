@@ -426,6 +426,11 @@ impl BoardSetup {
     /// be changed with its physical stackup, so this builder refuses copper. The source setup
     /// is unchanged; callers adopt the candidate through revision-checked `pcb.set_board_setup`.
     pub fn with_added_technical_layer(&self, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
+        self.with_technical_layer_id(fresh_id()?, name, purpose, side)
+    }
+
+    /// Adopt a known stable layer identity when importing user artwork.
+    pub(crate) fn with_technical_layer_id(&self, id: Uuid, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
         if purpose == LayerPurpose::Copper {
             return Err(CommandError::InvalidParams("copper layers must be defined with the physical stackup".into()));
         }
@@ -434,7 +439,7 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side });
+        layers.push(Layer { id, name, purpose, side });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 

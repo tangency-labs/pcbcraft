@@ -1,0 +1,423 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:14",
+  "title": "PCBcraft footprint definition with user-layer artwork and cutouts",
+  "description": "Native user-layer shapes, text, and footprint-owned Board Outline cutouts.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/14"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/source"
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/orientation"
+    },
+    "pads": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1024,
+      "items": {
+        "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_with_stack"
+      }
+    },
+    "user_layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/user_layer"
+      }
+    },
+    "layer_artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 512,
+      "items": {
+        "$ref": "#/$defs/artwork"
+      }
+    },
+    "outline_cutouts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 256,
+        "uniqueItems": true,
+        "items": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        }
+      }
+    }
+  },
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "layer_artwork": [
+      "user_layers"
+    ]
+  },
+  "anyOf": [
+    {
+      "properties": {
+        "pads": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "non_plated_holes"
+      ]
+    },
+    {
+      "required": [
+        "layer_artwork"
+      ]
+    },
+    {
+      "required": [
+        "artwork"
+      ]
+    },
+    {
+      "required": [
+        "silkscreen"
+      ]
+    },
+    {
+      "required": [
+        "outline_cutouts"
+      ]
+    }
+  ],
+  "$defs": {
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "user"
+        },
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "user_layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "visibility": {
+          "enum": [
+            "board",
+            "footprint_only"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "visibility"
+      ]
+    },
+    "text_style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "height_nm": {
+          "type": "integer",
+          "minimum": 100000,
+          "maximum": 10000000
+        },
+        "width_nm": {
+          "type": "integer",
+          "minimum": 100000,
+          "maximum": 10000000
+        },
+        "stroke_nm": {
+          "type": "integer",
+          "minimum": 10000,
+          "maximum": 5000000
+        },
+        "rotation_mdeg": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 359999
+        },
+        "horizontal": {
+          "enum": [
+            "start",
+            "middle",
+            "end"
+          ]
+        },
+        "vertical": {
+          "enum": [
+            "top",
+            "middle",
+            "bottom"
+          ]
+        },
+        "mirrored": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "height_nm",
+        "width_nm",
+        "stroke_nm"
+      ]
+    },
+    "text_content": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "reference",
+                "value"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "style": {
+          "$ref": "#/$defs/text_style"
+        },
+        "content": {
+          "$ref": "#/$defs/text_content"
+        }
+      },
+      "required": [
+        "at",
+        "style",
+        "content"
+      ]
+    },
+    "shape_art": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "geometry": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic/properties/geometry"
+        },
+        "stroke_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fill": {
+          "enum": [
+            "none",
+            "solid"
+          ]
+        }
+      },
+      "required": [
+        "geometry",
+        "stroke_nm",
+        "fill"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "geometry": {
+                "properties": {
+                  "type": {
+                    "const": "text"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "fill": {
+                "const": "solid"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "geometry": {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "rectangle",
+                          "circle"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "type": {
+                        "const": "polyline"
+                      },
+                      "closed": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "closed"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "stroke_nm": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "artwork": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "shape"
+            },
+            "layer": {
+              "$ref": "#/$defs/layer"
+            },
+            "shape": {
+              "$ref": "#/$defs/shape_art"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "shape"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "layer": {
+              "$ref": "#/$defs/layer"
+            },
+            "text": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "text"
+          ]
+        }
+      ]
+    }
+  }
+}

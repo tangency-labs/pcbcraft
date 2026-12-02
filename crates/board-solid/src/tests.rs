@@ -6,7 +6,7 @@ use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP,
     SET_FOOTPRINT_TRANSFORM, Session,
     authoring::{Action, Item, Kind, Primitive},
-    board::{definition::CircularNpth, drawing::ADD_DRAWING},
+    board::{definition::CircularNpth, drawing::ADD_DRAWING, setup::LayerPurpose},
     library::{LIBRARY_FORMAT, sources::LOAD},
     schematic::Point,
 };
@@ -49,6 +49,29 @@ fn draw(session: &mut Session, points: &[[i64; 2]], closed: bool) {
 
 fn add_rectangle(session: &mut Session) {
     draw(session, &[[5_000_000, -3_000_000], [55_000_000, -3_000_000], [55_000_000, 27_000_000], [5_000_000, 27_000_000]], true);
+}
+
+#[test]
+fn footprint_cutout_moves_the_substrate_opening() {
+    use pcbcraft_engine::kicad_import;
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    let source = r#"(kicad_pcb (version 20260206)
+        (gr_rect (start 0 0) (end 60 60) (layer "Edge.Cuts"))
+        (footprint "Original:Cutout" (layer "F.Cu") (at 15 20) (attr board_only) (property "Reference" "H9")
+            (fp_rect (start 2 3) (end 6 8) (layer "Edge.Cuts"))))"#;
+    let project = kicad_import::board::import(kicad_import::import(schematic, "Cutout mesh").unwrap(), source).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let old = [19_000_101, 25_000_501];
+    let new = [39_000_101, 35_000_501];
+    let mesh = display_board(view(&session), 10_000).unwrap().0;
+    assert_eq!(vertical_hits(&mesh, old), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, new), [true; 2]);
+    let id = view(&session).footprints().next().unwrap().id;
+    apply(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":35_000_000,"y_nm":30_000_000,"side":"front","rotation":0}));
+    let mesh = display_board(view(&session), 10_000).unwrap().0;
+    assert_eq!(vertical_hits(&mesh, old), [true; 2]);
+    assert_eq!(vertical_hits(&mesh, new), [false; 2]);
 }
 
 /// The command-built 50 × 30 mm test board, deliberately away from board zero, with a 3 mm via.

@@ -37,6 +37,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -263,6 +264,12 @@ pub struct Item {
     pub reference_offset: Option<Point>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_layers: Vec<crate::board::user_artwork::Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_cutouts: Vec<Vec<Point>>,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -430,6 +437,15 @@ pub enum Action {
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
     },
+    /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
+    SetUserArtwork {
+        user_layers: Vec<crate::board::user_artwork::Layer>,
+        layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    },
+    /// Replace the closed Board Outline cutouts owned by the footprint.
+    SetOutlineCutouts {
+        outline_cutouts: Vec<Vec<Point>>,
+    },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
         clearance_nm: i64,
@@ -487,6 +503,9 @@ impl Item {
             reference_font: None,
             reference_offset: None,
             original_source: None,
+            user_layers: Vec::new(),
+            layer_artwork: Vec::new(),
+            outline_cutouts: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -673,6 +692,9 @@ impl Item {
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
         item.original_source = Some(definition.source.clone());
+        item.user_layers.clone_from(&definition.user_layers);
+        item.layer_artwork.clone_from(&definition.layer_artwork);
+        item.outline_cutouts.clone_from(&definition.outline_cutouts);
         for primitive in definition
             .pads
             .iter()
@@ -700,6 +722,9 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
+        if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() {
+            return USER_ARTWORK_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
             return PADSTACK_ITEM_FORMAT;
         }
@@ -834,7 +859,9 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(footprint::RectPad::has_polygon) {
+            let format = if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() {
+                footprint::USER_ARTWORK_FORMAT
+            } else if pads.iter().any(footprint::RectPad::has_polygon) {
                 footprint::POLYGON_PAD_FORMAT
             } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
                 for pad in &mut pads {
@@ -856,6 +883,9 @@ impl Item {
                 source: footprint::Source { kind: "native-editor".into(), reference: self.source.clone(), locator: self.id.clone() },
                 pads,
                 non_plated_holes,
+                user_layers: self.user_layers.clone(),
+                layer_artwork: self.layer_artwork.clone(),
+                outline_cutouts: self.outline_cutouts.clone(),
                 graphics,
                 artwork,
                 silkscreen,
@@ -898,8 +928,11 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
+                | USER_ARTWORK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
+            || (self.kind == Kind::Symbol
+                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
+            || (self.kind != Kind::Footprint && (!self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1247,6 +1280,19 @@ impl Session {
                             }
                         }
                     }
+                    Action::SetUserArtwork { user_layers, layer_artwork } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("User artwork requires a footprint document.".into());
+                        }
+                        next.user_layers = user_layers;
+                        next.layer_artwork = layer_artwork;
+                    }
+                    Action::SetOutlineCutouts { outline_cutouts } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Board Outline cutouts require a footprint document.".into());
+                        }
+                        next.outline_cutouts = outline_cutouts;
+                    }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
@@ -1369,6 +1415,8 @@ fn action_name(action: &Action) -> &'static str {
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
+        Action::SetUserArtwork { .. } => "set_user_artwork",
+        Action::SetOutlineCutouts { .. } => "set_outline_cutouts",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
         Action::Redo => "redo",

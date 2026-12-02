@@ -765,6 +765,11 @@ impl Document {
     pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
+        let revision = self.session.revision();
+        if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
+            let paths = item.layer_artwork.iter().flat_map(|artwork| artwork.paths()).collect();
+            self.user_artwork_paths = Some((revision, paths));
+        }
         let t = Tokens::get();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
@@ -790,7 +795,14 @@ impl Document {
         self.camera.set_uncovered(area, workspace::catalog::uncovered(area, &covered));
         let labelled = item.kind == Kind::Symbol && self.show_pin_types;
         let labels = item.objects.values().filter(|_| labelled).flat_map(|primitive| pin_type_label_extent(ui, primitive)).flatten();
-        let extents = item.objects.values().flat_map(points).chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied())).chain(labels);
+        let extents = item
+            .objects
+            .values()
+            .flat_map(points)
+            .chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()))
+            .chain(labels)
+            .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
+        let extents = extents.chain(item.outline_cutouts.iter().flatten().copied());
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
@@ -1292,6 +1304,22 @@ impl Document {
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
         paint_shown_primitives(&painter, &shown, &self.camera, area);
+        let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
+            let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::GraphicDrawing::paint_physical(
+                &painter,
+                &points,
+                &path.triangles,
+                path.closed,
+                path.stroke_nm as f32 * scale,
+                Tokens::get().text_dim,
+            );
+        }
+        for ring in &item.outline_cutouts {
+            let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, true, None, false, false, Tokens::get().board_ink);
+        }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
         }
@@ -1345,6 +1373,7 @@ impl Document {
             let graphics: Vec<_> = paths
                 .iter()
                 .map(|path| board::GraphicDrawing {
+                    triangles: Vec::new(),
                     color: None,
                     points: path.iter().map(|point| self.camera.screen(*point, area)).collect(),
                     style: board::GraphicStyle::Silkscreen,
@@ -1621,6 +1650,7 @@ fn paint(
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation).to_vec(),
                 style: match graphic.purpose {
@@ -1644,6 +1674,7 @@ fn paint(
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: path.points.iter().map(|p| at(*p)).collect(),
                 style: board::GraphicStyle::Silkscreen,

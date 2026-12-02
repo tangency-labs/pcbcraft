@@ -442,12 +442,28 @@ pub struct GraphicDrawing {
     /// Effective visible technical-layer color; None keeps the shared library-preview default.
     pub color: Option<Color32>,
     pub closed: bool,
+    pub triangles: Vec<[u32; 3]>,
     pub stroke_width: Option<f32>,
     /// Reference paths do not expand the footprint's selection bounds.
     pub reference: bool,
 }
 
 impl GraphicDrawing {
+    /// Paint a triangulated fill followed by its optional physical outline.
+    pub fn paint_physical(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], closed: bool, width: f32, color: Color32) {
+        if !triangles.is_empty() {
+            let mut mesh = egui::Mesh::default();
+            for &point in points {
+                mesh.colored_vertex(point, color);
+            }
+            mesh.indices.extend(triangles.iter().flatten().copied());
+            p.add(egui::Shape::mesh(mesh));
+        }
+        if width > 0.0 {
+            physical_stroke(p, points, closed, width, color);
+        }
+    }
+
     /// Screen-space ink bounds including physical stroke width.
     pub fn bounds(&self) -> Rect {
         self.points.iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(*point))).expand(self.stroke_width.unwrap_or(0.0) / 2.0)
@@ -618,7 +634,7 @@ pub fn footprint_in_bounds(
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
         let color = copper_emphasis(base, (selected || highlighted).then_some(true));
         match graphic.stroke_width {
-            Some(width) => physical_stroke(&context, &graphic.points, graphic.closed, width, color),
+            Some(width) => GraphicDrawing::paint_physical(&context, &graphic.points, &graphic.triangles, graphic.closed, width, color),
             None => {
                 let stroke = Stroke::new(width, color);
                 context.add(if graphic.closed {

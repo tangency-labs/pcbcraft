@@ -14,6 +14,7 @@ pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
 pub mod correspondence;
+mod cutouts;
 pub mod definition;
 pub mod diff;
 pub mod drawing;
@@ -27,6 +28,7 @@ pub mod land_pattern;
 mod library_migration;
 #[cfg(test)]
 mod lock_storage_tests;
+pub mod user_artwork;
 
 #[cfg(test)]
 std::thread_local! {

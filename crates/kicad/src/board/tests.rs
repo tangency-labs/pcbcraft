@@ -228,7 +228,10 @@ fn parses_edge_cuts_by_layer() {
     let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
       (layer "F.Cu") (at 2 2) (property "Reference" "J1")
       (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
-    assert!(read_board(footprint).unwrap_err().to_string().contains("footprint J1: footprint-local Edge.Cuts"));
+    let local = read_board(footprint).unwrap();
+    assert!(local.edges.is_empty());
+    assert!(matches!(local.footprints[0].edges.as_slice(), [Edge::Circle(..)]));
+    assert!(local.footprints[0].artwork.is_empty());
 }
 
 #[test]

@@ -1,0 +1,106 @@
+# Footprint format 14 candidate
+
+The [native format 14 schema](../schemas/footprint-v14.schema.json) covers
+named user layers, stroked and solid-filled shapes, and text that can display
+the footprint’s current designator or value. The PCB Layout view shows
+board-visible artwork and the Footprint Editor previews both
+board-visible and private artwork. KiCad board import preserves supported
+footprint artwork on user layers and creates matching board layers. The shared
+`app.library_edit` action `set_user_artwork` replaces both arrays in one
+revision-checked, undoable operation. Editor drafts carrying these records use
+`pcbcraft-library-item/10`.
+
+The [extended candidate](../schemas/footprint-v14-candidate.schema.json)
+describes the additional data discussed below. Validate it offline with
+`python3 scripts/check-footprint-schemas.py --candidate path/to/footprint.json`.
+The native reader checks the implemented subset, including resolved text and
+geometry bounds. The remaining candidate fields need native validation and
+behavior before the reader can apply them.
+
+The source comparison uses the [KiCad 10 Footprint Editor
+manual](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#creating-and-editing-footprints)
+and the [published file format](https://dev-docs.kicad.org/en/file-formats/sexpr-footprint/).
+
+## Layers, artwork and fields
+
+`user_layers` contains footprint-local IDs, display names and visibility.
+Board-visible entries bind to the board's user-layer catalog when placed.
+Editor-only entries are available when editing a definition and stay off the
+board and its outputs. A source name can seed the display name during import.
+A library footprint carries its local IDs without a board layer UUID or a
+required name such as `Dwgs.User`. Different user layers can have separate
+visibility and bindings.
+
+`layer_artwork` references those IDs or selects a technical or copper layer
+relative to the mounting side. Geometry has footprint-local coordinates, so
+it follows the placed footprint. Solid fill requires a closed shape. Outline
+cutouts are stored in `outline_cutouts` as closed footprint-local rings
+with implicit closure. Placed rings appear on Board Outline and contribute
+to routing and DRC, pour clipping, substrate geometry and the fabrication
+profile. A placed cutout must be enclosed by the authored board material and
+clear of other contours. PCB Layout shows misplaced cutouts for correction,
+and DRC reports them before physical outputs can use the profile.
+The `app.library_edit` action `set_outline_cutouts` replaces these rings in
+one revision-checked edit. Copper artwork names its physical pad or a net-tie group and
+requires validation of the complete copper contact. Mask, paste and other
+technical artwork retain their independent layer selection.
+
+Artwork can also hold dimensions and positioned text. A text item may carry
+literal content, the current designator or value, or a named `fields` entry.
+Fields each own their content and visibility and may have their own position
+and styling. A user-layer guide can keep its line and lettering on the same
+layer, while an editor-only note can remain on another.
+
+## Pads and finished openings
+
+Pads retain their electrical number and may separately carry a unique physical
+ID. Repeated electrical numbers need distinct physical identities, and the
+same number alone establishes a shared terminal rather than an internal
+conductive jumper. The checker verifies pad references, stable IDs and group
+membership.
+
+The pad and per-layer land vocabulary accepts parameterized chamfers,
+trapezoids and compound shapes. A compound shape keeps its anchor and
+primitive geometry, and can retain a pad-number box and authored thermal spoke
+positions. The native implementation must resolve their union against the pad
+anchor and the complete hole and use the resolved outline consistently for
+routing, DRC, pours and fabrication. Existing convex polygon and ordinary
+shape records retain their meaning.
+
+`mechanical_slots` carries non-plated obround openings independent of the
+electrical pads. Machining records carry the side and the applicable diameter,
+depth, angle or stop layer. Backdrill uses the board-resolved copper selector
+and requires a round plated opening. Both plated and non-plated slots retain
+their independent dimensions and rotation. The checker compares basic hole
+dimensions. The native reader must verify layer reach, remaining material,
+tool geometry and export eligibility against the board stackup.
+
+## Process overrides and connectivity
+
+A footprint and its pads can carry local clearance, mask and paste margins,
+paste ratios and zone connection and spoke settings. Resolve pad overrides
+before footprint defaults, then fall back to board or zone settings. The
+explicit per-face opening in a pad stack takes precedence over derived mask or
+paste geometry on that face. Pad fabrication properties retain intent such as
+castellation. Before using any of these records on a board, the engine and
+applicable outputs must consume the same resolved result.
+
+Net ties name the terminals that may share a deliberate copper bridge while
+retaining distinct nets. Jumper groups describe a connection inside the
+component, with an optional setting for repeated pad numbers. Rule areas
+belong to the footprint and resolve their local polygons and copper selectors
+after placement. The standalone checker verifies references and group
+membership. The board engine must verify connectivity and exact layer
+resolution before applying those rules.
+
+## Reference assets
+
+Imported footprint model references can retain multiple asset identities,
+offsets, rotations, scales and visibility. They record the source footprint's
+defaults for interchange. Explicit component model selection remains on the
+[package variant](../design/3d-model-records.md#binding-to-a-package-variant).
+Reference images are for editing the definition and are hidden in board and
+fabrication views. Both reference a footprint asset catalog with relative
+paths and hashes. Copying or embedding an asset is a separate operation that
+requires its provenance and redistribution rights. Checking the footprint
+document performs no asset fetch and leaves the referenced files intact.

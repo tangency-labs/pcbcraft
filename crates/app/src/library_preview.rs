@@ -170,6 +170,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
         .graphics
         .iter()
         .map(|g| board::GraphicDrawing {
+            triangles: Vec::new(),
             points: corners(g.center, g.width_nm, g.height_nm, g.rotation).to_vec(),
             style: match g.purpose {
                 GraphicPurpose::Fabrication => board::GraphicStyle::Fabrication,
@@ -185,6 +186,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     for artwork in &definition.artwork {
         for points in artwork.graphic.paths() {
             graphics.push(board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: points.into_iter().map(at).collect(),
                 style: match artwork.purpose {

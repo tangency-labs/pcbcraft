@@ -27,6 +27,21 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report)
         .and_then(|setup| setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline))
         .ok_or_else(|| invalid("native Board Outline layer is unavailable"))?
         .id;
+    let contours = contours(edges, report)?;
+    let mut drawings = Drawings::default();
+    for contour in contours {
+        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points: contour, closed: true, filled: false, stroke_nm: None, text: None });
+    }
+    drawings.validate(project).map_err(|reason| invalid(&reason))?;
+    Arc::make_mut(&mut project.board).drawings = Some(drawings);
+    Ok(())
+}
+
+/// Assemble either board-space or footprint-local paths with the same endpoint and curve policy.
+pub(super) fn contours(edges: &[Edge], report: &mut Report) -> Result<Vec<Vec<Point>>, CommandError> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut total_points = 0;
     let mut curved = 0;
     let mut paths = Vec::with_capacity(edges.len());
@@ -40,21 +55,18 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report)
         paths.push(path);
     }
     let repaired = repair_joins(&mut paths);
-    let contours = pcbcraft_geometry::substrate::outline_contours(&paths).map_err(|error| invalid(&error.to_string()))?;
-    let mut drawings = Drawings::default();
-    for contour in contours {
-        let points = contour.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect();
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: true, filled: false, stroke_nm: None, text: None });
-    }
-    drawings.validate(project).map_err(|reason| invalid(&reason))?;
-    Arc::make_mut(&mut project.board).drawings = Some(drawings);
+    let contours = pcbcraft_geometry::substrate::outline_contours(&paths)
+        .map_err(|error| invalid(&error.to_string()))?
+        .into_iter()
+        .map(|contour| contour.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect())
+        .collect();
     if repaired > 0 {
         report.add("Board Outline joins repaired within 5 µm", repaired);
     }
     if curved > 0 {
         report.add("curved Board Outline segments converted to chords within 10 µm", curved);
     }
-    Ok(())
+    Ok(contours)
 }
 
 /// Close only mutually unique near-misses between otherwise unmatched endpoints. Existing

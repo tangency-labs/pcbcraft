@@ -24,6 +24,7 @@ pub struct CheckJob {
     copper: Copper,
     members: Vec<Vec<usize>>,
     geometry: Option<BoardGeometry>,
+    outline: Option<Outline>,
     class_rules: Option<super::super::class_rules::Context>,
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
@@ -62,6 +63,7 @@ impl Session {
             copper: Copper::default(),
             members: Vec::new(),
             geometry: None,
+            outline: None,
             class_rules: None,
             clearance_walk: None,
             cursor: (0, 1),
@@ -281,15 +283,13 @@ impl CheckJob {
             7 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
-                    view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    let outline = self.outline.get_or_insert_with(|| view.outline_edges());
+                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
                     self.work = end;
                     if end < g.items.len() {
                         return false;
                     }
-                    // Empty boards still check authored outlines.
-                    if g.items.is_empty() {
-                        view.check_outline(&[], rules, self.class_rules.as_ref(), &mut self.found);
-                    }
+                    self.outline = None;
                 }
                 self.cursor = (0, 1);
             }
