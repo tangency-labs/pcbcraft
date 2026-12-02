@@ -140,6 +140,20 @@ stays unavailable until that new preview. A scope whose only placeholders are
 locked reports that no unlocked placeholder can be annotated. **Close**, the
 title bar's close button and Escape change nothing.
 
+## What changes on an existing PCB
+
+A footprint follows the stable part instance, not the reference text. When
+annotation changes a live part's designator, the board shows the new reference
+immediately. No **Update PCB** step is needed for annotation alone. Where
+preview is available, a reference-only change reports no part or net changes
+against the [accepted board baseline](../pcb/single-board-update.md). Other
+pending changes still appear in the preview. Boards with stored circular copper
+or via teardrops do not currently support Update PCB preview. Generated net
+numbers, footprint placement and board-local reference text position and style
+are unchanged. Explicitly overridden silkscreen words stay as entered. A
+footprint retained after deleting its source keeps the last visible designator
+until its pending removal is accepted.
+
 ## Preview timing check
 
 The ignored engine test `annotation_preview_2000_part_budget` measures one
