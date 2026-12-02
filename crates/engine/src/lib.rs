@@ -4326,7 +4326,16 @@ impl Session {
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
     pub fn inspect(&self) -> Value {
-        let project = self.project.as_ref().map(|p| {
+        let mut inspection = Self::inspect_snapshot(self.project(), self.revision, self.scope, !self.undo.is_empty(), !self.redo.is_empty());
+        if let Some(preview) = self.board_update_summary() {
+            inspection["board_update_preview"] = preview;
+        }
+        inspection
+    }
+
+    /// Common inspection body for the current session and an immutable post-edit candidate.
+    fn inspect_snapshot(snapshot: Option<&Project>, revision: u64, scope: SessionScope, can_undo: bool, can_redo: bool) -> Value {
+        let project = snapshot.map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
@@ -4374,18 +4383,14 @@ impl Session {
             }
             inspected
         });
-        let mut inspection = json!({
+        json!({
             "project": project,
-            "footprint_catalog": self.project.as_ref().map(|p| p.inspect_footprint_catalog()),
-            "revision": self.revision,
-            "scope": self.scope.as_str(),
-            "can_undo": !self.undo.is_empty(),
-            "can_redo": !self.redo.is_empty(),
-        });
-        if let Some(preview) = self.board_update_summary() {
-            inspection["board_update_preview"] = preview;
-        }
-        inspection
+            "footprint_catalog": snapshot.map(Project::inspect_footprint_catalog),
+            "revision": revision,
+            "scope": scope.as_str(),
+            "can_undo": can_undo,
+            "can_redo": can_redo,
+        })
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular

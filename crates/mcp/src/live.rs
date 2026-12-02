@@ -57,7 +57,7 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 }
 
 /// Count the complete command reply, including transport warnings.
-fn check_execute_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), String> {
+pub fn check_execute_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), String> {
     let warnings_overhead = if request["method"] == "engine.execute" {
         let warnings = execute_warnings(&request["params"], DEPRECATIONS);
         if warnings.is_empty() { 0 } else { b",\"warnings\":".len() + serde_json::to_vec(&warnings).map_or(0, |encoded| encoded.len()) }

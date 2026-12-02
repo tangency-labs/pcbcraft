@@ -59,6 +59,29 @@ fn prepared_reference_rename_rechecks_scope_and_snapshot() {
     assert!(session.available("edit.redo"));
 }
 
+/// A browser-sized poll must yield before encoding and never clone the whole component map.
+#[test]
+fn abandoning_reference_rename_between_component_copies_leaves_no_candidate() {
+    let (mut session, board, footprint, _) = fixture();
+    for i in 1..30 {
+        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
+    }
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
+    let mut job = session.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    assert!(!job.step(256)); // resolves the target; does not copy its neighbors
+    assert_eq!(job.progress().completed, 0);
+    for copied in 1..=15 {
+        assert!(!job.step(256));
+        assert_eq!(job.progress().completed, copied);
+        assert!(job.take_result().unwrap().is_none());
+    }
+    drop(job);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+}
+
 /// At the native entry boundary the escaped quote costs two bytes, not one. Both commands
 /// must reject the next byte before publishing, while the last fitting proposal reopens.
 #[test]

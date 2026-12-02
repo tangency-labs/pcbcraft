@@ -260,6 +260,9 @@ reviewed candidate while its board and revision are still current.
 An unchanged reference is a no-op, and a refused Apply leaves the document and
 history intact. Both commands are available through live and headless MCP; with
 `inspect: false` the preview still returns the row and Apply returns the revision.
+Before committing a changed reference, live Apply checks that its requested response
+fits the live reply limit. If the full inspection is too large, retry at the same
+revision with `inspect: false` to request only the revision.
 
 The rename persists with the normal project save. It changes neither placement,
 custom printed text nor accepted connectivity. Where forward update preview is

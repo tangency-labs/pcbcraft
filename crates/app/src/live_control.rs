@@ -280,16 +280,18 @@ pub(super) struct RemoteCheck {
 pub(super) struct RemoteCopper {
     queue: crate::board_drc::jobs::Queue<RemoteEditJob>,
     request: Option<(Request, bool, u16)>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
 }
 
 enum RemoteEditJob {
-    Rename(Box<pcbcraft_engine::board::back_annotation::RenameJob>),
+    Rename(Box<pcbcraft_engine::board::back_annotation::RenameJob>, Value, usize),
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
 }
 
 enum PreparedRemoteEdit {
-    Rename(Box<pcbcraft_engine::board::back_annotation::PreparedRename>),
+    Rename(Box<pcbcraft_engine::board::back_annotation::PreparedRename>, Option<Value>),
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
 }
@@ -299,7 +301,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn source(&self) -> &Source {
         match self {
-            Self::Rename(job) => job.source(),
+            Self::Rename(job, ..) => job.source(),
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
         }
@@ -307,7 +309,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn progress(&self) -> Progress {
         match self {
-            Self::Rename(job) => job.progress(),
+            Self::Rename(job, ..) => job.progress(),
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
         }
@@ -315,7 +317,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn step(&mut self, budget: usize) -> bool {
         match self {
-            Self::Rename(job) => job.step(budget),
+            Self::Rename(job, ..) => job.step(budget),
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
         }
@@ -323,7 +325,20 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
-            Self::Rename(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Rename(Box::new(edit)))),
+            Self::Rename(job, request, limit) => job.take_result().and_then(|edit| {
+                edit.map(|edit| {
+                    let reply = edit.apply_reply(request["params"]["inspect"].as_bool() != Some(false));
+                    if let Some(reply) = &reply {
+                        pcbcraft_mcp::live::check_execute_reply_size(request, reply, *limit).map_err(|_| {
+                            CommandError::CapExceeded(
+                                "Reference rename reply exceeds the live reply limit; retry with inspect:false. No edit was applied.".into(),
+                            )
+                        })?;
+                    }
+                    Ok(PreparedRemoteEdit::Rename(Box::new(edit), reply))
+                })
+                .transpose()
+            }),
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
         }
@@ -335,7 +350,7 @@ impl PreparedRemoteEdit {
     /// Prepared footprint revisions always require a commit grant; copper preparation can return a report without publishing.
     fn is_effectful(&self) -> bool {
         match self {
-            Self::Rename(edit) => edit.is_effectful(),
+            Self::Rename(edit, _) => edit.is_effectful(),
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
         }
@@ -344,7 +359,7 @@ impl PreparedRemoteEdit {
     /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
     fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
         match self {
-            Self::Rename(edit) => session.complete_reference_rename(*edit),
+            Self::Rename(edit, reply) => session.complete_reference_rename(*edit).map(|(revision, report)| (revision, reply.or(report))),
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
         }
@@ -524,12 +539,12 @@ impl PcbApp {
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
         if request.expired() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
+            let subject = edit_subject(&command);
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
             return;
         }
         if self.remote_copper.queue.busy() {
-            let subject = if command == APPLY_FOOTPRINT_REVISION { "An edit" } else { "A copper edit" };
+            let subject = edit_subject(&command);
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -542,7 +557,13 @@ impl PcbApp {
             return;
         }
         let job = if matches!(command.as_str(), pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME) {
-            self.session.prepare_reference_rename(&command, &request.body()["params"]["params"]).map(|job| RemoteEditJob::Rename(Box::new(job)))
+            let limit = pcbcraft_mcp::live::MAX_REPLY_BYTES;
+            #[cfg(test)]
+            let limit = self.remote_copper.reply_limit.unwrap_or(limit);
+            self.session.prepare_reference_rename(&command, &request.body()["params"]["params"]).map(|job| {
+                let call = json!({"method":"engine.execute", "params":request.body()["params"]});
+                RemoteEditJob::Rename(Box::new(job), call, limit)
+            })
         } else if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
@@ -603,7 +624,6 @@ impl PcbApp {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
                     if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                        let subject = if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper edit" };
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let (revision, report) = edit.commit(&mut self.session)?;
@@ -1294,6 +1314,52 @@ mod copper_tests {
             authority,
         )
     }
+    /// The deferred handler must size the requested response before obtaining a commit grant.
+    #[test]
+    fn reference_rename_preflights_requested_live_reply() {
+        for (limit, compact, succeeds) in [(128, false, false), (8, true, false), (128, true, true), (usize::MAX, false, true)] {
+            let (mut app, ctx, _) = fixture();
+            app.session
+                .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
+                .unwrap();
+            let project = app.session.project().unwrap();
+            let symbol = project.symbols()[0].id();
+            let board = project.board_target().unwrap().board;
+            app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &json!({"board":board,"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+            app.session.apply("project.rename", &json!({"name":"Temporary"})).unwrap();
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            let snapshot = app.session.snapshot().unwrap();
+            let footprint = snapshot.boards().next().unwrap().footprint_ids().next().unwrap();
+            let revision = app.session.revision();
+            let before = app.session.inspect();
+            assert_eq!(before["can_redo"], true);
+            let mut body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_REFERENCE_RENAME,"params":{"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision}}});
+            if compact {
+                body["params"]["inspect"] = json!(false);
+            }
+            assert!(app.defer_copper(&body));
+            let (req, rx, authority) = request(&app, body);
+            app.remote_copper.reply_limit = Some(limit);
+            app.start_remote_copper(&ctx, req, false);
+            let reply = (0..300)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    rx.try_recv().ok()
+                })
+                .expect("completed rename");
+            if succeeds {
+                assert_eq!(app.session.revision(), revision + 1);
+                assert_eq!(reply["result"], if compact { json!({"revision":revision+1}) } else { app.session.inspect() });
+            } else {
+                assert_eq!(reply["code"], "cap_exceeded", "{reply}");
+                assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+                assert_eq!(app.session.inspect(), before);
+            }
+        }
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]

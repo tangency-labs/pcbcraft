@@ -12,7 +12,7 @@ pub const PREVIEW_REFERENCE_RENAME: &str = "pcb.preview_reference_rename";
 pub const APPLY_REFERENCE_RENAME: &str = "pcb.apply_reference_rename";
 
 /// Follow a placement's live part identity, not its printed label or historical metadata.
-/// Both commands require the same eligible target, valid text and unique reference.
+/// Both commands check uniqueness while copying the candidate's component rows.
 fn reference_proposal<'a>(
     project: &'a Project,
     params: &'a Value,
@@ -33,9 +33,6 @@ fn reference_proposal<'a>(
     }
     let reference = params.get("reference").and_then(Value::as_str).unwrap_or_default().trim();
     schematic::check_reference(reference).map_err(CommandError::InvalidParams)?;
-    if reference != part.reference() {
-        project.check_reference_available(owner, reference)?;
-    }
     Ok((target, part, reference))
 }
 

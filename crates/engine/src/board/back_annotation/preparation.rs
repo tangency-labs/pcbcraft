@@ -10,10 +10,19 @@ pub struct RenameJob {
     source: Source,
     command: &'static str,
     params: Value,
+    copy: Option<CandidateCopy>,
     encoder: Option<DocumentsEncoder>,
     prepared: Option<PreparedRename>,
     error: Option<CommandError>,
     done: bool,
+}
+
+/// A private partial copy, never shared with a session or the save encoder.
+struct CandidateCopy {
+    owner: u64,
+    reference: String,
+    parts: std::collections::BTreeMap<u64, schematic::PartInstance>,
+    sheets: Vec<crate::sheets::SchematicSheet>,
 }
 
 /// Only the engine can construct this checked candidate.
@@ -36,6 +45,21 @@ impl PreparedRename {
     pub fn report(&self) -> &Value {
         &self.report
     }
+    /// Exact response to an effectful Apply: publication advances the revision, pushes one
+    /// Undo step, clears Redo and discards the board-update preview. Build it on the worker.
+    pub fn apply_reply(&self, inspect: bool) -> Option<Value> {
+        if self.command != APPLY_REFERENCE_RENAME {
+            return None;
+        }
+        let project = self.candidate.as_deref()?;
+        let revision = self.source.revision() + 1;
+        Some(if inspect {
+            Session::inspect_snapshot(Some(project), revision, crate::SessionScope::Edit, true, false)
+        } else {
+            json!({"revision":revision})
+        })
+    }
+
     /// A preview or unchanged reference never needs a commit grant.
     pub fn is_effectful(&self) -> bool {
         self.command == APPLY_REFERENCE_RENAME && self.candidate.is_some()
@@ -65,7 +89,7 @@ impl Session {
             target,
             effective,
         };
-        Ok(RenameJob { source, command, params: params.clone(), encoder: None, prepared: None, error: None, done: false })
+        Ok(RenameJob { source, command, params: params.clone(), copy: None, encoder: None, prepared: None, error: None, done: false })
     }
 
     /// Apply the exact preview held by the local form, not a client-supplied assertion. Admission
@@ -100,9 +124,17 @@ impl RenameJob {
         &self.source
     }
 
-    /// Two phases: construct the candidate, then check its native documents.
+    /// Count copied records, with one final unit for the native-document check.
     pub fn progress(&self) -> Progress {
-        Progress { stage: "Checking reference rename", completed: if self.done { 2 } else { usize::from(self.prepared.is_some()) }, total: 2 }
+        let total = self.source.snapshot.components.len() + self.source.snapshot.sheets.len() + 1;
+        let completed = if self.done {
+            total
+        } else if self.encoder.is_some() {
+            total - 1
+        } else {
+            self.copy.as_ref().map_or(0, |c| c.parts.len() + c.sheets.len())
+        };
+        Progress { stage: "Checking reference rename", completed, total }
     }
 
     /// Advance native save checks in the same record batches as the split-document writer.
@@ -125,27 +157,52 @@ impl RenameJob {
             return Ok(encoder.step(budget).map_err(CommandError::InvalidParams)?.is_some());
         }
         let project = &self.source.snapshot;
+        if let Some(copy) = &mut self.copy {
+            // One part can contain many custom fields. Yield even if the caller's encoder
+            // budget would otherwise copy hundreds of such parts in one browser frame.
+            use std::ops::Bound::{Excluded, Unbounded};
+            let start = copy.parts.last_key_value().map_or(Unbounded, |(&id, _)| Excluded(id));
+            if let Some((&id, part)) = project.components.range((start, Unbounded)).next() {
+                if id != copy.owner && part.reference() == copy.reference {
+                    return Err(CommandError::InvalidParams(format!("another component is already {}", copy.reference)));
+                }
+                let mut part = part.clone();
+                if id == copy.owner {
+                    part.reference.clone_from(&copy.reference);
+                }
+                copy.parts.insert(id, part);
+                return Ok(false);
+            }
+            if let Some(sheet) = project.sheets.get(copy.sheets.len()) {
+                let mut sheet = sheet.clone();
+                sheet.connectivity = Arc::default();
+                copy.sheets.push(sheet);
+                return Ok(false);
+            }
+            // A rename introduces no numeric ID. Preserve the validated source watermark
+            // rather than scanning unchanged labels, wires and board objects to rediscover it.
+            let next = Arc::new(Project {
+                components: Arc::new(std::mem::take(&mut copy.parts)),
+                sheets: Arc::new(std::mem::take(&mut copy.sheets)),
+                named_graph: Arc::default(),
+                ..(**project).clone()
+            });
+            self.copy = None;
+            self.encoder = Some(DocumentsEncoder::new(next.clone()));
+            self.prepared.as_mut().expect("copy has a proposal").candidate = Some(next);
+            return Ok(false);
+        }
         let (target, part, reference) = reference_proposal(project, &self.params)?;
         let mut changes = Vec::new();
-        let mut candidate = None;
         if part.reference() != reference {
             changes.push(json!({"kind":"reference", "part_instance":part.id(), "footprint":self.params["footprint"],
                 "before":part.reference(), "after":reference}));
-            let mut next = (**project).clone();
-            let mut part = part.clone();
-            reference.clone_into(&mut part.reference);
-            Arc::make_mut(&mut next.components).insert(part.ordinal, part);
-            next.named_graph = Arc::default();
-            for sheet in Arc::make_mut(&mut next.sheets) {
-                sheet.connectivity = Arc::default();
-            }
-            let next = Project::with_allocation_watermark(Arc::new(next), project.numeric_id_high_water);
-            self.encoder = Some(DocumentsEncoder::new(next.clone()));
-            candidate = Some(next);
+            self.copy = Some(CandidateCopy { owner: part.ordinal, reference: reference.to_owned(), parts: Default::default(), sheets: Vec::new() });
         }
         let report = json!({"revision":self.source.revision(), "back_annotation_preview":{"board":target.board,"changes":changes}});
-        self.prepared = Some(PreparedRename { source: self.source.clone(), command: self.command, params: self.params.take(), candidate, report });
-        Ok(self.encoder.is_none())
+        self.prepared =
+            Some(PreparedRename { source: self.source.clone(), command: self.command, params: self.params.take(), candidate: None, report });
+        Ok(self.copy.is_none())
     }
 
     /// An incomplete, abandoned or failed encoder never yields a publishable candidate.
