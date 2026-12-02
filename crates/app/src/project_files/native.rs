@@ -82,13 +82,25 @@ fn snapshot_needs_layout_upgrade(snapshot: &Project) -> bool {
     snapshot.layout_root().is_none() || !snapshot.has_sheet_occurrences()
 }
 
-/// Pick and fully validate a project before making it available to the editor.
-pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
-    let dialog = rfd::FileDialog::new().add_filter("PCBCraft project", &["pc", "json", "zip"]);
-    let Some(path) = (if pick_folder { dialog.pick_folder() } else { dialog.pick_file() }) else {
+/// Prefer the first available directory and validate the selected project on the file worker.
+/// A removed or unavailable directory falls back to the next choice or the platform default.
+pub(super) fn open(directories: [Option<&Path>; 2], pick: impl FnOnce(Option<&Path>) -> Option<PathBuf>) -> Result<Outcome, String> {
+    let directory = directories.into_iter().flatten().find(|path| path.is_dir());
+    let Some(path) = pick(directory) else {
         return Ok(Outcome::Cancelled);
     };
     load(&path).map(Outcome::Opened)
+}
+
+/// Open the native picker for a project entry point or a packed archive.
+#[cfg(not(test))]
+pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Open Project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    let dialog = match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    };
+    dialog.pick_file()
 }
 
 /// Choose one interchange entry point. The file type determines the import scope.

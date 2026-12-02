@@ -127,6 +127,8 @@ const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
 const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
+#[cfg(not(target_arch = "wasm32"))]
+const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
@@ -323,7 +325,6 @@ enum Dialog {
     NewLibrary(library_editors::publishing::NewLibrary),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
-    OpenLocation,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
     Report(Box<issue_report::Draft>),
@@ -552,7 +553,10 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            files: project_files::ProjectFiles::with_recent(cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref()),
+            files: project_files::ProjectFiles::with_desktop_history(
+                cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
+                cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
                 cc.storage.and_then(|s| s.get_string(ASSISTANT_LAYOUT_KEY)).as_deref(),
@@ -750,13 +754,9 @@ impl PcbApp {
         self.unless_unsaved(unsaved::Then::Open, ctx);
     }
 
-    /// Desktop users may choose an entry point, archive or folder; browsers pick an upload.
-    fn choose_open_location(&mut self, ctx: &egui::Context) {
-        if IN_BROWSER {
-            self.message = self.files.open(self.session.revision(), ctx, false).err();
-        } else {
-            self.dialog = Dialog::OpenLocation;
-        }
+    /// Start the platform picker after the unsaved-project decision has been made.
+    fn pick_project_file(&mut self, ctx: &egui::Context) {
+        self.message = self.files.open(&self.session, ctx).err();
         self.file_notice = None;
     }
 
@@ -2759,26 +2759,6 @@ impl PcbApp {
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
-            Dialog::OpenLocation => {
-                let mut selected = None;
-                let mut cancel = false;
-                let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
-                    ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
-                            selected = Some(false);
-                        }
-                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
-                            selected = Some(true);
-                        }
-                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
-                    });
-                });
-                if let Some(folder) = selected {
-                    self.message = self.files.open(self.session.revision(), ctx, folder).err();
-                } else if !(closing || cancel) {
-                    self.dialog = Dialog::OpenLocation;
-                }
-            }
             Dialog::SaveEncoding => {
                 let mut selected = None;
                 let mut cancel = false;
@@ -3434,6 +3414,9 @@ impl eframe::App for PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
+            if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
+                storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
+            }
             storage.set_string(ASSISTANT_SETTINGS_KEY, self.assistant.settings_text());
             storage.set_string(ASSISTANT_LAYOUT_KEY, self.assistant.layout_setting());
         }
