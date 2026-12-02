@@ -78,7 +78,7 @@ fn pad<'a>(board: &'a Board, fp: &'a Footprint, number: &str) -> Option<&'a Rect
 /// lands must agree, and at least one land must remain, to offer a corner or edge.
 fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGeometry)> {
     let base = p.land();
-    if p.opposite_copper.is_some_and(|opposite| opposite != base) {
+    if p.opposite_copper.as_ref().is_some_and(|opposite| opposite != &base) {
         return None;
     }
     let Some(stack) = p.pad_stack.as_deref().filter(|stack| !stack.copper.is_empty()) else {
@@ -91,20 +91,20 @@ fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGe
             let CopperLayers::Resolved { layers, .. } = CopperLayers::resolve(board.setup.as_ref(), p.copper, fp.bottom) else {
                 return None;
             };
-            let mut unique: Option<OffsetLand> = None;
+            let mut unique: Option<&OffsetLand> = None;
             for &layer in &layers {
-                let feature = stack.copper.iter().find(|entry| entry.layer.resolve(&layers, fp.bottom) == Some(layer)).map(|entry| entry.feature);
+                let feature = stack.copper.iter().find(|entry| entry.layer.resolve(&layers, fp.bottom) == Some(layer)).map(|entry| &entry.feature);
                 let layer_land = match feature {
                     Some(LayerFeature::Omitted) => continue,
                     Some(LayerFeature::Shape { land }) => land,
-                    None => default,
+                    None => &default,
                 };
                 if unique.is_some_and(|prev| prev != layer_land) {
                     return None;
                 }
                 unique = Some(layer_land);
             }
-            unique?
+            unique?.clone()
         }
     };
     Some((land.center(p.center)?, land.geometry))
@@ -355,7 +355,7 @@ fn normalized_pad_stack(pad: &RectPad) -> Option<PadStack> {
         normalized.copper.sort_by_key(|entry| entry.layer);
         return Some(normalized);
     }
-    pad.opposite_copper.map(|geometry| PadStack {
+    pad.opposite_copper.clone().map(|geometry| PadStack {
         copper: vec![CopperOverride {
             layer: CopperSelector::Opposite,
             feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
@@ -372,8 +372,8 @@ fn same_land(previous: &Project, candidate: &Project, a: &Footprint, b: &Footpri
     match (old, new) {
         (Some(p), Some(q)) => {
             let layers = |project: &Project, copper: CopperBinding, bottom| CopperLayers::resolve(project.board.setup.as_ref(), copper, bottom);
-            (p.shape, p.width_nm, p.height_nm, p.corner_radius_nm, p.copper, p.drill_nm, p.plated_slot)
-                == (q.shape, q.width_nm, q.height_nm, q.corner_radius_nm, q.copper, q.drill_nm, q.plated_slot)
+            (&p.shape, p.width_nm, p.height_nm, p.corner_radius_nm, p.copper, p.drill_nm, p.plated_slot)
+                == (&q.shape, q.width_nm, q.height_nm, q.corner_radius_nm, q.copper, q.drill_nm, q.plated_slot)
                 && normalized_pad_stack(p) == normalized_pad_stack(q)
                 && layers(previous, p.copper, a.bottom) == layers(candidate, q.copper, b.bottom)
         }

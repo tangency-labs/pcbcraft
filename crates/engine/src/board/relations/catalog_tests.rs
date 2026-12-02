@@ -691,7 +691,15 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
         ..PadStack::default()
     }));
 
-    for candidate in [&circle, &oval, &rotated, &rounded, &omitted] {
+    // A polygon's rectangular envelope is not a set of pickable rectangle corners or edges.
+    let mut polygon = default.clone();
+    polygon.shape = PadShape::Polygon {
+        points: vec![Point { x_nm: -200_000, y_nm: -200_000 }, Point { x_nm: 200_000, y_nm: -200_000 }, Point { x_nm: 0, y_nm: 200_000 }],
+        stroke_nm: 0,
+    };
+    polygon.update_polygon_envelope();
+    assert!(polygon.valid());
+    for candidate in [&circle, &oval, &rotated, &rounded, &omitted, &polygon] {
         let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":candidate})));
         assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
     }
