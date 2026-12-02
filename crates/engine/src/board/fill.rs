@@ -215,20 +215,13 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Build material inside all supported closed Board Outline paths. Missing closure is an
-/// unavailable fill; an authored zone outline is not used as a substitute board boundary.
+/// Resolve the same closed components and nested cutouts used by DRC and fabrication.
 fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    let layers: BTreeSet<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Outline).map(|l| l.id).collect();
-    let mut paths = Vec::new();
-    for path in view.drawings().into_iter().filter(|d| d.closed && layers.contains(&d.layer)) {
-        let polygon = Regions::polygon(&path.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-        paths.push(polygon);
-    }
-    let result = Regions::union_all(&paths).map_err(|e| e.to_string())?;
-    if result.is_empty() {
+    let (stock, _) = view.outline_edges().closed_material()?;
+    if stock.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok(result)
+    Ok(stock)
 }
 
 /// Generate one zone against an immutable board and already completed higher-priority fills.

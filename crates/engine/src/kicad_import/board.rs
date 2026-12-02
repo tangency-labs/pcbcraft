@@ -884,6 +884,33 @@ mod tests {
         assert_eq!(material.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
     }
 
+    /// Refill an imported thermal zone after reopening its board with an enclosed cutout.
+    #[test]
+    fn imported_zone_refill_preserves_the_board_cutout() {
+        let source = format!(
+            r#"{}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Front pour") (priority 3)
+                (connect_pads (clearance 0.25))
+                (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                (polygon (pts (xy 7 3) (xy 23 3) (xy 23 14) (xy 7 14)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Board with a pour cutout").unwrap(), &source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        let zone = &view.zones()[0];
+        assert_eq!(zone.options.priority, 3);
+        assert_eq!(zone.options.connection, board::zones::Connection::Thermal);
+        let fill = board::fill::compute(view).unwrap();
+        let [island] = fill.zones[0].islands.as_slice() else { panic!("expected one retained copper island") };
+        assert_eq!(island.region.contains([18_000_000, 5_000_000]).unwrap(), Some(true));
+        assert_eq!(island.region.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
+        assert_eq!(island.region.contains([21_100_000, 5_000_000]).unwrap(), Some(false));
+        assert!(!island.contacts.is_empty());
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
+    }
+
     /// A unique sub-5 µm gap is repaired and reported, while a branch must fail.
     #[test]
     fn board_outline_repairs_only_unambiguous_joins() {
