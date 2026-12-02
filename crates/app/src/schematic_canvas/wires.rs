@@ -96,8 +96,8 @@ impl Draft {
 
     /// Return the drag preview for `key` over the committed `base` at `revision`, reusing the
     /// last candidate while those inputs are unchanged. Pointer events that stay on one snapped
-    /// point then repaint without rerunning the engine's whole-sheet healing; a changed input,
-    /// snapshot or revision builds a fresh candidate with `build`.
+    /// point then repaint without rerunning the engine's drag validation and optional healing; a
+    /// changed input, snapshot or revision builds a fresh candidate with `build`.
     pub(crate) fn preview(&self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
         self.preview_cache.borrow_mut().get(base, revision, key, build)
     }

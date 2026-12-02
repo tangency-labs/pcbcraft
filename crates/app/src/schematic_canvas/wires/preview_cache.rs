@@ -2,7 +2,7 @@
 //!
 //! A drag repaints on every pointer event, but most events land on the snapped point the
 //! previous frame already previewed. Building the candidate runs the engine's drag validation
-//! and healing, so the canvas keeps the last candidate and rebuilds it only when the
+//! and optional healing, so the canvas keeps the last candidate and rebuilds it only when the
 //! gesture's model inputs change. Commit on release still runs the shared command.
 use pcbcraft_engine::{
     Project,

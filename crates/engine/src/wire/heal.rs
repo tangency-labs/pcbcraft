@@ -9,10 +9,11 @@ use crate::{
 use protected::Protected;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
+mod box_index;
 mod detach;
 mod loops;
 mod named_move;
@@ -105,6 +106,14 @@ pub(super) fn overlap(a: &[Point], b: &[Point]) -> Option<(Point, Point)> {
         None
     }
 }
+
+/// Below this touched-wire count, scanning route boxes directly stays linear without building
+/// a 2D index. Larger selections index boxes once per overlap pass.
+const DIRECT_TOUCHED_LIMIT: usize = 4;
+
+/// Maximum box-meeting pairs collected before falling back to exact-order streaming, so dense
+/// overlapping boxes cannot allocate unboundedly ahead of the leg-comparison budget.
+const MAX_COLLECTED_PAIRS: usize = 262_144;
 
 /// The first wire seen between an endpoint pair: its index and its oriented route once built.
 type Kept = (usize, Option<Vec<Point>>);
@@ -299,7 +308,19 @@ impl Edit {
     /// Attach exactly coincident free ends to one physical or explicitly named contact,
     /// including manual healing. Undeclared coincident fixed pins remain rejected.
     fn connect_pins(&mut self, ends: Vec<(u64, Point)>) -> Result<(), CommandError> {
+        let occupied: Option<HashSet<(i64, i64)>> = (ends.len() > 1).then(|| {
+            self.project
+                .symbols
+                .iter()
+                .flat_map(|symbol| symbol.pins())
+                .chain(self.project.hierarchy_endpoints().map(|(_, at)| at))
+                .map(|at| (at.x_nm, at.y_nm))
+                .collect()
+        });
         for (id, point) in ends {
+            if occupied.as_ref().is_some_and(|points| !points.contains(&(point.x_nm, point.y_nm))) {
+                continue;
+            }
             if let Some(pin) = self.pin_contact(point, None)? {
                 self.merge(WireEndpoint::Junction(id), pin)?;
             }
@@ -524,35 +545,100 @@ impl Edit {
         Ok((a, b))
     }
 
+    /// Lazily resolve both routes and test one box-meeting pair against the comparison budget.
+    fn check_overlap_pair(
+        &mut self,
+        wires: &[Wire],
+        paths: &mut [Option<Vec<Point>>],
+        i: usize,
+        j: usize,
+    ) -> Result<Option<(u64, u64, Point, Point)>, CommandError> {
+        for k in [i, j] {
+            if paths[k].is_none() {
+                paths[k] = Some(self.route(&wires[k]));
+            }
+        }
+        let (Some(pa), Some(pb)) = (&paths[i], &paths[j]) else { return Ok(None) };
+        Ok(path_overlap(&mut self.budget, pa, pb)?.map(|(p, q)| (wires[i].ordinal, wires[j].ordinal, p, q)))
+    }
+
     /// Find the first positive overlap involving edited geometry in stable wire/leg order.
-    /// Unchanged pairs are skipped by index instead of walking the quadratic pair set, and
-    /// pairs whose route boxes do not meet cannot overlap, so their legs are never compared.
-    /// Each route is resolved at most once per call, and only when its box meets another's.
+    /// Unchanged pairs are skipped, pairs whose route boxes do not meet are pruned with a 2D
+    /// box index on larger selections, and each route is resolved at most once per call only
+    /// when its box meets another's.
     fn next_overlap(&mut self) -> Result<Option<(u64, u64, Point, Point)>, CommandError> {
         let wires = self.project.wires.clone();
-        let edited: Vec<usize> = wires.iter().enumerate().filter_map(|(i, w)| self.touched.contains(&w.ordinal).then_some(i)).collect();
+        let is_touched: Vec<bool> = wires.iter().map(|w| self.touched.contains(&w.ordinal)).collect();
+        let edited: Vec<usize> = is_touched.iter().enumerate().filter_map(|(i, &t)| t.then_some(i)).collect();
         let Some(&last) = edited.last() else { return Ok(None) };
         let boxes: Vec<_> = wires.iter().map(|wire| self.route_box(wire)).collect();
         let mut paths: Vec<Option<Vec<Point>>> = vec![None; wires.len()];
-        // Untouched wires after the last edited one have no later edited partner.
-        for i in 0..=last {
-            let Some(own) = boxes[i] else { continue };
-            let touched = self.touched.contains(&wires[i].ordinal);
-            let first_edited = edited.partition_point(|&j| j <= i);
-            let count = if touched { wires.len() - i - 1 } else { edited.len() - first_edited };
-            for step in 0..count {
-                let j = if touched { i + 1 + step } else { edited[first_edited + step] };
-                if !boxes[j].is_some_and(|other| super::boxes_meet(own, other)) {
-                    continue;
-                }
-                for k in [i, j] {
-                    if paths[k].is_none() {
-                        paths[k] = Some(self.route(&wires[k]));
+        if edited.len() <= DIRECT_TOUCHED_LIMIT {
+            // Untouched wires after the last edited one have no later edited partner.
+            for i in 0..=last {
+                let Some(own) = boxes[i] else { continue };
+                let touched = is_touched[i];
+                let first_edited = edited.partition_point(|&j| j <= i);
+                let count = if touched { wires.len() - i - 1 } else { edited.len() - first_edited };
+                for step in 0..count {
+                    let j = if touched { i + 1 + step } else { edited[first_edited + step] };
+                    if !boxes[j].is_some_and(|other| box_index::check_boxes_meet(own, other)) {
+                        continue;
+                    }
+                    if let Some(found) = self.check_overlap_pair(&wires, &mut paths, i, j)? {
+                        return Ok(Some(found));
                     }
                 }
-                let (Some(pa), Some(pb)) = (&paths[i], &paths[j]) else { continue };
-                if let Some((p, q)) = path_overlap(&mut self.budget, pa, pb)? {
-                    return Ok(Some((wires[i].ordinal, wires[j].ordinal, p, q)));
+            }
+            return Ok(None);
+        }
+
+        let all_boxes = box_index::BoxIndex::build(boxes.iter().enumerate().filter_map(|(i, &b)| b.map(|b| (i, b))));
+        let mut stack = Vec::new();
+        let mut pairs = Vec::new();
+        let mut overflowed = false;
+        for &t in &edited {
+            let Some(own) = boxes[t] else { continue };
+            all_boxes.query(own, 0, &mut stack, |other| {
+                if other == t || (other < t && is_touched[other]) {
+                    return true;
+                }
+                if pairs.len() >= MAX_COLLECTED_PAIRS {
+                    overflowed = true;
+                    return false;
+                }
+                pairs.push((t.min(other), t.max(other)));
+                true
+            });
+            if overflowed {
+                break;
+            }
+        }
+        if !overflowed {
+            pairs.sort_unstable();
+            for (i, j) in pairs {
+                if let Some(found) = self.check_overlap_pair(&wires, &mut paths, i, j)? {
+                    return Ok(Some(found));
+                }
+            }
+            return Ok(None);
+        }
+
+        drop(pairs);
+        let touched_boxes = box_index::BoxIndex::build(edited.iter().filter_map(|&i| boxes[i].map(|b| (i, b))));
+        let mut hits = Vec::new();
+        for i in 0..=last {
+            let Some(own) = boxes[i] else { continue };
+            hits.clear();
+            let tree = if is_touched[i] { &all_boxes } else { &touched_boxes };
+            tree.query(own, i + 1, &mut stack, |j| {
+                hits.push(j);
+                true
+            });
+            hits.sort_unstable();
+            for &j in &hits {
+                if let Some(found) = self.check_overlap_pair(&wires, &mut paths, i, j)? {
+                    return Ok(Some(found));
                 }
             }
         }
@@ -794,9 +880,14 @@ impl Edit {
     /// Normalize touched routes and their positive overlaps in a bounded, deterministic candidate.
     pub fn heal(mut self) -> Result<Project, CommandError> {
         self.ends = Some(RefCell::default());
+        let sorted = self.project.wires.is_sorted_by_key(|w| w.ordinal);
         let ids: Vec<_> = self.touched.iter().copied().collect();
         for id in ids {
-            let Some(index) = self.project.wires.iter().position(|w| w.ordinal == id) else {
+            let Some(index) = (if sorted {
+                self.project.wires.binary_search_by_key(&id, |w| w.ordinal).ok()
+            } else {
+                self.project.wires.iter().position(|w| w.ordinal == id)
+            }) else {
                 continue;
             };
             let original = self.route(&self.project.wires[index]);

@@ -532,9 +532,9 @@ fn dragging_an_explicitly_selected_wire_moves_it_whole() {
     assert_eq!(routes(&h), vec![vec![grid(-8, 2), grid(8, 2), grid(8, 8)]]);
 }
 
-/// Repaints at one snapped drag position reuse the preview instead of rerunning whole-sheet
-/// healing; a changed position, revision or snapshot builds again, and a refused candidate is
-/// remembered as refused.
+/// Repaints at one snapped drag position reuse the preview instead of rebuilding the drag
+/// candidate; a changed position, gesture setting, revision or snapshot builds again, and a
+/// refused candidate is remembered as refused.
 #[test]
 fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let h = harness();
