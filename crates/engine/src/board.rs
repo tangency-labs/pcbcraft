@@ -343,7 +343,7 @@ impl Footprint {
     }
     /// Resolve mechanical openings using the same mirror-then-rotate placement transform as pads.
     fn non_plated_holes<'a>(&'a self, definition: &'a definition::FootprintDefinition) -> impl Iterator<Item = definition::CircularNpth> + 'a {
-        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..*hole })
+        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..hole.clone() })
     }
 
     /// Publish immutable identity, mapping and resolved centers for GUI and MCP clients.

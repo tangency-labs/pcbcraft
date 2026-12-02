@@ -103,13 +103,12 @@ Import takes the finished slot dimensions from the source footprint. The
 plated and non-plated drill files use the straight routing cycle in
 [Ucamco XNC 2021.11, sections 3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=13).
 
-Round plated pads retain counterbore and countersink records, including the
+Round plated pads and circular non-plated holes retain counterbore and countersink records, including the
 operation's face, diameter, and depth or angle. KiCad import preserves the
 original through drill and the machining operations independently. The 3D
 substrate and STEP export cut the secondary profiles on the corresponding
 board faces. Fabrication output and clearance checks still require boards
-without secondary machining. Backdrills and non-plated recesses also need
-runtime support.
+without secondary machining. Backdrills still need runtime support.
 
 ## Process overrides and connectivity
 

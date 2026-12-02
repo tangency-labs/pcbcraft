@@ -1447,7 +1447,7 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
 /// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
-        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000 } });
+        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000, machining: Vec::new() } });
     }
     // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
     let number = pcbcraft_engine::authoring::next_number(item, "0")?;

@@ -149,7 +149,7 @@ fn build_footprint_fixture(
         editor.execute(editor.revision(), action).unwrap();
     }
     decorate(&mut editor);
-    for &hole in holes {
+    for hole in holes.iter().cloned() {
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     }
     let definition = editor.snapshot().footprint().unwrap();
@@ -2625,8 +2625,8 @@ fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -2771,7 +2771,7 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -2817,7 +2817,7 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -2877,11 +2877,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500 }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499 }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -2916,9 +2916,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];

@@ -217,7 +217,7 @@ impl Primitive {
                 pad.center = at(pad.center)?;
                 Self::Pad { pad }
             }
-            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..*hole } },
+            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => {
                 let mut graphic = graphic.clone();
                 graphic.center = at(graphic.center)?;
@@ -759,7 +759,7 @@ impl Item {
             .iter()
             .cloned()
             .map(|pad| Primitive::Pad { pad })
-            .chain(definition.non_plated_holes.iter().copied().map(|hole| Primitive::NonPlatedHole { hole }))
+            .chain(definition.non_plated_holes.iter().cloned().map(|hole| Primitive::NonPlatedHole { hole }))
             .chain(definition.graphics.iter().cloned().map(|graphic| Primitive::Outline { graphic }))
             .chain(definition.artwork.iter().cloned().map(|artwork| Primitive::Artwork { artwork }))
             .chain(definition.silkscreen.iter().cloned().map(|path| Primitive::Silkscreen { path }))
@@ -785,9 +785,11 @@ impl Item {
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
-            || self.objects.values().any(
-                |object| matches!(object, Primitive::Pad { pad } if pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty()),
-            )
+            || self.objects.values().any(|object| match object {
+                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty(),
+                Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
+                _ => false,
+            })
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
@@ -926,7 +928,7 @@ impl Item {
                 match object {
                     Primitive::Artwork { artwork: a } => artwork.push(a.clone()),
                     Primitive::Pad { pad } => pads.push(pad.clone()),
-                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(*hole),
+                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(hole.clone()),
                     Primitive::Outline { graphic } => graphics.push(graphic.clone()),
                     Primitive::Silkscreen { path } => silkscreen.push(path.clone()),
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
@@ -937,6 +939,7 @@ impl Item {
                 || !self.fields.is_empty()
                 || self.process.is_some()
                 || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+                || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()

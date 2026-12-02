@@ -13,7 +13,7 @@
     "name": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/name"},
     "license": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/license"},
     "source": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/source"},
-    "non_plated_holes": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/non_plated_holes"},
+    "non_plated_holes": {"$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes"},
     "graphics": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/graphics"},
     "artwork": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/artwork"},
     "silkscreen": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/silkscreen"},

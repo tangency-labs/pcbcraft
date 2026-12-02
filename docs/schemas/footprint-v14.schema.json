@@ -28,7 +28,19 @@
       "$ref": "urn:pcbcraft:schema:footprint:10#/properties/source"
     },
     "non_plated_holes": {
-      "$ref": "urn:pcbcraft:schema:footprint:10#/properties/non_plated_holes"
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["center", "diameter_nm"],
+        "properties": {
+          "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+          "diameter_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+          "machining": {"$ref": "#/$defs/machining_operations"}
+        }
+      }
     },
     "graphics": {
       "$ref": "urn:pcbcraft:schema:footprint:10#/properties/graphics"
@@ -267,6 +279,12 @@
     }
   ],
   "$defs": {
+    "machining_operations": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/machining_operation"}
+    },
     "machining_operation": {
       "oneOf": [
         {
@@ -1233,12 +1251,7 @@
         "pad_stack": {
           "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
         },
-        "machining": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 2,
-          "items": {"$ref": "#/$defs/machining_operation"}
-        },
+        "machining": {"$ref": "#/$defs/machining_operations"},
         "plated_slot": {
           "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
         },

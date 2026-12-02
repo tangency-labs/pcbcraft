@@ -28,6 +28,14 @@ impl Operation {
     }
 }
 
+pub(super) fn read_operations<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Operation>, D::Error> {
+    let operations = Vec::<Operation>::deserialize(de)?;
+    if !(1..=2).contains(&operations.len()) {
+        return Err(serde::de::Error::custom("expected one or two secondary machining operations"));
+    }
+    Ok(operations)
+}
+
 /// A footprint can have one operation per face. The pilot drilling must be explicitly round.
 pub(super) fn valid(operations: &[Operation], through_diameter_nm: Option<i64>) -> bool {
     operations.is_empty()
@@ -69,20 +77,22 @@ impl<'a> BoardView<'a> {
     pub fn machined_recesses(self) -> impl Iterator<Item = ResolvedRecess> + 'a {
         let board = &self.project().board;
         board.footprints().iter().flat_map(|footprint| {
-            footprint
-                .projected_pads(board.definition_for(footprint))
-                .filter_map(|(_, center, pad)| {
-                    let pad = pad?;
-                    Some((center, pad, pad.drill_nm?))
+            let definition = board.definition_for(footprint);
+            let pads = footprint.projected_pads(definition).filter_map(|(_, center, pad)| {
+                let pad = pad?;
+                Some((center, pad.drill_nm?, pad.machining.as_slice()))
+            });
+            let holes = definition.into_iter().flat_map(|definition| {
+                definition.non_plated_holes.iter().map(|hole| (footprint.point(hole.center), hole.diameter_nm, hole.machining.as_slice()))
+            });
+            pads.chain(holes).flat_map(move |(center, pilot_nm, machining)| {
+                machining.iter().copied().map(move |operation| ResolvedRecess {
+                    center,
+                    pilot_nm,
+                    from_bottom: footprint.bottom ^ (operation.side() == LocalSide::Opposite),
+                    operation,
                 })
-                .flat_map(move |(center, pad, pilot_nm)| {
-                    pad.machining.iter().copied().map(move |operation| ResolvedRecess {
-                        center,
-                        pilot_nm,
-                        from_bottom: footprint.bottom ^ (operation.side() == LocalSide::Opposite),
-                        operation,
-                    })
-                })
+            })
         })
     }
 
@@ -91,7 +101,8 @@ impl<'a> BoardView<'a> {
         let board = &self.project().board;
         if let Some(footprint) = board.footprints().iter().find(|footprint| {
             board.definition_for(footprint).is_some_and(|definition| {
-                definition.pads.iter().any(|pad| !footprint.pad_overrides.get(&pad.number).unwrap_or(pad).machining.is_empty())
+                definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
+                    || definition.pads.iter().any(|pad| !footprint.pad_overrides.get(&pad.number).unwrap_or(pad).machining.is_empty())
             })
         }) {
             return Err(format!("Footprint {} has post-machined holes. The current physical output cannot represent these recesses.", footprint.id));

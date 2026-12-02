@@ -1881,18 +1881,20 @@ mod tests {
         assert_eq!(geometry_for_box(view, camera, rect, &state, filters, narrow.expand(2.), false).drawings.len(), 1);
     }
 
-    const OFFSET_HOLE: CircularNpth = CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000 };
+    const OFFSET_HOLE: CircularNpth =
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {
         use pcbcraft_engine::authoring::{Action, Item, Kind, Primitive};
 
+        let center = OFFSET_HOLE.center;
         let hole = OFFSET_HOLE;
         let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
         let item = editor.snapshot();
         let pad = item.footprint().unwrap().pads[0].center;
-        placed_fixture(&item, overlap, (hole.center.x_nm - pad.x_nm, hole.center.y_nm - pad.y_nm))
+        placed_fixture(&item, overlap, (center.x_nm - pad.x_nm, center.y_nm - pad.y_nm))
     }
 
     /// Make the default footprint's pad 1 a vertical plated slot and centre a later footprint's
@@ -1988,7 +1990,7 @@ mod tests {
         let view = s.project().unwrap().boards().next().unwrap();
         let footprints: Vec<_> = view.footprints().collect();
         assert_eq!(footprints.len(), 2);
-        let hole = footprints[0].non_plated_holes[0];
+        let hole = &footprints[0].non_plated_holes[0];
         assert_eq!(hole.center, OFFSET_HOLE.center);
         assert!(footprints[1].pads.iter().any(|pad| pad.center == hole.center && pad.copper.is_some()));
         let mut editor = EditorView::new(ViewId(1));
@@ -2001,7 +2003,7 @@ mod tests {
             pcbcraft_chrome::install(&ctx);
             let mut camera = Camera::board();
             let mut state = BoardState::default();
-            let mut opening = hole;
+            let mut opening = hole.clone();
             if preview {
                 state.placement = Some(Placement {
                     source,

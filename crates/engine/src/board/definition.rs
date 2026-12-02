@@ -110,7 +110,7 @@ pub struct RectPad {
     /// Finished plated obround hole, anchored at the pad centre and independent of the land.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_slot")]
     pub plated_slot: Option<super::slot::PlatedSlot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "super::post_machining::read_operations", skip_serializing_if = "Vec::is_empty")]
     pub machining: Vec<super::post_machining::Operation>,
     /// Concentric land on the side opposite mounting, for a circular plated hole.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
@@ -236,16 +236,18 @@ pub struct Source {
 
 /// A circular, non-plated through hole in local footprint coordinates. It has no
 /// copper land, pad number or terminal. Its diameter is the finished opening.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircularNpth {
     pub center: Point,
     pub diameter_nm: i64,
+    #[serde(default, deserialize_with = "super::post_machining::read_operations", skip_serializing_if = "Vec::is_empty")]
+    pub machining: Vec<super::post_machining::Operation>,
 }
 
 impl CircularNpth {
     /// Bound the centre and finished diameter to the same envelope as existing footprint geometry.
-    fn valid(self) -> bool {
+    fn valid(&self) -> bool {
         rectangle(self.center, self.diameter_nm, self.diameter_nm, 0)
     }
 }
@@ -665,6 +667,7 @@ impl FootprintDefinition {
             || !self.imported_body_models.is_empty()
             || !self.reference_images.is_empty()
             || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+            || self.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
@@ -735,6 +738,9 @@ impl FootprintDefinition {
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
+        }
+        if self.non_plated_holes.iter().any(|hole| !super::post_machining::valid(&hole.machining, Some(hole.diameter_nm))) {
+            return Err("invalid secondary machining for a circular non-plated hole".into());
         }
         if self.mechanical_slots.len() > MAX_MECHANICAL_HOLES || self.mechanical_slots.iter().any(|slot| !slot.valid()) {
             return Err("invalid non-plated slot count, centre or finished dimensions".into());

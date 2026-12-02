@@ -330,7 +330,7 @@ mod tests {
         definition.graphics.clear();
         definition.artwork.clear();
         let center = Point { x_nm: 8_000_000, y_nm: 0 };
-        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000 });
+        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000, machining: Vec::new() });
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
         let projection = footprint_projection(rect, &definition, 1., egui::Vec2::ZERO);
         let edge = projection.at(center).x + 2_000_000. * projection.scale;

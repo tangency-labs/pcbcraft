@@ -85,7 +85,9 @@ fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
           (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
             (front_post_machining counterbore (size 1.6) (depth 0.3)))
           (pad "2" thru_hole circle (at 3 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
-            (back_post_machining countersink (size 1.6) (angle 90)))))"#;
+            (back_post_machining countersink (size 1.6) (angle 90)))
+          (pad "" np_thru_hole circle (at 6 0) (size 0.8 0.8) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (back_post_machining counterbore (size 1.6) (depth 0.25)))))"#;
     let project = kicad_import::board::import(kicad_import::import(schematic, "Machined mesh").unwrap(), source).unwrap().project;
     let mut session = Session::default();
     session.open_snapshot(project);
@@ -98,6 +100,7 @@ fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
     let (mesh, thickness) = result.unwrap();
     let z = thickness.nm();
     let footprint = board.footprints().next().unwrap();
+    let mounting_hole = board1_xy(footprint.non_plated_holes[0].center);
     let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
     let offset = |[x, y]: [i64; 2], dx| [x + dx, y + 1_230];
     assert_eq!(surface_hits(&mesh, offset(bore, 0), z), [false, false]);
@@ -108,6 +111,8 @@ fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
     assert_eq!(surface_hits(&mesh, offset(sink, 900_000), z), [true, true]);
     assert!(mesh.positions_nm.iter().any(|point| point[2] == -300_000));
     assert!(mesh.positions_nm.iter().any(|point| point[2] == -z + 400_000));
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 650_000), z), [false, true]);
     let solid = BoardSolid::build(board).unwrap();
     let step = String::from_utf8(write_step("Machined board", &[solid.body]).unwrap()).unwrap();
     assert!(step.contains("CONICAL_SURFACE"));
@@ -116,10 +121,12 @@ fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
     apply(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":10_000_000,"y_nm":10_000_000,"side":"front","rotation":0}));
     let board = view(&session);
     let footprint = board.footprints().next().unwrap();
+    let mounting_hole = board1_xy(footprint.non_plated_holes[0].center);
     let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
     let mesh = display_board(board, 5_000).unwrap().0;
     assert_eq!(surface_hits(&mesh, offset(bore, 650_000), z), [false, true]);
     assert_eq!(surface_hits(&mesh, offset(sink, 650_000), z), [true, false]);
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 650_000), z), [true, false]);
 }
 
 fn surface_hits(mesh: &substrate::BoardMesh, point: [i64; 2], thickness: i64) -> [bool; 2] {
@@ -251,7 +258,7 @@ fn board_solid_uses_finished_thickness_and_rotated_pad_drill_centres() {
 #[test]
 fn cuts_footprint_non_plated_holes_at_their_finished_diameter() {
     let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let definition = item.footprint().unwrap();

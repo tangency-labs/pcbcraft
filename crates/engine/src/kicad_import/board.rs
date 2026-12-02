@@ -214,18 +214,19 @@ pub fn import_with_model_files(
                 clearances = process::Clearances::default();
             }
             if pad.kind == PadKind::NonPlated {
-                if pad.machining != source::machining::PostMachining::default() {
-                    imported.report.note(&format!(
-                        "footprint {:?}, pad record {}: non-plated post-machining left out",
-                        footprint.reference,
-                        index + 1
-                    ));
-                }
                 let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
                 if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
                     return Err(pad_error("offset non-plated drills are unsupported"));
                 }
+                let machining = convert_machining(pad.machining, bottom);
                 if drill.oval {
+                    if !machining.is_empty() {
+                        imported.report.note(&format!(
+                            "footprint {:?}, pad record {}: non-plated slot post-machining left out",
+                            footprint.reference,
+                            index + 1
+                        ));
+                    }
                     let [x, y] = drill.size_nm;
                     let local_angle = if bottom { 180_000 - angle } else { angle };
                     let has_mask = |side| pad.layers.iter().any(|layer| layer == side || layer == "*.Mask");
@@ -248,7 +249,10 @@ pub fn import_with_model_files(
                         opposite_mask: opposite_mask && mask_matches_slot,
                     });
                 } else {
-                    definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0] });
+                    if !machining.is_empty() {
+                        imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
+                    }
+                    definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0], machining });
                 }
                 continue;
             }
@@ -260,7 +264,7 @@ pub fn import_with_model_files(
             };
             let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, clearances).map_err(|why| pad_error(&why))?;
             if !native.machining.is_empty() {
-                imported.report.note("post-machined pad holes retained; physical outputs require machining support");
+                imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
             }
             if pad.polygon.as_ref().is_some_and(|shape| !shape.additional.is_empty()) {
                 imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
@@ -359,6 +363,7 @@ pub fn import_with_model_files(
             || !definition.fields.is_empty()
             || definition.process.is_some()
             || definition.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+            || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
@@ -2735,7 +2740,10 @@ mod tests {
         assert_eq!(resistor.pads[0].drill_nm, Some(750_000));
         assert!(mounting.bottom);
         assert_eq!(mounting.rotation, 90);
-        assert_eq!(mounting.non_plated_holes, [CircularNpth { center: Point { x_nm: 21_000_000, y_nm: 27_000_000 }, diameter_nm: 2_000_000 }]);
+        assert_eq!(
+            mounting.non_plated_holes,
+            [CircularNpth { center: Point { x_nm: 21_000_000, y_nm: 27_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() }]
+        );
         assert_eq!(fiducial.pads.len(), 1);
         assert!(fiducial.pads[0].net.is_none());
         assert!(logo.pads.is_empty());
@@ -2762,14 +2770,16 @@ mod tests {
     }
 
     #[test]
-    fn plated_post_machining_keeps_the_pilot_drill_and_both_faces() {
+    fn post_machining_keeps_the_pilot_drill_and_both_faces() {
         use board::{post_machining::Operation, user_artwork::LocalSide};
         let source = r#"(kicad_pcb (version 20260206)
           (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
           (footprint "Original:Machined" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
             (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")
               (front_post_machining counterbore (size 1.4) (depth 0.3))
-              (back_post_machining countersink (size 1.6) (angle 90)))))"#;
+              (back_post_machining countersink (size 1.6) (angle 90)))
+            (pad "" np_thru_hole circle (at 4 0) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")
+              (back_post_machining counterbore (size 2) (depth 0.25)))))"#;
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Plated recesses").unwrap(), source).unwrap();
         assert!(imported.report.notes().any(|(note, _)| note.contains("post-machined pad holes retained")));
         let bytes = crate::persistence::encode_packed(imported.project).unwrap();
@@ -2784,9 +2794,23 @@ mod tests {
                 Operation::Countersink { side: LocalSide::Mounting, diameter_nm: 1_600_000, angle_mdeg: 90_000 },
             ]
         );
+        let hole = &definition.non_plated_holes[0];
+        assert_eq!(hole.diameter_nm, 1_000_000);
+        assert_eq!(hole.machining, [Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 2_000_000, depth_nm: 250_000 }]);
+        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
         let editor = crate::authoring::Item::from_footprint(definition).unwrap().footprint().unwrap();
         assert_eq!(editor.pads[0].machining, pad.machining);
+        assert_eq!(editor.non_plated_holes[0], *hole);
+        let mut non_plated_only = definition.as_ref().clone();
+        non_plated_only.pads[0].machining.clear();
+        let draft = crate::authoring::Item::from_footprint(&non_plated_only).unwrap();
+        let encoded = serde_json::to_value(&draft).unwrap();
+        assert_eq!(encoded["format"], "pcbcraft-library-item/10");
         let board = project.boards().next().unwrap();
+        let recesses: Vec<_> = board.machined_recesses().collect();
+        assert_eq!(recesses.len(), 3);
+        let mounting_hole_recess = recesses.iter().find(|recess| recess.operation == hole.machining[0]).unwrap();
+        assert!(mounting_hole_recess.from_bottom);
         assert!(board.fabrication_outputs().unwrap_err().contains("post-machined holes"));
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
