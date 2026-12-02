@@ -338,6 +338,30 @@ fn shared_command_refuses_invalid_sources_and_inputs() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// Serde's positional structs and externally tagged unit variants aren't command wire formats.
+#[test]
+fn command_requires_named_limits_and_string_choices() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({}))?;
+    let snapshot = session.snapshot().unwrap();
+    let before = (session.inspect(), session.revision());
+    for (input, name, revision) in [(chip_0603(), "resistor-0603", 4), (soic8(), "soic8", 1)] {
+        let params = json!({ "library": "basic-components", "definition": name, "definition_revision": revision, "input": input });
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &params)?;
+        for key in ["family", "density", "lead_span", "terminal_length", "terminal_width", "body_width"] {
+            let Some(value) = params["input"].get(key) else { continue };
+            let mut alternate = params.clone();
+            alternate["input"][key] =
+                if let Some(choice) = value.as_str() { json!({ (choice): null }) } else { json!([value["min_nm"], value["max_nm"]]) };
+            let result = session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &alternate);
+            assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains(key)), "{alternate}");
+            assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+            assert_eq!((session.inspect(), session.revision()), before);
+        }
+    }
+    Ok(())
+}
+
 /// Only mounting copper counts: a matching pin anchor, mask, or default land is not enough.
 #[test]
 fn command_compares_effective_mounting_copper_without_editing() -> Result<(), Box<dyn std::error::Error>> {

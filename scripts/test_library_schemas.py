@@ -42,6 +42,19 @@ class LibrarySchemaTests(unittest.TestCase):
             self.assertFalse(schema.is_valid({**ref, "input": wrong}), wrong)
         self.assertFalse(schema.is_valid({**ref, "input": chip, "tolerance_nm": 1.5}))
 
+        gull = {**chip, "family": "gull_wing", "pin_count": 8, "pitch_nm": 1270000,
+                "body_width": {"min_nm": 3800000, "max_nm": 4000000}}
+        del gull["nominal_length_nm"]
+        for valid in [chip, gull]:
+            schema.validate({**ref, "input": valid})
+            for key in ["family", "density", "lead_span", "terminal_length", "terminal_width", "body_width"]:
+                if key not in valid:
+                    continue
+                value = valid[key]
+                alternate = {value: None} if isinstance(value, str) else [value["min_nm"], value["max_nm"]]
+                with self.subTest(family=valid["family"], field=key):
+                    self.assertFalse(schema.is_valid({**ref, "input": {**valid, key: alternate}}))
+
     def test_bundled_and_example_records_validate_offline(self):
         checker.validate([], [])
 

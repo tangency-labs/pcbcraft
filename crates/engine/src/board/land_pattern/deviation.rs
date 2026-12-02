@@ -216,10 +216,12 @@ pub(crate) fn validate_input_value(value: &Value) -> Result<LandPatternInput, St
     let mut normalized = object.clone();
     for (key, value) in &mut normalized {
         match key.as_str() {
+            "family" | "density" if !value.is_string() => return Err(format!("{key} must be a string")),
             "nominal_length_nm" | "pitch_nm" | "pin_count" | "fabrication_tolerance_nm" | "placement_tolerance_nm" => normalize_number(value),
             "lead_span" | "terminal_length" | "terminal_width" | "body_width" => {
+                let limits = value.as_object_mut().ok_or_else(|| format!("{key} must be an object"))?;
                 for bound in ["min_nm", "max_nm"] {
-                    if let Some(number) = value.get_mut(bound) {
+                    if let Some(number) = limits.get_mut(bound) {
                         normalize_number(number);
                     }
                 }
