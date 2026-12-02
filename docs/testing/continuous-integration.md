@@ -112,8 +112,9 @@ exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
 [Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow and as nightly artifacts after full CI passes on main.
-When all desktop packages succeed and the commit is still current, CI also
-updates the rolling Nightly prerelease.
+preview workflow. For full CI on main, nightly packages build alongside the
+platform checks and are staged as workflow artifacts. CI updates the rolling
+Nightly prerelease after all checks and package builds succeed and the commit
+is still current.
 The manual **Prepare release** workflow builds the same native packages and
 creates the version tag and draft GitHub release.

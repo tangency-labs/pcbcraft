@@ -74,8 +74,8 @@ class PagesGateTests(unittest.TestCase):
         graph = jobs()
         validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "pages-deploy"}
         self.assertEqual(needs(graph["checks"]), validation)
-        self.assertEqual(needs(graph["nightly-packages"]), {"changes", "checks"})
-        self.assertEqual(needs(graph["nightly-release"]), {"nightly-packages"})
+        self.assertEqual(needs(graph["nightly-packages"]), {"changes"})
+        self.assertEqual(needs(graph["nightly-release"]), {"checks", "nightly-packages"})
         self.assertEqual(needs(graph["pages-deploy"]), {"changes", "checks", "web"})
 
     def test_intentional_upstream_skip_does_not_suppress_qualified_pages_deploy(self):
@@ -111,28 +111,30 @@ class PagesGateTests(unittest.TestCase):
             if workflow != WORKFLOW:
                 self.assertNotIn("actions/deploy-pages@", workflow.read_text(encoding="utf-8"))
 
-    def test_nightlies_require_full_main_ci(self):
+    def test_nightly_packages_start_during_full_main_ci(self):
         for event in ("push", "schedule", "workflow_dispatch"):
             with self.subTest(event=event):
-                self.assertTrue(job_allowed("nightly-packages", ancestor_results=("skipped",),
-                                            **{"github.event_name": event}))
+                self.assertTrue(job_allowed("nightly-packages", **{
+                    "github.event_name": event, "needs.checks.result": "in_progress",
+                }))
         for changes in (
             {"github.ref": "refs/heads/topic"},
             {"github.event_name": "pull_request"},
             {"github.event_name": "merge_group"},
             {"needs.changes.outputs.mode": "docs"},
-            {"needs.checks.result": "failure"},
-            {"needs.checks.result": "skipped"},
+            {"needs.changes.result": "failure"},
+            {"needs.changes.result": "skipped"},
             {"cancelled": True},
         ):
             with self.subTest(changes=changes):
                 self.assertFalse(job_allowed("nightly-packages", **changes))
 
-    def test_nightly_release_requires_successful_packaging(self):
+    def test_nightly_release_requires_successful_checks_and_packaging(self):
         self.assertTrue(job_allowed("nightly-release", ancestor_results=("skipped",)))
-        for result in ("failure", "cancelled", "skipped"):
-            with self.subTest(result=result):
-                self.assertFalse(job_allowed("nightly-release", **{"needs.nightly-packages.result": result}))
+        for dependency in ("checks", "nightly-packages"):
+            for result in ("failure", "cancelled", "skipped", "in_progress", "", None):
+                with self.subTest(dependency=dependency, result=result):
+                    self.assertFalse(job_allowed("nightly-release", **{f"needs.{dependency}.result": result}))
         self.assertFalse(job_allowed("nightly-release", cancelled=True))
 
     def revision_check(self, current, exit_code=0):
