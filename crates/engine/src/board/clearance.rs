@@ -1,6 +1,7 @@
 //! Immutable board copper queries. Candidate enumeration is conservative and independent of
 //! contact/separation predicates; the exhaustive path is a reference for later spatial indexes.
 use super::{
+    arc::geometry::ArcGeometry,
     geometry::Contour,
     pair_index::{PairStep, PairWalk},
     track::{Land, islands, lands, with_pad_contacts},
@@ -225,19 +226,21 @@ impl Session {
         if teardrop_projection {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
         } else {
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
+            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
             cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
         });
-        let geometry = geometry.unwrap_or_else(|| {
-            let geometry = Arc::new(BoardGeometry::new(view));
+        let geometry = if let Some(geometry) = geometry {
+            geometry
+        } else {
+            let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
                 *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
             }
             geometry
-        });
+        };
         ClearanceQuery::from_geometry(
             &super::work::Source {
                 fill_authority: snapshot.fill_authority(),
@@ -490,8 +493,9 @@ impl ClearanceQuery {
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
-                let decision =
-                    decision(None, index, gap, &connected, &item.intended_nets, false, self.membership_clearance(&connected, &item.intended_nets));
+                let required = self.membership_clearance(&connected, &item.intended_nets);
+                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
+                let decision = decision(None, index, gap, &connected, &item.intended_nets, false, required);
                 if item.mechanical { decision.mechanical_clearance() } else { decision }
             })
             .collect();
@@ -535,6 +539,19 @@ impl BoardGeometry {
         Self::from_islands(view, lands, copper, members)
     }
 
+    /// Prepare arcs once and retain the existing projection for boards containing straight copper.
+    pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        if view.arc_tracks().is_empty() {
+            return Ok(Self::new(view));
+        }
+        let lands = lands(view);
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
+        let (copper, members) = super::track::islands_with_arc_geoms(items, &arcs);
+        let merged = with_pad_contacts(&lands, &copper, members.clone());
+        Ok(Self::project_contacts(view, lands, copper, members, merged, arcs))
+    }
+
     /// Complete contour/membership projection from already evaluated legacy copper islands.
     pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
         let merged = with_pad_contacts(&lands, &copper, members.clone());
@@ -549,9 +566,26 @@ impl BoardGeometry {
         members: Vec<Vec<usize>>,
         merged: Vec<Vec<usize>>,
     ) -> Self {
+        Self::project_contacts(view, lands, copper, members, merged, Vec::new())
+    }
+
+    /// Keep the contact builder's pad, track, via and arc node order in the prepared objects.
+    pub(super) fn project_contacts(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
         let project = view.project();
         let intent = project.board_intent_memberships();
-        let intrinsic = super::via_nets::node_membership(project, &lands, view.tracks().len(), view.vias(), &intent);
+        let tracks = view.tracks();
+        let vias = view.vias();
+        let arc_start = lands.len() + tracks.len() + vias.len();
+        let arc_tracks = &view.arc_tracks()[..arcs.len()];
+        let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks };
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, copper_items, &intent);
         let names: Vec<Option<String>> = members
             .iter()
             .map(|nodes| {
@@ -567,7 +601,7 @@ impl BoardGeometry {
             })
             .collect();
         let members = merged;
-        let mut node_nets = vec![Vec::new(); lands.len() + view.tracks().len() + view.vias().len()];
+        let mut node_nets = vec![Vec::new(); intrinsic.len()];
         for nodes in &members {
             let nets: Vec<_> = nodes.iter().filter_map(|node| intrinsic.get(*node).copied().flatten()).collect::<BTreeSet<_>>().into_iter().collect();
             for &node in nodes {
@@ -616,6 +650,20 @@ impl BoardGeometry {
                 intended_nets: node_nets[lands.len() + view.tracks().len() + index].clone(),
                 net: names[island].clone(),
                 at: via.at,
+                mechanical: false,
+            });
+        }
+        for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
+            let island = copper.arcs[&arc.id];
+            items.push(Object {
+                name: arc.id.to_string(),
+                kind: ObjectKind::Track,
+                contour: Contour::from_arc(geometry),
+                layers: vec![arc.layer],
+                island,
+                intended_nets: node_nets[arc_start + index].clone(),
+                net: names[island].clone(),
+                at: geometry.midpoint(),
                 mechanical: false,
             });
         }
@@ -731,7 +779,8 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let decision = decision(Some(i), j, a.contour.gap(&b.contour), &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
+            let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
+            let decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }
         })
     }

@@ -740,6 +740,12 @@ impl IslandBuilder {
         Ok(Self::with_arcs_and_pads(items, &pad_contours, &arc_geoms))
     }
 
+    /// Capture the mixed shapes using the same validated arc geometry as clearance.
+    pub(super) fn with_arc_geometries(items: CopperItems<'_>, arcs: &[ArcGeometry]) -> Self {
+        let pads: Vec<_> = items.lands.iter().map(Land::contour).collect();
+        Self::with_arcs_and_pads(items, &pads, arcs)
+    }
+
     /// Capture primitives reusing precomputed pad contours and validated arc geometries.
     fn with_arcs_and_pads(items: CopperItems<'_>, pad_contours: &[PadContour], arc_geoms: &[ArcGeometry]) -> Self {
         let shapes: Vec<_> = pad_contours
@@ -791,16 +797,20 @@ impl IslandBuilder {
 
     /// Resume direct pad contacts from legacy roots, preserving the separate clearance map.
     pub(super) fn pad_contacts(lands: &[Land], tracks: &[Track], vias: &[Via], members: &[Vec<usize>]) -> Self {
-        let mut builder = Self::new(lands, tracks, vias);
+        Self::new(lands, tracks, vias).resume_pad_contacts(members)
+    }
+
+    /// Restore routed roots, including arc nodes, for the direct pad pass.
+    pub(super) fn resume_pad_contacts(mut self, members: &[Vec<usize>]) -> Self {
         for nodes in members {
             if let Some(first) = nodes.first() {
                 for &node in nodes {
-                    builder.parent[node] = *first;
+                    self.parent[node] = *first;
                 }
             }
         }
-        builder.begin_pad_contacts();
-        builder
+        self.begin_pad_contacts();
+        self
     }
 
     /// Begin direct pad contacts on the existing roots and index after the track/via pass.

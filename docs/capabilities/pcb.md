@@ -218,17 +218,17 @@ project or add history. See [setup review](../pcb/board-materials.md#review-a-se
 The detailed review is available to native command clients and live/headless MCP;
 the Board setup form does not yet present it.
 
-DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md) share
-supported pad/track/via contours, contact and clearance predicates. Queries retain
-board, snapshot, revision and effective-clearance authority, with conservative
-candidates and an exhaustive reference. Circular clearance and DRC contours remain separate
-work. [Exact circular copper records](../pcb/circular-copper-records.md) support shared
-revision-checked replacement, dry-run diffs, native save/reopen and exact
-arc contact geometry for copper connectivity, ratsnest, via inspection and
-engine short detection; clearance queries, DRC, copper preparation,
-PCB rendering/editing, transforms, clipboard and fabrication still explicitly
-refuse boards containing arcs rather than returning incomplete straight-only
-results.
+DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
+share contact and clearance predicates for pads, straight and circular tracks,
+and vias. Queries retain board, snapshot, revision and rule authority, with
+conservative candidates and an exhaustive reference.
+[Exact circular copper records](../pcb/circular-copper-records.md) support
+revision-checked replacement, dry-run diffs, native save and reopen. Their
+geometry contributes to connectivity, ratsnest, via inspection, clearance and
+DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
+route planning, PCB editing, transforms and clipboard still refuse boards
+containing arcs, as do default fabrication exports and recipes that select
+copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

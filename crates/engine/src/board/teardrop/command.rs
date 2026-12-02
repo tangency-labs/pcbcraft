@@ -178,7 +178,7 @@ pub(super) fn check_edge(
 
 /// A zero-radius convex core is the exact derived teardrop polygon.
 pub(super) fn contour(addition: &Addition) -> Contour {
-    Contour { core: addition.copper.vertices, radius: 0. }
+    Contour { core: addition.copper.vertices, radius: 0., arc: None }
 }
 
 impl Session {

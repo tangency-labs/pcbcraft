@@ -2512,7 +2512,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest and via inspection account for arcs; clearance, DRC, preparation, fabrication, transforms, clipboard and other PCB edits still refuse boards containing arcs. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries and DRC account for arcs. Copper preparation, route planning, transforms, clipboard and other PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -4615,15 +4615,16 @@ impl Session {
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), so they can run regardless
     /// of copper geometry. Fabrication checks its copper support in the writer because a
-    /// configured run can leave copper out. Track merge and unroute refuse active teardrops at
-    /// admission for both preview and apply. State-specific setup diagnostics remain with handlers.
+    /// configured run can leave copper out. Design checking understands native arcs and still
+    /// refuses active teardrops. Track merge and unroute refuse active teardrops at admission for
+    /// both preview and apply. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && id != board::arc::SET_ARCS
+            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
