@@ -333,7 +333,7 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
             contacts.insert(other.name.clone());
             let on_source = |t: f64| (t, Point { x_nm: (a.x_nm as f64 + t * dx).round() as i64, y_nm: (a.y_nm as f64 + t * dy).round() as i64 });
             let touches = |(_, p): &(f64, Point)| other.contour.touches(&Contour::capsule(*p, *p, object.contour.radius));
-            let core = other.contour.core.as_slice();
+            let core = other.contour.vertices();
             if let [c, d, end, start] = core
                 && c == start
                 && d == end

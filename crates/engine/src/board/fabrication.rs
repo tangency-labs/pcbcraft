@@ -327,7 +327,8 @@ impl Gerber {
     /// A drawn copper obround is deliberately not identified as a fabrication pad (§§5.6.10, 6.4).
     /// Rounded rectangles flash their rounded land core when the macro can represent it and
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
-    fn pad(&mut self, pad: PadLand, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+    fn pad(&mut self, pad: impl std::borrow::Borrow<PadLand>, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+        let pad = pad.borrow();
         let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
             let contour = pad.contour();
@@ -370,7 +371,15 @@ impl Gerber {
         }
         let side = |a: Point, b: Point| (((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)).round() as i64;
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
-        match pad.shape {
+        match &pad.shape {
+            PadShape::Polygon { points, stroke_nm } => {
+                self.region(points, function);
+                if *stroke_nm > 0 {
+                    let mut outline = points.to_vec();
+                    outline.push(points[0]);
+                    self.stroke(&outline, *stroke_nm, Some(function));
+                }
+            }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
             PadShape::Circle => self.stroke(&[pad.center], w.min(h), Some(function)),
@@ -836,7 +845,7 @@ impl BoardView<'_> {
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, function)
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
@@ -873,7 +882,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
@@ -888,7 +897,7 @@ impl BoardView<'_> {
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
-                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);

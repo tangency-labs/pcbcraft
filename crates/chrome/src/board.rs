@@ -248,16 +248,20 @@ fn slot_polygon([a, b]: [Pos2; 2], radius: f32) -> Vec<Pos2> {
 }
 
 /// Physical land contour, with screen-projected radius independent of UI corner tokens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum PadContour {
     Rectangle,
     RoundedRectangle { radius: f32 },
     Circle,
     Oval,
+    Polygon { points: Vec<Pos2>, radius: f32 },
 }
 
 /// Tessellate a physical contour in its own rotated axes without inflating its copper bounds.
 pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
+    if let PadContour::Polygon { points, radius } = &pad.contour {
+        return rounded_polygon(points, *radius);
+    }
     let Some(corners) = pad.copper else { return Vec::new() };
     let u = corners[1] - corners[0];
     let v = corners[3] - corners[0];
@@ -269,6 +273,7 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
     let at = |x: f32, y: f32| corners[0] + u * (x / width) + v * (y / height);
     match pad.contour {
         PadContour::Rectangle => corners.to_vec(),
+        PadContour::Polygon { .. } => Vec::new(),
         PadContour::Circle => (0..64)
             .map(|i| {
                 let angle = i as f32 * std::f32::consts::TAU / 64.;
@@ -292,6 +297,28 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
                 .collect()
         }
     }
+}
+
+/// Sample the outward round stroke at each vertex of a strictly convex screen polygon.
+fn rounded_polygon(points: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if radius <= f32::EPSILON || points.len() < 3 {
+        return points.to_vec();
+    }
+    let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+    let orient = cross(points[1] - points[0], points[2] - points[1]).signum();
+    let normal = |edge: egui::Vec2| vec2(edge.y, -edge.x).normalized() * orient;
+    let mut outline = Vec::with_capacity(points.len() * 9);
+    for (i, &corner) in points.iter().enumerate() {
+        let from = normal(corner - points[(i + points.len() - 1) % points.len()]);
+        let to = normal(points[(i + 1) % points.len()] - corner);
+        let start = from.y.atan2(from.x);
+        let sweep = cross(from, to).atan2(from.dot(to));
+        outline.extend((0..=8).map(|step| {
+            let angle = start + sweep * step as f32 / 8.;
+            corner + vec2(angle.cos(), angle.sin()) * radius
+        }));
+    }
+    outline
 }
 
 /// Size and orient pad labels within the land. Snapshot-local net labels appear only when both
@@ -318,7 +345,7 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
             width -= inset;
             height -= inset;
         }
-        PadContour::Rectangle => {}
+        PadContour::Rectangle | PadContour::Polygon { .. } => {}
     }
     if width < 12. || height < 12. {
         return;

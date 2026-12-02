@@ -112,8 +112,13 @@ fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
         let extrema = pad.copper_lands().flat_map(|land| {
-            let contour =
-                super::geometry::Contour::pad(relative(land.center), land.corners.map(relative), land.shape, land.corner_radius_nm, land.size_nm);
+            let contour = super::geometry::Contour::pad(
+                relative(land.center),
+                land.corners.map(relative),
+                land.shape.map_polygon(relative),
+                land.corner_radius_nm,
+                land.size_nm,
+            );
 
             let [left, top, right, bottom] = contour.bounds();
             [

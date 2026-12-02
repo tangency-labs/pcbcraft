@@ -103,6 +103,8 @@ pub struct Pad {
     pub shape: String,
     /// Whether this land carries additional primitives or corner alterations.
     pub altered_shape: bool,
+    /// A supported custom land uses one filled polygon and a circular anchor.
+    pub polygon: Option<CustomPolygon>,
     pub at: Pose,
     pub size_nm: [i64; 2],
     pub layers: Vec<String>,
@@ -111,6 +113,13 @@ pub struct Pad {
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
+}
+
+/// Pad-local polygon geometry, including the authored closed boundary stroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomPolygon {
+    pub points: Vec<Point>,
+    pub stroke_nm: i64,
 }
 
 /// Source-relative layer overrides on a KiCad pad. Layer names are retained as written.
@@ -333,7 +342,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
             Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
         })?;
-        if parsed.altered_shape {
+        if parsed.altered_shape && parsed.polygon.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
         if has_manufacturing_settings(pad) {
@@ -455,7 +464,33 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
-    Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+    let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
+    Ok(Pad { number, uuid, kind, shape, altered_shape, polygon, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+}
+
+/// Recognize one filled polygon with its original stroke. Other custom primitives keep
+/// the unsupported-geometry diagnostic at the conversion boundary.
+fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
+    let options = unique(node, "options").ok()??;
+    if required_word(options, "anchor").ok()? != "circle" || node.child("chamfer").is_some() || node.child("rect_delta").is_some() {
+        return None;
+    }
+    let primitives = unique(node, "primitives").ok()??;
+    let [polygon] = primitives.args() else { return None };
+    if polygon.head()? != "gr_poly" || required_word(polygon, "fill").ok()? != "yes" || polygon.args().len() != 3 {
+        return None;
+    }
+    let vertices = unique(polygon, "pts").ok()??;
+    if !(3..=32).contains(&vertices.args().len()) {
+        return None;
+    }
+    let points = vertices
+        .args()
+        .iter()
+        .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
+        .collect::<Option<Vec<_>>>()?;
+    let stroke_nm = nm(required_word(polygon, "width").ok()?.parse().ok()?)?;
+    (stroke_nm >= 0).then_some(CustomPolygon { points, stroke_nm })
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.
