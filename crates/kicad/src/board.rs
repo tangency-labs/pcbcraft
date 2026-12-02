@@ -508,6 +508,11 @@ pub fn is_user_artwork_layer(layer: &str) -> bool {
         || layer.strip_prefix("User.").and_then(|index| index.parse::<u8>().ok()).is_some_and(|index| (1..=45).contains(&index))
 }
 
+/// Whether independent footprint graphics can plot mask or paste openings.
+pub fn is_process_artwork_layer(layer: &str) -> bool {
+    layer.split_once('.').is_some_and(|(face, kind)| matches!(face, "F" | "B") && matches!(kind, "Mask" | "Paste"))
+}
+
 /// Decode supported footprint geometry and literal user-layer text.
 fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     let layer = required_word(node, "layer").ok()?.to_owned();
@@ -517,7 +522,7 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     }
     let filled = match optional_word(node, "fill").ok()? {
         None | Some("none" | "no") => false,
-        Some("solid" | "yes") if is_user_artwork_layer(&layer) => true,
+        Some("solid" | "yes") if is_user_artwork_layer(&layer) || is_process_artwork_layer(&layer) => true,
         _ => return None,
     };
     let at = |key| node.child(key).and_then(point);

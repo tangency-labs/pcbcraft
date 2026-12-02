@@ -1424,20 +1424,36 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
         for graphic in &mut footprint.graphics {
             graphic.side = side;
         }
+        if let Some(setup) = setup {
+            flip_process_layers(&mut footprint.user_graphics, setup.layers());
+        }
     }
     footprint.position = draft.position;
     footprint.rotation = draft.rotation;
     footprint.bottom = draft.bottom;
 }
 
-/// Move the painted paths for both artwork collections. The caller resolves side changes for
-/// physical layers separately, since a user graphic keeps the same board layer on a flip.
+/// Move the painted paths for both artwork collections. The caller resolves side changes
+/// for technical layers separately.
 fn transform_preview_artwork(footprint: &mut FootprintView<'_>, transform: impl Fn(Point) -> Point) {
     let points =
         footprint.graphics.iter_mut().map(|graphic| &mut graphic.points).chain(footprint.user_graphics.iter_mut().map(|graphic| &mut graphic.points));
     for point in points.flatten() {
         *point = transform(*point);
     }
+}
+
+/// Move process artwork to the matching opposite board face. User and outline layers stay fixed.
+fn flip_process_layers(graphics: &mut Vec<pcbcraft_engine::board::view::UserGraphicView>, layers: &[pcbcraft_engine::board::setup::Layer]) {
+    graphics.retain_mut(|graphic| {
+        let Some(layer) = layers.iter().find(|layer| layer.id == graphic.layer) else { return true };
+        if !matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Paste) {
+            return true;
+        }
+        let Some(other) = layers.iter().find(|other| other.purpose == layer.purpose && other.side != layer.side) else { return false };
+        graphic.layer = other.id;
+        true
+    });
 }
 
 /// Match the footprint's disposable move/rotation/flip preview without changing pad identity.

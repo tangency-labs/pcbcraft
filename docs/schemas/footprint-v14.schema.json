@@ -234,19 +234,36 @@
   ],
   "$defs": {
     "layer": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "const": "user"
+      "oneOf": [
+        {
+          "$ref": "#/$defs/user_layer_ref"
         },
-        "id": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "technical"
+            },
+            "purpose": {
+              "enum": [
+                "mask",
+                "paste"
+              ]
+            },
+            "side": {
+              "enum": [
+                "mounting",
+                "opposite"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "purpose",
+            "side"
+          ]
         }
-      },
-      "required": [
-        "kind",
-        "id"
       ]
     },
     "user_layer": {
@@ -545,7 +562,7 @@
           "maxLength": 2048
         },
         "layer": {
-          "$ref": "#/$defs/layer"
+          "$ref": "#/$defs/user_layer_ref"
         },
         "at": {
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
@@ -585,6 +602,22 @@
           "layer"
         ]
       }
+    },
+    "user_layer_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "user"
+        },
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
     }
   }
 }

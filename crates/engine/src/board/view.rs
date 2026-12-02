@@ -277,7 +277,7 @@ impl GraphicsCache {
     }
 }
 
-/// A placement path on a user layer or on Board Outline.
+/// A placement path on a user layer, a technical surface or Board Outline.
 #[derive(Clone, Debug)]
 pub struct UserGraphicView {
     pub layer: Uuid,
@@ -735,12 +735,16 @@ fn user_graphics(
         .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
         .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
         .collect();
+    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
+    let resolve = |layer: &super::user_artwork::LayerRef| match layer {
+        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
+        _ => layer.technical_layer(installed, footprint.bottom),
+    };
     let mut graphics: Vec<_> =
-        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| layers.contains_key(layer))
+        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
             .filter_map(|(local_layer, path)| {
-                let layer = *layers.get(local_layer)?;
                 Some(UserGraphicView {
-                    layer,
+                    layer: resolve(local_layer)?,
                     points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
                     closed: path.closed,
                     stroke_nm: path.stroke_nm,

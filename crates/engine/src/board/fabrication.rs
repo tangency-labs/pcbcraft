@@ -707,6 +707,37 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     }
 }
 
+/// Plot both the boundary stroke and filled interior of an explicit process graphic.
+fn footprint_process_graphics(
+    gerber: &mut Gerber,
+    graphics: &[super::view::UserGraphicView],
+    layers: &[Layer],
+    purpose: LayerPurpose,
+    side: Side,
+    selection: Selection<'_>,
+) {
+    if graphics.is_empty() {
+        return;
+    }
+    let included: BTreeSet<_> = layers
+        .iter()
+        .filter(|layer| layer.purpose == purpose && layer.side == Some(side) && selection.layer(layer.id))
+        .map(|layer| layer.id)
+        .collect();
+    for graphic in graphics.iter().filter(|graphic| included.contains(&graphic.layer)) {
+        if !graphic.triangles.is_empty() {
+            gerber.region(&graphic.points, ApertureFunction::Material);
+        }
+        if graphic.stroke_nm > 0 {
+            let mut points = graphic.points.clone();
+            if graphic.closed && points.first() != points.last() {
+                points.extend(graphic.points.first().copied());
+            }
+            gerber.stroke(&points, graphic.stroke_nm, Some(ApertureFunction::Material));
+        }
+    }
+}
+
 /// Keep file names portable: ASCII letters, digits and `-` are kept, and every other
 /// character, including spaces, dots and non-ASCII letters, becomes `_`. A name with nothing
 /// left but underscores, such as an empty one, falls back to `board`.
@@ -874,6 +905,21 @@ impl BoardView<'_> {
                 })
             })
             .collect();
+        let process_graphics: Vec<_> = if board.definitions.values().any(|definition| {
+            definition.layer_artwork.iter().any(|item| {
+                matches!(
+                    item.layer(),
+                    super::user_artwork::LayerRef::Technical {
+                        purpose: super::user_artwork::TechnicalPurpose::Mask | super::user_artwork::TechnicalPurpose::Paste,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.footprints().flat_map(|footprint| footprint.user_graphics).collect()
+        } else {
+            Vec::new()
+        };
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
@@ -944,6 +990,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
@@ -959,6 +1006,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
         }
 

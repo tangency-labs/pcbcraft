@@ -168,7 +168,10 @@ impl FootprintColors {
         let user = view
             .layers()
             .into_iter()
-            .filter(|layer| matches!(layer.purpose, LayerPurpose::User | LayerPurpose::Outline) && !hidden.contains(&layer.id.to_string()))
+            .filter(|layer| {
+                matches!(layer.purpose, LayerPurpose::User | LayerPurpose::Outline | LayerPurpose::Mask | LayerPurpose::Paste)
+                    && !hidden.contains(&layer.id.to_string())
+            })
             .map(|layer| (layer.id, appearance.color(view, &layer)))
             .collect();
         Self { technical, copper, user, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }

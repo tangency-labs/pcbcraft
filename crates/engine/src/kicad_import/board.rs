@@ -250,6 +250,12 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 } else {
                     omitted_artwork += 1;
                 }
+            } else if source::is_process_artwork_layer(&artwork.layer) {
+                if let Some(item) = convert_process_artwork(artwork, bottom) {
+                    definition.layer_artwork.push(item);
+                } else {
+                    omitted_artwork += 1;
+                }
             } else if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
             } else {
@@ -481,6 +487,21 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
         ArtworkShape::Text(_) => return None,
     };
     Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
+}
+
+/// Decode independent process graphics with the face relative to the source mounting side.
+fn convert_process_artwork(source: &source::Artwork, bottom: bool) -> Option<board::user_artwork::Artwork> {
+    use board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose};
+    let (face, kind) = source.layer.split_once('.')?;
+    let purpose = match kind {
+        "Mask" => TechnicalPurpose::Mask,
+        "Paste" => TechnicalPurpose::Paste,
+        _ => return None,
+    };
+    let side = if (face == "B") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
+    let artwork = Artwork::Shape { layer: LayerRef::Technical { purpose, side }, shape: convert_artwork_shape(source, bottom)? };
+    artwork.validate().ok()?;
+    Some(artwork)
 }
 
 /// Preserve literal user-layer lettering and shared outline geometry under a stable local layer ID.
@@ -1386,6 +1407,65 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn independent_footprint_mask_and_paste_plot_on_their_authored_faces() {
+        use crate::board::user_artwork::{LayerRef, LocalSide, TechnicalPurpose};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Technical" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (fp_rect (start -2 -1) (end 2 1) (stroke (width 0.1) (type solid)) (fill yes) (layer "F.Mask"))
+            (fp_line (start 2 3) (end 4 3) (stroke (width 0.25) (type solid)) (layer "B.Paste"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Process artwork").unwrap(), source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        let layers: Vec<_> = definition.layer_artwork.iter().map(|item| item.layer()).cloned().collect();
+        assert_eq!(
+            layers,
+            [
+                LayerRef::Technical { purpose: TechnicalPurpose::Mask, side: LocalSide::Mounting },
+                LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Opposite },
+            ]
+        );
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let board = session.project().unwrap().boards().next().unwrap();
+        let id = board.footprints().next().unwrap().id;
+        let files = board.fabrication_outputs().unwrap();
+        let expect = |files: &[crate::board::fabrication::Output], suffix, content| {
+            let file = files.iter().find(|file| file.name.ends_with(suffix)).unwrap();
+            assert!(file.contents.contains(content), "{suffix} missing {content}");
+        };
+        expect(&files, "-Mask_Top.gbr", "G36*");
+        expect(&files, "-Mask_Top.gbr", "C,0.100000");
+        expect(&files, "-Mask_Top.gbr", "X8000000Y-9000000D02*");
+        expect(&files, "-Paste_Bottom.gbr", "C,0.250000");
+        expect(&files, "-Paste_Bottom.gbr", "X12000000Y-13000000D02*");
+        expect(&files, "-Paste_Bottom.gbr", "X14000000Y-13000000D01*");
+
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint":id, "x_nm":10_000_000, "y_nm":10_000_000, "side":"back", "rotation":0,
+                    "expected_revision":session.revision(),
+                }),
+            )
+            .unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let files = board.fabrication_outputs().unwrap();
+        expect(&files, "-Mask_Bottom.gbr", "G36*");
+        expect(&files, "-Paste_Top.gbr", "X8000000Y-13000000D02*");
+        expect(&files, "-Paste_Top.gbr", "X6000000Y-13000000D01*");
+        assert!(
+            files
+                .iter()
+                .filter(|file| file.name.ends_with("-Mask_Top.gbr") || file.name.ends_with("-Paste_Bottom.gbr"))
+                .all(|file| !file.contents.contains("D01*") && !file.contents.contains("G36*"))
+        );
+    }
 
     #[test]
     fn footprint_properties_keep_names_visibility_and_user_layer_placement() {

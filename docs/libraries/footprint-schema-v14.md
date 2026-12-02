@@ -45,8 +45,10 @@ one revision-checked edit. The optional `outline_segments` array carries
 open paths. Their placed endpoints join PCBcraft's Board Outline at exact
 coordinates. A profile with unjoined or crossing segments reports the
 problem and remains unavailable for fabrication, pours and substrate geometry. Copper artwork names its physical pad or a net-tie group and
-requires validation of the complete copper contact. Mask, paste and other
-technical artwork retain their independent layer selection.
+requires validation of the complete copper contact. Independent mask and paste
+artwork uses the mounting or opposite face. KiCad import retains its strokes
+and fills, and Gerber output uses those shapes on the selected physical face.
+Other technical surfaces are described by the extended candidate.
 
 A text item can carry literal content, the current designator or value, or
 a named `fields` entry. Each field has a stable ID, name, value and visibility.

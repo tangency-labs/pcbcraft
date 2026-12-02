@@ -1,4 +1,4 @@
-//! Footprint-owned artwork on nonmanufacturing user layers.
+//! Footprint-owned artwork on user and technical layers.
 
 use super::{definition, drawing, setup::LayerPurpose};
 use crate::{
@@ -33,6 +33,43 @@ pub enum Visibility {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayerRef {
     User { id: String },
+    Technical { purpose: TechnicalPurpose, side: LocalSide },
+}
+
+/// A footprint surface with artwork independent from a pad or drill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TechnicalPurpose {
+    Mask,
+    Paste,
+}
+
+impl TechnicalPurpose {
+    /// Map the authored role to the board layer vocabulary.
+    fn board_purpose(self) -> LayerPurpose {
+        match self {
+            Self::Mask => LayerPurpose::Mask,
+            Self::Paste => LayerPurpose::Paste,
+        }
+    }
+}
+
+/// A board surface relative to the footprint's mounting face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalSide {
+    Mounting,
+    Opposite,
+}
+
+impl LayerRef {
+    /// Resolve sided technical artwork on the installed board stack.
+    pub(super) fn technical_layer(&self, layers: &[super::setup::Layer], bottom: bool) -> Option<Uuid> {
+        let Self::Technical { purpose, side } = self else { return None };
+        let physical_back = bottom ^ (*side == LocalSide::Opposite);
+        let face = if physical_back { super::setup::Side::Back } else { super::setup::Side::Front };
+        layers.iter().find(|layer| layer.purpose == purpose.board_purpose() && layer.side == Some(face)).map(|layer| layer.id)
+    }
 }
 
 /// User-layer shapes and native text.
@@ -97,9 +134,9 @@ impl Field {
     }
 
     /// A field may carry metadata alone. Only fields with all three presentation parts draw.
-    fn text(&self) -> Option<(&str, Text)> {
-        let LayerRef::User { id } = self.layer.as_ref()?;
-        Some((id, Text { at: self.at?, style: self.style?, content: Content::Field { id: self.id.clone() } }))
+    fn text(&self) -> Option<(&LayerRef, Text)> {
+        let layer = self.layer.as_ref()?;
+        Some((layer, Text { at: self.at?, style: self.style?, content: Content::Field { id: self.id.clone() } }))
     }
 }
 
@@ -184,13 +221,11 @@ impl Text {
 }
 
 impl Artwork {
-    /// The local layer identifier used by this item.
-    pub fn layer_id(&self) -> &str {
-        let layer = match self {
+    /// The footprint-local layer address used by this item.
+    pub fn layer(&self) -> &LayerRef {
+        match self {
             Self::Shape { layer, .. } | Self::Text { layer, .. } => layer,
-        };
-        let LayerRef::User { id } = layer;
-        id
+        }
     }
 
     /// Resolve paths for an unplaced library footprint.
@@ -247,12 +282,12 @@ pub fn paths<'a>(
     artwork: &'a [Artwork],
     fields: &'a [Field],
     component: Option<(&'a str, &'a str)>,
-    includes_layer: impl Fn(&str) -> bool + Copy + 'a,
-) -> impl Iterator<Item = (&'a str, Path)> {
+    includes_layer: impl Fn(&LayerRef) -> bool + Copy + 'a,
+) -> impl Iterator<Item = (&'a LayerRef, Path)> {
     let authored = artwork
         .iter()
-        .filter(move |item| includes_layer(item.layer_id()))
-        .flat_map(move |item| item.paths_with(component, fields).map(move |path| (item.layer_id(), path)));
+        .filter(move |item| includes_layer(item.layer()))
+        .flat_map(move |item| item.paths_with(component, fields).map(move |path| (item.layer(), path)));
     let positioned = fields
         .iter()
         .filter(|field| field.visible)
@@ -297,8 +332,9 @@ pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) 
             return Err("invalid or duplicate footprint field".into());
         }
         if let Some((layer, text)) = field.text() {
-            if !ids.contains(layer) {
-                return Err(format!("unknown footprint field layer {layer}"));
+            let LayerRef::User { id } = layer else { return Err("positioned fields require a user layer".into()) };
+            if !ids.contains(id.as_str()) {
+                return Err(format!("unknown footprint field layer {id}"));
             }
             text.validate(fields)?;
         } else if field.layer.is_some() || field.at.is_some() || field.style.is_some() {
@@ -306,8 +342,10 @@ pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) 
         }
     }
     for item in artwork {
-        if !ids.contains(item.layer_id()) {
-            return Err(format!("unknown footprint user layer {}", item.layer_id()));
+        if let LayerRef::User { id } = item.layer()
+            && !ids.contains(id.as_str())
+        {
+            return Err(format!("unknown footprint user layer {id}"));
         }
         item.validate_with(fields)?;
     }

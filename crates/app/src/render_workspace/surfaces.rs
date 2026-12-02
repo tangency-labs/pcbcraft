@@ -70,6 +70,14 @@ pub(super) fn visit(
                     let (core, radius) = land.rounded_core();
                     openings.push(Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?);
                 }
+                for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.layer == mask.id) {
+                    if !graphic.triangles.is_empty() {
+                        openings.push(Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?);
+                    }
+                    if graphic.stroke_nm > 0 {
+                        openings.extend(strokes(&graphic.points, graphic.closed, graphic.stroke_nm)?);
+                    }
+                }
             }
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask && layer.side == Some(side))
