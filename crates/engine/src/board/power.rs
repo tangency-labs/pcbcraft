@@ -219,7 +219,7 @@ impl BoardView<'_> {
                     "kind": "track_capacity",
                     "message": format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity),
                     "items": [id.to_string()],
-                    "detail": {"capacity": {"value": format!("{capacity:.4}"), "unit": "A"}, "layer_class": class.as_str()},
+                    "detail": {"capacity": {"value": format!("{capacity}"), "unit": "A"}, "layer_class": class.as_str()},
                 }));
             }
             rows.segments.push(json!({
@@ -229,7 +229,7 @@ impl BoardView<'_> {
                 "width_nm": width_nm,
                 "thickness_nm": evaluated.thickness_nm,
                 "thickness_basis": basis,
-                "capacity": evaluated.capacity_a.map(|capacity| json!({"value": format!("{capacity:.4}"), "unit": "A"})),
+                "capacity": evaluated.capacity_a.map(|capacity| json!({"value": format!("{capacity}"), "unit": "A"})),
                 "status": evaluated.status.as_str(),
             }));
         }

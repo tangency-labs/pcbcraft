@@ -328,6 +328,27 @@ mod command {
         assert_eq!(analyzed, 2, "both routed nets must report segments");
     }
 
+    /// Machine-readable capacities carry the computed value at full round-trip
+    /// precision, so a near-threshold exceeded result never reports a capacity that
+    /// reads back equal to the request; the human message keeps its four decimals.
+    #[test]
+    fn machine_capacities_carry_full_precision() {
+        let mut session = routed_net();
+        // 0.7447 A sits just above the 0.2 mm track's 0.7446093 A capacity.
+        let reply = query(&mut session, "0.7447");
+        let report = &reply["track_capacity"];
+        let segment = &report["segments"].as_array().unwrap()[0];
+        assert_eq!(segment["status"], json!("exceeded"));
+        let text = segment["capacity"]["value"].as_str().unwrap();
+        let parsed: f64 = text.parse().unwrap();
+        assert!((parsed - 0.7446092505049391).abs() < 1e-9, "capacity was {parsed}");
+        assert_eq!(format!("{parsed}"), text, "the capacity text must round-trip");
+        let finding = &report["findings"].as_array().unwrap()[0];
+        let finding_text = finding["detail"]["capacity"]["value"].as_str().unwrap();
+        let finding_parsed: f64 = finding_text.parse().unwrap();
+        assert!((finding_parsed - 0.7446092505049391).abs() < 1e-9, "finding capacity was {finding_parsed}");
+    }
+
     /// A board with active teardrops refuses the analysis: the copper presentation
     /// cannot resolve them. The gate once survived an upstream merge only by manual
     /// inspection, so it is pinned here.
