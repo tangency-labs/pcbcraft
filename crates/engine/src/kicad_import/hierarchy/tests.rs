@@ -72,8 +72,6 @@ fn invalid_or_duplicate_occurrences_are_rejected() {
     assert!(error.to_string().contains(&format!("child.kicad_sch (/{ROOT}/{A}): no matching instance record")));
 }
 
-/// Checks that native Save with a step budget of one matches synchronous output and preserves pin positions on reopen.
-/// Only the sheet with authored parent-pin positions uses the newer format header.
 #[test]
 fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     let root = project(&format!(
