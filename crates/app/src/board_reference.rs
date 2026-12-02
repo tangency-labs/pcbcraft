@@ -142,7 +142,7 @@ impl State {
         ui.strong("Silkscreen text");
         properties::field(ui, "Part", |ui| {
             ui.label(footprint.reference.as_ref());
-            if !edit.component.is_empty()
+            if !footprint.component.is_empty()
                 && edit.rename.is_none()
                 && ui
                     .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())

@@ -113,6 +113,67 @@ fn board_reference_preview_uses_the_shared_command_and_never_renames() {
     assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }
 
+/// Board-only footprints hide the shared Rename action, while schematic-owned footprints show it and apply.
+#[test]
+fn board_only_footprint_hides_rename_while_schematic_footprint_renames() {
+    let mut h = board(true);
+    h.set_size(egui::vec2(1400., 650.));
+    h.state_mut().browser.open = false;
+    let board_path = h.state().session.project().unwrap().board_document_path().unwrap();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut project_doc: Value = serde_json::from_slice(&documents[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    let board_only_ordinal = project_doc["numeric_id_high_water"].as_u64().unwrap() + 1;
+    project_doc["numeric_id_high_water"] = json!(board_only_ordinal);
+    documents.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&project_doc).unwrap());
+    let mut board_doc: Value = serde_json::from_slice(&documents[&board_path]).unwrap();
+    board_doc["format"] = json!("pcbcraft-board/61");
+    let mut board_only = board_doc["footprints"][0].clone();
+    board_only["id"] = json!(board_only_ordinal);
+    board_only.as_object_mut().unwrap().remove("component");
+    board_only["board_reference"] = json!("H1");
+    board_only["mapping"] = json!({});
+    board_only["unconnected_pads"] = json!(["1", "2"]);
+    board_only["x_nm"] = json!(20_000_000);
+    board_doc["footprints"].as_array_mut().unwrap().push(board_only);
+    documents.insert(board_path, serde_json::to_vec(&board_doc).unwrap());
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.run();
+
+    let snapshot = h.state().session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let board_only_id = format!("footprint-{board_only_ordinal}");
+    let schematic_id = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
+    assert!(snapshot.board_view(target).unwrap().footprint(&board_only_id).unwrap().component.is_empty());
+    assert!(!snapshot.board_view(target).unwrap().footprint(&schematic_id).unwrap().component.is_empty());
+
+    let policy = h.state().preferences.selection_follow;
+    {
+        let app = h.state_mut();
+        app.views.select_board_reference(board_only_id.clone(), &app.session, policy);
+    }
+    h.run();
+    h.get_by_label("Silkscreen text");
+    h.get_by_label("H1");
+    assert!(h.query_all_by_label("Rename…").next().is_none(), "board-only footprints have no schematic owner to rename");
+
+    let revision = h.state().session.revision();
+    {
+        let app = h.state_mut();
+        app.views.select_board_reference(schematic_id.clone(), &app.session, policy);
+    }
+    h.run();
+    click(&mut h, "Rename…");
+    type_field(&mut h, "Reference", "R50");
+    click(&mut h, "Preview rename");
+    h.get_by_label("Shared reference: R1 → R50");
+    click(&mut h, "Rename part");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!(after.board_view(target).unwrap().footprint(&schematic_id).unwrap().reference, "R50");
+    assert_eq!(after.board_view(target).unwrap().footprint(&board_only_id).unwrap().reference, "H1");
+}
+
 /// Text selection exposes local properties and owner airwires while physical edit selection stays empty.
 #[test]
 fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
