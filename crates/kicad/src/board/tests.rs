@@ -101,11 +101,7 @@ fn reads_footprint_and_pad_clearances_and_reports_graphical_properties() {
 
 #[test]
 fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
-    for setting in [
-        "(thermal_bridge_angle 45)",
-        "(front_post_machining counterbore (size 1.4) (depth 0.3))",
-        "(back_post_machining countersink (size 1.4) (angle 90))",
-    ] {
+    for setting in ["(front_post_machining counterbore (size 1.4) (depth 0.3))", "(back_post_machining countersink (size 1.4) (angle 90))"] {
         let source = format!(
             r#"(kicad_pcb (version 20260206)
             (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (property "Reference" "TP1")

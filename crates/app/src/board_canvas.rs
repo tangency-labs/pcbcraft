@@ -1521,7 +1521,7 @@ enum Opening {
     Hole(Pos2, f32, bool),
     MechanicalSlot([Pos2; 2], f32, bool),
     /// A plated slot with its pad label, styled by its own footprint's pass.
-    Slot(board::SlotOpening),
+    Slot(Box<board::SlotOpening>),
 }
 
 /// Capture projected openings from the same pose and selection used to paint this footprint:
@@ -1534,7 +1534,7 @@ fn collect_openings(
     rect: Rect,
     selected: bool,
 ) {
-    openings.extend(slots.drain(..).map(Opening::Slot));
+    openings.extend(slots.drain(..).map(|slot| Opening::Slot(Box::new(slot))));
     openings.extend(footprint.non_plated_holes.iter().map(|hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
         Opening::Hole(center, radius, selected)

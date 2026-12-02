@@ -108,8 +108,8 @@ tool geometry and export eligibility against the board stackup.
 
 ## Process overrides and connectivity
 
-A footprint and its pads can carry a zone connection mode, thermal gap and
-thermal spoke width. Each pad-level value takes precedence independently of
+A footprint and its pads can carry a zone connection mode, thermal gap,
+spoke width and pad-relative spoke angle. Each pad-level value takes precedence independently of
 the footprint default or the zone setting. Through-hole-only thermal reliefs
 use a solid connection for surface pads. KiCad import retains the written
 footprint and pad settings, and zone refill applies them to the physical pads
@@ -122,7 +122,7 @@ pad request takes precedence over the footprint request. Board and net-class
 minima still apply. Routing, DRC and zone refill use the resolved clearance.
 
 The extended candidate also describes mask and paste margins,
-paste ratios, spoke angles and knockout geometry. The
+paste ratios and knockout geometry. The
 explicit per-face opening in a pad stack takes precedence over derived mask or
 paste geometry on that face. Pad fabrication properties retain intent such as
 castellation. Before using any of these records on a board, the engine and

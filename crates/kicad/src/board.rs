@@ -596,14 +596,7 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
         matches!(
             item.head(),
-            Some(
-                "remove_unused_layers"
-                    | "remove_unused_layer"
-                    | "keep_end_layers"
-                    | "thermal_bridge_angle"
-                    | "front_post_machining"
-                    | "back_post_machining"
-            )
+            Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers" | "front_post_machining" | "back_post_machining")
         )
     })
 }

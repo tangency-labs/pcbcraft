@@ -17,6 +17,9 @@ pub struct Process {
     pub thermal_gap_nm: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub thermal_spoke_width_nm: Option<i64>,
+    /// Pad-relative orientation before the footprint is placed, in millidegrees.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub thermal_spoke_angle_mdeg: Option<u32>,
 }
 
 /// A connection mode independent from the layer a pad is placed on.
@@ -33,6 +36,7 @@ impl Process {
     /// Require nonempty, bounded overrides before storing process intent.
     pub(super) fn valid(self) -> bool {
         self != Self::default()
+            && self.thermal_spoke_angle_mdeg.is_none_or(|angle| angle < 360_000)
             && self.clearance_nm.is_none_or(|value| (0..=MAX_OFFSET_NM).contains(&value))
             && [self.thermal_gap_nm, self.thermal_spoke_width_nm].into_iter().flatten().all(|value| (1..=MAX_OFFSET_NM).contains(&value))
     }
@@ -44,6 +48,7 @@ impl Process {
             zone_connection: self.zone_connection.or(footprint.zone_connection),
             thermal_gap_nm: self.thermal_gap_nm.or(footprint.thermal_gap_nm),
             thermal_spoke_width_nm: self.thermal_spoke_width_nm.or(footprint.thermal_spoke_width_nm),
+            thermal_spoke_angle_mdeg: self.thermal_spoke_angle_mdeg.or(footprint.thermal_spoke_angle_mdeg),
         }
     }
 
@@ -77,9 +82,14 @@ pub(super) fn projected(view: BoardView<'_>, includes: impl Fn(Process) -> bool 
         .filter_map(|footprint| Some((footprint, board.definition_for(footprint)?)))
         .flat_map(|(footprint, definition)| {
             definition.pads.iter().filter_map(move |default_pad| {
-                let process = default_pad.process.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                let mut process = default_pad.process.unwrap_or_default().inherit(definition.process.unwrap_or_default());
                 (process != Process::default() && includes(process)).then(|| {
                     let pad = footprint.pad_overrides.get(&default_pad.number).unwrap_or(default_pad);
+                    process.thermal_spoke_angle_mdeg = process.thermal_spoke_angle_mdeg.map(|angle| {
+                        let local = i32::from(pad.rotation) * 1000 + angle as i32;
+                        let local = if footprint.bottom { -local } else { local };
+                        (i32::from(footprint.rotation) * 1000 + local).rem_euclid(90_000) as u32
+                    });
                     (format!("footprint-{}:{}", footprint.id, pad.number), (process, pad.drill_nm.is_some() || pad.plated_slot.is_some()))
                 })
             })

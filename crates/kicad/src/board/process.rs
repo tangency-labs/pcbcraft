@@ -55,6 +55,7 @@ pub struct PadProcess {
     pub connection: Option<u8>,
     pub gap_nm: Option<i64>,
     pub spoke_width_nm: Option<i64>,
+    pub spoke_angle_mdeg: Option<u32>,
 }
 
 impl PadProcess {
@@ -87,6 +88,13 @@ impl PadProcess {
             value @ (None | Some(0..=100_000_000)) => value,
             _ => return Err("clearance must be non-negative and at most 100 mm"),
         };
-        Ok(Self { clearance_nm, connection, gap_nm: dimension(length(node, "thermal_gap")?)?, spoke_width_nm: dimension(width.or(legacy_width))? })
+        let spoke_angle_mdeg = ratio(node, "thermal_bridge_angle")?.map(|angle| crate::millidegrees(angle) as u32);
+        Ok(Self {
+            clearance_nm,
+            connection,
+            gap_nm: dimension(length(node, "thermal_gap")?)?,
+            spoke_width_nm: dimension(width.or(legacy_width))?,
+            spoke_angle_mdeg,
+        })
     }
 }

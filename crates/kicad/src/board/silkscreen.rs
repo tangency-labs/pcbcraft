@@ -160,10 +160,10 @@ pub(super) fn stroke_width(node: &Node<'_>, filled: bool) -> Option<i64> {
             match value {
                 0 if filled => Some(0),
                 1.. => Some(value),
-                _ => return None,
+                _ => None,
             }
         }
         None if filled => Some(0),
-        _ => return None,
+        _ => None,
     }
 }

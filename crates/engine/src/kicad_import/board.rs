@@ -75,7 +75,7 @@ pub fn import_with_model_files(
     } else {
         scratch.open_project()?.clone()
     };
-    let target = project.board_target().expect("scratch import created a board");
+    let target = project.board_target().ok_or_else(|| CommandError::Unavailable("the imported board is unavailable".into()))?;
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
         .components
@@ -165,7 +165,7 @@ pub fn import_with_model_files(
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
-            process: convert_pad_process(footprint.pad_process),
+            process: convert_pad_process(footprint.pad_process, bottom),
             outline_cutouts: normalize_outline(closed),
             outline_segments: normalize_outline(open),
             graphics: Vec::new(),
@@ -628,7 +628,7 @@ fn convert_footprint_keepouts(
 }
 
 /// Keep the source-local policy so editing a footprint still changes inherited pad behavior.
-fn convert_pad_process(source: source::PadProcess) -> Option<board::pad_process::Process> {
+fn convert_pad_process(source: source::PadProcess, bottom: bool) -> Option<board::pad_process::Process> {
     use board::pad_process::{Connection, Process};
     let zone_connection = match source.connection {
         Some(0) => Some(Connection::None),
@@ -637,8 +637,13 @@ fn convert_pad_process(source: source::PadProcess) -> Option<board::pad_process:
         Some(3) => Some(Connection::ThermalThroughHole),
         _ => None,
     };
-    let process =
-        Process { clearance_nm: source.clearance_nm, zone_connection, thermal_gap_nm: source.gap_nm, thermal_spoke_width_nm: source.spoke_width_nm };
+    let process = Process {
+        clearance_nm: source.clearance_nm,
+        zone_connection,
+        thermal_gap_nm: source.gap_nm,
+        thermal_spoke_width_nm: source.spoke_width_nm,
+        thermal_spoke_angle_mdeg: source.spoke_angle_mdeg.map(|angle| if bottom { (360_000 - angle) % 360_000 } else { angle }),
+    };
     (process != Process::default()).then_some(process)
 }
 
@@ -989,7 +994,7 @@ fn convert_pad(
         plated_slot,
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
-        process: convert_pad_process(pad.pad_process),
+        process: convert_pad_process(pad.pad_process, bottom),
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -1718,7 +1723,8 @@ mod tests {
                 clearance_nm: Some(600_000),
                 zone_connection: Some(Connection::None),
                 thermal_gap_nm: Some(650_000),
-                thermal_spoke_width_nm: Some(300_000)
+                thermal_spoke_width_nm: Some(300_000),
+                thermal_spoke_angle_mdeg: None,
             }
         );
         let pad = |index: usize| definition.pads[index].process.unwrap().inherit(footprint);
@@ -1734,6 +1740,48 @@ mod tests {
                 .notes()
                 .any(|(note, _)| note.contains("footprint manufacturing settings") || note.contains("pad manufacturing settings"))
         );
+    }
+
+    #[test]
+    fn imported_spoke_angles_follow_pad_rotation_on_both_board_faces() {
+        let placed = ROUTED_BOARD
+            .split_once("(arc (start")
+            .unwrap()
+            .0
+            .replace(r#"(layer "F.Cu") (at 10 10)"#, r#"(layer "F.Cu") (at 10 10 30)"#)
+            .replace(
+                r#"(pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu")"#,
+                r#"(pad "2" smd circle (at 0 0 30) (size 0.8 0.8) (layers "F.Cu") (thermal_bridge_angle 25)"#,
+            )
+            .replace(
+                r#"(pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "B.Cu")"#,
+                r#"(pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "B.Cu") (thermal_bridge_angle 25)"#,
+            );
+        let source = format!(
+            r#"{placed}{OUTLINE}
+           (zone (net "joined") (layers "F.Cu" "B.Cu") (name "Thermal reference")
+             (connect_pads (clearance 0.25))
+             (fill yes (thermal_gap 0.45) (thermal_bridge_width 0.14))
+             (polygon (pts (xy 7 3) (xy 23 3) (xy 23 15) (xy 7 15)))))"#
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Thermal spoke direction").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("pad manufacturing settings left out")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let stack: Vec<_> = board.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let fill = board::fill::compute(board).unwrap();
+        for (layer, cx, expected, wrong) in [(stack[0], 10_000_000, 35., 65.), (*stack.last().unwrap(), 20_000_000, 65., 25.)] {
+            let zone = fill.zones.iter().find(|zone| zone.layer == layer).unwrap();
+            let covers = |angle: f64| {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let at = [cx + (700_000. * cos).round() as i64, 10_000_000 + (700_000. * sin).round() as i64];
+                zone.islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true))
+            };
+            assert!(covers(expected), "missing spoke at {expected}° on {layer}");
+            assert!(!covers(wrong), "gap filled at {wrong}° on {layer}");
+        }
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
     #[test]
@@ -2491,7 +2539,7 @@ mod tests {
         assert_eq!(definition.layer_artwork.len(), 6);
         let fills: Vec<_> = definition.layer_artwork.iter().flat_map(|item| item.paths()).filter(|path| !path.triangles.is_empty()).collect();
         assert_eq!(fills.len(), 2);
-        let [polygon, circle] = fills.as_slice() else { unreachable!() };
+        let [polygon, circle] = fills.as_slice() else { panic!("expected a filled polygon and circle") };
         assert_eq!(polygon.stroke_nm, 0);
         assert_eq!(polygon.triangles.len(), 4);
         assert_eq!(circle.stroke_nm, 0);
@@ -2594,7 +2642,7 @@ mod tests {
         {
             let layer = board.layers().iter().find(|layer| layer.name == name).unwrap().id;
             let mut literal = artwork.clone();
-            let user::Artwork::Text { text, .. } = &mut literal else { unreachable!() };
+            let user::Artwork::Text { text, .. } = &mut literal else { panic!("expected literal footprint text") };
             text.content = user::Content::Literal { value: expected_content.into() };
             let expected: Vec<Vec<_>> = literal
                 .paths()

@@ -199,7 +199,10 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
     let effective = view.effective_rules();
     let default_clearance = effective.values.clearance_nm;
     let process = super::pad_process::projected(view, |process| {
-        process.zone_connection.is_some() || process.thermal_gap_nm.is_some() || process.thermal_spoke_width_nm.is_some()
+        process.zone_connection.is_some()
+            || process.thermal_gap_nm.is_some()
+            || process.thermal_spoke_width_nm.is_some()
+            || process.thermal_spoke_angle_mdeg.is_some()
     });
     let class_rules = super::class_rules::NetRules::new(view, effective).map_err(|e| e.to_string())?;
     Ok(geometry
@@ -239,18 +242,23 @@ fn zone_material(zone: &Zone) -> Result<Regions, String> {
     super::zones::material(&zone.points, &zone.holes)
 }
 
+struct ZoneSources<'a> {
+    objects: &'a [Obstacle],
+    footprint_keepouts: &'a [PourKeepout],
+}
+
 /// Generate one zone against an immutable board and already completed higher-priority fills.
 /// Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
 fn zone_fill(
     view: BoardView<'_>,
     zone: &Zone,
     inset: &Regions,
-    objects: &[Obstacle],
+    sources: &ZoneSources<'_>,
     fill: &mut Fill,
     memo: &Memo,
-    footprint_keepouts: &[PourKeepout],
     canceled: Option<&AtomicBool>,
 ) -> Result<ZoneFill, String> {
+    let ZoneSources { objects, footprint_keepouts } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
@@ -313,13 +321,15 @@ fn zone_fill(
         }
         let gap = thermal_gap.max(if connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
         let b = pad.object.contour.bounds();
-        let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + spoke_width) as f64;
+        let angle_mdeg = pad.process.thermal_spoke_angle_mdeg.unwrap_or_default();
+        let extra = if angle_mdeg == 0 { 0 } else { spoke_width };
+        let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + spoke_width + extra) as f64;
         if !bounds.is_some_and(|stock| near(stock, b, reach)) {
             continue;
         }
         check_cancel(canceled)?;
         if connection == Connection::Thermal {
-            thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, memo)?);
+            thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, angle_mdeg, memo)?);
         } else {
             cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
         }
@@ -400,6 +410,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     use super::footprint_rule_area::Restriction;
     let footprint_keepouts: Vec<_> =
         super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
+    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
@@ -423,8 +434,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let result = zone_fill(view, zone, inset, &objects, &mut fill, &memo, &footprint_keepouts, canceled)
-                .map_err(|err| format!("Zone {}: {err}", zone.id))?;
+            let result = zone_fill(view, zone, inset, &sources, &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);
