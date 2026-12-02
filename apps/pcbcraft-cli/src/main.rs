@@ -1,4 +1,4 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window: compare or convert saved projects, or serve MCP on stdio.
 
 use std::{ffi::OsString, path::Path, process::ExitCode};
 
@@ -8,11 +8,17 @@ use pcbcraft_mcp::{
     live::{Remote, TOKEN_ENV},
 };
 
+mod compare;
+
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
+       pcbcraft-cli mcp --compare BEFORE AFTER
+                        Serve a read-only comparison of two packed .pc archives over MCP.
+       pcbcraft-cli compare BEFORE AFTER
+                        Compare two packed .pc archives and print the JSON report.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -46,6 +52,10 @@ fn main() -> ExitCode {
         [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+        }
+        [command, before, after] if command == "compare" => compare::run(Path::new(before), Path::new(after)),
+        [command, flag, before, after] if command == "mcp" && flag == "--compare" => {
+            compare::SavedBoards::open(Path::new(before), Path::new(after)).and_then(|boards| serve(Box::new(boards)))
         }
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),

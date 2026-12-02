@@ -35,6 +35,11 @@ The Assistant uses `pcbcraft-cli` beside the desktop app to reach the open
 project. Build both binaries in the same profile; for a release build, add
 `--release` to both Cargo commands.
 
+To compare two saved revisions without opening the editor, run
+`./target/debug/pcbcraft-cli compare before.pc after.pc`. Both inputs must be
+revisions of the same board. The [JSON reports and limits](pcb/board-object-diff.md)
+explain what is compared; neither input is changed.
+
 If your existing project uses the previous `project.pc` folder or `.pc.zip`
 package layout, open it normally. Its first Save upgrades it automatically;
 opening it or showing its recent-project preview leaves its files unchanged.

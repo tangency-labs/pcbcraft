@@ -13,7 +13,7 @@ use pcbcraft_engine::error_codes::ErrorCode;
 
 use crate::{
     Failure,
-    tools::{call_tool, check_arguments, failure, tool_definitions},
+    tools::{call_tool, check_arguments, failure, session_tools},
 };
 use serde::{
     Deserializer,
@@ -330,27 +330,33 @@ impl Server {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
+                let instructions = if self.backend.is_board_comparison() {
+                    "Use compare_boards to compare the two saved revisions selected at launch. This session has no editable project."
+                } else {
+                    INSTRUCTIONS
+                };
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
                     "serverInfo": {"name": "pcbcraft", "title": "PCBCraft", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
+                    "instructions": format!("{instructions} Backend: {}.", self.backend.describe()),
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_definitions()})),
+            "tools/list" => Ok(json!({"tools": session_tools(self.backend.as_ref())})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
                 let args = match params.get("arguments") {
                     None | Some(Value::Null) => json!({}),
                     Some(a) => a.clone(),
                 };
-                check_arguments(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
+                check_arguments(self.backend.as_ref(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 if let Some(message) = remap_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
                 Ok(call_tool(self.backend.as_mut(), name, &args))
             }
+            "resources/list" if self.backend.is_board_comparison() => Ok(json!({"resources": []})),
             "resources/list" => Ok(json!({"resources": [
                 {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
                 {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
@@ -359,6 +365,9 @@ impl Server {
             "prompts/list" => Ok(json!({"prompts": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if self.backend.is_board_comparison() {
+                    return Err((RESOURCE_NOT_FOUND, format!("unknown resource `{uri}`")));
+                }
                 let v = match uri {
                     "pcbcraft://project" => self.backend.call("project.inspect", json!({})),
                     "pcbcraft://commands" => self.backend.call("engine.commands", json!({})),

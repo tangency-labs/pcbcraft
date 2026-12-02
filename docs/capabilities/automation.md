@@ -7,6 +7,9 @@
 - [Read-only headless MCP sessions](../mcp.md) and the headless command catalog with a command API
   version and a catalog revision in discovery, and a published error code on failed project commands
   and live requests.
+- [Compare two packed board revisions](../pcb/board-object-diff.md) through the CLI or a dedicated
+  read-only MCP session. The report includes authored object changes, routed length and connectivity;
+  both inputs are left untouched. Boards with circular arc tracks or via teardrops are refused.
 - The desktop live connection runs every project command except headless-only ones (the KiCad
   import) with shared undo, plus window commands for
   schematic and PCB views, workspaces, footprint selection, named arrangements under File → Layouts,

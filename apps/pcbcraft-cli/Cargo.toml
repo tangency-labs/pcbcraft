@@ -1,6 +1,6 @@
 [package]
 name = "pcbcraft-cli"
-description = "PCBCraft without a window: runs the MCP server"
+description = "PCBCraft without a window: compares saved revisions and runs the MCP server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

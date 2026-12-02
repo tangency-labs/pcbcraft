@@ -52,6 +52,11 @@ pub trait Backend {
     fn scope(&self) -> Option<SessionScope> {
         None
     }
+    /// Whether this backend only compares two saved revisions selected by the launcher.
+    /// Ordinary project and live editor sessions do not expose this filesystem scope.
+    fn is_board_comparison(&self) -> bool {
+        false
+    }
     /// Where the commands run, for the client's information.
     fn describe(&self) -> String;
     /// Discover commands and their serving backend's API metadata. The default retains the

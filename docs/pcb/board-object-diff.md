@@ -1,9 +1,33 @@
-# Compare board objects by ID
+# Compare two saved board revisions
+
+```sh
+pcbcraft-cli compare before.pc after.pc
+```
+
+Pass two packed native `.pc` archives in before/after order. The saved board
+address (project ID and board ID) must match in both inputs. Paths and board
+names are not identities. The command reads each archive without opening an
+editor or modifying either input. Split project folders and their entry points
+are refused: a folder read could mix files from different saves. Use a completed
+packed save for each revision.
+
+On success, stdout contains one JSON object with `objects` and `electrical`
+reports. The object report retains up to 256 detail rows with full counts.
+On an input or comparison error there is no report; the CLI prints a diagnostic
+to stderr and exits with status 1.
+
+To use the same comparison in an MCP client, launch
+`pcbcraft-cli mcp --compare before.pc after.pc` and call `compare_boards` with
+no arguments. Its text result contains the same JSON object. The server reads
+both snapshots at launch; restart it to select different revisions or pick up
+new saves. The [comparison session](../mcp.md#compare-two-saved-board-revisions)
+has no edit tools or open project.
+
+## Compare authored objects by ID
 
 The engine's `board::diff::compare` takes two immutable project revisions and
-an explicit board address. The address must identify the same project and
-physical board in both revisions. This is a Rust API; it does not open files,
-expose a command, or change either revision, the saved files or undo history.
+an explicit board address. This Rust API does not open files or change either
+revision, the saved files or undo history.
 
 It compares authored track segments, through vias, board drawings and zone
 outlines. An object is matched by its authored UUID within its kind, never
@@ -81,6 +105,5 @@ can still describe unmatchable intent on each side.
 The electrical comparison is on demand and uses physical lands, tracks and
 through vias. It searches overlapping bounds before checking exact contacts.
 Dense overlapping bounds can still produce many candidates. It does not
-include filled zones, via-barrel length, rules or
-manufacturing checks. No file-opening command, overlay or rendering is
-provided by either engine API.
+include filled zones, via-barrel length, rules or manufacturing checks.
+Neither engine API provides an overlay or rendering.

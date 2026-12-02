@@ -32,6 +32,20 @@ with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
 [conversion support and limits](formats/native-project-storage.md#convert-a-previous-split-project).
 
+## Compare two saved board revisions
+
+Start the local stdio server with `pcbcraft-cli mcp --compare BEFORE AFTER`, where
+both paths are packed native `.pc` archives of the same board. This session
+provides only the read-only `compare_boards` tool and no project resources. Call
+it with `{}` and parse the JSON in its first text result; the report matches
+`pcbcraft-cli compare BEFORE AFTER`. See [report fields and input errors](pcb/board-object-diff.md).
+
+The process reads both archives before accepting MCP requests. It does not edit
+either archive or accept split project folders. Clients cannot select other
+paths, edit either revision, or inspect an open editor. Restart with both paths
+to read them again. Regular headless project sessions and live editor
+connections do not expose this tool.
+
 ## Assistant in the desktop editor
 
 Open **Assistant** from the chat icon next to Preferences or press

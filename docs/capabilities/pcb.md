@@ -204,9 +204,11 @@ The engine can [compare board objects by UUID](../pcb/board-object-diff.md) acro
 revisions of the same board. One Rust API returns a bounded report for authored
 tracks, vias, drawings and zone outlines. A separate Rust API reports routed
 length and physical connection changes for nets matched by persistent identity,
-and explains what could not be matched. Both reports can be serialized to JSON.
-Both APIs refuse boards with circular arc tracks or via teardrops. There is no
-file-comparison command, rule comparison or visual overlay yet.
+and explains what could not be matched. Both reports can be serialized to JSON,
+and `pcbcraft-cli compare` and `pcbcraft-cli mcp --compare` compare two packed
+`.pc` archives without modifying either input. Comparison refuses split project
+folders and boards with circular arc tracks or via teardrops. There is no rule
+comparison or visual overlay yet.
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`

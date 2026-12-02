@@ -29,7 +29,9 @@ fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], ef
     })
 }
 
-/// Every tool, as `tools/list` gives them.
+const COMPARE_BOARDS: &str = "compare_boards";
+
+/// The standard project tools, as `tools/list` gives them outside comparison sessions.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -84,9 +86,26 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Check a call against its tool's schema: no unknown arguments, required ones there, right types.
-pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
-    let tools = tool_definitions();
+/// Comparison sessions expose only one tool. Neither the normal headless nor the live
+/// editor tool catalog grants access to saved revisions outside its existing scope.
+pub(crate) fn session_tools(backend: &dyn Backend) -> Vec<Value> {
+    if backend.is_board_comparison() {
+        vec![tool(
+            COMPARE_BOARDS,
+            "Compare saved board revisions",
+            "Compare the two saved board revisions selected at launch without changing either input.",
+            json!({}),
+            &[],
+            Effect::ReadOnly,
+        )]
+    } else {
+        tool_definitions()
+    }
+}
+
+/// Check a call against the tools exposed by this session: no unknown arguments, required ones there, right types.
+pub(crate) fn check_arguments(backend: &dyn Backend, name: &str, args: &Value) -> Result<(), String> {
+    let tools = session_tools(backend);
     let tool = tools.iter().find(|t| t["name"] == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
     let args = args.as_object().ok_or("arguments must be an object")?;
     let schema = &tool["inputSchema"];
@@ -198,9 +217,14 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     }
 }
 
-/// Run a tool whose arguments have been checked.
+/// Run a tool whose arguments have been checked. Comparison is only dispatched in an
+/// explicitly configured comparison session, which cannot dispatch the ordinary tools.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
+    if backend.is_board_comparison() != (name == COMPARE_BOARDS) {
+        return failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")));
+    }
     let result = match name {
+        COMPARE_BOARDS => backend.call("board.compare", Value::Null),
         "list_commands" => {
             return match backend.command_catalog() {
                 Ok((all, metadata)) => {
