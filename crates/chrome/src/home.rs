@@ -175,7 +175,9 @@ pub fn action_tile(ui: &mut Ui, id: &str, width: f32, tile: Tile<'_>) -> Respons
         painter.multiply_opacity(opacity);
         icon.paint_sized(&painter, rect.center(), rect.width().min(rect.height()) * 0.75, t, true);
     };
-    ui.add_enabled_ui(enabled, |ui| FileView::action_tile(ui, id, width, Icon::Paint(&paint), label, caption, primary)).inner
+    let response = ui.add_enabled_ui(enabled, |ui| FileView::action_tile(ui, id, width, Icon::Paint(&paint), label, caption, primary)).inner;
+    crate::automation::publish(ui, &response, id);
+    response
 }
 
 /// Preserve both ends of a path inside a card, including Unicode filenames. Adapted from

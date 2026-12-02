@@ -17,6 +17,26 @@ const TWO_RESISTORS: &[u8] = include_bytes!("../../../tests/fixtures/two-resisto
 const STEP: i64 = 1_270_000;
 const R2_X: i64 = 25_400_000;
 
+/// Prefer the local project directory, fall back to the last Open directory, and let the
+/// platform choose when both are unavailable.
+#[test]
+fn open_picker_uses_the_first_available_directory() {
+    let current = tempfile::tempdir().unwrap();
+    let remembered = tempfile::tempdir().unwrap();
+    let missing = current.path().join("missing");
+    for (directories, expected) in [
+        ([Some(current.path()), Some(remembered.path())], Some(current.path())),
+        ([Some(missing.as_path()), Some(remembered.path())], Some(remembered.path())),
+        ([None, Some(missing.as_path())], None),
+    ] {
+        let result = open(directories, |actual| {
+            assert_eq!(actual, expected);
+            None
+        });
+        assert!(matches!(result, Ok(Outcome::Cancelled)));
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     path: PathBuf,
