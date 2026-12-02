@@ -114,6 +114,16 @@ class PagesGateTests(unittest.TestCase):
                 self.assertFalse(job_allowed("pages-deploy", workflow=PAGES_RELEASE, **{"needs.web.result": result}))
         self.assertFalse(job_allowed("pages-deploy", workflow=PAGES_RELEASE, cancelled=True))
 
+    def test_pages_deploy_keeps_pending_jobs_when_builds_finish_out_of_order(self):
+        deploy = jobs(PAGES_RELEASE)["pages-deploy"]
+        concurrency = re.search(r"^    concurrency:\n((?:^      .+\n)+)", deploy, re.MULTILINE)
+        self.assertIsNotNone(concurrency)
+        self.assertCountEqual(concurrency[1].splitlines(), [
+            "      group: pages",
+            "      cancel-in-progress: false",
+            "      queue: max",
+        ])
+
     def test_ci_and_pages_share_one_web_build_and_only_releases_upload(self):
         ci_web = jobs()["web"]
         release_web = jobs(PAGES_RELEASE)["web"]
