@@ -169,10 +169,10 @@ impl Camera {
     }
 
     /// Turn about the target by a pointer drag of `delta` pixels: horizontal drags turn about
-    /// board Z, vertical drags tilt between looking straight down and straight up. A drag with a
-    /// non-finite component does nothing.
+    /// board Z, vertical drags tilt between looking straight down and straight up. A stationary
+    /// pointer or a non-finite component leaves the camera unchanged.
     pub fn orbit(&mut self, delta: [f64; 2]) {
-        if !(delta[0].is_finite() && delta[1].is_finite()) {
+        if delta == [0.0, 0.0] || !delta[0].is_finite() || !delta[1].is_finite() {
             return;
         }
         let toward = self.toward_viewer();

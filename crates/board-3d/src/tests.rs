@@ -189,6 +189,23 @@ fn named_views_fit_the_board() {
     assert!((left - 12.0).abs() < 1e-6 && (top - (80.0 - 15_000_000.0 / camera.nm_per_px())).abs() < 1e-6, "{left} {top}");
 }
 
+#[test]
+fn stationary_orbit_preserves_the_camera() {
+    let bounds = BoundingBox { min_nm: [0, -30_000_000, -1_600_000], max_nm: [50_000_000, 0, 0] };
+    for view in NamedView::ALL {
+        let fitted = Camera::named(view, &bounds, SIZE);
+        let mut camera = fitted;
+        camera.orbit([0.0, -0.0]);
+        assert_eq!(camera.named_view(), Some(view));
+        assert_eq!(camera, fitted);
+
+        camera.orbit([3.0, -7.0]);
+        let rotated = camera;
+        camera.orbit([0.0, 0.0]);
+        assert_eq!(camera, rotated);
+    }
+}
+
 fn assert_close(a: [f64; 3], b: [f64; 3]) {
     assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12), "{a:?} != {b:?}");
 }
@@ -484,7 +501,7 @@ fn measure(label: &str, session: &Session) {
             .collect();
         repeat.sort_by(f64::total_cmp);
         println!(
-            "BOARD_3D_BENCH board={label} viewport={tag} size={}x{} first_frame_ms={:.1} (build {build_ms:.1} + render {first_ms:.1}) repeat_orbit_median_ms={:.1} repeat_orbit_max_ms={:.1}",
+            "BOARD_3D_BENCH board={label} viewport={tag} size={}x{} first_frame_ms={:.1} (build {build_ms:.1} + render {first_ms:.1}) repeat_orbit_upper_median_ms={:.1} repeat_orbit_max_ms={:.1}",
             size[0],
             size[1],
             build_ms + first_ms,

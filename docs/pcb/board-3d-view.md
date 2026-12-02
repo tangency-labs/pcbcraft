@@ -92,12 +92,11 @@ Solid construction and tessellation (`Scene::board`) took **19,820.9 ms**
 (~19.8 s) once per board revision. Camera-only orbit frames reuse that cached
 scene:
 
-| Viewport | Size (px) | First frame (build + render) | Repeat orbit (median / max of 10) |
+| Viewport | Size (px) | First frame (build + render) | Repeat orbit (upper median / max of 10) |
 | --- | --- | --- | --- |
 | Compact | `720 × 504` | 19,833.4 ms (19,820.9 + 12.5 ms) | 6.3 ms / 10.6 ms |
 | Large | `1024 × 717` | 19,843.4 ms (19,820.9 + 22.5 ms) | 13.2 ms / 33.5 ms |
 | CLI default (`snapshot`) | `800 × 600` | 19,834.7 ms (19,820.9 + 13.8 ms) | 9.9 ms / 13.0 ms |
 
-Solid construction in the substrate geometry kernel dominates first-frame time,
-while repeat camera renders against a cached `Scene` complete in ~6–13 ms
-median.
+The upper median is the sixth fastest of the ten repeat frames. Each repeat
+reuses the cached `Scene`; only the first frame includes solid construction.
