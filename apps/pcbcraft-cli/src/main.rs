@@ -1,6 +1,13 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout;
+//! `pcbcraft-cli snapshot` writes a PNG of a named 3D view.
 
-use std::{ffi::OsString, path::Path, process::ExitCode};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{ErrorKind, Write},
+    path::{Component, Path, PathBuf},
+    process::ExitCode,
+};
 
 use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
 use pcbcraft_mcp::{
@@ -21,6 +28,11 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
+                        Write a PNG of the board in a named 3D view: top, bottom, front, back,
+                        left, right or iso. The project is read without a lock and never changed.
+                        Use a new output path outside the input project folder, if any.
+                        The default size is 800x600.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -47,6 +59,10 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
+            Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
+            None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
+        },
         [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
             Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
             None => Err(format!("unrecognized --connect options\n{}", usage())),
@@ -177,6 +193,65 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>, wait: Optio
     })
 }
 
+/// The default snapshot size in pixels.
+const SNAPSHOT_SIZE: [u32; 2] = [800, 600];
+
+/// The named view and an optional `--size WIDTHxHEIGHT`; `None` for anything else.
+fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcbcraft_board_3d::NamedView, [u32; 2])> {
+    let view = pcbcraft_board_3d::NamedView::from_name(view.to_str()?)?;
+    match options {
+        [] => Some((view, SNAPSHOT_SIZE)),
+        [flag, size] if flag == "--size" => {
+            let (width, height) = size.to_str()?.split_once('x')?;
+            Some((view, [width.parse().ok()?, height.parse().ok()?]))
+        }
+        _ => None,
+    }
+}
+
+/// The final name must stay a single ordinary component when joined to its resolved parent.
+fn is_snapshot_filename(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name)
+        && parts.next().is_none()
+        && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
+}
+
+/// Resolve the directory that would receive the file, including relative components and
+/// directory aliases. Use that same resolved parent for creation; do not follow a final link.
+fn snapshot_output(output: &Path, source_root: Option<&Path>) -> Result<PathBuf, String> {
+    let name = output.file_name().filter(|name| is_snapshot_filename(name)).ok_or("snapshot output must have an ordinary filename")?;
+    let Some(root) = source_root else { return Ok(output.to_owned()) };
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let resolved = fs::canonicalize(parent).map_err(|error| format!("could not resolve output directory {}: {error}", parent.display()))?;
+    let root = fs::canonicalize(root).map_err(|error| format!("could not resolve project folder {}: {error}", root.display()))?;
+    if resolved.starts_with(root) {
+        return Err(format!("snapshot output must be outside the input project folder: {}", output.display()));
+    }
+    Ok(resolved.join(name))
+}
+
+/// Render the project's board from a no-lock preview and create a new output file without
+/// changing the archive or adding files to the input's split project folder.
+fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32; 2], output: &Path) -> Result<(), String> {
+    pcbcraft_board_3d::render::check_size(size).map_err(|error| error.to_string())?;
+    let (opened, folder_root) =
+        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
+    let destination = snapshot_output(output, folder_root.as_deref())?;
+    let target = opened.board_target().ok_or("the project has no addressed board")?;
+    let board = opened.board_view(target).ok_or("the project has no addressed board")?;
+    let scene = pcbcraft_board_3d::Scene::board(board).map_err(|error| error.to_string())?;
+    let png = pcbcraft_board_3d::snapshot(&scene, view, size).and_then(|image| image.to_png()).map_err(|error| error.to_string())?;
+    let mut file = fs::File::create_new(destination).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
+        _ => format!("could not create {}: {error}", output.display()),
+    })?;
+    file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    let nominal = if scene.thickness() == pcbcraft_board_3d::Thickness::NominalFallback { " (thickness nominal)" } else { "" };
+    println!("{} view written to {}{nominal}", view.name(), output.display());
+    Ok(())
+}
+
 /// Serve the selected backend on stdio.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
@@ -203,6 +278,29 @@ mod tests {
             assert_eq!(headless_options(&options(bad)), None, "{bad:?}");
         }
         assert_eq!(connect_options(&options(&["--read-only"])), None);
+    }
+
+    /// A snapshot takes a named view and an optional size, and refuses anything else.
+    #[test]
+    fn snapshot_takes_a_named_view_and_an_optional_size() {
+        use pcbcraft_board_3d::NamedView;
+        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((NamedView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((NamedView::Top, [320, 200])));
+        let bad: [(&str, &[&str]); 6] =
+            [("Top", &[]), ("section", &[]), ("top", &["--size"]), ("top", &["--size", "320"]), ("top", &["--size", "ax2"]), ("top", &["-s", "2x2"])];
+        for (view, flags) in bad {
+            assert_eq!(snapshot_options(view.as_ref(), &options(flags)), None, "{view} {flags:?}");
+        }
+    }
+
+    /// An extracted Windows leaf may have different path semantics when parsed on its own.
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_filename_requires_a_single_windows_file_component() {
+        assert!(is_snapshot_filename(OsStr::new("board.png")));
+        for name in ["C:board.png", "board.png:metadata", r"nested\board.png", ".."] {
+            assert!(!is_snapshot_filename(OsStr::new(name)), "{name}");
+        }
     }
 
     /// Connect takes a token file and a wait once each.

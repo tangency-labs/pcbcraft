@@ -203,6 +203,24 @@
   neighbors across layers.
 - Further propagation and zone integration remain in #248.
 
+## 3D board snapshots
+
+### Available
+
+- [`pcbcraft-board-3d`](../pcb/board-3d-view.md) provides a renderer-neutral substrate solid scene,
+  orthographic camera (orbit, pan, zoom and seven named views: `top`, `bottom`, `front`, `back`,
+  `left`, `right`, `iso`) and deterministic software PNG renderer.
+- `pcbcraft-cli snapshot` opens a project read-only without a lock and writes a deterministic PNG
+  of a named view; undeclared board thickness is labelled nominal.
+
+### Remaining scope
+
+- In `pcbcraft-board-3d` and `pcbcraft-cli snapshot`: part bodies, copper, silkscreen and mask
+  layers (the desktop 3D render workspace handles interactive viewport rendering separately),
+  picking, measuring and sectioning, live MCP view commands, and CLI STEP export
+  (`pcbcraft-board-solid` already provides library STEP assembly export)
+  ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+
 ## Implementation notes
 
 The engine can [compare board objects by UUID](../pcb/board-object-diff.md) across two

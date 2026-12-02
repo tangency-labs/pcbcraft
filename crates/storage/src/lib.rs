@@ -77,22 +77,29 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, load)
+    let (project, _) = read_project_with(path, load)?;
+    pcbcraft_engine::persistence::prepare_opened(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, folder::preview)
+    preview_with_folder_root(path).map(|(project, _)| project)
 }
 
-/// Share bounded format detection and decoding while the caller selects recovery or read-only I/O.
-fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
-    pcbcraft_engine::persistence::prepare_opened(read_project_with(path, folder)?)
+/// Preview a project and return the folder the storage reader used, if it was a split project.
+/// Packed archives do not have a folder root, even if the archive is named `project.pc`.
+pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
+    let (project, folder_root) = read_project_with(path, folder::preview)?;
+    Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
-/// Keep raw document validation separate from opening upgrades and disk publication.
-fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
+/// Detect the native layout and decode its bounded documents, using the caller's folder I/O policy.
+fn read_project_with(
+    path: &Path,
+    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
+) -> Result<(Arc<Project>, Option<PathBuf>), String> {
+    let split = |root: PathBuf| decode_documents(&folder(&root)?).map(|project| (project, Some(root)));
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Canonical so the desktop and CLI agree on one path, then plain where Windows reads it the
@@ -104,14 +111,14 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
         && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && parent.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     if (name == ENTRY_POINT || name == "project.pc") && parent.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())? {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     if metadata.is_dir() {
-        return decode_documents(&folder(&path)?);
+        return split(path);
     }
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
@@ -119,11 +126,11 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
     let bytes = read_bytes(File::open(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
-            return decode_documents(&folder(&parent)?);
+            return split(parent);
         }
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
-    decode_packed(&bytes).map(|packed| packed.project)
+    decode_packed(&bytes).map(|packed| (packed.project, None))
 }
 
 #[cfg(test)]

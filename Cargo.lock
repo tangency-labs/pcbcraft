@@ -2990,6 +2990,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-board-3d"
+version = "0.1.1"
+dependencies = [
+ "pcbcraft-board-solid",
+ "pcbcraft-engine",
+ "pcbcraft-geometry",
+ "png 0.18.1",
+ "serde_json",
+]
+
+[[package]]
 name = "pcbcraft-board-solid"
 version = "0.1.1"
 dependencies = [
@@ -3021,6 +3032,7 @@ dependencies = [
 name = "pcbcraft-cli"
 version = "0.1.1"
 dependencies = [
+ "pcbcraft-board-3d",
  "pcbcraft-engine",
  "pcbcraft-mcp",
  "pcbcraft-storage",
