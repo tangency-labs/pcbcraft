@@ -70,7 +70,7 @@ fn deleting_a_child_label_cleans_its_pin_and_detaching_reports_the_remaining_lab
     assert_eq!(finding.severity, "error");
     assert_eq!(finding.name, "EN");
     assert!(finding.parent.is_none());
-    assert_eq!(finding.child.sheet, SheetRef { sheet: child, name: "PowerStage".into(), path: "PowerStage".into() });
+    assert_eq!(*finding.child.sheet, SheetRef { sheet: child, name: "PowerStage".into(), path: "PowerStage".into() });
     assert_eq!(finding.appearance, Appearance { sheet: child, at: labels[0].at });
 }
 
@@ -117,7 +117,7 @@ fn unmatched_hierarchical_labels_on_unparented_and_detached_sheets_are_reported(
     assert_eq!(finding.direction, Direction::Bidirectional);
     assert_eq!(finding.key, format!("{UNMATCHED_HIERARCHICAL_LABEL}/{}/label-{label_id}", sensor.id()));
     assert!(finding.parent.is_none());
-    assert_eq!(finding.child.sheet, SheetRef { sheet: sensor, name: "Sensor".into(), path: "Sensor".into() });
+    assert_eq!(*finding.child.sheet, SheetRef { sheet: sensor, name: "Sensor".into(), path: "Sensor".into() });
     assert_eq!(finding.child.label.as_deref(), Some(format!("label-{label_id}").as_str()));
     assert_eq!(finding.child.at, Some(label_at));
     assert_eq!(finding.appearance, Appearance { sheet: sensor, at: label_at });
@@ -251,7 +251,31 @@ fn deep_64_sheet_6_level_hierarchy_checks_cleanly_and_reports_paths() {
     assert_eq!(after.total_findings, 1);
     assert_eq!(after.findings[0].rule, UNMATCHED_HIERARCHICAL_LABEL);
     assert_eq!(after.findings[0].name, "SIG_6");
-    assert_eq!(after.findings[0].child.sheet, SheetRef { sheet: l6, name: "L6".into(), path: "L6".into() });
+    assert_eq!(*after.findings[0].child.sheet, SheetRef { sheet: l6, name: "L6".into(), path: "L6".into() });
+}
+
+/// Every pin and label on a fully paired boundary reuses the two sheets' path buffers.
+#[test]
+fn matched_interfaces_share_sheet_paths() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, CREATE_CHILD, json!({"sheet": main.id(), "name": "Controller", "x_nm": 0, "y_nm": 0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Controller").unwrap().target;
+    for i in 0..64 {
+        apply(&mut s, ADD_LABEL, json!({"sheet": child.id(), "name": format!("SIG_{i}"), "direction": "input", "x_nm": 0, "y_nm": i * 2_540_000}));
+    }
+
+    let project = s.project().unwrap();
+    let (pins, labels) = extract_interfaces(project);
+    assert_eq!((pins.len(), labels.len()), (64, 64));
+    assert_eq!(check_interfaces(project.id(), s.revision(), &pins, &labels).total_findings, 0);
+    let paths: BTreeSet<_> = pins
+        .iter()
+        .flat_map(|pin| [pin.parent.path.as_ptr(), pin.child.path.as_ptr()])
+        .chain(labels.iter().flat_map(|label| [label.parent.as_ref().unwrap().0.path.as_ptr(), label.child.path.as_ptr()]))
+        .collect();
+    assert_eq!(paths.len(), 2);
 }
 
 /// Detailed findings are capped at 256 while `total_findings` stays exact and `truncated` is set.
@@ -263,8 +287,8 @@ fn report_caps_detailed_findings_at_256_with_exact_total_and_truncation_flag() {
     apply(&mut s, CREATE_CHILD, json!({"sheet": main.id(), "name": "Child", "x_nm": 0, "y_nm": 0}));
     let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
 
-    let parent_ref = SheetRef { sheet: main, name: "Main".into(), path: "Main".into() };
-    let child_ref = SheetRef { sheet: child, name: "Child".into(), path: "Main/Child".into() };
+    let parent_ref = Arc::new(SheetRef { sheet: main, name: "Main".into(), path: "Main".into() });
+    let child_ref = Arc::new(SheetRef { sheet: child, name: "Child".into(), path: "Main/Child".into() });
     let pins: Vec<_> = (0_u64..260)
         .map(|i| SheetPinEntry {
             parent: parent_ref.clone(),

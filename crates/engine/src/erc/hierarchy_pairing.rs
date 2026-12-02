@@ -11,7 +11,10 @@
 
 use crate::{Project, SheetTarget, hierarchy::Direction, schematic::Point, sheets::SchematicSheet};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// A parent sheet pin has no matching hierarchical label on its child sheet.
@@ -32,7 +35,7 @@ pub struct SheetRef {
 /// The parent sheet-symbol side of a pairing finding, when a parent placement exists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ParentSide {
-    pub sheet: SheetRef,
+    pub sheet: Arc<SheetRef>,
     pub sheet_symbol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
@@ -42,7 +45,7 @@ pub struct ParentSide {
 /// The child sheet side of a pairing finding, naming the child path and optional label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ChildSide {
-    pub sheet: SheetRef,
+    pub sheet: Arc<SheetRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,30 +86,34 @@ pub struct Report {
 /// Parent-side sheet pin extracted for pairing evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetPinEntry {
-    pub parent: SheetRef,
+    pub parent: Arc<SheetRef>,
     pub sheet_symbol: String,
     pub pin_id: u64,
     pub name: String,
     pub direction: Direction,
     pub at: Point,
-    pub child: SheetRef,
+    pub child: Arc<SheetRef>,
 }
 
 /// Child-side hierarchical label extracted for pairing evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildLabelEntry {
-    pub child: SheetRef,
+    pub child: Arc<SheetRef>,
     pub label_id: u64,
     pub name: String,
     pub direction: Direction,
     pub at: Point,
-    pub parent: Option<(SheetRef, String, Point)>,
+    pub parent: Option<(Arc<SheetRef>, String, Point)>,
 }
 
-/// Build a deterministic `Root/Child/Grandchild` path for each sheet, guarding against cycles.
-fn sheet_paths(sheets: &BTreeMap<Uuid, &SchematicSheet>, parents: &BTreeMap<Uuid, (Uuid, u64, Point)>) -> BTreeMap<Uuid, String> {
-    let mut paths = BTreeMap::new();
-    for &sheet_id in sheets.keys() {
+/// Build one shared reference per sheet, guarding against cycles in its display path.
+fn sheet_refs(
+    project: Uuid,
+    sheets: &BTreeMap<Uuid, &SchematicSheet>,
+    parents: &BTreeMap<Uuid, (Uuid, u64, Point)>,
+) -> BTreeMap<Uuid, Arc<SheetRef>> {
+    let mut refs = BTreeMap::new();
+    for (&sheet_id, own) in sheets {
         let mut segments = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor = sheet_id;
@@ -120,9 +127,10 @@ fn sheet_paths(sheets: &BTreeMap<Uuid, &SchematicSheet>, parents: &BTreeMap<Uuid
             cursor = parent_id;
         }
         segments.reverse();
-        paths.insert(sheet_id, segments.join("/"));
+        let sheet = SheetTarget { project, sheet: sheet_id };
+        refs.insert(sheet_id, Arc::new(SheetRef { sheet, name: own.sheet_name.clone(), path: segments.join("/") }));
     }
-    paths
+    refs
 }
 
 /// Extract all parent sheet pins and child hierarchical labels from a project snapshot.
@@ -141,23 +149,18 @@ fn extract_from_sheets<'a>(project: Uuid, sheets: impl Iterator<Item = &'a Schem
         }
     }
 
-    let paths = sheet_paths(&by_id, &parents);
-    let sheet_ref = |own: &SchematicSheet| SheetRef {
-        sheet: SheetTarget { project, sheet: own.sheet_id },
-        name: own.sheet_name.clone(),
-        path: paths[&own.sheet_id].clone(),
-    };
+    let refs = sheet_refs(project, &by_id, &parents);
 
     let mut pins = Vec::new();
     let mut labels = Vec::new();
 
     for own in sheets {
-        let own_ref = sheet_ref(own);
+        let own_ref = &refs[&own.sheet_id];
         for block in own.subsheets.iter() {
             let Some(child) = by_id.get(&block.child) else {
                 continue;
             };
-            let child_ref = sheet_ref(child);
+            let child_ref = &refs[&child.sheet_id];
             let sheet_symbol = format!("sheet-symbol-{}", block.id);
             for pin in block.pins_for_labels(&child.labels) {
                 pins.push(SheetPinEntry {
@@ -172,9 +175,8 @@ fn extract_from_sheets<'a>(project: Uuid, sheets: impl Iterator<Item = &'a Schem
             }
         }
 
-        let parent_info = parents
-            .get(&own.sheet_id)
-            .map(|&(parent_id, block_id, block_at)| (sheet_ref(by_id[&parent_id]), format!("sheet-symbol-{block_id}"), block_at));
+        let parent_info =
+            parents.get(&own.sheet_id).map(|&(parent_id, block_id, at)| (refs[&parent_id].clone(), format!("sheet-symbol-{block_id}"), at));
 
         for label in own.labels.iter() {
             labels.push(ChildLabelEntry {
