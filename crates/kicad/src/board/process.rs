@@ -48,15 +48,16 @@ fn ratio(node: &Node<'_>, field: &'static str) -> Result<Option<f64>, &'static s
     optional_word(node, field)?.map(|word| word.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or(field)).transpose()
 }
 
-/// Source-local thermal policy, with absence inheriting the enclosing pad or zone setting.
+/// Source-local copper and thermal policy, with absence inheriting the enclosing setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Thermals {
+pub struct PadProcess {
+    pub clearance_nm: Option<i64>,
     pub connection: Option<u8>,
     pub gap_nm: Option<i64>,
     pub spoke_width_nm: Option<i64>,
 }
 
-impl Thermals {
+impl PadProcess {
     /// Decode the documented footprint and pad tokens and their current aliases.
     pub(super) fn local(node: &Node<'_>) -> Result<Self, &'static str> {
         let old_connection = optional_word(node, "zone_connect")?;
@@ -82,6 +83,10 @@ impl Thermals {
             None | Some(0) => Ok(None),
             _ => Err("thermal dimensions must be non-negative and at most 100 mm"),
         };
-        Ok(Self { connection, gap_nm: dimension(length(node, "thermal_gap")?)?, spoke_width_nm: dimension(width.or(legacy_width))? })
+        let clearance_nm = match length(node, "clearance")? {
+            value @ (None | Some(0..=100_000_000)) => value,
+            _ => return Err("clearance must be non-negative and at most 100 mm"),
+        };
+        Ok(Self { clearance_nm, connection, gap_nm: dimension(length(node, "thermal_gap")?)?, spoke_width_nm: dimension(width.or(legacy_width))? })
     }
 }

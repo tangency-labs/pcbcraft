@@ -195,34 +195,14 @@ fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<
     Ok(membership)
 }
 
-/// Index only pads with authored process intent so ordinary copper objects stay cheap to prepare.
-fn pad_process(view: BoardView<'_>) -> BTreeMap<String, (Process, bool)> {
-    let board = &view.project().board;
-    if !board.definitions.values().any(|definition| definition.process.is_some() || definition.pads.iter().any(|pad| pad.process.is_some())) {
-        return BTreeMap::new();
-    }
-    board
-        .footprints()
-        .iter()
-        .filter_map(|footprint| Some((footprint, board.definition_for(footprint)?)))
-        .flat_map(|(footprint, definition)| {
-            definition.pads.iter().filter_map(move |default_pad| {
-                let process = default_pad.process.unwrap_or_default().inherit(definition.process.unwrap_or_default());
-                (process != Process::default()).then(|| {
-                    let pad = footprint.pad_overrides.get(&default_pad.number).unwrap_or(default_pad);
-                    (format!("footprint-{}:{}", footprint.id, pad.number), (process, pad.drill_nm.is_some() || pad.plated_slot.is_some()))
-                })
-            })
-        })
-        .collect()
-}
-
 /// Pair each shared copper or mechanical contour with its fill net and effective clearance.
 fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
     let membership = persistent_memberships(view)?;
     let effective = view.effective_rules();
     let default_clearance = effective.values.clearance_nm;
-    let process = pad_process(view);
+    let process = super::pad_process::projected(view, |process| {
+        process.zone_connection.is_some() || process.thermal_gap_nm.is_some() || process.thermal_spoke_width_nm.is_some()
+    });
     let class_rules = super::class_rules::NetRules::new(view, effective).map_err(|e| e.to_string())?;
     Ok(geometry
         .items
@@ -236,7 +216,8 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
                 _ => None,
             };
             let pad = object.kind == ObjectKind::Pad;
-            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(&object.intended_nets));
+            let clearance_nm =
+                class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(&object.intended_nets)).max(object.local_clearance_nm);
             let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
             Obstacle { object, net, pad, process, through_hole, clearance_nm }
         })

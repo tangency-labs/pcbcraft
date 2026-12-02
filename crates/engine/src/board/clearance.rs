@@ -160,6 +160,8 @@ pub struct Object {
     pub(crate) net: Option<String>,
     /// An opening is an obstacle but never a conductor or a member of any island.
     pub mechanical: bool,
+    /// Additional spacing requested by this pad's footprint or explicit pad process setting.
+    pub(crate) local_clearance_nm: i64,
 }
 
 /// Exact represented-contour decision after candidate enumeration. Contact is independent of
@@ -265,7 +267,9 @@ impl ClearanceQuery {
         let _ = geometry.index();
         let net_rules = super::class_rules::NetRules::new(view, rules.clone())?;
         let class_rules = net_rules.as_ref().map(|rules| rules.capture(view, &geometry)).transpose()?.map(Arc::new);
-        let clearance_nm = class_rules.as_ref().map_or(rules.values.clearance_nm, |context| context.max_clearance(rules.values.clearance_nm));
+        let clearance_nm = geometry.local_clearance_floor(
+            class_rules.as_ref().map_or(rules.values.clearance_nm, |context| context.max_clearance(rules.values.clearance_nm)),
+        );
         Ok(Self {
             authority: Authority {
                 snapshot: source.snapshot.clone(),
@@ -342,14 +346,11 @@ impl ClearanceQuery {
     /// Evaluate conservative sweep candidates on shared layers. Same-island clearance stays
     /// suppressed, while contact between conflicting intended memberships remains observable.
     pub fn pairs(&self) -> Results {
-        let mut decisions: Vec<_> = if self.authority.class_rules.is_none() {
-            self.geometry.pairs(self.authority.clearance_nm).collect()
-        } else {
-            self.geometry
-                .candidate_pairs(self.authority.clearance_nm)
-                .filter_map(|(i, j)| self.geometry.evaluate(i, j, self.pair_clearance(i, j)))
-                .collect()
-        };
+        let mut decisions: Vec<_> = self
+            .geometry
+            .candidate_pairs(self.authority.clearance_nm)
+            .filter_map(|(i, j)| self.geometry.evaluate(i, j, self.pair_clearance(i, j)))
+            .collect();
         decisions.sort_by_key(|d| (d.first, d.second));
         Results { authority: self.authority.clone(), decisions, probe_rules: None }
     }
@@ -411,6 +412,11 @@ impl ClearanceQuery {
             crate::net_classes::pair_clearance(rules.clearance(left), rules.clearance(right))
         })
     }
+    /// Combine the probe's class rule with the addressed pad or copper obstacle's request.
+    pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
+        self.membership_clearance(probe, &obstacle.intended_nets).max(obstacle.local_clearance_nm)
+    }
+
     /// Enumerate conservative obstacle indices for a contour on explicit copper layers.
     /// Equality is retained so tangency participates in zero-clearance contact checks.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<usize>, CommandError> {
@@ -496,7 +502,7 @@ impl ClearanceQuery {
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
-                let required = self.membership_clearance(&connected, &item.intended_nets);
+                let required = self.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let decision = decision(None, index, gap, &connected, &item.intended_nets, false, required);
                 if item.mechanical { decision.mechanical_clearance() } else { decision }
@@ -645,11 +651,15 @@ impl BoardGeometry {
             }
         }
         let mut items = Vec::new();
+        let pad_process = super::pad_process::projected(view, |process| process.clearance_nm.is_some());
         for (index, land) in lands.iter().enumerate() {
             let island = copper.pads[&land.key];
             let at = Point { x_nm: land.corners.iter().map(|p| p.x_nm).sum::<i64>() / 4, y_nm: land.corners.iter().map(|p| p.y_nm).sum::<i64>() / 4 };
+            let name = format!("{}:{}", land.key.0, land.key.1);
+            let local_clearance_nm = pad_process.get(&name).and_then(|(process, _)| process.clearance_nm).unwrap_or(0);
             items.push(Object {
-                name: format!("{}:{}", land.key.0, land.key.1),
+                name,
+                local_clearance_nm,
                 kind: ObjectKind::Pad,
                 contour: land.contour(),
                 layers: land.layers.clone(),
@@ -671,6 +681,7 @@ impl BoardGeometry {
                 intended_nets: node_nets[lands.len() + index].clone(),
                 net: names[island].clone(),
                 mechanical: false,
+                local_clearance_nm: 0,
                 at: Point { x_nm: track.start.x_nm / 2 + track.end.x_nm / 2, y_nm: track.start.y_nm / 2 + track.end.y_nm / 2 },
             });
         }
@@ -687,6 +698,7 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: via.at,
                 mechanical: false,
+                local_clearance_nm: 0,
             });
         }
         for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
@@ -701,6 +713,7 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: geometry.midpoint(),
                 mechanical: false,
+                local_clearance_nm: 0,
             });
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
@@ -719,6 +732,7 @@ impl BoardGeometry {
                         net: None,
                         at: hole.center,
                         mechanical: true,
+                        local_clearance_nm: 0,
                     });
                 }
                 for (index, (at, slot)) in footprint.mechanical_slots(definition).enumerate() {
@@ -732,6 +746,7 @@ impl BoardGeometry {
                         net: None,
                         at,
                         mechanical: true,
+                        local_clearance_nm: 0,
                     });
                 }
             }
@@ -767,14 +782,15 @@ impl BoardGeometry {
             None
         })
     }
-    /// Evaluate candidates without retaining an all-pairs intermediate table.
-    fn pairs(&self, clearance_nm: i64) -> impl Iterator<Item = Decision> + '_ {
-        self.candidate_pairs(clearance_nm).filter_map(move |(i, j)| self.evaluate(i, j, clearance_nm))
+    /// Bound every pair search by the largest authored pad request or supplied class rule.
+    fn local_clearance_floor(&self, requested: i64) -> i64 {
+        self.items.iter().map(|item| item.local_clearance_nm).fold(requested, i64::max)
     }
+
     /// Build a conservative clearance cursor using the greatest applicable rule. Public
     /// `pairs()` still returns its legacy AABB candidates, even when they do not violate.
     pub(super) fn clearance_walk(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
-        let maximum = context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm));
+        let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
     }
 
@@ -828,6 +844,8 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
+            let clearance_nm =
+                if a.mechanical || b.mechanical { clearance_nm } else { clearance_nm.max(a.local_clearance_nm).max(b.local_clearance_nm) };
             let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
             let decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }

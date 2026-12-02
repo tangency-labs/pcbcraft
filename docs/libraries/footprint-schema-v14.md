@@ -114,7 +114,11 @@ on the zone's net. The `set_footprint_process` editor action sets the
 footprint default. Board-wide rules still apply to foreign copper.
 [KiCad pad connection settings](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#clearances_pad_connections)
 
-The extended candidate also describes local clearance, mask and paste margins,
+Footprint and pad clearance requests set the spacing to foreign copper. The
+pad request takes precedence over the footprint request. Board and net-class
+minima still apply. Routing, DRC and zone refill use the resolved clearance.
+
+The extended candidate also describes mask and paste margins,
 paste ratios, spoke angles and knockout geometry. The
 explicit per-face opening in a pad stack takes precedence over derived mask or
 paste geometry on that face. Pad fabrication properties retain intent such as

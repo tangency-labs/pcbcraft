@@ -138,7 +138,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
-            process: convert_thermal_process(footprint.thermals),
+            process: convert_pad_process(footprint.pad_process),
             outline_cutouts: normalize_outline(closed),
             outline_segments: normalize_outline(open),
             graphics: Vec::new(),
@@ -500,7 +500,7 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
 }
 
 /// Keep the source-local policy so editing a footprint still changes inherited pad behavior.
-fn convert_thermal_process(source: source::Thermals) -> Option<board::pad_process::Process> {
+fn convert_pad_process(source: source::PadProcess) -> Option<board::pad_process::Process> {
     use board::pad_process::{Connection, Process};
     let zone_connection = match source.connection {
         Some(0) => Some(Connection::None),
@@ -509,7 +509,8 @@ fn convert_thermal_process(source: source::Thermals) -> Option<board::pad_proces
         Some(3) => Some(Connection::ThermalThroughHole),
         _ => None,
     };
-    let process = Process { zone_connection, thermal_gap_nm: source.gap_nm, thermal_spoke_width_nm: source.spoke_width_nm };
+    let process =
+        Process { clearance_nm: source.clearance_nm, zone_connection, thermal_gap_nm: source.gap_nm, thermal_spoke_width_nm: source.spoke_width_nm };
     (process != Process::default()).then_some(process)
 }
 
@@ -843,7 +844,7 @@ fn convert_pad(
         plated_slot,
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
-        process: convert_thermal_process(pad.thermals),
+        process: convert_pad_process(pad.pad_process),
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -1526,8 +1527,8 @@ mod tests {
         use crate::board::pad_process::{Connection, Process};
         let source = r#"(kicad_pcb (version 20260206)
           (footprint "Original:Thermals" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
-            (zone_connect 0) (thermal_gap 0.65) (thermal_width 0.3)
-            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (zone_connection 2))
+            (zone_connect 0) (thermal_gap 0.65) (thermal_width 0.3) (clearance 0.6)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (zone_connection 2) (clearance 0.45))
             (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask") (thermal_gap 0.45))))"#;
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Thermal fixture").unwrap(), source).unwrap();
         let definition = imported.project.board.definitions.values().next().unwrap();
@@ -1535,11 +1536,18 @@ mod tests {
         let footprint = definition.process.unwrap();
         assert_eq!(
             footprint,
-            Process { zone_connection: Some(Connection::None), thermal_gap_nm: Some(650_000), thermal_spoke_width_nm: Some(300_000) }
+            Process {
+                clearance_nm: Some(600_000),
+                zone_connection: Some(Connection::None),
+                thermal_gap_nm: Some(650_000),
+                thermal_spoke_width_nm: Some(300_000)
+            }
         );
         let pad = |index: usize| definition.pads[index].process.unwrap().inherit(footprint);
         assert_eq!(pad(0).zone_connection, Some(Connection::Solid));
         assert_eq!(pad(0).thermal_gap_nm, Some(650_000));
+        assert_eq!(pad(0).clearance_nm, Some(450_000));
+        assert_eq!(pad(1).clearance_nm, Some(600_000));
         assert_eq!(pad(1).zone_connection, Some(Connection::None));
         assert_eq!(pad(1).thermal_gap_nm, Some(450_000));
         assert!(

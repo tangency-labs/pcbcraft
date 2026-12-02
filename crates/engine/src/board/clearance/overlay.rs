@@ -152,7 +152,18 @@ impl Overlay<'_> {
         let at = contour.arc_geometry().map_or(contour.core[0], |arc| arc.midpoint());
         self.added.insert(
             id,
-            Object { name: id.to_string(), kind: ObjectKind::Other, contour, layers, intended_nets: nets, at, island, net: None, mechanical: false },
+            Object {
+                name: id.to_string(),
+                kind: ObjectKind::Other,
+                contour,
+                layers,
+                intended_nets: nets,
+                at,
+                island,
+                net: None,
+                local_clearance_nm: 0,
+                mechanical: false,
+            },
         );
         self.added_from.insert(id, intended_from);
         Ok(())
@@ -224,7 +235,7 @@ impl Overlay<'_> {
         let decisions = gaps
             .into_iter()
             .map(|(id, item, gap)| {
-                let required = self.query.membership_clearance(&connected, &item.intended_nets);
+                let required = self.query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let d = decision(None, 0, gap, &connected, &item.intended_nets, false, required);
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };

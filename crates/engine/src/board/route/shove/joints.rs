@@ -192,7 +192,7 @@ impl Motion {
             for (&j, other_shape) in self.contours.iter().chain(moved) {
                 super::super::search::yield_unit().await;
                 let other = &query.objects()[j];
-                let clearance = query.membership_clearance(&old.intended_nets, &other.intended_nets) as f64;
+                let clearance = query.obstacle_clearance(&old.intended_nets, other) as f64;
                 if i != j
                     && old.layers.iter().any(|l| other.layers.contains(l))
                     && (shape.touches(other_shape) || shape.gap(other_shape) < clearance)
