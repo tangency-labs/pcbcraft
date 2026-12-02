@@ -302,6 +302,7 @@
             "style": {"$ref": "#/$defs/text_style"},
             "units": {"enum": ["automatic", "mm", "mil", "inch"]},
             "precision": {"type": "integer", "minimum": 0, "maximum": 6},
+            "label_at": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
             "prefix": {"type": "string", "minLength": 1, "maxLength": 128},
             "suffix": {"type": "string", "minLength": 1, "maxLength": 128},
             "override_text": {"type": "string", "minLength": 1, "maxLength": 128}

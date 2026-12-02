@@ -336,6 +336,16 @@ class Footprint14CandidateTests(unittest.TestCase):
         ring.append(ring[0])
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_reference_dimension_uses_documentation_layer(self):
+        full = self.example()
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        dimension = dict(full["layer_artwork"][2], label_at={"x_nm": 10000, "y_nm": 20000})
+        document.update(format="pcbcraft-footprint/14", user_layers=full["user_layers"], layer_artwork=[dimension])
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dimension["layer"] = {"kind": "technical", "purpose": "mask", "side": "mounting"}
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
     def test_native_footprint_fields_keep_user_layer_and_text_link(self):
         full = self.example()
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())

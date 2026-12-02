@@ -244,7 +244,12 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         let mut omitted_artwork = 0;
         for artwork in &footprint.artwork {
             if source::is_user_artwork_layer(&artwork.layer) {
-                if let Some((layer, item)) = convert_user_artwork(artwork, rotation, bottom, footprint.private_layers.contains(&artwork.layer)) {
+                if let Some((layer, item)) =
+                    convert_user_artwork(artwork, footprint.at.position, rotation, bottom, footprint.private_layers.contains(&artwork.layer))
+                {
+                    if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
+                        imported.report.note("footprint dimension presentation converted to native reference style");
+                    }
                     bind_user_layer(&mut definition, &mut board, target.board, layer)?;
                     definition.layer_artwork.push(item);
                 } else {
@@ -281,7 +286,9 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             };
             if let Some(artwork) = &source.artwork {
                 let private = footprint.private_layers.contains(&artwork.layer);
-                if let Some((layer, Artwork::Text { layer: address, text })) = convert_user_artwork(artwork, rotation, bottom, private) {
+                if let Some((layer, Artwork::Text { layer: address, text })) =
+                    convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private)
+                {
                     bind_user_layer(&mut definition, &mut board, target.board, layer)?;
                     field.layer = Some(address);
                     field.at = Some(text.at);
@@ -484,7 +491,7 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
             Geometry::Arc { center: Point { x_nm, y_nm }, radius_nm, start_degrees: start as i16, sweep_degrees: sweep as i16 }
         }
         ArtworkShape::Polygon(points) => Geometry::Polyline { points: points.iter().copied().map(at).collect(), closed: true },
-        ArtworkShape::Text(_) => return None,
+        ArtworkShape::Text(_) | ArtworkShape::Dimension(_) => return None,
     };
     Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
 }
@@ -507,6 +514,7 @@ fn convert_process_artwork(source: &source::Artwork, bottom: bool) -> Option<boa
 /// Preserve literal user-layer lettering and shared outline geometry under a stable local layer ID.
 fn convert_user_artwork(
     source: &source::Artwork,
+    origin: pcbcraft_kicad::Point,
     rotation: u16,
     bottom: bool,
     private: bool,
@@ -522,11 +530,8 @@ fn convert_user_artwork(
     let id = name.to_ascii_lowercase().replace([' ', '.'], "-");
     let address = user::LayerRef::User { id: id.clone() };
     let layer = user::Layer { id, name: name.into(), visibility: if private { user::Visibility::FootprintOnly } else { user::Visibility::Board } };
-    let item = if let source::ArtworkShape::Text(text) = &source.shape {
-        use crate::schematic::TextAlign;
-        use board::drawing::VerticalAlign;
-        let rotation_mdeg = (text.rotation_mdeg + 360_000 - u32::from(rotation) * 1_000) % 360_000;
-        user::Artwork::Text {
+    let item = match &source.shape {
+        source::ArtworkShape::Text(text) => user::Artwork::Text {
             layer: address,
             text: user::Text {
                 at: local(text.at, bottom),
@@ -535,30 +540,120 @@ fn convert_user_artwork(
                     "${VALUE}" => user::Content::Value,
                     value => user::Content::Literal { value: value.to_owned() },
                 },
-                style: user::TextStyle {
-                    width_nm: text.width_nm,
-                    height_nm: text.height_nm,
-                    stroke_nm: text.thickness_nm,
-                    rotation_mdeg: if bottom { (360_000 - rotation_mdeg) % 360_000 } else { rotation_mdeg },
-                    horizontal: Some(match text.horizontal {
-                        -1 => TextAlign::Start,
-                        1 => TextAlign::End,
-                        _ => TextAlign::Middle,
-                    }),
-                    vertical: Some(match text.vertical {
-                        -1 => VerticalAlign::Top,
-                        1 => VerticalAlign::Bottom,
-                        _ => VerticalAlign::Middle,
-                    }),
-                    mirrored: text.mirrored ^ bottom,
-                },
+                style: footprint_text_style(text, rotation, bottom),
             },
+        },
+        source::ArtworkShape::Dimension(dimension) => {
+            user::Artwork::Dimension(Box::new(convert_dimension(dimension, address, origin, rotation, bottom)?))
         }
-    } else {
-        user::Artwork::Shape { layer: address, shape: convert_artwork_shape(source, bottom)? }
+        _ => user::Artwork::Shape { layer: address, shape: convert_artwork_shape(source, bottom)? },
     };
     item.validate().ok()?;
     Some((layer, item))
+}
+
+/// Convert the source's written text style to footprint-local rotation and reflection.
+fn footprint_text_style(text: &pcbcraft_kicad::board::SilkText, rotation: u16, bottom: bool) -> board::user_artwork::TextStyle {
+    use crate::schematic::TextAlign;
+    use board::drawing::VerticalAlign;
+    let rotation_mdeg = (text.rotation_mdeg + 360_000 - u32::from(rotation) * 1_000) % 360_000;
+    board::user_artwork::TextStyle {
+        width_nm: text.width_nm,
+        height_nm: text.height_nm,
+        stroke_nm: text.thickness_nm,
+        rotation_mdeg: if bottom { (360_000 - rotation_mdeg) % 360_000 } else { rotation_mdeg },
+        horizontal: Some(match text.horizontal {
+            -1 => TextAlign::Start,
+            1 => TextAlign::End,
+            _ => TextAlign::Middle,
+        }),
+        vertical: Some(match text.vertical {
+            -1 => VerticalAlign::Top,
+            1 => VerticalAlign::Bottom,
+            _ => VerticalAlign::Middle,
+        }),
+        mirrored: text.mirrored ^ bottom,
+    }
+}
+
+/// Resolve the absolute handles written inside placed KiCad footprints into local anchors.
+fn convert_dimension(
+    source: &source::dimension::Dimension,
+    layer: board::user_artwork::LayerRef,
+    origin: pcbcraft_kicad::Point,
+    rotation: u16,
+    bottom: bool,
+) -> Option<board::user_artwork::DimensionNote> {
+    use board::user_artwork::{Axis, Dimension, DimensionNote, DimensionUnits, TextStyle};
+    use source::dimension::Kind;
+    let inverse = (360 - rotation) % 360;
+    let reflect = |x: i64| if bottom { -x } else { x };
+    let at = |point: pcbcraft_kicad::Point| {
+        let (x_nm, y_nm) = board::rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, inverse);
+        Point { x_nm: reflect(x_nm), y_nm }
+    };
+    let [from, to] = source.anchors.map(at);
+    let distance = ((to.x_nm - from.x_nm) as f64).hypot((to.y_nm - from.y_nm) as f64);
+    let dimension = match source.kind {
+        Kind::Aligned { offset_nm } => Dimension::Aligned { from, to, offset_nm: reflect(offset_nm) },
+        Kind::Orthogonal { vertical, offset_nm } => {
+            if !rotation.is_multiple_of(90) {
+                return None;
+            }
+            let (dx, dy) = if vertical { (offset_nm, 0) } else { (0, offset_nm) };
+            let (dx, dy) = board::rotate(dx, dy, inverse);
+            if vertical ^ !rotation.is_multiple_of(180) {
+                Dimension::Orthogonal { from, to, axis: Axis::Vertical, offset_nm: reflect(dx) }
+            } else {
+                Dimension::Orthogonal { from, to, axis: Axis::Horizontal, offset_nm: dy }
+            }
+        }
+        Kind::Radial { leader_length_nm } => {
+            if distance == 0. {
+                return None;
+            }
+            let scale = leader_length_nm as f64 / distance;
+            let leader_end = Point {
+                x_nm: to.x_nm + ((to.x_nm - from.x_nm) as f64 * scale).round() as i64,
+                y_nm: to.y_nm + ((to.y_nm - from.y_nm) as f64 * scale).round() as i64,
+            };
+            Dimension::Radial { center: from, end: to, leader_end }
+        }
+        Kind::Leader => Dimension::Leader { from, to, label: source.text.as_ref()?.content.clone() },
+        Kind::Center => Dimension::Center { at: from, size_nm: (distance * 2.).round() as i64 },
+    };
+    let mut style = source.text.as_ref().map_or(
+        TextStyle {
+            height_nm: 1_000_000,
+            width_nm: 800_000,
+            stroke_nm: source.stroke_nm,
+            rotation_mdeg: 0,
+            horizontal: None,
+            vertical: None,
+            mirrored: false,
+        },
+        |text| footprint_text_style(text, rotation, bottom),
+    );
+    // Separate font and dimension-line weights are reported by the reader as a presentation conversion.
+    style.stroke_nm = source.stroke_nm;
+    let units = match source.units {
+        Some(0) => Some(DimensionUnits::Inch),
+        Some(1) => Some(DimensionUnits::Mil),
+        Some(2) => Some(DimensionUnits::Mm),
+        Some(3) | None => None,
+        Some(_) => return None,
+    };
+    Some(DimensionNote {
+        layer,
+        dimension,
+        style: Some(style),
+        units,
+        precision: source.precision,
+        prefix: source.prefix.clone(),
+        suffix: source.suffix.clone(),
+        override_text: source.override_text.clone(),
+        label_at: source.text.as_ref().map(|text| at(text.at)),
+    })
 }
 
 /// Bind board-visible artwork to the shared user layer while retaining private layers locally.
@@ -1407,6 +1502,48 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn footprint_dimension_board_anchors_reopen_and_follow_placement() {
+        use crate::board::user_artwork::{Artwork, Dimension, DimensionUnits};
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Original:Dimension" (layer "F.Cu") (at 10 10 90) (attr board_only) (property "Reference" "H1")
+            (dimension (type aligned) (layer "Dwgs.User")
+              (pts (xy 11 12) (xy 15 12))
+              (height 2)
+              (gr_text "4.00 mm" (at 13 14.8) (layer "Dwgs.User") (effects (font (size 1 1) (thickness 0.15))))
+              (format (units 2) (units_format 1) (precision 2))
+              (style (thickness 0.15) (arrow_length 0.6) (text_position_mode 2) (extension_height 0) (extension_offset 0)))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Dimension fixture").unwrap(), source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("dimension presentation converted")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().next().unwrap();
+        let [Artwork::Dimension(note)] = definition.layer_artwork.as_slice() else { panic!("expected native dimension") };
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        assert_eq!(note.dimension, Dimension::Aligned { from: point(-2_000_000, 1_000_000), to: point(-2_000_000, 5_000_000), offset_nm: 2_000_000 },);
+        assert_eq!(note.label_at, Some(point(-4_800_000, 3_000_000)));
+        assert_eq!((note.units, note.precision), (Some(DimensionUnits::Mm), Some(2)));
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        let span = vec![point(11_000_000, 14_000_000), point(15_000_000, 14_000_000)];
+        assert!(view.user_graphics.iter().any(|graphic| graphic.points == span));
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint":view.id, "x_nm":20_000_000, "y_nm":15_000_000, "side":"front", "rotation":90,
+                    "expected_revision":session.revision(),
+                }),
+            )
+            .unwrap();
+        let moved = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        let moved_span = vec![point(21_000_000, 19_000_000), point(25_000_000, 19_000_000)];
+        assert!(moved.user_graphics.iter().any(|graphic| graphic.points == moved_span));
+    }
 
     #[test]
     fn independent_footprint_mask_and_paste_plot_on_their_authored_faces() {

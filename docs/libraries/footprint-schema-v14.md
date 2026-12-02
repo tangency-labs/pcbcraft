@@ -59,7 +59,15 @@ settings. The `app.library_edit` action `set_footprint_fields` replaces fields
 in one revision-checked edit and refuses changes that leave dangling text
 references. KiCad board import preserves supported user-layer property
 presentations and custom property metadata. Technical-layer field presentation
-and dimensions are described in the extended candidate.
+is described in the extended candidate.
+
+User-layer reference dimensions keep their measured anchors and optional
+label placement. Aligned and orthogonal dimensions measure distance, radial
+dimensions measure radius, and leaders and centre marks annotate the drawing.
+The importer converts board-coordinate anchors inside placed footprints to
+local coordinates. Its report identifies source presentation settings that
+use the native reference style after import.
+[KiCad dimension file format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#_dimension)
 
 ## Pads and finished openings
 

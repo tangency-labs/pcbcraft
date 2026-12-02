@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod dimension;
+pub use dimension::{Axis, Dimension, Note as DimensionNote, Units as DimensionUnits};
+
 /// A stable footprint-local layer and its visibility after placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +81,7 @@ impl LayerRef {
 pub enum Artwork {
     Shape { layer: LayerRef, shape: Graphic },
     Text { layer: LayerRef, text: Text },
+    Dimension(Box<DimensionNote>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +229,7 @@ impl Artwork {
     pub fn layer(&self) -> &LayerRef {
         match self {
             Self::Shape { layer, .. } | Self::Text { layer, .. } => layer,
+            Self::Dimension(note) => &note.layer,
         }
     }
 
@@ -235,20 +240,25 @@ impl Artwork {
 
     /// Resolve placement text before transforming paths into board coordinates.
     fn paths_with(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
-        let (paths, closed, stroke_nm, filled) = match self {
-            Self::Shape { shape, .. } => (shape.paths(), shape.closed(), shape.stroke_nm, shape.fill == Fill::Solid),
-            Self::Text { text, .. } => {
-                let drawing = text.drawing(component, fields);
-                (drawing.text_paths(), false, text.style.stroke_nm, false)
+        let paths = match self {
+            Self::Shape { shape, .. } => {
+                let filled = shape.fill == Fill::Solid;
+                shape
+                    .paths()
+                    .into_iter()
+                    .map(|mut points| {
+                        if filled && points.first() == points.last() {
+                            points.pop();
+                        }
+                        let triangles = if filled { fill_triangles(&points).unwrap_or_default() } else { Vec::new() };
+                        Path { points, closed: shape.closed(), stroke_nm: shape.stroke_nm, triangles }
+                    })
+                    .collect()
             }
+            Self::Text { text, .. } => text.paths(component, fields).collect(),
+            Self::Dimension(note) => note.paths().unwrap_or_default(),
         };
-        paths.into_iter().map(move |mut points| {
-            if filled && points.first() == points.last() {
-                points.pop();
-            }
-            let triangles = if filled { fill_triangles(&points).unwrap_or_default() } else { Vec::new() };
-            Path { points, closed, stroke_nm, triangles }
-        })
+        paths.into_iter()
     }
 
     /// Refuse unsupported fill or decoration before the footprint can be pinned.
@@ -268,6 +278,7 @@ impl Artwork {
                 Ok(())
             }
             Self::Text { text, .. } => text.validate(fields),
+            Self::Dimension(note) => note.paths().map(|_| ()),
             _ => Err("unsupported footprint user artwork; use a shape or literal text".into()),
         }
     }

@@ -6,6 +6,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+pub mod dimension;
 mod outline;
 mod process;
 mod routing;
@@ -94,6 +95,7 @@ pub enum ArtworkShape {
     Arc(Point, Point, Point),
     Polygon(Vec<Point>),
     Text(silkscreen::SilkText),
+    Dimension(Box<dimension::Dimension>),
 }
 
 /// Coordinates as written in the file. Footprint positions are board-relative and pad positions
@@ -435,7 +437,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 continue;
             }
         }
-        if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
+        if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_") || name == "dimension") {
             if outline::is_edge(item) {
                 continue;
             }
@@ -516,6 +518,10 @@ pub fn is_process_artwork_layer(layer: &str) -> bool {
 /// Decode supported footprint geometry and literal user-layer text.
 fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     let layer = required_word(node, "layer").ok()?.to_owned();
+    if node.head() == Some("dimension") && is_user_artwork_layer(&layer) {
+        let dimension = dimension::read(node)?;
+        return Some(Artwork { layer, stroke_nm: dimension.stroke_nm, filled: false, shape: ArtworkShape::Dimension(Box::new(dimension)) });
+    }
     if node.head() == Some("fp_text") && node.text(0) == Some("user") && is_user_artwork_layer(&layer) {
         let text = silkscreen::text(node, false).ok()?;
         return Some(Artwork { layer, stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) });

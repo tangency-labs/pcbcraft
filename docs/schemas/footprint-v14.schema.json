@@ -541,6 +541,60 @@
             "layer",
             "text"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "dimension"
+            },
+            "layer": {
+              "$ref": "#/$defs/user_layer_ref"
+            },
+            "dimension": {
+              "$ref": "#/$defs/dimension"
+            },
+            "style": {
+              "$ref": "#/$defs/text_style"
+            },
+            "units": {
+              "enum": [
+                "automatic",
+                "mm",
+                "mil",
+                "inch"
+              ]
+            },
+            "precision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            },
+            "prefix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "suffix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "override_text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "label_at": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            }
+          },
+          "required": [
+            "kind",
+            "layer",
+            "dimension"
+          ]
         }
       ]
     },
@@ -617,6 +671,139 @@
       "required": [
         "kind",
         "id"
+      ]
+    },
+    "dimension": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "aligned"
+            },
+            "from": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "to": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "offset_nm": {
+              "type": "integer",
+              "minimum": -100000000,
+              "maximum": 100000000
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "offset_nm"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "orthogonal"
+            },
+            "from": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "to": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "axis": {
+              "enum": [
+                "horizontal",
+                "vertical"
+              ]
+            },
+            "offset_nm": {
+              "type": "integer",
+              "minimum": -100000000,
+              "maximum": 100000000
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "axis",
+            "offset_nm"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "radial"
+            },
+            "center": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "end": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "leader_end": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "end",
+            "leader_end"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "leader"
+            },
+            "from": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "to": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "label"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "center"
+            },
+            "at": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+            },
+            "size_nm": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+            }
+          },
+          "required": [
+            "kind",
+            "at",
+            "size_nm"
+          ]
+        }
       ]
     }
   }
