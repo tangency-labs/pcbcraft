@@ -569,6 +569,18 @@ action remains available when an independent draft workspace is preferred.
 Symbols inherit the manifest license, so their recorded license must match the
 destination; footprint records retain their own license.
 
+Published revisions have their own counter. A new item's first publication is
+`r1`, however many draft edits preceded it, and each later publication follows
+the highest revision already in the library. New symbols, footprints and parts
+get readable file names from their name, such as `symbols/atmega8-r1.json`:
+lowercase ASCII letters and digits, other characters joined by `-`, and `item`
+when nothing remains. Later revisions reuse the stem of the item's existing file,
+so an item published before readable names keeps its `item-<id>` stem. When
+another item already uses a stem, a suffix such as `-2` is added. Readers never
+use file names for identity, which stays in the record contents. The status bar
+confirms a publication with the item's name, for example **Saved ATmega8 to the
+library.**
+
 Preparation validates captured geometry and returns native documents without
 confirming a save. The host rechecks the manifest and latest disk revision before
 publishing complete, synced bytes under an unused filename. Write failures leave

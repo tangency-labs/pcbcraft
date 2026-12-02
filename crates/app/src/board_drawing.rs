@@ -10,7 +10,7 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Lines and rectangle outlines use the active layer. Copper becomes conductive segments;
 /// technical layers retain independently editable graphics with physical stroke widths.
@@ -86,6 +86,14 @@ pub(super) struct State {
     blocked_press: bool,
     /// Geometry submitted this frame, painted until the next pass sees the engine's result.
     committed: Option<Drawing>,
+    filled_meshes: BTreeMap<uuid::Uuid, FilledMesh>,
+}
+
+/// Cache the model-space triangulation so ordinary redraws only project vertices.
+#[derive(Debug)]
+struct FilledMesh {
+    points: Vec<Point>,
+    faces: Vec<[u32; 3]>,
 }
 
 /// A captured document transaction is dispatched only after the canvas releases its borrows.
@@ -122,7 +130,10 @@ impl State {
     /// Project the selected authored category into the shared outline gesture geometry.
     fn geometry(&self, view: BoardView<'_>) -> Vec<Drawing> {
         if self.zone {
-            view.zones().iter().map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, stroke_nm: None }).collect()
+            view.zones()
+                .iter()
+                .map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None })
+                .collect()
         } else {
             view.drawings()
         }
@@ -131,6 +142,10 @@ impl State {
     /// Read explicit graphic selections, including older single-item callers.
     pub(super) fn selection(&self) -> BTreeSet<uuid::Uuid> {
         self.selected_many.iter().copied().chain(self.selected.as_ref().and_then(|id| id.parse().ok())).collect()
+    }
+    /// Whether [`Self::selection`] would hold anything, without building it.
+    pub(super) fn any_selected(&self) -> bool {
+        !self.selected_many.is_empty() || self.selected.as_ref().is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
     }
     /// Replace all drawing editing targets; a single target also enables its existing inspector.
     pub(super) fn select_many(&mut self, selected: BTreeSet<uuid::Uuid>) {
@@ -188,7 +203,8 @@ fn path(drawing: &Drawing) -> Path<'_> {
 }
 
 fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
-    Canvas { camera, rect }.hit_edge(pointer, path(drawing))
+    let canvas = Canvas { camera, rect };
+    canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
 /// Prefer selected handles, then another edge. A selected closed path can be moved by its
@@ -523,12 +539,14 @@ pub(super) fn paint(
     rect: Rect,
     camera: &Camera,
     view: BoardView<'_>,
-    state: &State,
+    state: &mut State,
     width_nm: i64,
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
 ) {
+    let layers = view.layers();
+    let mut visible_fills = BTreeSet::new();
     for mut drawing in state.geometry(view).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
             drawing.points.clone_from(&edit.drag.points);
@@ -541,25 +559,49 @@ pub(super) fn paint(
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
         });
         let color = net_color.unwrap_or_else(|| {
-            view.layers()
+            layers
                 .iter()
                 .find(|layer| layer.id == drawing.layer)
                 .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer))
         });
+        let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
         if state.zone {
-            let points: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
-            pcbcraft_chrome::board::zone_hatch(painter, &points, color);
+            pcbcraft_chrome::board::zone_hatch(painter, &screen, color);
         }
-        pcbcraft_chrome::board::drawing(
-            painter,
-            drawing.points.iter().map(|point| camera.screen(*point, rect)).collect(),
-            drawing.closed,
-            drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
-            selected,
-            false,
-            color,
-        );
+        let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
+        let mut filled = false;
+        if drawing.filled {
+            visible_fills.insert(drawing.id);
+            let bounds = Rect::from_points(&screen);
+            if rect.intersects(bounds) {
+                use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
+                let cache = state.filled_meshes.entry(drawing.id).or_insert_with(|| FilledMesh { points: Vec::new(), faces: Vec::new() });
+                if cache.points != drawing.points {
+                    let points: Vec<_> = drawing.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect();
+                    cache.faces = polygon_triangles(&points).unwrap_or_default();
+                    cache.points.clone_from(&drawing.points);
+                }
+                if !cache.faces.is_empty() {
+                    let color = pcbcraft_chrome::board::copper_emphasis(color, selected.then_some(true));
+                    let mut mesh = egui::Mesh::default();
+                    for &point in &screen {
+                        mesh.colored_vertex(point, color);
+                    }
+                    mesh.indices = cache.faces.iter().flatten().copied().collect();
+                    painter.add(egui::Shape::mesh(mesh));
+                    filled = true;
+                }
+            } else if !stroke.is_some_and(|width| rect.intersects(bounds.expand(width.max(1.) / 2. + 2.))) {
+                continue;
+            }
+        }
+        if !filled || stroke.is_some() {
+            pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
+        } else if selected {
+            pcbcraft_chrome::board::drawing_vertices(painter, screen);
+        }
     }
+    state.filled_meshes.retain(|id, _| visible_fills.contains(id));
     if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }

@@ -45,6 +45,10 @@ pub enum LayerRole {
     BottomPaste,
     TopSilkscreen,
     BottomSilkscreen,
+    /// A Gerber X3 component layer, `Component,L1,Top`.
+    TopAssembly,
+    /// A Gerber X3 component layer, `Component,L<n>,Bot` for the last copper layer `n`.
+    BottomAssembly,
     Profile,
     PlatedDrill,
     NonPlatedDrill,
@@ -68,6 +72,8 @@ impl LayerRole {
             Self::BottomPaste => "Bottom paste",
             Self::TopSilkscreen => "Top silkscreen",
             Self::BottomSilkscreen => "Bottom silkscreen",
+            Self::TopAssembly => "Top assembly",
+            Self::BottomAssembly => "Bottom assembly",
             Self::Profile => "Board outline",
             Self::PlatedDrill => "Plated drill",
             Self::NonPlatedDrill => "Non-plated drill",

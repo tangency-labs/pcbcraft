@@ -16,11 +16,32 @@ enum Collection {
     All,
     Library(String),
 }
+impl Collection {
+    /// Stable selection key shared by the catalog's list and dropdown presentations.
+    fn key(&self) -> String {
+        match self {
+            Self::All => "all".to_owned(),
+            Self::Library(id) => format!("library:{id}"),
+        }
+    }
+}
+
 /// Exact item keys prevent display-name collisions and stale source revisions from aliasing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Key {
     Symbol(String, String, u32),
     Part(String, String, u32),
+}
+
+impl Key {
+    /// Name the exact typed catalog identity without relying on labels or delimiter restrictions.
+    fn automation_handle(&self) -> String {
+        let (kind, library, id, revision) = match self {
+            Self::Symbol(library, id, revision) => ("symbol", library, id, revision),
+            Self::Part(library, id, revision) => ("part", library, id, revision),
+        };
+        format!("catalog:item:{kind}:{}", serde_json::json!([library, id, revision]))
+    }
 }
 
 mod native_parts;
@@ -369,7 +390,9 @@ impl PartsBrowser {
                                 }
                             },
                         );
-                        if pcbcraft_chrome::controls::button(ui, "Filters…").clicked() {
+                        let filters = pcbcraft_chrome::controls::button(ui, "Filters…");
+                        pcbcraft_chrome::automation::publish(ui, &filters, "catalog:filters");
+                        if filters.clicked() {
                             filters_requested = true;
                         }
                         if !narrow {
@@ -401,7 +424,9 @@ impl PartsBrowser {
             let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
                 self.search(ui);
                 self.library_selector(ui, sources);
-                if pcbcraft_chrome::controls::button(ui, "Filters…").clicked() {
+                let filters = pcbcraft_chrome::controls::button(ui, "Filters…");
+                pcbcraft_chrome::automation::publish(ui, &filters, "catalog:filters");
+                if filters.clicked() {
                     filters_requested = true;
                 }
                 self.placement_options(ui);
@@ -418,7 +443,9 @@ impl PartsBrowser {
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Manage libraries…"));
                     action.libraries = response.clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        action.primary = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Place").clicked();
+                        let response = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Place");
+                        pcbcraft_chrome::automation::publish(ui, &response, "catalog:place");
+                        action.primary = response.clicked();
                     });
                 });
             });
@@ -505,16 +532,10 @@ impl PartsBrowser {
         {
             choices.push((self.collection.clone(), format!("{id} (unavailable)")));
         }
-        let keys: Vec<_> = choices
-            .iter()
-            .map(|(choice, _)| match choice {
-                Collection::All => "all".to_owned(),
-                Collection::Library(id) => format!("library:{id}"),
-            })
-            .collect();
+        let keys: Vec<_> = choices.iter().map(|(choice, _)| choice.key()).collect();
         let mut value = choices.iter().position(|(choice, _)| *choice == self.collection).map(|i| keys[i].clone()).unwrap_or_else(|| "all".into());
         let options: Vec<_> = keys.iter().zip(&choices).map(|(key, (_, name))| (key.as_str(), name.clone())).collect();
-        properties::choice(ui, "Library", ui.scope_id().with("catalog_library"), &mut value, &options);
+        properties::named_choice(ui, "Library", ui.scope_id().with("catalog_library"), &mut value, &options, "catalog:library");
         if let Some(index) = keys.iter().position(|key| *key == value)
             && self.collection != choices[index].0
         {
@@ -526,6 +547,7 @@ impl PartsBrowser {
 
     /// Render identical selected identities and drag payloads in either presentation. Compact
     /// rows keep selection separate from placement; double-click and focused Enter can confirm.
+    /// Automation handles retain the row's typed library identity even when labels collide.
     fn results(&mut self, ui: &mut Ui, entries: &[Entry], owner: ViewInput, short: bool) -> Choices {
         let mut choices = Choices::default();
         let reveal = self.reveal_selection.then(|| entries.iter().position(|entry| Some(entry.key()) == self.selected)).flatten();
@@ -546,7 +568,7 @@ impl PartsBrowser {
                     identity.as_deref(),
                     self.selected == Some(entry.key()),
                 );
-                self.row_action(entry, response, owner, &mut choices);
+                self.row_action(ui, entry, response, owner, &mut choices);
             });
         } else {
             let view = catalog::view_picker(ui, &mut self.view, short);
@@ -566,14 +588,16 @@ impl PartsBrowser {
                     },
                     |p, r, ink| paint_entry(p, r, entry, ink),
                 );
-                self.row_action(entry, response, owner, &mut choices);
+                self.row_action(ui, entry, response, owner, &mut choices);
             });
         }
         choices
     }
 
     /// Dense rows and dock tiles share the same captured placement, focus and drag behavior.
-    fn row_action(&mut self, entry: &Entry, response: egui::Response, owner: ViewInput, choices: &mut Choices) {
+    /// Publish the exact typed identity from either presentation before applying ordinary input.
+    fn row_action(&mut self, ui: &Ui, entry: &Entry, response: egui::Response, owner: ViewInput, choices: &mut Choices) {
+        pcbcraft_chrome::automation::publish(ui, &response, entry.key().automation_handle());
         let name = if self.selected == Some(entry.key()) { &self.value } else { entry.default_value() };
         if let Some(placement) = self.capture_placement(entry, name) {
             response.dnd_set_drag_payload(crate::schematic_canvas::PartDrag { placement, source: owner });
@@ -643,6 +667,7 @@ impl PartsBrowser {
             };
             let response = ui.selectable_label(self.collection == collection, format!("{name}  {count}"));
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.collection == collection, name.as_str()));
+            pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:library:{}", collection.key()));
             if response.clicked() {
                 self.collection = collection;
                 self.selected = None;
@@ -708,9 +733,12 @@ fn existing_units(ui: &mut Ui, project: Option<&pcbcraft_engine::Project>) -> Op
         return None;
     }
     let mut picked = None;
-    ui.menu_button("Existing part units", |ui| {
+    let menu = ui.menu_button("Existing part units", |ui| {
         for (part, unit) in &available {
-            if ui.button(format!("{} {} · {}", part.reference(), unit.unit_id().to_uppercase(), part.definition.name)).clicked() {
+            let component = part.id();
+            let response = ui.button(format!("{} {} · {}", part.reference(), unit.unit_id().to_uppercase(), part.definition.name));
+            pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:existing_unit:{}", serde_json::json!([component, unit.unit_id()])));
+            if response.clicked() {
                 picked = Some(Pick::Unit {
                     definition: part.definition.clone(),
                     component: part.id(),
@@ -721,5 +749,6 @@ fn existing_units(ui: &mut Ui, project: Option<&pcbcraft_engine::Project>) -> Op
             }
         }
     });
+    pcbcraft_chrome::automation::publish(ui, &menu.response, "catalog:existing_unit");
     picked
 }

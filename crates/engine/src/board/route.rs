@@ -151,6 +151,9 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
 
 /// Reject malformed requests before any search work or asynchronous capture.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
+    if let Some(view) = query.authority().view() {
+        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+    }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)
         || request.origin.is_some_and(|(point, _)| !crate::wire::valid_point(&point))

@@ -16,8 +16,10 @@ pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
 const MAX_ITEMS: usize = 512;
-const MAX_POINTS: usize = 256;
+pub(crate) const MAX_POINTS: usize = 256;
 const MAX_TOTAL_POINTS: usize = 4096;
+pub(crate) const MAX_FILLED_POINTS: usize = 2048;
+const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
 
 /// An independently selectable non-copper layer graphic. Missing stroke width preserves
 /// legacy Board Outline hairlines; new technical graphics carry an explicit physical width.
@@ -28,6 +30,9 @@ pub struct Drawing {
     pub layer: Uuid,
     pub points: Vec<Point>,
     pub closed: bool,
+    /// A solid silkscreen polygon, optionally outlined by the authored stroke.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled: bool,
     #[serde(default, deserialize_with = "explicit_stroke", skip_serializing_if = "Option::is_none")]
     pub stroke_nm: Option<i64>,
 }
@@ -111,6 +116,18 @@ impl BoardView<'_> {
         self.legacy_outline_drawing().into_iter().collect()
     }
 
+    /// Copy only the drawings whose IDs are in `ids`, in board order, including the retained
+    /// rectangle's compatibility ID. Unknown IDs are omitted; other drawings are not cloned.
+    pub fn drawings_for_ids(self, ids: &BTreeSet<Uuid>) -> Vec<Drawing> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        match &self.project().board.drawings {
+            Some(data) => data.items.iter().filter(|drawing| ids.contains(&drawing.id)).cloned().collect(),
+            None => self.legacy_outline_drawing().into_iter().filter(|drawing| ids.contains(&drawing.id)).collect(),
+        }
+    }
+
     /// Project the retained rectangle, if not yet materialized, as the exact drawing an edit
     /// would capture. Does not copy the authored drawings or change the board.
     pub(super) fn legacy_outline_drawing(self) -> Option<Drawing> {
@@ -129,6 +146,7 @@ impl BoardView<'_> {
             layer: id,
             points: outline.corners().to_vec(),
             closed: true,
+            filled: false,
             stroke_nm: None,
         })
     }
@@ -139,18 +157,51 @@ impl Drawing {
     /// vertices and out-of-range physical widths. Open paths are valid editing state;
     /// closure never depends on a screen tolerance.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        let max_points = if self.filled { MAX_FILLED_POINTS } else { MAX_POINTS };
         if self.id.is_nil()
             || self.layer.is_nil()
-            || !((if self.closed { 3 } else { 2 })..=MAX_POINTS).contains(&self.points.len())
+            || (self.filled && !self.closed)
+            || !((if self.closed { 3 } else { 2 })..=max_points).contains(&self.points.len())
             || self.points.iter().any(|point| !crate::wire::valid_point(point))
             || self.points.windows(2).any(|pair| pair[0] == pair[1])
             || (self.closed && self.points.first() == self.points.last())
             || self.stroke_nm.is_some_and(|width| !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&width))
         {
-            return Err("a drawing needs a non-nil identity/layer and 2–256 bounded distinct consecutive points (at least 3 when closed)".into());
+            return Err(format!("a drawing needs a non-nil identity/layer, 2–{max_points} bounded points and a closed path for fill"));
+        }
+        if self.filled {
+            let path = pcbcraft_geometry::substrate::OutlinePath {
+                points: self.points.iter().map(|p| pcbcraft_geometry::substrate::BoardPoint([p.x_nm, p.y_nm])).collect(),
+                closed: true,
+            };
+            pcbcraft_geometry::substrate::outline_contours(&[path]).map_err(|error| format!("invalid filled polygon: {error}"))?;
         }
         Ok(())
     }
+
+    /// Filled artwork is supported on silk only. Ordinary technical drawings require a stroke.
+    pub(crate) fn accepts_layer(&self, purpose: LayerPurpose) -> bool {
+        if self.filled {
+            purpose == LayerPurpose::Silkscreen
+        } else {
+            purpose != LayerPurpose::Copper && (purpose == LayerPurpose::Outline || self.stroke_nm.is_some())
+        }
+    }
+}
+
+/// Check independent path and polygon budgets before validating any individual geometry.
+pub(crate) fn validate_limits(items: &[Drawing]) -> Result<(), String> {
+    let (filled, stroked) =
+        items.iter().fold(
+            (0, 0),
+            |(filled, stroked), item| {
+                if item.filled { (filled + item.points.len(), stroked) } else { (filled, stroked + item.points.len()) }
+            },
+        );
+    if items.len() > MAX_ITEMS || stroked > MAX_TOTAL_POINTS || filled > MAX_TOTAL_FILLED_POINTS {
+        return Err("board drawing resource limit exceeded".into());
+    }
+    Ok(())
 }
 
 impl Drawings {
@@ -202,17 +253,14 @@ impl Drawings {
                 return Err("invalid or conflicting Board Outline layer".into());
             }
         }
-        if layers.len() > 128 || self.items.len() > MAX_ITEMS || self.items.iter().map(|item| item.points.len()).sum::<usize>() > MAX_TOTAL_POINTS {
-            return Err("board drawing resource limit exceeded".into());
+        if layers.len() > 128 {
+            return Err("board drawing layer limit exceeded".into());
         }
+        validate_limits(&self.items)?;
         let mut ids = BTreeSet::new();
         for item in &self.items {
             item.validate()?;
-            if !ids.insert(item.id)
-                || !layers.get(&item.layer).is_some_and(|layer| {
-                    layer.purpose != LayerPurpose::Copper && (layer.purpose == LayerPurpose::Outline || item.stroke_nm.is_some())
-                })
-            {
+            if !ids.insert(item.id) || !layers.get(&item.layer).is_some_and(|layer| item.accepts_layer(layer.purpose)) {
                 return Err("duplicate graphic, unknown/copper layer, or missing technical stroke width".into());
             }
         }
@@ -249,6 +297,7 @@ impl Session {
                 layer,
                 points: serde_json::from_value(params["points"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?,
                 closed: params["closed"].as_bool().unwrap_or(false),
+                filled: params["filled"].as_bool().unwrap_or(false),
                 stroke_nm: params
                     .get("stroke_nm")
                     .map(|value| serde_json::from_value(value.clone()))
@@ -264,6 +313,9 @@ impl Session {
                 data.items[index].points =
                     serde_json::from_value(params["points"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 data.items[index].closed = params["closed"].as_bool().unwrap_or(false);
+                if let Some(filled) = params.get("filled").and_then(Value::as_bool) {
+                    data.items[index].filled = filled;
+                }
                 if let Some(value) = params.get("stroke_nm") {
                     data.items[index].stroke_nm =
                         Some(serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
@@ -283,8 +335,8 @@ impl Session {
 }
 
 /// Describe editable geometry without assuming closure or claiming manufacturing validity.
-pub(crate) fn geometry_schema() -> Value {
-    json!({"type":"array","minItems":2,"maxItems":MAX_POINTS,"items":{"type":"object","properties":{
+pub(crate) fn geometry_schema(maximum: usize) -> Value {
+    json!({"type":"array","minItems":2,"maxItems":maximum,"items":{"type":"object","properties":{
         "x_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM},
         "y_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM}
     },"required":["x_nm","y_nm"],"additionalProperties":false}})

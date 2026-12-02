@@ -1,39 +1,53 @@
 //! Layer catalog and physical-stackup presentation over one disposable candidate.
 use super::*;
+use pcbcraft_chrome::automation;
 
 /// The schema and engine use this same bounded even range; presets do not limit the editor to 2/4.
 fn copper_count(ui: &mut Ui, count: &mut u64) -> bool {
     let previous = *count;
     form::field(ui, "Copper layers", |ui| {
-        pcbcraft_chrome::controls::Choice::from_id_salt("copper_count")
+        let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("copper_count")
             .selected_text(count.to_string())
             .show_ui(ui, |ui| {
                 for n in (2..=64).step_by(2) {
-                    ui.selectable_value(count, n, n.to_string());
+                    let option = ui.selectable_value(count, n, n.to_string());
+                    pcbcraft_chrome::automation::publish(ui, &option, format!("board_setup:copper_count:{n}"));
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper layers"));
+            .response;
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper layers"));
+        pcbcraft_chrome::automation::publish(ui, &trigger, "board_setup:copper_count");
     });
     *count != previous
 }
 
+/// The row address follows a physical layer or dielectric through draft reordering.
+fn stratum_handle(stratum: &Stratum) -> String {
+    match stratum {
+        Stratum::Copper { layer, .. } => format!("board_setup:stackup:copper:{layer}"),
+        Stratum::Dielectric { id, .. } => format!("board_setup:stackup:dielectric:{id}"),
+    }
+}
+
 /// Material identities remain pinned by ID/revision; None never invents an FR-4 specification.
-fn material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut Option<MaterialRef>, materials: &[Material]) {
+fn material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut Option<MaterialRef>, materials: &[Material], handle: &str) {
     let text = reference
         .and_then(|r| materials.iter().find(|m| m.reference() == r))
         .map(|m| format!("{} · r{}", m.name, m.revision))
         .unwrap_or_else(|| "Unspecified".into());
-    pcbcraft_chrome::controls::Choice::from_id_salt(id)
+    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt(id)
         .selected_text(text)
         .show_ui(ui, |ui| {
-            ui.selectable_value(reference, None, "Unspecified");
+            let unspecified = ui.selectable_value(reference, None, "Unspecified");
+            automation::publish(ui, &unspecified, format!("{handle}:unspecified"));
             for material in materials {
-                ui.selectable_value(reference, Some(material.reference()), format!("{} · r{}", material.name, material.revision));
+                let option = ui.selectable_value(reference, Some(material.reference()), format!("{} · r{}", material.name, material.revision));
+                automation::publish(ui, &option, format!("{handle}:{}:{}", material.id, material.revision));
             }
         })
-        .response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Material specification"));
+        .response;
+    trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Material specification"));
+    automation::publish(ui, &trigger, handle);
 }
 
 impl Edit {
@@ -114,12 +128,19 @@ impl Edit {
                     let Some(index) = candidate.setup.layers().iter().position(|l| l.id == layer.id) else { continue };
                     let required = matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Outline | LayerPurpose::Courtyard);
                     ui.add_enabled_ui(!required, |ui| {
-                        pcbcraft_chrome::controls::checkbox(ui, &mut candidate.enabled[index], "")
-                            .on_hover_text(if required { "Required layer" } else { "Remove this layer from the board catalog" })
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, !required, format!("Use layer {}", layer.name)))
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut candidate.enabled[index],
+                            "",
+                            format!("board_setup:layer:{}:use", layer.id),
+                        )
+                        .on_hover_text(if required { "Required layer" } else { "Remove this layer from the board catalog" })
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::CheckBox, !required, format!("Use layer {}", layer.name)))
                     });
-                    ui.add_sized(egui::vec2(widths[1], t.control_height), properties::input(&mut candidate.names[index]).id_salt(layer.id))
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("Layer name {}", layer.name)));
+                    let name =
+                        ui.add_sized(egui::vec2(widths[1], t.control_height), properties::input(&mut candidate.names[index]).id_salt(layer.id));
+                    name.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("Layer name {}", layer.name)));
+                    pcbcraft_chrome::automation::publish(ui, &name, format!("board_setup:layer:{}:name", layer.id));
                     form::table_label(ui, purpose_name(layer.purpose), widths[2]);
                     form::table_label(
                         ui,
@@ -138,23 +159,25 @@ impl Edit {
         properties::section(ui, "Add technical layer");
         let mut added = None;
         form::card(ui, |ui| {
-            form::text(ui, "Layer name", &mut self.new_name);
+            form::named_text(ui, "Layer name", &mut self.new_name, "board_setup:new_layer:name");
             form::field(ui, "Purpose", |ui| {
-                pcbcraft_chrome::controls::Choice::from_id_salt("new_purpose")
+                let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("new_purpose")
                     .selected_text(purpose_name(self.new_purpose))
                     .show_ui(ui, |ui| {
-                        for purpose in [
-                            LayerPurpose::User,
-                            LayerPurpose::Mechanical,
-                            LayerPurpose::Outline,
-                            LayerPurpose::Silkscreen,
-                            LayerPurpose::Fabrication,
-                            LayerPurpose::Courtyard,
-                            LayerPurpose::Mask,
-                            LayerPurpose::Paste,
-                            LayerPurpose::Adhesive,
+                        for (key, purpose) in [
+                            ("user", LayerPurpose::User),
+                            ("mechanical", LayerPurpose::Mechanical),
+                            ("outline", LayerPurpose::Outline),
+                            ("silkscreen", LayerPurpose::Silkscreen),
+                            ("fabrication", LayerPurpose::Fabrication),
+                            ("courtyard", LayerPurpose::Courtyard),
+                            ("mask", LayerPurpose::Mask),
+                            ("paste", LayerPurpose::Paste),
+                            ("adhesive", LayerPurpose::Adhesive),
                         ] {
-                            if ui.selectable_value(&mut self.new_purpose, purpose, purpose_name(purpose)).changed() {
+                            let option = ui.selectable_value(&mut self.new_purpose, purpose, purpose_name(purpose));
+                            automation::publish(ui, &option, format!("board_setup:new_layer:purpose:{key}"));
+                            if option.changed() {
                                 self.new_side = if matches!(purpose, LayerPurpose::User | LayerPurpose::Mechanical | LayerPurpose::Outline) {
                                     None
                                 } else {
@@ -165,10 +188,11 @@ impl Edit {
                     })
                     .response
                     .accessible_name("Technical layer purpose");
+                automation::publish(ui, &trigger, "board_setup:new_layer:purpose");
             });
             if self.new_purpose != LayerPurpose::Outline {
                 form::field(ui, "Side", |ui| {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("new_side")
+                    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("new_side")
                         .selected_text(match self.new_side {
                             Some(Side::Front) => "Front",
                             Some(Side::Back) => "Back",
@@ -176,16 +200,22 @@ impl Edit {
                         })
                         .show_ui(ui, |ui| {
                             if matches!(self.new_purpose, LayerPurpose::User | LayerPurpose::Mechanical) {
-                                ui.selectable_value(&mut self.new_side, None, "Neither");
+                                let option = ui.selectable_value(&mut self.new_side, None, "Neither");
+                                automation::publish(ui, &option, "board_setup:new_layer:side:neither");
                             }
-                            ui.selectable_value(&mut self.new_side, Some(Side::Front), "Front");
-                            ui.selectable_value(&mut self.new_side, Some(Side::Back), "Back");
+                            for (key, side, label) in [("front", Side::Front, "Front"), ("back", Side::Back, "Back")] {
+                                let option = ui.selectable_value(&mut self.new_side, Some(side), label);
+                                automation::publish(ui, &option, format!("board_setup:new_layer:side:{key}"));
+                            }
                         })
                         .response
                         .accessible_name("Technical layer side");
+                    automation::publish(ui, &trigger, "board_setup:new_layer:side");
                 });
             }
-            if pcbcraft_chrome::controls::button(ui, "Add layer").clicked() {
+            let add_layer = pcbcraft_chrome::controls::button(ui, "Add layer");
+            automation::publish(ui, &add_layer, "board_setup:new_layer:add");
+            if add_layer.clicked() {
                 let result = candidate
                     .value(self.unit)
                     .and_then(|s| s.with_added_technical_layer(self.new_name.clone(), self.new_purpose, self.new_side).map_err(|e| e.to_string()));
@@ -228,17 +258,26 @@ impl Edit {
         let mut preset = None;
         form::field(ui, "Starting stackup", |ui| {
             ui.add_enabled_ui(self.candidate.setup.stackup().strata.len() == 3, |ui| {
-                pcbcraft_chrome::controls::Choice::from_id_salt("starting_stackup")
+                let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("starting_stackup")
                     .selected_text("Choose preset…")
                     .show_ui(ui, |ui| {
                         for value in pcbcraft_engine::board::setup::StackupPreset::ALL {
-                            if ui.selectable_label(false, value.name()).clicked() {
+                            let option = ui.selectable_label(false, value.name());
+                            use pcbcraft_engine::board::setup::StackupPreset;
+                            let key = match value {
+                                StackupPreset::Fr4OneOz => "fr4_1oz",
+                                StackupPreset::Fr4TwoOz => "fr4_2oz",
+                                StackupPreset::HighTgOneOz => "high_tg_1oz",
+                            };
+                            automation::publish(ui, &option, format!("board_setup:stackup:preset:{key}"));
+                            if option.clicked() {
                                 preset = Some(value);
                             }
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Starting stackup"));
+                    .response;
+                trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Starting stackup"));
+                automation::publish(ui, &trigger, "board_setup:stackup:preset");
             });
         });
         if let Some(preset) = preset {
@@ -285,8 +324,10 @@ impl Edit {
         Self::layer_groups(ui, candidate);
         properties::section(ui, "Adjust dielectric thickness");
         form::card(ui, |ui| {
-            form::text(ui, "Target thickness", &mut self.target_thickness);
-            if pcbcraft_chrome::controls::button(ui, "Fit unlocked dielectrics").clicked() {
+            form::named_text(ui, "Target thickness", &mut self.target_thickness, "board_setup:stackup:target_thickness");
+            let fit = pcbcraft_chrome::controls::button(ui, "Fit unlocked dielectrics");
+            automation::publish(ui, &fit, "board_setup:stackup:fit");
+            if fit.clicked() {
                 self.error = self.fit().err();
             }
         });
@@ -305,10 +346,13 @@ impl Edit {
         for (index, group) in candidate.groups.iter_mut().enumerate() {
             ui.push_id(group.id, |ui| {
                 form::card(ui, |ui| {
-                    form::text(ui, "Group name", &mut group.name);
+                    let handle = format!("board_setup:stackup:group:{}", group.id);
+                    form::named_text(ui, "Group name", &mut group.name, format!("{handle}:name"));
                     for (id, name) in &copper {
                         let mut selected = group.layers.contains(id);
-                        if pcbcraft_chrome::controls::checkbox(ui, &mut selected, name).changed() {
+                        let member = pcbcraft_chrome::controls::checkbox(ui, &mut selected, name);
+                        automation::publish(ui, &member, format!("{handle}:member:{id}"));
+                        if member.changed() {
                             if selected {
                                 group.layers.push(*id);
                             } else {
@@ -316,7 +360,9 @@ impl Edit {
                             }
                         }
                     }
-                    if pcbcraft_chrome::controls::button(ui, "Remove group").clicked() {
+                    let remove_group = pcbcraft_chrome::controls::button(ui, "Remove group");
+                    automation::publish(ui, &remove_group, format!("{handle}:remove"));
+                    if remove_group.clicked() {
                         remove = Some(index);
                     }
                 })
@@ -326,7 +372,9 @@ impl Edit {
             candidate.groups.remove(index);
         }
         ui.add_enabled_ui(candidate.groups.len() < pcbcraft_engine::board::setup::groups::MAX_GROUPS, |ui| {
-            if pcbcraft_chrome::controls::button(ui, "Add group").clicked() {
+            let add_group = pcbcraft_chrome::controls::button(ui, "Add group");
+            automation::publish(ui, &add_group, "board_setup:stackup:add_group");
+            if add_group.clicked() {
                 match UserLayerGroup::new() {
                     Ok(group) => candidate.groups.push(group),
                     Err(error) => {
@@ -375,7 +423,10 @@ impl Edit {
                     let (row, _) = ui.allocate_exact_size(egui::vec2(width, t.control_height), egui::Sense::hover());
                     preview_rows.push(row);
                 }
-                if form::stratum_row(ui, name, widths[0], *selected == i).clicked() {
+                let handle = stratum_handle(&candidate.setup.stackup().strata[i]);
+                let select = form::stratum_row(ui, name, widths[0], *selected == i);
+                automation::publish(ui, &select, format!("{handle}:select"));
+                if select.clicked() {
                     *selected = i;
                 }
                 let thickness = ui.add_sized(
@@ -383,6 +434,7 @@ impl Edit {
                     properties::input(&mut candidate.thickness[i].text).id_salt(("thickness", i)).hint_text("Unspecified"),
                 );
                 thickness.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, format!("{name} thickness")));
+                automation::publish(ui, &thickness, format!("{handle}:thickness"));
                 if thickness.gained_focus() {
                     *selected = i;
                 }
@@ -407,6 +459,7 @@ impl Edit {
                 if let Stratum::Dielectric { id, .. } = &candidate.setup.stackup().strata[i] {
                     let mut is_locked = locked.contains(&id.to_string());
                     let lock = form::thickness_lock(ui, widths[3], &mut is_locked, &format!("Lock {name} thickness"));
+                    automation::publish(ui, &lock, format!("{handle}:lock"));
                     if lock.changed() {
                         if is_locked {
                             locked.insert(id.to_string());
@@ -432,6 +485,7 @@ impl Edit {
         {
             let i = selected.min(candidate.setup.stackup().strata.len().saturating_sub(1));
             let stratum = &candidate.setup.stackup().strata[i];
+            let handle = stratum_handle(stratum);
             let title = match stratum {
                 Stratum::Copper { layer, .. } => {
                     candidate.setup.layers().iter().position(|l| l.id == *layer).map(|n| candidate.names[n].clone()).unwrap_or_default()
@@ -443,7 +497,7 @@ impl Edit {
                     properties::identity(ui, &title, if matches!(stratum, Stratum::Copper { .. }) { "Copper" } else { "Dielectric" });
                     if matches!(stratum, Stratum::Copper { .. }) {
                         form::field(ui, "Copper role", |ui| {
-                            pcbcraft_chrome::controls::Choice::from_id_salt("copper_role")
+                            let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("copper_role")
                                 .selected_text(match candidate.roles[i] {
                                     None => "Unspecified",
                                     Some(CopperRole::Signal) => "Signal",
@@ -457,16 +511,18 @@ impl Edit {
                                         (Some(CopperRole::Plane), "Plane"),
                                         (Some(CopperRole::Mixed), "Mixed"),
                                     ] {
-                                        ui.selectable_value(&mut candidate.roles[i], value, label);
+                                        let option = ui.selectable_value(&mut candidate.roles[i], value, label);
+                                        automation::publish(ui, &option, format!("{handle}:role:{}", label.to_ascii_lowercase()));
                                     }
                                 })
-                                .response
-                                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper role"));
+                                .response;
+                            trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Copper role"));
+                            automation::publish(ui, &trigger, format!("{handle}:role"));
                         });
                     }
                     if let Stratum::Dielectric { .. } = stratum {
-                        form::text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text);
-                        form::text(ui, "Material label", &mut candidate.material_labels[i]);
+                        form::named_text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text, format!("{handle}:tolerance"));
+                        form::named_text(ui, "Material label", &mut candidate.material_labels[i], format!("{handle}:material_label"));
                         let mut kind = match candidate.constructions[i] {
                             Some(Construction::Core { .. }) => 1,
                             Some(Construction::Prepreg { .. }) => 2,
@@ -474,15 +530,17 @@ impl Edit {
                         };
                         let before = kind;
                         form::field(ui, "Construction", |ui| {
-                            pcbcraft_chrome::controls::Choice::from_id_salt("construction")
+                            let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("construction")
                                 .selected_text(["Unspecified", "Core", "Prepreg"][kind])
                                 .show_ui(ui, |ui| {
                                     for (n, label) in ["Unspecified", "Core", "Prepreg"].iter().enumerate() {
-                                        ui.selectable_value(&mut kind, n, *label);
+                                        let option = ui.selectable_value(&mut kind, n, *label);
+                                        automation::publish(ui, &option, format!("{handle}:construction:{}", label.to_ascii_lowercase()));
                                     }
                                 })
-                                .response
-                                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Construction"));
+                                .response;
+                            trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Construction"));
+                            automation::publish(ui, &trigger, format!("{handle}:construction"));
                         });
                         if kind != before {
                             candidate.constructions[i] = match kind {
@@ -499,9 +557,11 @@ impl Edit {
                         }
                         match &mut candidate.constructions[i] {
                             Some(Construction::Core { material, glass_construction }) => {
-                                form::field(ui, "Material", |ui| material_choice(ui, "core_material", material, &candidate.materials));
+                                form::field(ui, "Material", |ui| {
+                                    material_choice(ui, "core_material", material, &candidate.materials, &format!("{handle}:material"))
+                                });
                                 let mut glass = glass_construction.clone().unwrap_or_default();
-                                if form::text(ui, "Glass construction", &mut glass).changed() {
+                                if form::named_text(ui, "Glass construction", &mut glass, format!("{handle}:glass_construction")).changed() {
                                     *glass_construction = (!glass.is_empty()).then_some(glass);
                                 }
                             }
@@ -510,15 +570,29 @@ impl Edit {
                                 for (n, ply) in plies.iter_mut().enumerate() {
                                     ui.push_id(ply.id, |ui| {
                                         properties::section(ui, &format!("Ply {}", n + 1));
-                                        material_choice(ui, "ply_material", &mut ply.material, &candidate.materials);
+                                        let ply_handle = format!("{handle}:ply:{}", ply.id);
+                                        material_choice(
+                                            ui,
+                                            "ply_material",
+                                            &mut ply.material,
+                                            &candidate.materials,
+                                            &format!("{ply_handle}:material"),
+                                        );
                                         let mut glass = ply.glass_style.clone().unwrap_or_default();
-                                        if form::text(ui, "Glass style", &mut glass).changed() {
+                                        if form::named_text(ui, "Glass style", &mut glass, format!("{ply_handle}:glass_style")).changed() {
                                             ply.glass_style = (!glass.is_empty()).then_some(glass);
                                         }
                                         let fields = candidate.plies.entry(ply.id.to_string()).or_insert_with(|| PlyFields::new(ply, unit));
-                                        form::text(ui, "Resin content (%)", &mut fields.resin);
-                                        form::text(ui, "Nominal stock thickness", &mut fields.nominal.text);
-                                        if pcbcraft_chrome::controls::button(ui, "Remove ply").clicked() {
+                                        form::named_text(ui, "Resin content (%)", &mut fields.resin, format!("{ply_handle}:resin"));
+                                        form::named_text(
+                                            ui,
+                                            "Nominal stock thickness",
+                                            &mut fields.nominal.text,
+                                            format!("{ply_handle}:nominal_thickness"),
+                                        );
+                                        let button = pcbcraft_chrome::controls::button(ui, "Remove ply");
+                                        automation::publish(ui, &button, format!("{ply_handle}:remove"));
+                                        if button.clicked() {
                                             remove = Some(n);
                                         }
                                     });
@@ -526,7 +600,9 @@ impl Edit {
                                 if let Some(n) = remove {
                                     plies.remove(n);
                                 }
-                                if pcbcraft_chrome::controls::button(ui, "Add ply").clicked() {
+                                let button = pcbcraft_chrome::controls::button(ui, "Add ply");
+                                automation::publish(ui, &button, format!("{handle}:add_ply"));
+                                if button.clicked() {
                                     match PrepregPly::new() {
                                         Ok(ply) => plies.push(ply),
                                         Err(e) => error = Some(e.to_string()),

@@ -347,7 +347,7 @@ fn via_drills(query: &ClearanceQuery) -> BTreeMap<String, i64> {
 }
 
 fn same_contour(left: &Contour, right: &Contour) -> bool {
-    left.core == right.core && left.radius == right.radius
+    left == right
 }
 
 /// Compare two matched objects by footprint, layers, mechanical flag, and via drill size.

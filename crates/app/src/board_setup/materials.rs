@@ -1,6 +1,7 @@
 //! Sourced Tg/Dk/Df editing retains immutable material revisions and report conditions; thermal
 //! and insulation reports are shown and carried into new revisions.
 use super::*;
+use pcbcraft_chrome::automation;
 use pcbcraft_engine::board::materials::{DielectricReport, DielectricValueKind, MeasurementAxis, ReportBasis, Source, TgMethod, TgRegion, TgReport};
 
 /// One new material or revision; existing reports survive while new characterization is appended.
@@ -201,16 +202,21 @@ impl Edit {
         Ok(material)
     }
 
+    fn handle(&self) -> String {
+        format!("board_setup:materials:edit:{}:{}", self.material.id, self.material.revision)
+    }
+
     /// Basic identity remains concise; sourced characterization and test conditions expand only on request.
     fn show(&mut self, ui: &mut Ui) {
-        form::text(ui, "Material name", &mut self.name);
-        form::text(ui, "Family", &mut self.family);
-        form::text(ui, "Manufacturer", &mut self.manufacturer);
-        form::text(ui, "Product", &mut self.product);
-        ui.collapsing("Technical properties", |ui| {
-            form::text(ui, "Tg (°C)", &mut self.tg);
+        let handle = self.handle();
+        form::named_text(ui, "Material name", &mut self.name, format!("{handle}:name"));
+        form::named_text(ui, "Family", &mut self.family, format!("{handle}:family"));
+        form::named_text(ui, "Manufacturer", &mut self.manufacturer, format!("{handle}:manufacturer"));
+        form::named_text(ui, "Product", &mut self.product, format!("{handle}:product"));
+        let technical = ui.collapsing("Technical properties", |ui| {
+            form::named_text(ui, "Tg (°C)", &mut self.tg, format!("{handle}:tg"));
             form::field(ui, "Tg method", |ui| {
-                pcbcraft_chrome::controls::Choice::from_id_salt("tg_method")
+                let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("tg_method")
                     .selected_text(match self.tg_method {
                         Some(TgMethod::Dsc) => "DSC",
                         Some(TgMethod::Tma) => "TMA",
@@ -218,61 +224,83 @@ impl Edit {
                         None => "Choose method",
                     })
                     .show_ui(ui, |ui| {
-                        for (value, name) in [(TgMethod::Dsc, "DSC"), (TgMethod::Tma, "TMA"), (TgMethod::Dma, "DMA")] {
-                            ui.selectable_value(&mut self.tg_method, Some(value), name);
+                        for (key, value, label) in [("dsc", TgMethod::Dsc, "DSC"), ("tma", TgMethod::Tma, "TMA"), ("dma", TgMethod::Dma, "DMA")] {
+                            let option = ui.selectable_value(&mut self.tg_method, Some(value), label);
+                            automation::publish(ui, &option, format!("{handle}:tg_method:{key}"));
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Tg method"));
+                    .response;
+                trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Tg method"));
+                automation::publish(ui, &trigger, format!("{handle}:tg_method"));
             });
-            form::text(ui, "Dk", &mut self.dk);
-            form::text(ui, "Df", &mut self.df);
-            form::text(ui, "Frequency (Hz)", &mut self.frequency);
+            form::named_text(ui, "Dk", &mut self.dk, format!("{handle}:dk"));
+            form::named_text(ui, "Df", &mut self.df, format!("{handle}:df"));
+            form::named_text(ui, "Frequency (Hz)", &mut self.frequency, format!("{handle}:frequency"));
             form::field(ui, "Basis", |ui| {
-                pcbcraft_chrome::controls::Choice::from_id_salt("report_basis")
+                let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("report_basis")
                     .selected_text(self.basis.map(|b| format!("{b:?}")).unwrap_or_else(|| "Choose basis".into()))
                     .show_ui(ui, |ui| {
-                        for value in [ReportBasis::Typical, ReportBasis::Minimum, ReportBasis::Maximum, ReportBasis::Measured] {
-                            ui.selectable_value(&mut self.basis, Some(value), format!("{value:?}"));
+                        for (key, value) in [
+                            ("typical", ReportBasis::Typical),
+                            ("minimum", ReportBasis::Minimum),
+                            ("maximum", ReportBasis::Maximum),
+                            ("measured", ReportBasis::Measured),
+                        ] {
+                            let option = ui.selectable_value(&mut self.basis, Some(value), format!("{value:?}"));
+                            automation::publish(ui, &option, format!("{handle}:basis:{key}"));
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Basis"));
+                    .response;
+                trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Basis"));
+                automation::publish(ui, &trigger, format!("{handle}:basis"));
             });
-            form::text(ui, "Source document", &mut self.document);
-            form::text(ui, "Source revision", &mut self.revision);
-            form::text(ui, "Source locator", &mut self.locator);
-            ui.collapsing("Measurement conditions", |ui| {
-                form::text(ui, "Test method / standard", &mut self.method);
-                form::text(ui, "Temperature (°C)", &mut self.temperature);
-                form::text(ui, "Specimen glass construction", &mut self.specimen_glass);
-                form::text(ui, "Specimen resin (%)", &mut self.resin);
-                form::text(ui, "Specimen thickness (mm)", &mut self.specimen_thickness);
+            form::named_text(ui, "Source document", &mut self.document, format!("{handle}:source_document"));
+            form::named_text(ui, "Source revision", &mut self.revision, format!("{handle}:source_revision"));
+            form::named_text(ui, "Source locator", &mut self.locator, format!("{handle}:source_locator"));
+            let conditions = ui.collapsing("Measurement conditions", |ui| {
+                form::named_text(ui, "Test method / standard", &mut self.method, format!("{handle}:method"));
+                form::named_text(ui, "Temperature (°C)", &mut self.temperature, format!("{handle}:temperature"));
+                form::named_text(ui, "Specimen glass construction", &mut self.specimen_glass, format!("{handle}:specimen_glass"));
+                form::named_text(ui, "Specimen resin (%)", &mut self.resin, format!("{handle}:resin"));
+                form::named_text(ui, "Specimen thickness (mm)", &mut self.specimen_thickness, format!("{handle}:specimen_thickness"));
                 form::field(ui, "Dk/Df value", |ui| {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("value_kind")
+                    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("value_kind")
                         .selected_text(match self.value_kind {
                             Some(DielectricValueKind::Design) => "Design",
                             Some(DielectricValueKind::Test) => "Test",
                             None => "Unspecified",
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.value_kind, None, "Unspecified");
-                            ui.selectable_value(&mut self.value_kind, Some(DielectricValueKind::Design), "Design");
-                            ui.selectable_value(&mut self.value_kind, Some(DielectricValueKind::Test), "Test");
-                        });
+                            for (key, value, label) in [
+                                ("unspecified", None, "Unspecified"),
+                                ("design", Some(DielectricValueKind::Design), "Design"),
+                                ("test", Some(DielectricValueKind::Test), "Test"),
+                            ] {
+                                let option = ui.selectable_value(&mut self.value_kind, value, label);
+                                automation::publish(ui, &option, format!("{handle}:value_kind:{key}"));
+                            }
+                        })
+                        .response;
+                    automation::publish(ui, &trigger, format!("{handle}:value_kind"));
                 });
                 form::field(ui, "Axis", |ui| {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("report_axis")
+                    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("report_axis")
                         .selected_text(self.axis.map(|a| format!("{a:?}")).unwrap_or_else(|| "Unspecified".into()))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.axis, None, "Unspecified");
-                            for axis in [MeasurementAxis::X, MeasurementAxis::Y, MeasurementAxis::Z] {
-                                ui.selectable_value(&mut self.axis, Some(axis), format!("{axis:?}"));
+                            let unspecified = ui.selectable_value(&mut self.axis, None, "Unspecified");
+                            automation::publish(ui, &unspecified, format!("{handle}:axis:unspecified"));
+                            for (key, axis) in [("x", MeasurementAxis::X), ("y", MeasurementAxis::Y), ("z", MeasurementAxis::Z)] {
+                                let option = ui.selectable_value(&mut self.axis, Some(axis), format!("{axis:?}"));
+                                automation::publish(ui, &option, format!("{handle}:axis:{key}"));
                             }
-                        });
+                        })
+                        .response;
+                    automation::publish(ui, &trigger, format!("{handle}:axis"));
                 });
             });
+            automation::publish(ui, &conditions.header_response, format!("{handle}:conditions"));
         });
+        automation::publish(ui, &technical.header_response, format!("{handle}:technical"));
     }
 }
 
@@ -299,7 +327,9 @@ impl super::Edit {
         let candidate = &mut self.candidate;
         if let Some(edit) = &mut self.material_edit {
             form::card(ui, |ui| edit.show(ui));
-            if pcbcraft_chrome::controls::button(ui, "Discard material edits").clicked() {
+            let discard = pcbcraft_chrome::controls::button(ui, "Discard material edits");
+            automation::publish(ui, &discard, format!("{}:discard", edit.handle()));
+            if discard.clicked() {
                 self.material_edit = None;
             }
             return;
@@ -308,8 +338,18 @@ impl super::Edit {
         let mut starter = None;
         let can_use = candidate.setup.stackup().strata.len() == 3;
         ui.columns(2, |columns| {
-            for (i, family) in pcbcraft_engine::board::materials::StarterMaterial::ALL.into_iter().enumerate() {
-                if form::material_choice(&mut columns[i % 2], family.name(), can_use) {
+            use pcbcraft_engine::board::materials::StarterMaterial;
+            for (i, family) in StarterMaterial::ALL.into_iter().enumerate() {
+                let key = match family {
+                    StarterMaterial::Fr4 => "fr4",
+                    StarterMaterial::HighTgFr4 => "high_tg_fr4",
+                    StarterMaterial::Polyimide => "polyimide",
+                    StarterMaterial::Ptfe => "ptfe",
+                };
+                let column = &mut columns[i % 2];
+                let response = form::material_choice(column, family.name(), can_use);
+                automation::publish(column, &response, format!("board_setup:materials:starter:{key}"));
+                if response.clicked() {
                     starter = Some(family);
                 }
             }
@@ -324,7 +364,9 @@ impl super::Edit {
             }
         }
         properties::section(ui, "Board materials");
-        if pcbcraft_chrome::controls::button(ui, "Add material").clicked() {
+        let add_material = pcbcraft_chrome::controls::button(ui, "Add material");
+        automation::publish(ui, &add_material, "board_setup:materials:add");
+        if add_material.clicked() {
             match Material::new("New material".into()).map_err(|e| e.to_string()).and_then(|m| Edit::new(m, false)) {
                 Ok(edit) => self.material_edit = Some(edit),
                 Err(error) => self.error = Some(error),
@@ -343,10 +385,15 @@ impl super::Edit {
                         _ => false,
                     });
                     form::material_heading(ui, &material.name, material.family.as_deref(), used);
-                    if !used && can_use && pcbcraft_chrome::controls::button(ui, "Use for stackup").clicked() {
-                        use_material = Some(material.reference());
+                    let handle = format!("board_setup:materials:{}:{}", material.id, material.revision);
+                    if !used && can_use {
+                        let use_in_stackup = pcbcraft_chrome::controls::button(ui, "Use for stackup");
+                        automation::publish(ui, &use_in_stackup, format!("{handle}:use"));
+                        if use_in_stackup.clicked() {
+                            use_material = Some(material.reference());
+                        }
                     }
-                    ui.collapsing("Technical details", |ui| {
+                    let details = ui.collapsing("Technical details", |ui| {
                         if let Some(source) = &material.source {
                             ui.label(&source.document);
                         }
@@ -375,13 +422,16 @@ impl super::Edit {
                         for line in thermal_and_insulation_lines(material) {
                             ui.label(line);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Add specification…").clicked() {
+                        let add_spec = pcbcraft_chrome::controls::button(ui, "Add specification…");
+                        automation::publish(ui, &add_spec, format!("{handle}:add_specification"));
+                        if add_spec.clicked() {
                             match Edit::new(material.clone(), true) {
                                 Ok(edit) => self.material_edit = Some(edit),
                                 Err(error) => self.error = Some(error),
                             }
                         }
                     });
+                    automation::publish(ui, &details.header_response, format!("{handle}:details"));
                 })
             });
         }

@@ -1,7 +1,7 @@
 //! Revision-bound form for authored differential relationships, hosted by the owning editor.
 
 use crate::{Dialog, PcbApp, board_drc::jobs, editor_view::ViewInput};
-use pcbcraft_chrome::{catalog, controls, properties, rule_form as form, shell};
+use pcbcraft_chrome::{automation, catalog, controls, properties, rule_form as form, shell};
 use pcbcraft_engine::{Project, nets};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -137,13 +137,14 @@ fn choice_label(name: &str, id: Uuid) -> String {
 }
 
 /// Render only the bounded page prepared outside the editor's popup code.
-fn chooser(ui: &mut egui::Ui, title: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
-    controls::Choice::from_id_salt(title)
+fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
+    let trigger = controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)
         .show_ui(ui, |ui| {
             for (id, label) in rows.iter().take(50) {
-                ui.selectable_value(selected, Some(*id), label.as_ref());
+                let option = ui.selectable_value(selected, Some(*id), label.as_ref());
+                automation::publish(ui, &option, format!("{handle}:{id}"));
             }
             if rows.len() > 50 {
                 ui.label("Use Filter choices to narrow this list.");
@@ -151,6 +152,7 @@ fn chooser(ui: &mut egui::Ui, title: &str, label: &str, rows: &[choices::Entry],
         })
         .response
         .accessible_name(title);
+    automation::publish(ui, &trigger, handle);
 }
 
 impl PcbApp {
@@ -179,6 +181,7 @@ impl PcbApp {
         let mut discard = false;
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
+        let scope = format!("differential_pairs:{}", edit.source.view().0);
         let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -195,18 +198,35 @@ impl PcbApp {
                     ui.label("Preparing pair choices…");
                 }
                 ui.add_enabled_ui(current && !preparing, |ui| {
-                    controls::search(ui, ui.scope_id().with("pair_filter"), &mut edit.search, "Filter pairs or nets by name or ID", "Filter choices");
+                    let filter = controls::search(
+                        ui,
+                        ui.scope_id().with("pair_filter"),
+                        &mut edit.search,
+                        "Filter pairs or nets by name or ID",
+                        "Filter choices",
+                    );
+                    automation::publish(ui, &filter, format!("{scope}:filter"));
                     let pages = edit.pages.as_ref().filter(|_| edit.query_key.as_ref().is_some_and(|(_, query)| query == &edit.search));
                     ui.add_enabled_ui(!dirty, |ui| {
                         let label = current_pair.as_ref().map_or_else(|| "Choose pair".into(), |pair| choice_label(&pair.name, pair.id));
-                        chooser(ui, "Existing pair", &label, pages.map_or(&[], |page| page.pairs.as_slice()), &mut selected);
-                        if edit.selected.is_some() && controls::button(ui, "New pair").clicked() {
-                            selected = None;
-                        }
+                        chooser(
+                            ui,
+                            "Existing pair",
+                            &format!("{scope}:pair"),
+                            &label,
+                            pages.map_or(&[], |page| page.pairs.as_slice()),
+                            &mut selected,
+                        );
                         if edit.selected.is_some() {
-                            remove = controls::button(ui, "Remove pair")
-                                .on_hover_text("Remove the relationship, not its nets. Undo restores it.")
-                                .clicked();
+                            let new_pair = controls::button(ui, "New pair");
+                            automation::publish(ui, &new_pair, format!("{scope}:new"));
+                            if new_pair.clicked() {
+                                selected = None;
+                            }
+                            let remove_pair =
+                                controls::button(ui, "Remove pair").on_hover_text("Remove the relationship, not its nets. Undo restores it.");
+                            automation::publish(ui, &remove_pair, format!("{scope}:remove"));
+                            remove = remove_pair.clicked();
                         }
                     });
                     if edit.selected.is_none() && index.as_ref().is_some_and(|index| index.active_unpaired < 2) {
@@ -218,23 +238,26 @@ impl PcbApp {
                         form::conflict(ui, |ui| {
                             ui.label(format!("Needs review: {reason}"));
                             let both_active = index.as_ref().is_some_and(|index| index.active(pair.positive) && index.active(pair.negative));
-                            mark_reviewed = ui
+                            let reviewed = ui
                                 .add_enabled_ui(!dirty && both_active, |ui| controls::button(ui, "Mark reviewed"))
                                 .inner
-                                .on_hover_text("Confirm the current live endpoints and clear review status.")
-                                .clicked();
+                                .on_hover_text("Confirm the current live endpoints and clear review status.");
+                            automation::publish(ui, &reviewed, format!("{scope}:mark_reviewed"));
+                            mark_reviewed = reviewed.clicked();
                         });
                     }
-                    properties::text(ui, "Pair name", &mut edit.name);
-                    for (title, field, rows) in [
-                        ("Positive net", &mut edit.positive, pages.map_or(&[][..], |page| page.positive.as_slice())),
-                        ("Negative net", &mut edit.negative, pages.map_or(&[][..], |page| page.negative.as_slice())),
+                    properties::named_text(ui, "Pair name", &mut edit.name, format!("{scope}:name"));
+                    for (title, key, field, rows) in [
+                        ("Positive net", "positive", &mut edit.positive, pages.map_or(&[][..], |page| page.positive.as_slice())),
+                        ("Negative net", "negative", &mut edit.negative, pages.map_or(&[][..], |page| page.negative.as_slice())),
                     ] {
                         ui.label(title);
                         let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
-                        chooser(ui, title, label, rows, field);
+                        chooser(ui, title, &format!("{scope}:{key}"), label, rows, field);
                     }
-                    discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner.clicked();
+                    let discard_button = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner;
+                    automation::publish(ui, &discard_button, format!("{scope}:discard"));
+                    discard = discard_button.clicked();
                 });
             });
         });

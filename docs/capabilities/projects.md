@@ -39,7 +39,8 @@
 - Per-view selection filters for symbols (including power/ground), wires, labels/sheets, footprints
   and board graphics, with All items/Reset, collapse and disabled unsupported categories.
 - Zoom (one shared manual range up to 1024× across all four editors), middle-button drag pan or drag
-  up/down zoom, optional right-button drag pan, Fit, floating Browser/Net Inspector cards, Parts
+  up/down zoom, optional right-button drag pan, Fit, Zoom to selection for schematic and board
+  selections, Zoom in/out steps (+/− on a sheet), floating Browser/Net Inspector cards, Parts
   Catalog with cross-library/MPN search, a dense expanded list, independent symbol/package zoom
   previews, remembered window/divider sizing and a compact dock/float presentation, once/repeat part
   and power placement, theme/scale/navigation preferences.
