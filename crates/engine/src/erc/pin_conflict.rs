@@ -355,7 +355,7 @@ impl Project {
                 continue;
             }
             // Use the global identity for display and totals, not as the local bucket key.
-            let Some(net_index) = electrical.net_index_for_endpoint(first_iface.endpoint()) else {
+            let Some(net_index) = electrical.overview_net_index(first_iface.endpoint()) else {
                 continue;
             };
             checked_nets.insert(net_index);
