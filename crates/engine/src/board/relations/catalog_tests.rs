@@ -694,7 +694,7 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     // A polygon's rectangular envelope is not a set of pickable rectangle corners or edges.
     let mut polygon = default.clone();
     polygon.shape = PadShape::Polygon {
-        points: vec![Point { x_nm: -200_000, y_nm: -200_000 }, Point { x_nm: 200_000, y_nm: -200_000 }, Point { x_nm: 0, y_nm: 200_000 }],
+        points: [Point { x_nm: -200_000, y_nm: -200_000 }, Point { x_nm: 200_000, y_nm: -200_000 }, Point { x_nm: 0, y_nm: 200_000 }].into(),
         stroke_nm: 0,
     };
     polygon.update_polygon_envelope();
