@@ -156,7 +156,9 @@ impl Findings {
     }
 }
 
-/// Ray-casting point-in-polygon for a closed outline; boundary points count as outside.
+/// A point is inside if a ray to its right crosses an odd number of edges. Count crossings
+/// strictly to the right, over each edge's half-open y range `[min_y, max_y)`.
+/// For an axis-aligned rectangle this includes the minimum x and y sides but excludes the maxima.
 fn in_polygon(point: Point, polygon: &[Point]) -> bool {
     polygon_edges(polygon).fold(false, |inside, (a, b)| inside ^ ray_crosses(point, a, b))
 }
