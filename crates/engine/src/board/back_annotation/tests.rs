@@ -33,6 +33,80 @@ fn fixture() -> (Session, String, String, String) {
     (session, board, footprint, part)
 }
 
+/// A worker cannot publish partial bytes, reuse a result after Undo, or elevate a reader.
+#[test]
+fn prepared_reference_rename_rechecks_scope_and_snapshot() {
+    let (mut session, board, footprint, _) = fixture();
+    let snapshot = session.snapshot().unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(snapshot.clone());
+    let mut params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":reader.revision()});
+    let mut job = reader.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    assert!(!job.step(1));
+    assert!(job.take_result().unwrap().is_none());
+    while !job.step(8) {}
+    assert!(reader.apply_reviewed_reference(job.take_result().unwrap().unwrap()).is_err());
+    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
+    assert!(!reader.available("edit.undo"));
+    params["expected_revision"] = json!(session.revision());
+    let mut job = session.prepare_reference_rename(APPLY_REFERENCE_RENAME, &params).unwrap();
+    while !job.step(8) {}
+    session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+    let before = session.snapshot().unwrap();
+    assert!(matches!(session.complete_reference_rename(job.take_result().unwrap().unwrap()), Err(CommandError::StaleRevision { .. })));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert!(session.available("edit.redo"));
+}
+
+/// At the native entry boundary the escaped quote costs two bytes, not one. Both commands
+/// must reject the next byte before publishing, while the last fitting proposal reopens.
+#[test]
+fn reference_rename_checks_exact_native_byte_boundary() {
+    use crate::persistence::{ENTRY_POINT, MAX_DOCUMENT_BYTES};
+    use schematic::fields::Field;
+    let (mut session, board, footprint, _) = fixture();
+    for i in 1..33 {
+        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
+    }
+    let mut project = session.project().unwrap().clone();
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("F{index}"), value: String::new() });
+        }
+    }
+    let overhead = encode_documents(Arc::new(project.clone())).unwrap()[ENTRY_POINT].len();
+    let mut remaining = MAX_DOCUMENT_BYTES - 1 - overhead;
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for field in part.metadata.fields.values_mut() {
+            let wide = (remaining / 4).min(2048);
+            let narrow = (remaining - 4 * wide).min(2048 - wide);
+            field.value = "🦀".repeat(wide) + &"x".repeat(narrow);
+            remaining -= field.value.len();
+        }
+    }
+    assert_eq!(remaining, 0);
+    let before = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(before[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - 1);
+    session.open_snapshot(decode_documents(&before).unwrap());
+    drop(before);
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let mut params = json!({"board":board,"footprint":footprint,"expected_revision":revision,"reference":"R\"X"});
+    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
+        assert!(matches!(session.execute(command, &params), Err(CommandError::InvalidParams(message)) if message.contains("size limit")));
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert!(!session.available("edit.undo"));
+    }
+    params["reference"] = json!("R\"");
+    session.execute(PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES);
+    assert!(decode_documents(&saved).unwrap().components.values().any(|part| part.reference() == "R\""));
+}
+
 /// One R5 → R50 proposal follows physical identity, not local ink. The saved baseline and cached
 /// forward review are identical, the opened snapshot stays clean, and no undo entry is added.
 #[test]

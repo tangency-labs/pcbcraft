@@ -39,43 +39,8 @@ fn reference_proposal<'a>(
     Ok((target, part, reference))
 }
 
-impl Session {
-    /// Report the proposal without touching the forward-update cache or document history.
-    pub(crate) fn preview_reference_rename(&self, params: &Value) -> Result<Value, CommandError> {
-        let (target, part, reference) = reference_proposal(self.open_project()?, params)?;
-        let mut changes = Vec::new();
-        if reference != part.reference() {
-            changes.push(json!({
-                "kind":"reference", "part_instance":part.id(), "footprint":params.get("footprint"),
-                "before":part.reference(), "after":reference
-            }));
-        }
-        Ok(json!({"revision":self.revision(), "back_annotation_preview":{"board":target.board,"changes":changes}}))
-    }
-
-    /// Revalidate the exact proposal before publishing. Unchanged references don't create history.
-    /// Only the shared part's reference is edited; neither geometry nor local ink is reassigned.
-    pub(crate) fn apply_reference_rename(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let project = self.open_project()?;
-        let (_, part, reference) = reference_proposal(project, params)?;
-        if reference == part.reference() {
-            return Ok(());
-        }
-        let mut next = project.clone();
-        let mut part = part.clone();
-        reference.clone_into(&mut part.reference);
-        Arc::make_mut(&mut next.components).insert(part.ordinal, part);
-        // Reference edits keep physical copper and net topology identical; only derived
-        // schematic presentation caches depend on part designators.
-        next.named_graph = Arc::default();
-        for sheet in Arc::make_mut(&mut next.sheets) {
-            sheet.connectivity = Arc::default();
-        }
-        self.publish_prepared_change(next, self.revision);
-        Ok(())
-    }
-}
+mod preparation;
+pub use preparation::{PreparedRename, RenameJob};
 
 #[cfg(test)]
 mod tests;

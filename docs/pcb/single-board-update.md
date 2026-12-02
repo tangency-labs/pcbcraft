@@ -253,6 +253,10 @@ After reviewing a row, send the exact same board, footprint, reference and
 returned revision to `pcb.apply_reference_rename`. Here those explicit arguments
 are the approval; there is no session-local token. Apply revalidates them, edits
 only the shared reference and invalidates any previous forward review on success.
+For a changed reference, preview and Apply check the proposed native documents,
+including JSON escaping and the total folder size, before recording history.
+The Properties form prepares that check in batches and applies only the exact
+reviewed candidate while its board and revision are still current.
 An unchanged reference is a no-op, and a refused Apply leaves the document and
 history intact. Both commands are available through live and headless MCP; with
 `inspect: false` the preview still returns the row and Apply returns the revision.

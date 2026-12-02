@@ -36,6 +36,20 @@ pub(super) fn board<'a>(accept: bool) -> Harness<'a, PcbApp> {
     h
 }
 
+/// Let a submitted rename preview finish its incremental save check before asserting the form.
+fn click(h: &mut Harness<'_, PcbApp>, label: &str) {
+    super::click(h, label);
+    if label == "Preview rename" {
+        for _ in 0..256 {
+            h.step();
+            if !h.state().views.active.board.reference.checking_rename() {
+                return;
+            }
+        }
+        panic!("rename preview did not finish");
+    }
+}
+
 /// Extract only the chrome-owned thin accepted-connection strokes from the PCB canvas.
 fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();

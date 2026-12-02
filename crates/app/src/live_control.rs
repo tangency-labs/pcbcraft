@@ -283,11 +283,13 @@ pub(super) struct RemoteCopper {
 }
 
 enum RemoteEditJob {
+    Rename(Box<pcbcraft_engine::board::back_annotation::RenameJob>),
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
 }
 
 enum PreparedRemoteEdit {
+    Rename(Box<pcbcraft_engine::board::back_annotation::PreparedRename>),
     Copper(Box<PreparedCopperEdit>),
     Footprint(Box<PreparedFootprintRevision>),
 }
@@ -297,6 +299,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn source(&self) -> &Source {
         match self {
+            Self::Rename(job) => job.source(),
             Self::Copper(job) => job.source(),
             Self::Footprint(job) => job.source(),
         }
@@ -304,6 +307,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn progress(&self) -> Progress {
         match self {
+            Self::Rename(job) => job.progress(),
             Self::Copper(job) => job.progress(),
             Self::Footprint(job) => job.progress(),
         }
@@ -311,6 +315,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn step(&mut self, budget: usize) -> bool {
         match self {
+            Self::Rename(job) => job.step(budget),
             Self::Copper(job) => job.step(budget),
             Self::Footprint(job) => job.step(budget),
         }
@@ -318,6 +323,7 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
 
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
+            Self::Rename(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Rename(Box::new(edit)))),
             Self::Copper(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Copper(Box::new(edit)))),
             Self::Footprint(job) => job.take_result().map(|edit| edit.map(|edit| PreparedRemoteEdit::Footprint(Box::new(edit)))),
         }
@@ -329,6 +335,7 @@ impl PreparedRemoteEdit {
     /// Prepared footprint revisions always require a commit grant; copper preparation can return a report without publishing.
     fn is_effectful(&self) -> bool {
         match self {
+            Self::Rename(edit) => edit.is_effectful(),
             Self::Copper(edit) => edit.is_effectful(),
             Self::Footprint(_) => true,
         }
@@ -337,6 +344,7 @@ impl PreparedRemoteEdit {
     /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
     fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
         match self {
+            Self::Rename(edit) => session.complete_reference_rename(*edit),
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
         }
@@ -345,7 +353,11 @@ impl PreparedRemoteEdit {
 
 /// Preserve the existing copper diagnostics and distinguish footprint preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION { "Footprint revision" } else { "Copper preparation" }
+    match command {
+        APPLY_FOOTPRINT_REVISION => "Footprint revision",
+        pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME => "Reference rename",
+        _ => "Copper preparation",
+    }
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -502,9 +514,10 @@ impl PcbApp {
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         let call = &body["params"];
         body["method"] == "engine.execute"
-            && call["command"]
-                .as_str()
-                .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+            && call["command"].as_str().is_some_and(|command| {
+                matches!(command, APPLY_FOOTPRINT_REVISION | pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME)
+                    || can_prepare_copper_edit(command, &call["params"])
+            })
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
@@ -528,7 +541,9 @@ impl PcbApp {
             request.answer(Err(failure));
             return;
         }
-        let job = if command == APPLY_FOOTPRINT_REVISION {
+        let job = if matches!(command.as_str(), pcbcraft_engine::PREVIEW_REFERENCE_RENAME | pcbcraft_engine::APPLY_REFERENCE_RENAME) {
+            self.session.prepare_reference_rename(&command, &request.body()["params"]["params"]).map(|job| RemoteEditJob::Rename(Box::new(job)))
+        } else if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else {
             let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
