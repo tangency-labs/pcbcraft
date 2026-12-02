@@ -10008,6 +10008,9 @@
                       "closed": {
                         "type": "boolean"
                       },
+                      "filled": {
+                        "type": "boolean"
+                      },
                       "layer": {
                         "format": "uuid",
                         "type": "string"
@@ -10033,7 +10036,7 @@
                           ],
                           "type": "object"
                         },
-                        "maxItems": 256,
+                        "maxItems": 2048,
                         "minItems": 2,
                         "type": "array"
                       },
@@ -10077,6 +10080,9 @@
                         "format": "uuid",
                         "type": "string"
                       },
+                      "filled": {
+                        "type": "boolean"
+                      },
                       "points": {
                         "items": {
                           "additionalProperties": false,
@@ -10098,7 +10104,7 @@
                           ],
                           "type": "object"
                         },
-                        "maxItems": 256,
+                        "maxItems": 2048,
                         "minItems": 2,
                         "type": "array"
                       },
