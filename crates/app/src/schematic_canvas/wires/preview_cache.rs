@@ -1,8 +1,8 @@
 //! Reuse a drag's disposable preview while its snapped inputs stay the same.
 //!
 //! A drag repaints on every pointer event, but most events land on the snapped point the
-//! previous frame already previewed. Building the candidate runs the engine's whole-sheet
-//! healing and checks, so the canvas keeps the last candidate and rebuilds it only when the
+//! previous frame already previewed. Building the candidate runs the engine's drag validation
+//! and healing, so the canvas keeps the last candidate and rebuilds it only when the
 //! gesture's model inputs change. Commit on release still runs the shared command.
 use pcbcraft_engine::{
     Project,

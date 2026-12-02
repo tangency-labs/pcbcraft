@@ -542,8 +542,15 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let revision = h.state().session.revision();
     let draft = super::Draft::default();
     let builds = std::cell::Cell::new(0);
-    let key =
-        |x: i64| super::PreviewKey::Symbol { id: "symbol-1".into(), to: grid(x, 0), turns: 0, mirrored: false, disconnect: false, auto_heal: true };
+    let symbol_key = |x: i64, auto_heal| super::PreviewKey::Symbol {
+        id: "symbol-1".into(),
+        to: grid(x, 0),
+        turns: 0,
+        mirrored: false,
+        disconnect: false,
+        auto_heal,
+    };
+    let key = |x| symbol_key(x, true);
     let build = || {
         builds.set(builds.get() + 1);
         Some(pcbcraft_engine::Project::clone(&project))
@@ -578,6 +585,11 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     assert!(draft.preview(&project, revision, key(3), refused).is_none());
     assert!(draft.preview(&project, revision, key(3), refused).is_none());
     assert_eq!(builds.get(), 6, "a refused position is not rebuilt on every repaint");
+
+    // Toggling auto-heal at the same snapped position must also invalidate a cached refusal.
+    assert!(draft.preview(&project, revision, symbol_key(3, false), build).is_some());
+    assert!(draft.preview(&project, revision, symbol_key(3, false), build).is_some());
+    assert_eq!(builds.get(), 7, "the new gesture settings replace the refused candidate once");
 }
 
 /// The paint cache reuses one derivation for the same committed snapshot and revision, sharing
