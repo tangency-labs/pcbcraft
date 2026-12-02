@@ -9,11 +9,13 @@ use std::collections::BTreeMap;
 mod outline;
 mod routing;
 mod silkscreen;
-pub use silkscreen::SilkPolygon;
+pub use silkscreen::{SilkPolygon, SilkText};
 mod stackup;
+mod zones;
 pub use outline::Edge;
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
+pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
 
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
@@ -33,6 +35,11 @@ pub struct Board {
     pub edges: Vec<Edge>,
     pub stackup: Stackup,
     pub silk_polygons: Vec<SilkPolygon>,
+    pub silk_text: Vec<SilkText>,
+    pub zones: Vec<Zone>,
+    pub pour_keepouts: Vec<PourKeepout>,
+    /// Includes zone records the reader could not represent.
+    pub zone_record_count: usize,
     pub notes: Notes,
 }
 
@@ -96,6 +103,8 @@ pub struct Pad {
     pub shape: String,
     /// Whether this land carries additional primitives or corner alterations.
     pub altered_shape: bool,
+    /// A supported custom land uses one filled polygon and a circular anchor.
+    pub polygon: Option<CustomPolygon>,
     pub at: Pose,
     pub size_nm: [i64; 2],
     pub layers: Vec<String>,
@@ -104,6 +113,13 @@ pub struct Pad {
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
+}
+
+/// Pad-local polygon geometry, including the authored closed boundary stroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomPolygon {
+    pub points: Vec<Point>,
+    pub stroke_nm: i64,
 }
 
 /// Source-relative layer overrides on a KiCad pad. Layer names are retained as written.
@@ -156,6 +172,11 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut routes = routing::Routes::default();
     let mut edges = Vec::new();
     let mut silk_polygons = Vec::new();
+    let mut silk_text = Vec::new();
+    let mut zones = Vec::new();
+    let mut pour_keepouts = Vec::new();
+    let mut zone_index = 0;
+    let mut fill_budget = zones::FillBudget::default();
     let mut stack = Stackup::default();
     let mut saw_general = false;
     let mut saw_setup = false;
@@ -210,12 +231,42 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     return Err(Error::InvalidRecord(format!("board net table repeats code {code}")));
                 }
             }
+            Some("zone") => {
+                zone_index += 1;
+                if zone_index > 4096 {
+                    return Err(Error::TooLarge("the board has more than 4096 zone records".into()));
+                }
+                let label = zones::label(&item, zone_index);
+                if item.child("keepout").is_some() {
+                    match zones::read_keepout(&item, label.clone()) {
+                        Ok(keepout) => pour_keepouts.push(keepout),
+                        Err(why) => notes.add(&format!("{label}: {why}; zone left out")),
+                    }
+                } else {
+                    match zones::read(&item, label.clone(), &mut fill_budget) {
+                        Ok(zone) => zones.push(zone),
+                        Err(why) => notes.add(&format!("{label}: {why}; zone left out")),
+                    }
+                }
+            }
             _ if outline::is_edge(&item) => {
                 if edges.len() == 512 {
                     return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
                 }
                 edges.push(outline::read(&item, edges.len() + 1)?);
             }
+            Some("gr_text") => {
+                if let Some(bottom) = silkscreen::face(&item) {
+                    match silkscreen::text(&item, bottom) {
+                        Ok(text) if silk_text.len() < 512 => silk_text.push(text),
+                        Ok(_) => return Err(Error::TooLarge("the board has more than 512 silkscreen labels".into())),
+                        Err(reason) => notes.add(&format!("board silkscreen text left out: {reason}")),
+                    }
+                } else {
+                    notes.add("board text outside silkscreen left out");
+                }
+            }
+            Some("gr_text_box") => notes.add("board text box left out"),
             _ if let Some(bottom) = silkscreen::face(&item) => match item.head() {
                 Some("gr_poly") => {
                     if let Some(polygon) = silkscreen::polygon(&item, bottom) {
@@ -227,7 +278,6 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                         notes.add("board silkscreen polygon uses unsupported source geometry or style");
                     }
                 }
-                Some("gr_text" | "gr_text_box") => notes.add("board silkscreen text left out"),
                 _ => notes.add("other board silkscreen graphics left out"),
             },
             _ => {}
@@ -243,6 +293,10 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         edges,
         stackup: stack,
         silk_polygons,
+        silk_text,
+        zones,
+        pour_keepouts,
+        zone_record_count: zone_index,
         notes,
     })
 }
@@ -288,7 +342,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
             Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
         })?;
-        if parsed.altered_shape {
+        if parsed.altered_shape && parsed.polygon.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
         if has_manufacturing_settings(pad) {
@@ -410,7 +464,33 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
-    Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+    let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
+    Ok(Pad { number, uuid, kind, shape, altered_shape, polygon, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+}
+
+/// Recognize one filled polygon with its original stroke. Other custom primitives keep
+/// the unsupported-geometry diagnostic at the conversion boundary.
+fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
+    let options = unique(node, "options").ok()??;
+    if required_word(options, "anchor").ok()? != "circle" || node.child("chamfer").is_some() || node.child("rect_delta").is_some() {
+        return None;
+    }
+    let primitives = unique(node, "primitives").ok()??;
+    let [polygon] = primitives.args() else { return None };
+    if polygon.head()? != "gr_poly" || required_word(polygon, "fill").ok()? != "yes" || polygon.args().len() != 3 {
+        return None;
+    }
+    let vertices = unique(polygon, "pts").ok()??;
+    if !(3..=32).contains(&vertices.args().len()) {
+        return None;
+    }
+    let points = vertices
+        .args()
+        .iter()
+        .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
+        .collect::<Option<Vec<_>>>()?;
+    let stroke_nm = nm(required_word(polygon, "width").ok()?.parse().ok()?)?;
+    (stroke_nm >= 0).then_some(CustomPolygon { points, stroke_nm })
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.

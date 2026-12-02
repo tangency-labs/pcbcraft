@@ -219,8 +219,10 @@ enum ParamKind {
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
+    ZoneHoles,
     ZoneIds,
     DrawingPoints,
+    BoardDrawingText,
     DrawingId,
     TrackPath,
     PreviousRoute,
@@ -263,6 +265,10 @@ enum ParamKind {
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
+    /// Requested current in exact amperes for the track-capacity analysis.
+    CurrentAmpere,
+    /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
+    TemperatureKelvin,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -405,10 +411,26 @@ impl ParamKind {
                 schema["minItems"] = json!(3);
                 schema
             }
+            Self::ZoneHoles => json!({"type":"array","maxItems":board::zones::MAX_POINTS / 3,"items":Self::ZonePoints.schema()}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
-            Self::DrawingPoints => board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS),
+            Self::DrawingPoints => {
+                let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
+                schema["minItems"] = json!(1);
+                schema
+            }
+            Self::BoardDrawingText => {
+                json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
+                    "content":{"type":"string","minLength":1,"maxLength":128},
+                    "height_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "width_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "rotation_mdeg":{"type":"integer","minimum":0,"maximum":359999},
+                    "horizontal":{"enum":["start","middle","end"]},
+                    "vertical":{"enum":["top","middle","bottom"]},
+                    "mirrored":{"type":"boolean"}
+                }})
+            }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -447,6 +469,8 @@ impl ParamKind {
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
+            Self::CurrentAmpere => board::power::current_schema(),
+            Self::TemperatureKelvin => board::power::temperature_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -741,7 +765,7 @@ impl ParamKind {
             Self::LibraryQuantity => Err("must name a supported physical quantity"),
             Self::DrawingPoints
                 if value.as_array().is_some_and(|v| {
-                    (2..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                    (1..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
                 }) =>
             {
                 Ok(())
@@ -814,6 +838,11 @@ impl ParamKind {
                     board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
                 })
             }
+            Self::ZoneHoles => value
+                .as_array()
+                .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
+                .ok_or("must contain bounded zone hole polygons")
+                .and_then(|holes| holes.iter().try_for_each(|ring| Self::ZonePoints.validate(ring))),
             Self::ZoneIds => value
                 .as_array()
                 .filter(|ids| {
@@ -846,6 +875,8 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::CurrentAmpere => board::power::validate_current(value),
+            Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -937,7 +968,10 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
-            Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
+            Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::BoardDrawingText => {
+                serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
+            }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
@@ -2471,6 +2505,7 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
             Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Complete zone settings; omitted uses defaults", kind: ParamKind::ZoneOptions },
@@ -2486,6 +2521,7 @@ const CATALOG: &[Command] = &[
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
             Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Replace all zone settings; omitted retains settings", kind: ParamKind::ZoneOptions },
@@ -2518,6 +2554,12 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {
@@ -2537,6 +2579,12 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {
@@ -2871,6 +2919,27 @@ const CATALOG: &[Command] = &[
             BOARD,
             Param { name: "at", required: true, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },
             Param { name: "layer", required: false, summary: "Copper layer UUID; omit for a through-via contact", kind: ParamKind::DrawingId },
+        ],
+    },
+    Command {
+        id: board::power::TRACK_CAPACITY,
+        title: "Analyze Track Capacity",
+        summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "temperature_rise",
+                required: true,
+                summary: "Allowed temperature rise for the capacity method",
+                kind: ParamKind::TemperatureKelvin,
+            },
         ],
     },
     Command {
@@ -4219,6 +4288,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::power::TRACK_CAPACITY
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4297,7 +4367,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4505,6 +4575,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::power::TRACK_CAPACITY {
+            self.validate_project_command(id, params)?;
+            return self.track_capacity_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4683,17 +4757,21 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Fabrication checks its
-    /// copper support in the writer because a configured run can leave copper out. Design
-    /// checking understands native arcs and still refuses active teardrops.
-    /// Zone refill, removal and status also support circular tracks.
+    /// settings, and placements with their references and positions). Track capacity reads the
+    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
+    /// boards; design checking, zone refill, removal and status support circular tracks the
+    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
+    /// the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
+            && !matches!(
+                id,
+                board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL | board::power::TRACK_CAPACITY
+            )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -4746,6 +4824,7 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::power::TRACK_CAPACITY
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -5135,6 +5214,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::power::TRACK_CAPACITY => {
+                self.track_capacity_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

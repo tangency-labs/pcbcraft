@@ -14,6 +14,78 @@ fn gerber(function: &str, commands: &str) -> String {
     )
 }
 
+/// The export writes one anchored flash, and fabrication review reads its core and round expansion.
+#[test]
+fn polygon_pad_flashes_round_trip_through_fabrication_review() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let center = point(10_000_000, 5_000_000);
+    let (x, y) = (center.x_nm, center.y_nm);
+    let vertices = [point(x - 400_000, y - 200_000), point(x + 800_000, y - 200_000), point(x - 400_000, y + 500_000)];
+    let corners = [vertices[0], vertices[1], point(x + 800_000, y + 500_000), vertices[2]];
+    for stroke_nm in [0, 90_000] {
+        let mut writer = Gerber::new(Frame::BOARD_ZERO);
+        writer
+            .pad(
+                PadLand {
+                    center,
+                    corners,
+                    size_nm: (1_200_000, 700_000),
+                    shape: PadShape::Polygon { points: vertices.into(), stroke_nm },
+                    corner_radius_nm: 0,
+                    cardinal: true,
+                },
+                true,
+                ApertureFunction::SmdPad,
+            )
+            .unwrap();
+        let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+        assert_eq!(copper.matches("D03*").count(), 1);
+        assert!(copper.contains("X10000000Y-5000000D03*"));
+        assert!(!copper.contains("G36*"));
+        let archive = package(&[("copper.gbr", &copper)]);
+        let review = Package::read(archive.bytes()).unwrap();
+        let marks = &review.layers[0].marks;
+        assert_eq!(marks.len(), if stroke_nm == 0 { 1 } else { 7 });
+        assert!(matches!(&marks[0], Mark::Polygon(points) if **points == vertices.map(|p| point(p.x_nm, -p.y_nm))));
+        if stroke_nm != 0 {
+            assert!(matches!(marks[1], Mark::Strip { width_nm: 90_000, .. }));
+            assert!(matches!(marks[2], Mark::Stroke { diameter_nm: 90_000, .. }));
+        }
+    }
+}
+
+/// The stroked macro can omit an unsafe core only when the stroke covers the same copper.
+#[test]
+fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let corners = [point(-500_000, -250), point(500_000, -250), point(500_000, 250), point(-500_000, 250)];
+    let land = |stroke_nm| PadLand {
+        center: point(0, 0),
+        corners,
+        size_nm: (1_000_000, 500),
+        shape: PadShape::Polygon { points: corners.into(), stroke_nm },
+        corner_radius_nm: 0,
+        cardinal: true,
+    };
+    let mut writer = Gerber::new(Frame::BOARD_ZERO);
+    for stroke in [0, 1_500] {
+        let error = writer.pad(land(stroke), true, ApertureFunction::SmdPad).unwrap_err();
+        assert!(error.contains("too narrow for Gerber"), "{error}");
+    }
+    writer.pad(land(90_000), true, ApertureFunction::SmdPad).unwrap();
+    let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+    assert_eq!(copper.matches("D03*").count(), 1);
+    assert!(!copper.lines().any(|line| line.starts_with("4,1,")));
+    let review = Package::read(package(&[("copper.gbr", &copper)]).bytes()).unwrap();
+    let marks = &review.layers[0].marks;
+    assert_eq!(marks.len(), 8);
+    assert!(marks.iter().all(|mark| matches!(mark, Mark::Strip { width_nm: 90_000, .. } | Mark::Stroke { diameter_nm: 90_000, .. })));
+}
+
 #[test]
 fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     let outline = gerber("Profile,NP", "%ADD10C,0.100000*%\nD10*\nX0Y0D02*\nX2000000Y0D01*\n");

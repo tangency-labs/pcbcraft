@@ -176,7 +176,7 @@ fn sweep_and_probes_match_exhaustive_all_pairs_for_supported_shapes() {
         let width = if shape == PadShape::Circle { height } else { 1_000_001 };
         for (rotation, bottom) in [(0, false), (37, false), (90, true)] {
             for delta in [-1, 0, 1] {
-                let mut s = fixture(shape, width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
+                let mut s = fixture(shape.clone(), width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
                 pose(&mut s, rotation, bottom);
                 let layers = copper_layers(&s);
                 let at = p(0, -340_001);

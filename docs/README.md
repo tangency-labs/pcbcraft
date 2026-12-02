@@ -49,7 +49,7 @@ before treating an older plan as implemented behavior.
 | Free text on sheets | [Text notes](schematic/sheet-text.md) |
 | Schematic-to-board review and airwires | [Single-board updates](pcb/single-board-update.md) · [Accepted board connections](pcb/board-ratsnest.md) |
 | Inspect individual pins and pads | [Per-view inspection selection](schematic/pin-pad-selection.md) |
-| Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) |
+| Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
@@ -90,8 +90,9 @@ supported versions and deferred work before extending a format or consumer.
 
 [Continuous integration](testing/continuous-integration.md) describes quick PR feedback,
 approval and affected native checks, deferred platform coverage and build caches.
-[Desktop builds and releases](testing/desktop-builds-and-releases.md)
-covers nightly downloads and the release checklist.
+[Desktop builds and releases](testing/desktop-builds-and-releases.md) and
+[Releasing PCBcraft](releasing.md) cover nightly downloads and the release
+checklist.
 
 These documents explain design decisions and staged work. Several combine
 delivered foundations with proposed extensions; they do not establish feature

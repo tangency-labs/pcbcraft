@@ -66,9 +66,11 @@ impl Primitive {
                 pad: footprint::RectPad {
                     center: t.point(pad.center)?,
                     rotation: t.angle(pad.rotation as i16),
+                    shape: pad.shape.reflected_local(t),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
-                    opposite_copper: pad.opposite_copper.map(|mut land| {
+                    opposite_copper: pad.opposite_copper.clone().map(|mut land| {
                         land.rotation = t.angle(land.rotation as i16);
+                        land.shape = land.shape.reflected_local(t);
                         land
                     }),
                     pad_stack: pad.pad_stack.as_deref().cloned().map(|stack| stack.transformed(t).map(Box::new)).transpose()?,

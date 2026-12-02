@@ -375,6 +375,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             closed: false,
             filled: false,
             stroke_nm: Some(150_000),
+            text: None,
         })
         .collect();
     let drawing_count = drawing_items.len();

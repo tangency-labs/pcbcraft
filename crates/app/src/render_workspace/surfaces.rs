@@ -14,7 +14,8 @@ use pcbcraft_engine::{
 };
 use pcbcraft_geometry::{
     Result,
-    planar::{Operation, Regions},
+    planar::{DisplayMesh, Operation, Regions},
+    substrate::{BoardPoint, OutlinePath, planar_outline, polygon_triangles},
 };
 use solidcore_record::Vec3;
 
@@ -67,7 +68,7 @@ pub(super) fn visit(
             for footprint in &footprints {
                 for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
                     let (core, radius) = land.rounded_core();
-                    openings.push(Regions::rounded_core(&core.map(board1_xy), radius)?);
+                    openings.push(Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?);
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
@@ -93,31 +94,53 @@ pub(super) fn visit(
                 .filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side)
             {
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
-                    let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, &mut emit)?;
+                    let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip footprint silkscreen"))?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, &mut emit)
+                        .map_err(|error| explain(error, "mesh footprint silkscreen"))?;
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
+                if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
+                    for path in drawing.text_paths() {
+                        for stroke in strokes(&path, false, width)? {
+                            let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board text"))?;
+                            visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                                .map_err(|error| explain(error, "mesh board text"))?;
+                        }
+                    }
+                    continue;
+                }
                 if drawing.filled {
-                    use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};
-                    let path =
-                        OutlinePath { points: drawing.points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect(), closed: true };
-                    let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;
+                    let points: Vec<_> = drawing.points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect();
+                    if let Some(mesh) = contained_polygon_mesh(&points, &stock, &drills, max_drill)? {
+                        visit_mesh(mesh, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit);
+                    } else {
+                        let path = OutlinePath { points, closed: true };
+                        let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)
+                            .map_err(|error| explain(error, "clip filled board silkscreen"))?;
+                        visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                            .map_err(|error| explain(error, "mesh filled board silkscreen"))?;
+                    }
                     if drawing.stroke_nm.is_none() {
                         continue;
                     }
                 }
                 for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
-                    let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;
+                    let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board silkscreen stroke"))?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                        .map_err(|error| explain(error, "mesh board silkscreen stroke"))?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Identify which visual operation failed while preserving the geometry error code.
+fn explain(error: pcbcraft_geometry::GeometryError, context: &str) -> pcbcraft_geometry::GeometryError {
+    pcbcraft_geometry::GeometryError::new(error.code(), format!("{context}: {}", error.message()))
 }
 
 /// Tint the masked parts of this face's visible copper, reusing the exact mask openings.
@@ -143,6 +166,9 @@ fn visit_mask_over_copper(
     if selection.visibility.tracks {
         for track in board.tracks().iter().filter(|track| track.layer == layer) {
             tint(Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?)?;
+        }
+        for track in board.arc_tracks().iter().filter(|track| track.layer == layer) {
+            tint(copper::arc_region(track)?)?;
         }
     }
     if selection.visibility.vias {
@@ -206,9 +232,32 @@ fn cut(stock: &Regions, openings: &[Regions]) -> Result<Regions> {
 /// drilled face as an operand would send unrelated holes through every stroke Boolean.
 fn clip_ink(stroke: Regions, stock: &Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<Regions> {
     let Some(bounds) = stroke.bounds_nm() else { return Ok(stroke) };
-    let mut material = if stock.covers_box(bounds)? { stroke } else { stroke.boolean(stock, Operation::Intersection)? };
+    let mut material = if stock.covers_box(bounds)? {
+        stroke
+    } else if stock.may_intersect_box(bounds)? {
+        stroke.boolean(stock, Operation::Intersection)?
+    } else {
+        return Ok(Regions::default());
+    };
     copper::subtract_drills(&mut material, drills, max_drill)?;
     Ok(material)
+}
+
+/// A filled polygon wholly on the board and clear of all drills needs no solid
+/// face construction. Use the same constrained display triangulator as Layout.
+fn contained_polygon_mesh(points: &[BoardPoint], stock: &Regions, drills: &BTreeSet<([i64; 2], i64)>, max_drill: i64) -> Result<Option<DisplayMesh>> {
+    let bounds = points.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, point| {
+        let [x, y] = point.0.map(|nm| nm as f64);
+        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+    });
+    if !stock.covers_box(bounds)? || copper::may_overlap_drill(drills, bounds, max_drill) {
+        return Ok(None);
+    }
+    let triangles = match polygon_triangles(points) {
+        Ok(triangles) => triangles,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(DisplayMesh { vertices_nm: points.iter().map(|point| point.0.map(|nm| nm as f64)).collect(), triangles }))
 }
 
 /// Emit a planar layer in millimetres, reversing the bottom face's winding.
@@ -223,7 +272,12 @@ fn visit_region(
     if regions.is_empty() {
         return Ok(());
     }
-    let mesh = regions.display_mesh(CHORD_NM)?;
+    visit_mesh(regions.display_mesh(CHORD_NM)?, z, side, material, layer, emit);
+    Ok(())
+}
+
+/// Emit both tessellation paths in the same board frame and outward winding.
+fn visit_mesh(mesh: DisplayMesh, z: f64, side: Side, material: Material, layer: uuid::Uuid, emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3])) {
     for mut face in mesh.triangles {
         if side == Side::Back {
             face.swap(1, 2);
@@ -237,7 +291,6 @@ fn visit_region(
             }),
         );
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -264,6 +317,22 @@ mod tests {
         assert_eq!(outer_pad_land(pad, false, Side::Front, layer), pad.default_copper_land());
         assert!(outer_pad_land(pad, false, Side::Back, layer).is_none());
         assert_eq!(outer_pad_land(pad, true, Side::Back, layer), pad.default_copper_land());
+    }
+
+    /// Thin logo fragments can use the polygon mesh only when the stock and drills prove
+    /// the entire polygon is visible. Touching either keeps the ordinary clipping path.
+    #[test]
+    fn contained_silkscreen_polygons_keep_thin_detail_and_respect_clipping() {
+        let stock = Regions::polygon(&[[0, 0], [100_000, 0], [100_000, 100_000], [0, 100_000]]).unwrap();
+        let points = [[10_000, 10_000], [10_020, 10_000], [10_020, 10_001]].map(BoardPoint);
+        let empty = BTreeSet::new();
+        let mesh = contained_polygon_mesh(&points, &stock, &empty, 0).unwrap().unwrap();
+        assert_eq!(mesh.triangles.len(), 1);
+        assert_eq!(mesh.vertices_nm, points.map(|point| point.0.map(|nm| nm as f64)));
+        let drills = BTreeSet::from([([10_000, 10_000], 300)]);
+        assert!(contained_polygon_mesh(&points, &stock, &drills, 300).unwrap().is_none());
+        let off_edge = [[99_990, 10_000], [100_010, 10_000], [99_990, 10_001]].map(BoardPoint);
+        assert!(contained_polygon_mesh(&off_edge, &stock, &empty, 0).unwrap().is_none());
     }
 
     /// Clipping ink locally must still remove drills and the portion outside the outline.

@@ -31,7 +31,7 @@ pub(crate) fn fixture(shape: PadShape, width_nm: i64, height_nm: i64, probe: Poi
     pad.center = p(0, 0);
     pad.width_nm = width_nm;
     pad.height_nm = height_nm;
-    pad.shape = shape;
+    pad.shape = shape.clone();
     pad.corner_radius_nm = if shape == PadShape::RoundedRectangle { 150_000 } else { 0 };
     let pad = &mut definition.pads[1];
     pad.center = probe;
@@ -125,7 +125,7 @@ fn conflicting_pad_nets_use_the_rounded_contact_boundary_at_zero_clearance() {
         let probe = 60_000 + i64::from(odd);
         for (rotation, bottom) in [(0, false), (90, true)] {
             for delta in [-1, 0, 1] {
-                let mut s = fixture(shape, width, height, p(0, (height + probe) / 2 + delta), probe);
+                let mut s = fixture(shape.clone(), width, height, p(0, (height + probe) / 2 + delta), probe);
                 pose(&mut s, rotation, bottom);
                 let symbol = &s.project().unwrap().symbols()[0];
                 let terminals: Vec<_> =
@@ -175,7 +175,7 @@ fn rounded_corners_do_not_create_false_pad_track_or_via_clearance_findings() {
         for (rotation, bottom) in [(0, false), (37, false), (90, true)] {
             for kind in ["pad", "track", "via"] {
                 let probe = if kind == "pad" { p(width / 2, height / 2) } else { p(10_000_000, 0) };
-                let mut session = fixture(shape, width, height, probe, 10_000);
+                let mut session = fixture(shape.clone(), width, height, probe, 10_000);
                 pose(&mut session, rotation, bottom);
                 let corner = view(&session).footprints().next().unwrap().pads[0].copper.unwrap()[2];
                 let end = p(corner.x_nm + corner.x_nm / 10, corner.y_nm + corner.y_nm / 10);
@@ -200,7 +200,7 @@ fn pad_clearance_boundaries_preserve_fractional_radii_and_rectangles() {
             for (delta, rotation) in [-1, 0, 1].into_iter().flat_map(|delta| [0, 90].map(|rotation| (delta, rotation))) {
                 let at = p(0, (height + diameter) / 2 + 20_000 + delta);
                 let probe = if kind == "pad" { at } else { p(10_000_000, 0) };
-                let mut session = fixture(shape, width, height, probe, diameter);
+                let mut session = fixture(shape.clone(), width, height, probe, diameter);
                 pose(&mut session, rotation, false);
                 let layer = copper_layers(&session)[0];
                 let (x, y) = crate::board::rotate(at.x_nm, at.y_nm, rotation);
@@ -233,7 +233,7 @@ fn board_edges_use_the_pad_contour_instead_of_empty_bounding_corners() {
     for (shape, width, limit) in
         [(PadShape::Circle, 600_000, 450_000), (PadShape::Oval, 1_000_000, 650_000), (PadShape::RoundedRectangle, 1_000_000, 738_000)]
     {
-        let mut session = fixture(shape, width, 600_000, p(-1_000_000, -1_000_000), 10_000);
+        let mut session = fixture(shape.clone(), width, 600_000, p(-1_000_000, -1_000_000), 10_000);
         let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
         session
             .apply(
@@ -257,7 +257,7 @@ fn zero_edge_clearance_still_reports_notches_entering_pad_copper() {
     for shape in [PadShape::Circle, PadShape::Oval, PadShape::RoundedRectangle, PadShape::Rectangle] {
         let width = if shape == PadShape::Circle { 600_000 } else { 1_000_000 };
         for tip in [width / 2 + 1, width / 2, width / 2 - 1, 0] {
-            let mut session = fixture(shape, width, 600_000, p(-1_000_000, -1_000_000), 10_000);
+            let mut session = fixture(shape.clone(), width, 600_000, p(-1_000_000, -1_000_000), 10_000);
             let points = [
                 p(-2_000_000, -2_000_000),
                 p(2_000_000, -2_000_000),

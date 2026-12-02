@@ -132,7 +132,7 @@ impl State {
         if self.zone {
             view.zones()
                 .iter()
-                .map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None })
+                .map(|z| Drawing { id: z.id, layer: z.layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None, text: None })
                 .collect()
         } else {
             view.drawings()
@@ -204,6 +204,12 @@ fn path(drawing: &Drawing) -> Path<'_> {
 
 fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
     let canvas = Canvas { camera, rect };
+    if drawing.text.is_some() {
+        return drawing
+            .text_paths()
+            .iter()
+            .any(|points| canvas.hit_edge(pointer, Path { points, closed: points.len() == 1, stroke_nm: drawing.stroke_nm }));
+    }
     canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
@@ -217,7 +223,12 @@ fn drag_target<'a>(
     drawings: &'a [Drawing],
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
-    let handle = |drawing: &'a Drawing| Some((drawing, Some(canvas.handle(pointer, path(drawing))?)));
+    let handle = |drawing: &'a Drawing| {
+        if drawing.text.is_some() {
+            return hit(pointer, camera, rect, drawing).then_some((drawing, None));
+        }
+        Some((drawing, Some(canvas.handle(pointer, path(drawing))?)))
+    };
     selected
         .and_then(handle)
         .or_else(|| drawings.iter().rev().find_map(handle))
@@ -235,10 +246,9 @@ pub(super) fn vertex_menu(
     rect: Rect,
     source: ViewInput,
 ) -> Option<VertexMenu> {
-    let drawing = state
-        .geometry(view)
-        .into_iter()
-        .find(|drawing| state.selected.as_deref() == Some(drawing.id.to_string().as_str()) && !hidden.contains(&drawing.layer.to_string()))?;
+    let drawing = state.geometry(view).into_iter().find(|drawing| {
+        drawing.text.is_none() && state.selected.as_deref() == Some(drawing.id.to_string().as_str()) && !hidden.contains(&drawing.layer.to_string())
+    })?;
     let action = VertexAction::at(Canvas { camera, rect }, pointer, path(&drawing), pcbcraft_engine::board::zones::MAX_POINTS, |points| {
         !state.zone || pcbcraft_engine::board::zones::validate_outline(points).is_ok()
     })?;
@@ -564,9 +574,38 @@ pub(super) fn paint(
                 .find(|layer| layer.id == drawing.layer)
                 .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer))
         });
+        if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
+            let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::Tokens::get().accent } else { color };
+            for path in drawing.text_paths() {
+                let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
+                if let Some(mut previous) = screen.next() {
+                    let mut segments = screen.peekable();
+                    if segments.peek().is_none() {
+                        pcbcraft_chrome::board::track(painter, [previous; 2], width, color, false, false);
+                    }
+                    for next in segments {
+                        pcbcraft_chrome::board::track(painter, [previous, next], width, color, false, false);
+                        previous = next;
+                    }
+                }
+            }
+            continue;
+        }
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
         if state.zone {
-            pcbcraft_chrome::board::zone_hatch(painter, &screen, color);
+            let holes: Vec<Vec<_>> = view
+                .zones()
+                .iter()
+                .find(|zone| zone.id == drawing.id)
+                .into_iter()
+                .flat_map(|zone| &zone.holes)
+                .map(|ring| ring.iter().map(|p| camera.screen(*p, rect)).collect())
+                .collect();
+            pcbcraft_chrome::board::zone_hatch_with_holes(painter, &screen, &holes, color);
+            for ring in holes {
+                pcbcraft_chrome::board::drawing(painter, ring, true, None, selected, false, color);
+            }
         }
         let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
         let mut filled = false;
