@@ -418,8 +418,7 @@ fn put(directory: &Path, hash: &str, bytes: &[u8]) -> Result<(), String> {
     let path = directory.join(hash);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
-            let file = regular(&path).map_err(error)?;
-            if metadata.len() == bytes.len() as u64 && object_matches(file, bytes).map_err(error)? {
+            if metadata.len() == bytes.len() as u64 && object_matches(regular(&path).map_err(error)?, bytes).map_err(error)? {
                 return Ok(());
             }
             replace(&path, bytes)

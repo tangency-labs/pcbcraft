@@ -29,6 +29,7 @@ fn replace(session: &mut Session, previous: SavedTarget, name: &str, root: &Path
     report(
         result,
         Some(previous),
+        None,
         send,
         || notified.set(true),
         |job| {
@@ -62,6 +63,7 @@ fn queued_history_writes_only_to_the_injected_store() {
     report(
         result,
         Some(first),
+        None,
         send,
         || notified.set(true),
         |job| {
@@ -96,7 +98,7 @@ fn delayed_job_preserves_backup_when_archive_bytes_recur() {
         let result = super::super::save(snapshot, Some(&previous), None);
         let (send, receive) = mpsc::channel();
         let mut queued = None;
-        report(result, Some(previous), send, || {}, |job| queued = Some(job));
+        report(result, Some(previous), None, send, || {}, |job| queued = Some(job));
         let current = saved(receive.try_recv().unwrap());
         assert!(current.1.published_archive.is_none());
         (current, queued.unwrap())
@@ -235,4 +237,36 @@ fn unusable_history_root_does_not_fail_save() {
     assert!(recorded.unwrap_err().starts_with("Could not create local history directory:"));
     assert_eq!(storage::open(&path).unwrap().name, "Still saved");
     assert_eq!(fs::read(blocked).unwrap(), b"unrelated data");
+}
+
+/// Save As never records the displaced source, even when the old path was deleted externally and reused.
+#[test]
+fn save_as_to_deleted_source_path_does_not_record_history() {
+    for format in [SaveFormat::Folder, SaveFormat::Archive] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(if format == SaveFormat::Archive { "design.pc" } else { "design" });
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"First version"})).unwrap();
+        let first = saved(super::super::save_new(session.snapshot().unwrap(), None, format, path.clone()));
+        if format == SaveFormat::Archive {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::remove_dir_all(&path).unwrap();
+        }
+        session.apply("project.rename", &json!({"name":"Second version"})).unwrap();
+        let result = super::super::save_new(session.snapshot().unwrap(), Some(&first), format, path.clone());
+        let (send, receive) = mpsc::channel();
+        let notified = std::cell::Cell::new(false);
+        let mut enqueued = false;
+        report(result, Some(first), Some(format), send, || notified.set(true), |_| enqueued = true);
+        assert!(notified.get());
+        assert!(!enqueued);
+        let outcome = saved(receive.try_recv().unwrap());
+        assert_eq!(outcome.0.name, "Second version");
+        assert!(outcome.1.published_archive.is_none());
+        assert_eq!(storage::open(&path).unwrap().name, "Second version");
+        if format == SaveFormat::Archive {
+            assert!(!dir.path().join("design.pc.bak").exists());
+        }
+    }
 }

@@ -203,6 +203,51 @@ fn repairs_corrupt_shared_document_before_recording_later_version() {
     assert_eq!(crate::load(&second_copy).unwrap(), second);
 }
 
+/// Different-length corrupt objects must be replaced without holding an open read handle on them.
+#[test]
+fn repairs_different_length_corrupt_shared_document_before_recording_later_version() {
+    enum Damage {
+        Empty,
+        Truncated,
+        Extended,
+    }
+    for case in [Damage::Empty, Damage::Truncated, Damage::Extended] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"First version"})).unwrap();
+        let project = session.snapshot().unwrap();
+        let uuid = project.id().to_string();
+        let first = encode_documents(project).unwrap();
+        let store = Store::new(dir.path(), &uuid, Retention::new(20, 30).unwrap()).unwrap();
+        let now = unix_millis(SystemTime::now());
+        store.record(Previous::Folder(&first), now - 1).unwrap();
+        let first_id = store.list().unwrap().remove(0).id;
+        session.apply("project.rename", &json!({"name":"Second version"})).unwrap();
+        let second = encode_documents(session.snapshot().unwrap()).unwrap();
+        let unchanged = first.values().find(|bytes| !bytes.is_empty() && second.values().any(|other| other == *bytes)).unwrap();
+        let damaged = match case {
+            Damage::Empty => Vec::new(),
+            Damage::Truncated => unchanged[..unchanged.len() - 1].to_vec(),
+            Damage::Extended => [unchanged.as_slice(), b"!"].concat(),
+        };
+        assert_ne!(damaged.len(), unchanged.len());
+        let path = dir.path().join("history").join(&uuid).join("objects").join(digest(unchanged));
+        fs::write(&path, damaged).unwrap();
+        let first_copy = dir.path().join("first-copy");
+        assert!(store.restore(&first_id, &first_copy).unwrap_err().contains("failed its integrity check"));
+        assert!(!first_copy.exists());
+        store.record(Previous::Folder(&second), now).unwrap();
+        assert_eq!(fs::read(&path).unwrap().as_slice(), unchanged.as_slice());
+        let current_id = store.list().unwrap().remove(0).id;
+        assert_ne!(first_id, current_id);
+        let second_copy = dir.path().join("second-copy");
+        store.restore(&first_id, &first_copy).unwrap();
+        store.restore(&current_id, &second_copy).unwrap();
+        assert_eq!(crate::load(&first_copy).unwrap(), first);
+        assert_eq!(crate::load(&second_copy).unwrap(), second);
+    }
+}
+
 fn archive_test_store(dir: &Path) -> Store {
     Store::new(dir, "d7a9ccc0-feae-4eb1-ae3e-ed1ed39d304c", Retention::new(20, 30).unwrap()).unwrap()
 }

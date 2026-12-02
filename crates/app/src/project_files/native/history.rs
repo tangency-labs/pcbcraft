@@ -99,18 +99,20 @@ pub(in crate::project_files) fn save_and_report(
     notify: impl FnOnce(),
 ) {
     let result = super::save(snapshot, previous.as_ref(), format);
-    report(result, previous, send, notify, submit_configured);
+    report(result, previous, format, send, notify, submit_configured);
 }
 
 /// Deliver the save without consulting history, including when the receiver has closed.
+/// Save As (`format.is_some()`) never records the source, even if its old path was deleted.
 fn report(
     mut result: Result<Outcome, String>,
     previous: Option<(Arc<Project>, Target)>,
+    format: Option<SaveFormat>,
     send: mpsc::Sender<Result<Outcome, String>>,
     notify: impl FnOnce(),
     enqueue: impl FnOnce(Job),
 ) {
-    let job = Job::after_save(previous, &result);
+    let job = Job::after_save(previous.filter(|_| format.is_none()), &result);
     if let Ok(Outcome::Saved(saved, _)) = &mut result {
         saved.target.published_archive = None;
     }
