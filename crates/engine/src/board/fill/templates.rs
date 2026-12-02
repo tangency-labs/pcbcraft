@@ -92,6 +92,9 @@ pub(super) struct Keepout {
 
 impl Keepout {
     pub(super) fn physical(contour: &Contour, margin: i64, memo: &Memo) -> Result<Self, String> {
+        if let Some(arc) = contour.arc_geometry() {
+            return Ok(Self::plane(super::arcs::exclusion(arc, margin)?));
+        }
         let placement = ContourPlacement::new(contour, margin);
         let region = placement.build(contour, margin, memo)?;
         Ok(Self { region, placement: Some(placement) })

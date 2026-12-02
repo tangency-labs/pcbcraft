@@ -161,6 +161,12 @@ impl PadLand {
     pub fn contour(self) -> super::geometry::Contour {
         super::geometry::Contour::pad(self.center, self.corners, self.shape, self.corner_radius_nm, self.size_nm)
     }
+
+    /// Convex core and rounding radius of this resolved pad land in nanometres.
+    pub fn rounded_core(self) -> ([Point; 4], f64) {
+        let contour = self.contour();
+        (contour.core, contour.radius)
+    }
     /// Test whether a supported board point lies on the outer land.
     pub fn contains_point(self, point: Point) -> bool {
         crate::wire::valid_point(&point) && self.contour().overlaps_segment(point, point, 0.)

@@ -91,11 +91,16 @@ impl Prepared {
     /// Choose the record's file name against the destination's current contents: reuse the stem
     /// of an earlier revision of this item, or add a suffix when another item uses the name
     /// stem (#618). Contents, identity and validation are unchanged.
-    pub fn in_library(mut self, destination: &library::sources::NativeSource) -> Self {
-        let path =
-            library::file_names::path(Some(destination), Publication::kind(&self), &self.published.id, &self.published.name, self.published.revision);
+    pub fn in_library(mut self, destination: &library::sources::NativeSource) -> Result<Self, String> {
+        let path = library::file_names::path(
+            Some(destination),
+            Publication::kind(&self),
+            &self.published.id,
+            &self.published.name,
+            self.published.revision,
+        )?;
         self.documents = self.documents.into_values().map(|text| (path.clone(), text)).collect();
-        self
+        Ok(self)
     }
 }
 
@@ -155,7 +160,7 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
         native.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
     }
     let kind = if item.kind == Kind::Symbol { library::sources::Kind::Symbol } else { library::sources::Kind::Footprint };
-    let path = library::file_names::path(None, kind, &published.id, &published.name, published.revision);
+    let path = library::file_names::path(None, kind, &published.id, &published.name, published.revision)?;
     let mut text = serde_json::to_string_pretty(&native).map_err(|e| e.to_string())?;
     text.push('\n');
     let documents = Documents::from([(path, text)]);

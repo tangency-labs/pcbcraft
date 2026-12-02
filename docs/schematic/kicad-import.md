@@ -30,7 +30,7 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
-To import the matching board's embedded packages at the same time, use
+To import the matching board's embedded packages, routed copper, and board outline at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
 converted footprints in the project, including front and back placements,
 supported per-layer copper and process openings, plated slots and round
@@ -51,8 +51,86 @@ placements that use them. The project carries the definitions for offline use.
 
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
-This stage uses the source copper layer order with a native stackup preset.
-It leaves board outlines, tracks, vias and zones for later import stages.
+The converter preserves straight tracks, circular tracks and through vias with
+their source positions, sizes and copper layer assignments. Routed copper gets its
+net from the pads it reaches. The import checks those contacts against the KiCad
+net records. For an island without a connected netted pad, a through via can hold
+the matching schematic net as an explicit assignment. The import reports
+remaining copper without recoverable net intent, including copper whose
+connection may depend on a zone. A conflicting copper connection,
+an unsupported via span or an arc that cannot be represented within native
+precision stops the import with the routing record's address.
+
+Open the imported board in PCB Layout to inspect its tracks and vias, toggle
+layers, and use Fit. If the board contains circular tracks, the canvas supports
+navigation and display while picking and editing remain disabled.
+
+Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
+closed drawings on Board Outline. The importer joins paths at their written
+endpoints and keeps nested cutouts as separate contours. It reports when it
+joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
+other open, branched, touching, or crossing boundaries. Native outline drawings
+use straight segments, so curved edges become chords with a 10 µm tolerance
+before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
+with the source footprint reference.
+
+The stackup preserves the source copper layer order, declared finished thickness,
+and supported copper and dielectric thicknesses. For core and prepreg entries,
+it also preserves material names and declared Dk/Df values. Measurement
+frequency and method remain unspecified when the board supplies neither.
+A single prepreg entry maps to one native entry without inferred stock
+thickness. Multi-sublayer dielectrics, coating details, and manufacturing
+options are reported as omissions. A detailed stack that conflicts with the
+copper layer order is refused. Missing physical dimensions stay unspecified.
+
+Simple board-level silkscreen polygons keep their coordinates, face, fill, and
+supported stroke. A stroke-free polygon with cutouts linked by retraced edges
+becomes simple filled pieces that leave the cutouts clear. If rounding leaves
+a linked contour invalid, the importer can retry after collapsing edges up to
+2 nm long. Successful repairs and unsupported contours appear in the import
+report.
+
+Standalone regular stroke text on either silkscreen face imports as editable
+board text, preserving its anchor, rotation, size, justification, and mirror
+setting. When board editing is enabled, select a label in PCB Layout to edit
+its content in Properties or drag it to move it. The circular-track restriction
+above also applies to label selection and editing. Layout and Gerber export
+both draw the PCBcraft Technical stroke font. The import report identifies
+omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
+overbar, superscript and subscript markup, and text on other artwork layers.
+Text on Edge.Cuts is an invalid outline record. The report also covers other
+unsupported board graphics, omitted via treatments, and circular-track locks.
+
+Supported copper zone outlines become editable native zones on their declared
+copper layers. KiCad zones spanning multiple layers become one outline per
+layer, sharing a net resolved through verified schematic pad membership.
+The importer preserves priority, clearance, thermal gap and spoke width, pad
+connection style and unconditional removal of disconnected islands where
+specified. The report names skipped zone records, including unsupported
+keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
+and isolated-island area thresholds.
+
+Enclosed outline holes stay attached to their zone and remain free of that
+zone's copper after reopen and refill.
+
+Copper-pour keepouts preserve their polygons and copper layers, and refill
+leaves those areas clear. When the same rule area also restricts tracks,
+vias, pads, or footprints, the import report names the additional
+restrictions it could not preserve. Inspect imported rule areas through the
+board's `pour_keepouts` field in `project.inspect`.
+
+The import carries authored intent. Cached KiCad fill, minimum fill thickness
+and outline smoothing are reported when omitted. When every imported zone layer
+has a usable cached polygon and the board fits the verification limits, the
+importer recalculates a temporary native pour with PCBcraft's own
+[fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and
+circular tracks, along with the resulting physical copper connections. It names
+zones when the comparison is unavailable or differs. The importer
+reports whether it collapsed contour edges up to 10 nm long to make the
+reference usable by the geometry kernel. A match
+covers contacts and connections for this snapshot and the geometry actually
+compared. Clearance and manufacturing checks are separate. The source polygons
+and temporary native pour are both discarded.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import

@@ -608,6 +608,7 @@ pub enum LayerColorAction {
 
 /// Use the shared modal surface and egui picker for an opaque PCB color draft.
 /// Hex edits stay pending until Apply; Cancel never changes any layer appearance.
+#[allow(clippy::too_many_arguments)]
 pub fn color_dialog(
     ctx: &egui::Context,
     title: &str,
@@ -616,38 +617,31 @@ pub fn color_dialog(
     rgb: &mut [u8; 3],
     hex: &mut String,
     error: Option<&str>,
+    scope: &str,
 ) -> LayerColorAction {
     let mut action = LayerColorAction::None;
     let closing = crate::shell::scrolling_dialog(ctx, "board_color", title, |ui| {
         ui.label(name);
-        let mut color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        let changed = ui
-            .scope(|ui| {
-                let t = Tokens::get();
-                ui.spacing_mut().slider_width =
-                    ui.available_width().min((ctx.content_rect().height() - t.control_height * 10.0 - t.space_8).max(t.control_height * 4.0));
-                egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque)
-            })
-            .inner;
-        if changed {
-            let [r, g, b, _] = color.to_array();
-            *rgb = [r, g, b];
+        let previous = *rgb;
+        ui.scope(|ui| crate::settings::color_picker(ui, rgb, scope));
+        if *rgb != previous {
+            let [r, g, b] = *rgb;
             *hex = format!("#{r:02X}{g:02X}{b:02X}");
         }
-        if crate::properties::text(ui, "Hex", hex).changed() {
+        if crate::properties::named_text(ui, "Hex", hex, format!("{scope}:hex")).changed() {
             action = LayerColorAction::HexChanged;
         }
         if let Some(error) = error {
             ui.label(crate::shell::error(error));
         }
         ui.horizontal(|ui| {
-            if crate::controls::button(ui, "Apply color").clicked() {
+            if crate::controls::named_button(ui, true, "Apply color", format!("{scope}:apply")).clicked() {
                 action = LayerColorAction::Apply;
             }
-            if crate::controls::button(ui, reset).clicked() {
+            if crate::controls::named_button(ui, true, reset, format!("{scope}:reset")).clicked() {
                 action = LayerColorAction::Reset;
             }
-            if crate::controls::button(ui, "Cancel").clicked() {
+            if crate::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
                 action = LayerColorAction::Cancel;
             }
         });
@@ -863,7 +857,12 @@ mod slot_tests {
 /// Short diagonal strokes at the real polygon boundary distinguish zone intent from fill.
 /// Screen-space spacing stays stable while panning; viewport clipping never creates fake edges.
 pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
-    zone_hatch_segments(points, p.clip_rect(), |segment| {
+    zone_hatch_with_holes(p, points, &[], color);
+}
+
+/// Hatch the material between the exterior and any interior zone boundaries.
+pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
+    zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {
         p.line_segment(segment, Stroke::new(0.7, color.gamma_multiply(0.5)));
     });
 }
@@ -871,7 +870,13 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
 /// Scan globally phased 45-degree lines through the polygon, retaining only bounded end strokes.
 /// Pairing half-open edge intersections handles concavity and either winding. Work is bounded
 /// by the visible diagonal range and 512 scan lines, independently of offscreen polygon area.
-fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
+#[cfg(test)]
+fn zone_hatch_segments(points: &[Pos2], clip: Rect, emit: impl FnMut([Pos2; 2])) {
+    zone_hatch_segments_with_holes(points, &[], clip, emit);
+}
+
+/// Pair crossings of the exterior and interior paths in the same scan.
+fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
     const SPACING: f32 = 18.;
     const LENGTH: f32 = 18.;
     if points.len() < 3 {
@@ -887,7 +892,10 @@ fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 
     for index in 0..count {
         let diagonal = first + index as f32 * SPACING;
         intersections.clear();
-        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
+        let edges = std::iter::once(points)
+            .chain(holes.iter().map(Vec::as_slice))
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
+        for (a, b) in edges {
             let (start, end) = (a.x + a.y, b.x + b.y);
             if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
                 intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));

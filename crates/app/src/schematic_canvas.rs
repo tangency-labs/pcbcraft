@@ -322,6 +322,7 @@ pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
     revision: u64,
+    view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
     overlap_cache: &mut OverlapCache,
     tool: Option<Tool>,
@@ -587,7 +588,7 @@ pub(crate) fn show(
 
     if tool_menu::supports(tool.as_ref())
         && (input_enabled || response.context_menu_opened())
-        && let Some(popup) = menu::context(&response, |ui| {
+        && let Some(popup) = menu::named_context(&response, format!("canvas_menu:{}:schematic_tool", view_id.0), |ui| {
             let anchor = egui::Popup::position_of_id(ui.ctx(), egui::Popup::default_response_id(&response));
             (anchor, tool_menu::active(ui, tool.as_ref(), repeat))
         })
@@ -662,15 +663,18 @@ pub(crate) fn show(
     }
 
     if let Some(click) =
-        crate::net_labels::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+        crate::net_labels::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
     {
         return click;
     }
-    if let Some(click) = crate::sheet_text::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
+    if let Some(click) =
+        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
     {
         return click;
     }
-    if let Some(click) = crate::hierarchy::input(ui, &response, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters) {
+    if let Some(click) =
+        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters)
+    {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
@@ -940,7 +944,12 @@ pub(crate) fn show(
             drag.pickup = true;
             Some(drag)
         });
-        let picked = menu::context(&response, |ui| {
+        let scope = match (&target, &leg) {
+            (Some(symbol), _) if !group => format!("canvas_menu:{}:schematic:symbol:{symbol}", view_id.0),
+            (_, Some(leg)) => format!("canvas_menu:{}:schematic:wire:{}:{}", view_id.0, leg.wire, leg.leg),
+            _ => format!("canvas_menu:{}:schematic", view_id.0),
+        };
+        let picked = menu::named_context(&response, scope.clone(), |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 if (!marked || !group)
                     && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
@@ -962,6 +971,7 @@ pub(crate) fn show(
                             .show_rows(ui, height, choices.len(), |ui, range| {
                                 choices[range].iter().find_map(|(id, label)| {
                                     MenuItem::new(label)
+                                        .named(&format!("{scope}:select_symbol:{id}"))
                                         .choice(selected.single_symbol() == Some(id.as_str()))
                                         .show(ui)
                                         .then(|| Click::Select(Some(id.clone())))
@@ -979,7 +989,11 @@ pub(crate) fn show(
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
-            if let Some(action) = tool_menu::split(ui, !selected.symbols.is_empty() || !selected.net_labels.is_empty()) {
+            if let Some(action) = tool_menu::split(
+                ui,
+                !selected.symbols.is_empty() || !selected.net_labels.is_empty(),
+                !selected.is_empty() || selected_hierarchy.is_some(),
+            ) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);

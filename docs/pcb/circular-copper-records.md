@@ -2,9 +2,8 @@
 
 Part of [#259](https://github.com/tangency-labs/pcbcraft/issues/259). Native
 storage, validation and shared circular arc contact geometry for copper
-connectivity, ratsnest, via inspection and short detection are available;
-clearance queries, DRC, curved routing and native Gerber arcs remain follow-up
-work.
+connectivity, ratsnest, via inspection, shared clearance queries and DRC
+are available. Curved routing and native Gerber arcs remain follow-up work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and
@@ -57,14 +56,25 @@ Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
 `assignment_mode` and registry `net_state`.
 
-While any arc exists, board rendering/picking and PCB editing still explain
-that circular copper is unsupported. Clearance queries, route-rule contact
-queries, route planning, copper preparation, group transforms, clipboard
-capture/paste and fabrication refuse instead of omitting arcs or treating their
-endpoints as a straight segment. Session DRC refuses; the direct board-view
-DRC report contains an `unsupported_geometry` finding and no partial checks.
-Inspection exposes the exact `arcs` list and `geometry_supported: false`.
-Logical schematic inspection remains independent of physical geometry.
+PCB Layout draws circular tracks with bounded screen-space sampling and supports
+pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
+intents, PCB Layout shows an unsupported-geometry notice in place of the canvas.
+**Pour copper** can refill authored zones on an arc-bearing board. Fill clears
+foreign and unassigned arcs on their own copper layer and includes same-net
+arc contacts in the derived connectivity. It uses curved geometry and round
+end caps.
+
+Canvas picking and editing remain unavailable while any arc exists. Shared
+[clearance queries](copper-clearance-query.md) and both DRC paths check arc
+spacing on common copper layers, track width, electrical shorts and spacing
+to straight Board Outline edges. When a current zone fill cannot be computed,
+DRC reports the affected zones as unavailable. Route-rule contact queries,
+route planning, copper preparation, group transforms, and clipboard capture
+and paste still refuse arc boards. Default fabrication exports and recipes
+that select copper layers also refuse arc boards. Recipes that omit copper
+layers can export the other supported outputs. Board inspection exposes the
+exact `arcs` list and `geometry_supported: false` for these editing and output
+operations. Logical schematic inspection remains independent of physical geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
 Folder and archive saves preserve authored arcs in the
@@ -73,9 +83,9 @@ alongside locks, profiles, setup and via intent. Clearing the last arc
 omits the array and keeps the board header. The diagnostic single-document
 writer refuses arcs.
 
-Clearance queries, full DRC, hit testing, snapping, bounded render
-approximations, transforms, clipboard and native Gerber arcs remain follow-up
-work. There is no flattening or polyline conversion in this contract.
+Hit testing, snapping, transforms, clipboard and native Gerber arcs remain
+follow-up work. The screen approximation is used for drawing. Electrical
+checks use the saved geometry.
 
 ## External updates
 

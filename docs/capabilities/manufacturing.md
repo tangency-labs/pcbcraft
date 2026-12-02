@@ -12,6 +12,11 @@
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
   as conductor regions with exact arcs. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
+- **Gerber X3 assembly layers** are an optional deliverable of the same recipe and
+  `pcb.export_fabrication` configuration. They are generated from the board snapshot, origin
+  and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
+  reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
+  files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
@@ -28,16 +33,17 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting, release
-  comparison and assembly review are outside this slice. Placement file export and a profile
-  management UI remain open.
+- The manifest does not identify a board revision. Third-party archives, slot plotting and release
+  comparison are outside this slice. Placement file and BOM export, assembly variants, assembly
+  drawings and a profile management UI remain open.
 
 ## Implementation notes
 
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
-strokes through saves and clipboard operations. Silkscreen, mask and paste
-artwork is included in the matching fabrication layer; documentation-layer
+strokes through saves and clipboard operations. Standalone silkscreen text,
+including text from KiCad import, uses the same strokes in Layout and Gerbers.
+Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
 The Gerber profile plots each closed Board Outline path as a separate loop,

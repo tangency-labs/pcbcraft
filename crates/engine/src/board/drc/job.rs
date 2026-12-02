@@ -6,8 +6,9 @@ use super::*;
 #[path = "release_board_checks.rs"]
 mod release_board_checks;
 use crate::board::{
+    arc::geometry::ArcGeometry,
     pair_index::{PairStep, PairWalk},
-    track::{Copper, IslandBuilder, lands_from_footprints},
+    track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
 };
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
@@ -19,6 +20,7 @@ pub struct CheckJob {
     phase: u8,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
+    arcs: Vec<ArcGeometry>,
     copper: Copper,
     members: Vec<Vec<usize>>,
     geometry: Option<BoardGeometry>,
@@ -56,6 +58,7 @@ impl Session {
             phase: 0,
             lands: Vec::new(),
             builder: None,
+            arcs: Vec::new(),
             copper: Copper::default(),
             members: Vec::new(),
             geometry: None,
@@ -109,10 +112,15 @@ impl CheckJob {
             "Finishing report",
             "Complete",
         ];
-        let count = self
-            .geometry
-            .as_ref()
-            .map_or_else(|| self.lands.len() + self.source.snapshot.board.tracks.len() + self.source.snapshot.board.vias.len(), |g| g.items.len());
+        let count = self.geometry.as_ref().map_or_else(
+            || {
+                self.lands.len()
+                    + self.source.snapshot.board.tracks.len()
+                    + self.source.snapshot.board.vias.len()
+                    + self.source.snapshot.board.arcs.len()
+            },
+            |g| g.items.len(),
+        );
         let total = match self.phase {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
@@ -148,7 +156,21 @@ impl CheckJob {
                 if self.work < self.source.snapshot.board.footprints.len() {
                     return false;
                 }
-                self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
+                let arcs = view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>();
+                match arcs {
+                    Ok(arcs) => self.arcs = arcs,
+                    Err(message) => {
+                        self.report = Some(view.unsupported_geometry(&self.source.effective, message));
+                        self.phase = 10;
+                        return true;
+                    }
+                }
+                let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                self.builder = Some(if self.arcs.is_empty() {
+                    IslandBuilder::new(items.lands, items.tracks, items.vias)
+                } else {
+                    IslandBuilder::with_arc_geometries(items, &self.arcs)
+                });
             }
             1 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step(budget)) {
@@ -156,9 +178,14 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    (self.copper, self.members) = builder.finish(&self.lands, view.tracks(), view.vias());
+                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    (self.copper, self.members) = builder.finish_with_arcs(items);
+                    self.builder = Some(if self.arcs.is_empty() {
+                        IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &self.members)
+                    } else {
+                        IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
+                    });
                 }
-                self.builder = Some(IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members));
             }
             2 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step_pads(self.lands.len(), budget)) {
@@ -166,13 +193,15 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    let (_, merged) = builder.finish(&self.lands, view.tracks(), view.vias());
-                    self.geometry = Some(BoardGeometry::from_contacts(
+                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    let (_, merged) = builder.finish_with_arcs(items);
+                    self.geometry = Some(BoardGeometry::project_contacts(
                         view,
                         std::mem::take(&mut self.lands),
                         self.copper.clone(),
                         std::mem::take(&mut self.members),
                         merged,
+                        std::mem::take(&mut self.arcs),
                     ));
                 }
             }

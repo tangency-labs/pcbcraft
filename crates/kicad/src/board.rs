@@ -1,4 +1,4 @@
-//! Read the placement and pad records embedded in a KiCad board.
+//! Read placement, pad and routed copper records embedded in a KiCad board.
 
 use crate::{
     Error, Notes, Point, millidegrees, nm,
@@ -6,20 +6,40 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod outline;
+mod routing;
+mod silkscreen;
+pub use silkscreen::{SilkPolygon, SilkText};
+mod stackup;
+mod zones;
+pub use outline::Edge;
+pub use routing::{Route, RouteGeometry};
+pub use stackup::{StackLayer, Stackup};
+pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
+
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
 const MAX_PADS_PER_FOOTPRINT: usize = 4096;
 const MAX_PADS: usize = 65_536;
 
-/// Source format version and the footprint instances in file order.
+/// Source format version, placed footprints and routed copper in file order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoardFootprints {
+pub struct Board {
     pub version: u32,
     /// Canonical copper layer names in physical order when a layer table is present.
     pub copper_layers: Vec<String>,
     /// Legacy board net codes and their written names.
     pub net_names: BTreeMap<u32, String>,
     pub footprints: Vec<Footprint>,
+    pub routes: Vec<Route>,
+    pub edges: Vec<Edge>,
+    pub stackup: Stackup,
+    pub silk_polygons: Vec<SilkPolygon>,
+    pub silk_text: Vec<SilkText>,
+    pub zones: Vec<Zone>,
+    pub pour_keepouts: Vec<PourKeepout>,
+    /// Includes zone records the reader could not represent.
+    pub zone_record_count: usize,
     pub notes: Notes,
 }
 
@@ -126,9 +146,8 @@ pub enum PadNet {
     CodeAndName { code: u32, name: String },
 }
 
-/// Read embedded footprint placement and pad geometry. Board routing, setup and drawings are
-/// outside this reader. A malformed footprint or pad stops the read with its source address.
-pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
+/// Read embedded footprints and routed copper. A malformed record stops the read with its source address.
+pub fn read_board(text: &str) -> Result<Board, Error> {
     if text.len() > MAX_BYTES {
         return Err(Error::TooLarge(format!("the board is larger than {} MiB", MAX_BYTES >> 20)));
     }
@@ -141,6 +160,17 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
     let mut net_names = BTreeMap::new();
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
+    let mut routes = routing::Routes::default();
+    let mut edges = Vec::new();
+    let mut silk_polygons = Vec::new();
+    let mut silk_text = Vec::new();
+    let mut zones = Vec::new();
+    let mut pour_keepouts = Vec::new();
+    let mut zone_index = 0;
+    let mut fill_budget = zones::FillBudget::default();
+    let mut stack = Stackup::default();
+    let mut saw_general = false;
+    let mut saw_setup = false;
     let mut pad_count = 0;
     while let Some(item) = reader.next_item()? {
         match item.head() {
@@ -173,17 +203,93 @@ pub fn read_board_footprints(text: &str) -> Result<BoardFootprints, Error> {
                 }
                 footprints.push(footprint);
             }
+            Some("general") => {
+                if std::mem::replace(&mut saw_general, true) {
+                    return Err(Error::InvalidRecord("board has repeated general settings".into()));
+                }
+                stack.finished_thickness_nm = stackup::finished(&item)?;
+            }
+            Some("setup") => {
+                if std::mem::replace(&mut saw_setup, true) {
+                    return Err(Error::InvalidRecord("board has repeated setup records".into()));
+                }
+                stack.layers = stackup::read(&item, &mut notes)?.unwrap_or_default();
+            }
+            Some("segment" | "arc" | "via") => routes.push(&item, &mut notes)?,
             Some("net") => {
                 let (code, name) = read_net_entry(&item).map_err(|field| Error::InvalidRecord(format!("board net table has invalid {field}")))?;
                 if net_names.insert(code, name).is_some() {
                     return Err(Error::InvalidRecord(format!("board net table repeats code {code}")));
                 }
             }
+            Some("zone") => {
+                zone_index += 1;
+                if zone_index > 4096 {
+                    return Err(Error::TooLarge("the board has more than 4096 zone records".into()));
+                }
+                let label = zones::label(&item, zone_index);
+                if item.child("keepout").is_some() {
+                    match zones::read_keepout(&item, label.clone()) {
+                        Ok(keepout) => pour_keepouts.push(keepout),
+                        Err(why) => notes.add(&format!("{label}: {why}; zone left out")),
+                    }
+                } else {
+                    match zones::read(&item, label.clone(), &mut fill_budget) {
+                        Ok(zone) => zones.push(zone),
+                        Err(why) => notes.add(&format!("{label}: {why}; zone left out")),
+                    }
+                }
+            }
+            _ if outline::is_edge(&item) => {
+                if edges.len() == 512 {
+                    return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
+                }
+                edges.push(outline::read(&item, edges.len() + 1)?);
+            }
+            Some("gr_text") => {
+                if let Some(bottom) = silkscreen::face(&item) {
+                    match silkscreen::text(&item, bottom) {
+                        Ok(text) if silk_text.len() < 512 => silk_text.push(text),
+                        Ok(_) => return Err(Error::TooLarge("the board has more than 512 silkscreen labels".into())),
+                        Err(reason) => notes.add(&format!("board silkscreen text left out: {reason}")),
+                    }
+                } else {
+                    notes.add("board text outside silkscreen left out");
+                }
+            }
+            Some("gr_text_box") => notes.add("board text box left out"),
+            _ if let Some(bottom) = silkscreen::face(&item) => match item.head() {
+                Some("gr_poly") => {
+                    if let Some(polygon) = silkscreen::polygon(&item, bottom) {
+                        if silk_polygons.len() == 512 {
+                            return Err(Error::TooLarge("the board has more than 512 supported silkscreen polygons".into()));
+                        }
+                        silk_polygons.push(polygon);
+                    } else {
+                        notes.add("board silkscreen polygon uses unsupported source geometry or style");
+                    }
+                }
+                _ => notes.add("other board silkscreen graphics left out"),
+            },
             _ => {}
         }
     }
     let version = version.ok_or_else(|| Error::InvalidRecord("board version is missing".into()))?;
-    Ok(BoardFootprints { version, copper_layers: copper_layers.unwrap_or_default(), net_names, footprints, notes })
+    Ok(Board {
+        version,
+        copper_layers: copper_layers.unwrap_or_default(),
+        net_names,
+        footprints,
+        routes: routes.items,
+        edges,
+        stackup: stack,
+        silk_polygons,
+        silk_text,
+        zones,
+        pour_keepouts,
+        zone_record_count: zone_index,
+        notes,
+    })
 }
 
 /// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
@@ -204,6 +310,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         }
     };
     let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
+    if node.args().iter().any(outline::is_edge) {
+        return Err(Error::InvalidRecord(format!("KiCad footprint {reference}: footprint-local Edge.Cuts geometry is unsupported")));
+    }
     let bad = |field: &str| Error::InvalidRecord(format!("footprint {reference} has an invalid or missing {field}"));
     let library_id = match node.args().first() {
         Some(Node::Atom(name)) if matches!(name.as_ref(), "locked" | "placed") => None,
@@ -342,7 +451,16 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     if drill.is_some() != matches!(kind, PadKind::Plated | PadKind::NonPlated) {
         return Err("drill for its pad kind");
     }
-    let net = unique(node, "net")?
+    let net = read_net(node)?;
+    let uuid = source_id(node)?;
+    let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
+    let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
+    Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+}
+
+/// Decode legacy net codes and current inline names without conflating quoted digits with codes.
+fn read_net(node: &Node<'_>) -> Result<Option<PadNet>, &'static str> {
+    unique(node, "net")?
         .map(|net| match net.args() {
             [Node::Quoted(name)] => Ok(PadNet::Name(name.to_string())),
             [Node::Atom(code)] => code.parse().map(PadNet::Code).map_err(|_| "net code"),
@@ -352,11 +470,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
             }
             _ => Err("net"),
         })
-        .transpose()?;
-    let uuid = source_id(node)?;
-    let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
-    let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
-    Ok(Pad { number, uuid, kind, shape, altered_shape, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+        .transpose()
 }
 
 fn read_net_entry(node: &Node<'_>) -> Result<(u32, String), &'static str> {

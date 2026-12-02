@@ -62,6 +62,10 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 ## How it's built
 
 - One command set: anything a person can do, MCP can do through the same internal commands.
+- When adding or changing an interactive editor control, publish stable live MCP targets for the
+  control and its actionable choices in the same PR. Reuse the shared chrome adapters and verify
+  the workflow through `ui.handles` and named input. When adding an engine command intended for
+  live use, update and verify the live MCP allowlist too.
 - No file surgery: agents never hand-edit project files to get things done.
 - Same controls as KiCad. New ideas go on top of that base, not in place of it. Don't copy KiCad's icons or artwork.
 - Project files stay friendly to Git: a save with no changes gives zero diff, and moving one part changes only that part's lines.

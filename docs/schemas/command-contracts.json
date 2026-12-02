@@ -2966,6 +2966,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "filled": {
+            "type": "boolean"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
@@ -2991,14 +2994,66 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
-            "minItems": 2,
+            "maxItems": 2048,
+            "minItems": 1,
             "type": "array"
           },
           "stroke_nm": {
             "maximum": 10000000,
             "minimum": 10000,
             "type": "integer"
+          },
+          "text": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "height_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "horizontal": {
+                "enum": [
+                  "start",
+                  "middle",
+                  "end"
+                ]
+              },
+              "mirrored": {
+                "type": "boolean"
+              },
+              "rotation_mdeg": {
+                "maximum": 359999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vertical": {
+                "enum": [
+                  "top",
+                  "middle",
+                  "bottom"
+                ]
+              },
+              "width_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "height_nm",
+              "width_nm",
+              "rotation_mdeg",
+              "horizontal",
+              "vertical",
+              "mirrored"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -3364,6 +3419,35 @@
             "minimum": 0,
             "type": "integer"
           },
+          "holes": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "maxItems": 256,
+              "minItems": 3,
+              "type": "array"
+            },
+            "maxItems": 85,
+            "type": "array"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
@@ -3662,6 +3746,177 @@
           "expected_revision",
           "footprints",
           "mode"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.analyze_track_capacity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "current": {
+            "additionalProperties": false,
+            "properties": {
+              "unit": {
+                "const": "A"
+              },
+              "value": {
+                "maxLength": 38,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "unit"
+            ],
+            "type": "object"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "persistent"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "project": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "schematic",
+                          "board"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "project",
+                  "scope",
+                  "net"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "anchor": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "label",
+                          "port",
+                          "terminal"
+                        ],
+                        "type": "string"
+                      },
+                      "object": {
+                        "maximum": 9223372036854775807,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "occurrence": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "project": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "scope": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "board",
+                              "schematic"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      },
+                      "terminal": {
+                        "maxLength": 256,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "project",
+                      "scope",
+                      "occurrence",
+                      "object",
+                      "terminal"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "derived"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "anchor"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "temperature_rise": {
+            "additionalProperties": false,
+            "properties": {
+              "unit": {
+                "const": "K"
+              },
+              "value": {
+                "maxLength": 38,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "unit"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "target",
+          "current",
+          "temperature_rise"
         ],
         "type": "object"
       }
@@ -5342,6 +5597,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -9627,6 +9885,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "filled": {
+            "type": "boolean"
+          },
           "points": {
             "items": {
               "additionalProperties": false,
@@ -9648,14 +9909,66 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
-            "minItems": 2,
+            "maxItems": 2048,
+            "minItems": 1,
             "type": "array"
           },
           "stroke_nm": {
             "maximum": 10000000,
             "minimum": 10000,
             "type": "integer"
+          },
+          "text": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "height_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "horizontal": {
+                "enum": [
+                  "start",
+                  "middle",
+                  "end"
+                ]
+              },
+              "mirrored": {
+                "type": "boolean"
+              },
+              "rotation_mdeg": {
+                "maximum": 359999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vertical": {
+                "enum": [
+                  "top",
+                  "middle",
+                  "bottom"
+                ]
+              },
+              "width_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "height_nm",
+              "width_nm",
+              "rotation_mdeg",
+              "horizontal",
+              "vertical",
+              "mirrored"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -9893,6 +10206,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -10651,6 +10967,35 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "holes": {
+            "items": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "maxItems": 256,
+              "minItems": 3,
+              "type": "array"
+            },
+            "maxItems": 85,
+            "type": "array"
           },
           "layer": {
             "format": "uuid",
@@ -17969,6 +18314,22 @@
         "required": [
           "view",
           "zoom_percent"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.zoom_to_selection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
         ],
         "type": "object"
       },

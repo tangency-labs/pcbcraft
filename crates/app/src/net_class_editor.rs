@@ -2,7 +2,7 @@
 //! for schematic and PCB views.
 use crate::rule_diagram::label;
 use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
-use pcbcraft_chrome::{controls, properties, rule_form as form, shell, units};
+use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell, units};
 use pcbcraft_engine::{
     Project,
     board::view::BoardTarget,
@@ -44,6 +44,7 @@ struct ClassDraft {
 #[derive(Debug)]
 struct NetChoice {
     label: String,
+    key: String,
     target: ClassTarget,
 }
 
@@ -231,7 +232,8 @@ impl Edit {
                     references.push((id, label.clone()));
                 }
             }
-            nets.push(NetChoice { label, target: ClassTarget::Derived { anchor } });
+            let key = row["id"].as_str().map_or_else(|| row["anchor"].to_string(), str::to_owned);
+            nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
             if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
@@ -381,9 +383,10 @@ impl Edit {
 
 /// Render authored and inherited values in the same aligned form cells. Disabled fields retain
 /// their source value and exact edit text, and the host owns each sparse opinion's checkbox.
-fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft) {
+fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
     ui.label("Class name");
-    controls::text(ui, &mut draft.name).accessible_name("Class name");
+    let name = controls::text(ui, &mut draft.name).accessible_name("Class name");
+    automation::publish(ui, &name, format!("{scope}:name"));
     for preferred in [false, true] {
         {
             let mut fields: Vec<_> = draft.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
@@ -396,12 +399,14 @@ fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft) {
                 |ui, field, cell| match cell {
                     form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
                     form::Cell::Rule => {
-                        controls::checkbox(ui, &mut field.enabled, label(field.property));
+                        let enabled = controls::checkbox(ui, &mut field.enabled, label(field.property));
+                        automation::publish(ui, &enabled, format!("{scope}:{}:enabled", field.property.as_str()));
                     }
                     form::Cell::Value => {
                         let mut inherited = "Not specified".to_owned();
                         let text = if field.enabled { &mut field.text } else { &mut inherited };
-                        form::length_field(ui, text, field.enabled, format!("{} value", label(field.property)));
+                        let value = form::length_field(ui, text, field.enabled, format!("{} value", label(field.property)));
+                        automation::publish(ui, &value, format!("{scope}:{}:value", field.property.as_str()));
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if !field.enabled {
@@ -591,27 +596,33 @@ fn split_review(report: &Value) -> bool {
 /// verifies it yet, and whether its owner or reference needs review. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
 /// Returns whether the designer asked to revert this page's draft.
-fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>) -> bool {
+fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>, scope: &str) -> bool {
     ui.add_enabled_ui(!dirty, |ui| {
-        controls::Choice::from_id_salt("voltage_owner_choice")
+        let trigger = controls::Choice::from_id_salt("voltage_owner_choice")
             .width(ui.available_width())
             .selected_text(
                 edit.voltage.as_ref().and_then(|draft| edit.owners.get(draft.owner)).map_or("Choose net or class", |owner| owner.label.as_str()),
             )
             .show_ui(ui, |ui| {
                 for (index, owner) in edit.owners.iter().enumerate() {
-                    ui.selectable_value(pick_owner, Some(index), &owner.label);
+                    let option = ui.selectable_value(pick_owner, Some(index), &owner.label);
+                    automation::publish(ui, &option, format!("{scope}:owner:{}", owner.target));
                 }
             })
             .response
             .accessible_name("Declared on");
+        automation::publish(ui, &trigger, format!("{scope}:owner"));
     });
-    let discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert working voltage changes")).inner.clicked();
+    let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert working voltage changes")).inner;
+    automation::publish(ui, &revert, format!("{scope}:revert"));
+    let discard = revert.clicked();
     let Some(draft) = &mut edit.voltage else {
         ui.label(shell::dim(if edit.owners.is_empty() { "No saved nets or classes" } else { "No net or class selected" }));
         return discard;
     };
     let own_net = edit.owners.get(draft.owner).and_then(|owner| owner.net);
+    let owner = &edit.owners[draft.owner];
+    let scope = format!("{scope}:requirement:{}", owner.target);
     let historical = edit.owners.get(draft.owner).is_some_and(|owner| owner.historical);
     form::section(ui, "Requirement", |ui| {
         if historical {
@@ -623,22 +634,27 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                 "This net identity is no longer active. Its declaration can be reviewed or cleared, not changed."
             }));
         }
-        controls::checkbox(ui, &mut draft.fields.declared, "Declare working voltage");
+        let declared = controls::checkbox(ui, &mut draft.fields.declared, "Declare working voltage");
+        automation::publish(ui, &declared, format!("{scope}:declared"));
         ui.add_enabled_ui(draft.fields.declared && !historical, |ui| {
             properties::field(ui, "Value", |ui| {
-                controls::text(ui, &mut draft.fields.value).accessible_name("Working voltage value");
+                let value = controls::text(ui, &mut draft.fields.value).accessible_name("Working voltage value");
+                automation::publish(ui, &value, format!("{scope}:value"));
                 ui.label("V");
             });
             properties::field(ui, "Basis", |ui| {
-                controls::Choice::from_id_salt("voltage_basis")
+                let trigger = controls::Choice::from_id_salt("voltage_basis")
                     .width(160.)
                     .selected_text(if draft.fields.peak_ac { "Peak AC" } else { "DC" })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.fields.peak_ac, false, "DC");
-                        ui.selectable_value(&mut draft.fields.peak_ac, true, "Peak AC");
+                        for (key, peak, label) in [("dc", false, "DC"), ("peak_ac", true, "Peak AC")] {
+                            let option = ui.selectable_value(&mut draft.fields.peak_ac, peak, label);
+                            automation::publish(ui, &option, format!("{scope}:basis:{key}"));
+                        }
                     })
                     .response
                     .accessible_name("Voltage basis");
+                automation::publish(ui, &trigger, format!("{scope}:basis"));
             });
             let retained = match draft.original.reference {
                 Reference::Net(net) if !edit.references.iter().any(|(id, _)| *id == net) => Some(net),
@@ -653,20 +669,24 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                     .map_or_else(|| format!("Retained net · {}", &net.to_string()[..8]), |(_, name)| name.clone()),
             };
             properties::field(ui, "Reference", |ui| {
-                controls::Choice::from_id_salt("voltage_reference")
+                let trigger = controls::Choice::from_id_salt("voltage_reference")
                     .width(ui.available_width())
                     .selected_text(reference_label(draft.fields.reference))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.fields.reference, Reference::Earth, "Earth");
+                        let earth = ui.selectable_value(&mut draft.fields.reference, Reference::Earth, "Earth");
+                        automation::publish(ui, &earth, format!("{scope}:reference:earth"));
                         for (id, name) in edit.references.iter().filter(|(id, _)| Some(*id) != own_net) {
-                            ui.selectable_value(&mut draft.fields.reference, Reference::Net(*id), name);
+                            let option = ui.selectable_value(&mut draft.fields.reference, Reference::Net(*id), name);
+                            automation::publish(ui, &option, format!("{scope}:reference:{id}"));
                         }
                         if let Some(net) = retained {
-                            ui.selectable_value(&mut draft.fields.reference, Reference::Net(net), reference_label(Reference::Net(net)));
+                            let option = ui.selectable_value(&mut draft.fields.reference, Reference::Net(net), reference_label(Reference::Net(net)));
+                            automation::publish(ui, &option, format!("{scope}:reference:{net}"));
                         }
                     })
                     .response
                     .accessible_name("Voltage reference");
+                automation::publish(ui, &trigger, format!("{scope}:reference"));
             });
         });
     });
@@ -760,6 +780,7 @@ impl Edit {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
         let edit = self;
         let page = edit.page;
+        let scope = format!("net_classes:{}", edit.source.view().0);
         let dirty = edit.changed();
         let rules = edit.draft.as_ref().map(|draft| draft.rules(edit.unit));
         let mut pick_class = edit.selected_class;
@@ -770,10 +791,15 @@ impl Edit {
         let mut net_color = None;
         let discard;
         ui.add_enabled_ui(!dirty, |ui| {
-            properties::tabs(
+            properties::named_tabs(
                 ui,
                 &mut edit.page,
-                &[(Page::Classes, "Class definitions"), (Page::Net, "Effective net rules"), (Page::Voltage, "Working voltage")],
+                &[
+                    (Page::Classes, "classes", "Class definitions"),
+                    (Page::Net, "net", "Effective net rules"),
+                    (Page::Voltage, "voltage", "Working voltage"),
+                ],
+                &format!("{scope}:page"),
             )
         });
         if !current {
@@ -783,7 +809,7 @@ impl Edit {
             Page::Classes => {
                 ui.add_enabled_ui(!dirty, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        controls::Choice::from_id_salt("class_choice")
+                        let trigger = controls::Choice::from_id_salt("class_choice")
                             .width(240.)
                             .selected_text(
                                 edit.selected_class
@@ -792,54 +818,70 @@ impl Edit {
                             )
                             .show_ui(ui, |ui| {
                                 for class in &edit.project.net_classes().definitions {
-                                    ui.selectable_value(
+                                    let option = ui.selectable_value(
                                         &mut pick_class,
                                         Some(class.id),
                                         format!("{} · r{}", class_label(&edit.project, class), class.revision),
                                     );
+                                    automation::publish(ui, &option, format!("{scope}:class:{}", class.id));
                                 }
                             })
                             .response
                             .accessible_name("Class");
-                        new_class = controls::button(ui, "New class").clicked();
-                        board_defaults = ui
-                            .add_enabled(edit.project.board_target().is_some(), pcbcraft_chrome::catalog::button("Board defaults…", false))
-                            .clicked();
+                        automation::publish(ui, &trigger, format!("{scope}:class"));
+                        let new = controls::button(ui, "New class");
+                        automation::publish(ui, &new, format!("{scope}:class:new"));
+                        new_class = new.clicked();
+                        let defaults =
+                            ui.add_enabled(edit.project.board_target().is_some(), pcbcraft_chrome::catalog::button("Board defaults…", false));
+                        automation::publish(ui, &defaults, format!("{scope}:board_defaults"));
+                        board_defaults = defaults.clicked();
                     })
                 });
-                discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard class changes")).inner.clicked();
+                let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard class changes")).inner;
+                automation::publish(ui, &revert, format!("{scope}:class:revert"));
+                discard = revert.clicked();
                 if let Some(draft) = &mut edit.draft {
                     // Revert actions may appear while typing; field identity must not depend on them.
-                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft));
+                    let key = draft.id.map_or_else(|| "new".into(), |id| id.to_string());
+                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, &format!("{scope}:definition:{key}")));
                 }
             }
             Page::Net => {
-                controls::search(ui, ui.scope_id().with("net_search"), &mut edit.net_search, "Search nets", "Search nets");
+                let search = controls::search(ui, ui.scope_id().with("net_search"), &mut edit.net_search, "Search nets", "Search nets");
+                automation::publish(ui, &search, format!("{scope}:net:search"));
                 ui.add_enabled_ui(!dirty, |ui| {
-                    controls::Choice::from_id_salt("class_net_choice")
+                    let trigger = controls::Choice::from_id_salt("class_net_choice")
                         .width(ui.available_width())
                         .selected_text(edit.net_index.and_then(|index| edit.nets.get(index)).map_or("Choose net", |net| net.label.as_str()))
                         .show_ui(ui, |ui| {
                             for (index, net) in
                                 edit.nets.iter().enumerate().filter(|(_, net)| net.label.to_lowercase().contains(&edit.net_search.to_lowercase()))
                             {
-                                ui.selectable_value(&mut pick_net, Some(index), &net.label);
+                                let option = ui.selectable_value(&mut pick_net, Some(index), &net.label);
+                                automation::publish(ui, &option, format!("{scope}:net:{}", net.key));
                             }
                         })
                         .response
                         .accessible_name("Net");
+                    automation::publish(ui, &trigger, format!("{scope}:net"));
                 });
                 if let Some(board) = color_board
                     && let Some((net, label)) = edit.net_color_target(board)
-                    && controls::button(ui, "Net color…").clicked()
                 {
-                    net_color = Some((board, net, label.to_owned()));
+                    let color = controls::button(ui, "Net color…");
+                    automation::publish(ui, &color, format!("{scope}:net:{net}:color"));
+                    if color.clicked() {
+                        net_color = Some((board, net, label.to_owned()));
+                    }
                 }
-                discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner.clicked();
+                let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner;
+                automation::publish(ui, &revert, format!("{scope}:net:revert"));
+                discard = revert.clicked();
                 if let Some(error) = &edit.selection_error {
                     ui.label(shell::error(error));
                 }
-                if edit.target.is_some() {
+                if let Some(net) = edit.net_index.and_then(|index| edit.nets.get(index)).filter(|_| edit.target.is_some()) {
                     form::section(ui, "Assigned classes", |ui| {
                         if edit.project.net_classes().definitions.is_empty() {
                             ui.label(shell::dim("No class definitions"));
@@ -847,12 +889,10 @@ impl Edit {
                         for class in &edit.project.net_classes().definitions {
                             let mut selected = edit.classes.contains(&class.id);
                             let name = class_label(&edit.project, class);
-                            if ui
-                                .push_id(class.id, |ui| controls::checkbox(ui, &mut selected, &name))
-                                .inner
-                                .on_hover_text(class.id.to_string())
-                                .changed()
-                            {
+                            let assignment =
+                                ui.push_id(class.id, |ui| controls::checkbox(ui, &mut selected, &name)).inner.on_hover_text(class.id.to_string());
+                            automation::publish(ui, &assignment, format!("{scope}:assignment:{}:{}", net.key, class.id));
+                            if assignment.changed() {
                                 if selected {
                                     edit.classes.insert(class.id);
                                 } else {
@@ -871,7 +911,7 @@ impl Edit {
                     ui.label(shell::dim("No supported net selected"));
                 }
             }
-            Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner),
+            Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner, &format!("{scope}:voltage")),
         }
         if let Some(error) = &edit.error {
             ui.label(shell::error(error));

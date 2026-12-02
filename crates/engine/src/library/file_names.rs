@@ -59,7 +59,7 @@ fn stem_of(file: &str) -> &str {
 /// ignore ASCII case, so the result is also safe on case-insensitive file systems. Without a
 /// destination the plain name stem is used. If an available file name with the reused stem
 /// cannot fit within the document-name limit, selection restarts with the name-derived stem.
-pub fn path(destination: Option<&NativeSource>, kind: Kind, id: &str, name: &str, revision: u32) -> String {
+pub fn path(destination: Option<&NativeSource>, kind: Kind, id: &str, name: &str, revision: u32) -> Result<String, String> {
     let directory = directory(kind);
     let items = destination.map(NativeSource::items).unwrap_or_default();
     let in_directory = || items.iter().filter(|item| item.file.split_once('/').is_some_and(|(dir, _)| dir == directory));
@@ -82,11 +82,11 @@ pub fn path(destination: Option<&NativeSource>, kind: Kind, id: &str, name: &str
             }
             let lower = candidate.to_ascii_lowercase();
             if !others.contains(&lower) && !occupied.contains(&file(&lower)) {
-                return path;
+                return Ok(path);
             }
         }
     }
-    unreachable!("the name-derived stem has room for a free suffix")
+    Err(format!("Could not choose an available library file name for {name:?} (revision {revision})."))
 }
 
 #[cfg(test)]

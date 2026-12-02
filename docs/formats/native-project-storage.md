@@ -361,10 +361,29 @@ same historical records.
 
 ### Current board records
 
+Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
+drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
+unfilled graphic on a silkscreen layer. Its `text` record contains the
+single-line content, nominal height and width in nanometers, counterclockwise
+rotation in millidegrees, horizontal and vertical justification, and a
+mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
+board records.
+
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its
 physical pad number. Reset removes the override and retains the board's format.
+Boards with copper-pour keepouts use `pcbcraft-board/64` and a nonempty
+`pour_keepouts` array with a display name, copper layer IDs, an exterior
+polygon, and optional interior holes. These board-local rule areas apply
+to derived zone copper on the stated layers.
+
+Boards with authored copper-zone holes use `pcbcraft-board/63`, or
+`pcbcraft-board/64` if they also have a copper-pour keepout. Both formats allow an
+optional, nonempty `holes` array on each zone. Each entry is a closed polygon
+without a repeated endpoint. Holes must be strictly enclosed by the zone
+exterior, disjoint, and unnested.
+
 Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
 It pins a footprint definition, has an empty terminal mapping, and lists all
@@ -473,7 +492,9 @@ The diagnostic single-file writer also refuses recipes rather than losing them.
 non-control characters), `units` (`mm` or `in`), `file_stem` (1–48 lowercase
 ASCII letters, digits or interior hyphens; no reserved device names),
 `gerber_layers` (up to 128 distinct non-nil layer UUIDs in authored order), and
-`drill` (boolean). Select at least one layer or drill. `origin` may specify a
+`drill` (boolean). Select at least one layer or drill. `assembly_layers` (boolean,
+default false) adds Gerber X3 assembly layers to the package; it is written only
+when true, so recipes without it keep their bytes. `origin` may specify a
 board-zero, outline-lower-left or bounded integer-nanometre point anchor; omitted
 means use the board origin. `assembly_profile` may name a non-nil profile UUID
 and positive `revision`. Layer and profile references record intent, not a
@@ -482,7 +503,9 @@ Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
 With no recipes, a save omits the field and keeps project/68. Output Setup can
-use this configuration to generate a metric Gerber and drill package. Export
+use this configuration to generate a metric Gerber and drill package, with one
+Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
+per populated side when `assembly_layers` is true. Export
 paths, generated files and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
@@ -1279,6 +1302,13 @@ component's identity and reference. Format 15 requires at least one nonzero
 offset or nonempty print override. Resetting both omits them from the next
 current-format save.
 The [footprint format specification](../libraries/footprint-schema.md) defines its placement schema and coordinate contract.
+
+Board format 62 adds filled silkscreen polygons to the format 61 vocabulary.
+A filled drawing is closed and belongs to a silkscreen layer. It can include an
+optional stroke. Its vertices form one simple contour, with no repeated closing
+vertex, self-intersections or linked cutouts. Filled polygons support up to
+2,048 vertices each and 16,384 in all, independently of the ordinary drawing
+vertex budget. A board without filled polygons still uses its existing format.
 
 Board format 16 adds optional integer `stroke_nm` to layer graphics, bounded
 from 10,000 to 10,000,000 nanometres. New non-copper technical graphics require

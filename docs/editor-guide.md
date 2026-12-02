@@ -69,6 +69,15 @@ while the snap spacing stays unchanged. Clicking, leaving the canvas, losing foc
 using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
+To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
+The view frames the selected objects without the paper frame; one small object
+stops at 8× so its surroundings stay visible. It works for a schematic selection
+and for selected footprints, tracks, vias, zones and board graphics. **Zoom in**
+and **Zoom out** in the **Navigate** menu change the zoom by a quarter around the
+middle of the view; on a schematic sheet **+** and **−** do the same. In PCB
+layout those keys change the active layer. These actions change the view only:
+the project, its unsaved marker and Undo stay as they are.
+
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
@@ -962,12 +971,13 @@ not a manufacturing sign-off.
 
 Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
 Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
-Gerber layers, whether to include Excellon drill files, the output name and
+Gerber layers, whether to include Excellon drill files, whether to add Gerber X3
+assembly layers, the output name and
 the coordinate origin. The ZIP filename updates as you type. The same portable
 name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
-copper, mask, paste, silkscreen, Board Outline and drill. Circular non-plated
+copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Circular non-plated
 holes go in a separate `-NPTH.drl` when drill is selected. See
 [fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
