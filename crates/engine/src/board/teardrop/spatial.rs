@@ -231,19 +231,19 @@ fn split_entries<T: Copy>(entries: &mut Vec<T>, aabb_of: impl Fn(T) -> Aabb) -> 
 
 /// Single-layer items stay on their own layer tree; multi-layer items share the spanning tree.
 #[derive(Default)]
-pub(super) struct Index {
+pub(in crate::board) struct Index {
     single: BTreeMap<Uuid, Tree>,
     spanning: Tree,
     version: u64,
 }
 
 impl Index {
-    pub(super) fn new() -> Self {
+    pub(in crate::board) fn new() -> Self {
         Self::default()
     }
 
     /// Insert one original or already-approved envelope with its physical layers and local position.
-    pub(super) fn insert(&mut self, contour: &Contour, layers: &[Uuid], position: usize) {
+    pub(in crate::board) fn insert(&mut self, contour: &Contour, layers: &[Uuid], position: usize) {
         if layers.is_empty() {
             return;
         }
@@ -257,7 +257,7 @@ impl Index {
     }
 }
 
-pub(super) enum Hit {
+pub(in crate::board) enum Hit {
     Pending,
     Candidate(usize),
     Done,
@@ -271,7 +271,7 @@ enum Target {
 
 /// Resumable O(1)-step cursor storing only arena node indices and slot offsets.
 /// Mutating the index while a cursor is live invalidates it via the version check.
-pub(super) struct Search {
+pub(in crate::board) struct Search {
     version: u64,
     area: Aabb,
     target: Target,
@@ -280,7 +280,7 @@ pub(super) struct Search {
 }
 
 impl Search {
-    pub(super) fn new(index: &Index, contour: &Contour, layer: Uuid, margin: f64) -> Self {
+    pub(in crate::board) fn new(index: &Index, contour: &Contour, layer: Uuid, margin: f64) -> Self {
         let target = if index.single.contains_key(&layer) { Target::Single(layer) } else { Target::Spanning };
         Self { version: index.version, area: Aabb::from_contour(contour, margin), target, stack: Vec::new(), seeded: false }
     }
@@ -296,7 +296,7 @@ impl Search {
     }
 
     /// Inspect at most one child entry or pop one exhausted node in O(1) time.
-    pub(super) fn next(&mut self, index: &Index) -> Result<Hit, CommandError> {
+    pub(in crate::board) fn next(&mut self, index: &Index) -> Result<Hit, CommandError> {
         if self.version != index.version {
             return Err(CommandError::Unavailable("teardrop clearance index changed during a probe".into()));
         }

@@ -1,0 +1,131 @@
+//! Copper moves need edge and containment decisions, not the DRC ambiguity report.
+//! Enumerate authored edges once and union only closed boundaries that actually meet.
+use super::{BoardView, CommandError, Contour, LayerPurpose, Outline, OutlineEdge, Uuid, courtyard};
+use crate::board::{
+    drawing::Drawing,
+    teardrop::spatial::{Hit, Index, Search},
+};
+use std::collections::BTreeSet;
+
+#[cfg(test)]
+thread_local! { pub(in crate::board) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[derive(Default)]
+pub(in crate::board) struct MoveOutline {
+    outline: Outline,
+    layers: BTreeSet<Uuid>,
+    legacy: Option<Drawing>,
+    drawing: usize,
+    point: usize,
+    index: Index,
+    search: Option<Search>,
+    // Tree payload addresses an edge plus its polygon, independent of drawing layer.
+    indexed: Vec<(usize, usize)>,
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    roots: Vec<Option<usize>>,
+}
+
+impl MoveOutline {
+    pub(in crate::board) fn new(view: BoardView<'_>) -> Self {
+        Self {
+            layers: view.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect(),
+            legacy: view.legacy_outline_drawing(),
+            ..Default::default()
+        }
+    }
+
+    /// At most sixteen edge, search-node, drawing or component decisions per unit.
+    pub(in crate::board) fn step(&mut self, view: BoardView<'_>) -> Result<Option<Outline>, CommandError> {
+        for _ in 0..16 {
+            #[cfg(test)]
+            STEPS.set(STEPS.get() + 1);
+            let drawing = match &view.project().board.drawings {
+                Some(data) => data.items.get(self.drawing),
+                None => self.legacy.as_ref().filter(|_| self.drawing == 0),
+            };
+            let Some(drawing) = drawing else {
+                let next = self.outline.component.len();
+                if next == self.parent.len() {
+                    return Ok(Some(std::mem::take(&mut self.outline)));
+                }
+                let root = self.root(next);
+                let component = *self.roots[root].get_or_insert_with(|| {
+                    self.outline.component_count += 1;
+                    self.outline.component_count - 1
+                });
+                self.outline.component.push(component);
+                continue;
+            };
+            if !self.layers.contains(&drawing.layer) {
+                self.drawing += 1;
+                continue;
+            }
+            self.outline.drawn = true;
+            if self.point == 0 && self.search.is_none() && drawing.closed {
+                self.parent.push(self.parent.len());
+                self.size.push(1);
+                self.roots.push(None);
+                self.outline.polygons.push(Vec::with_capacity(drawing.points.len()));
+                self.outline.drawings.push(drawing.id);
+            }
+            let Some(&start) = drawing.points.get(self.point) else {
+                self.drawing += 1;
+                self.point = 0;
+                continue;
+            };
+            let end = drawing.points[(self.point + 1) % drawing.points.len()];
+            if !drawing.closed {
+                if self.point + 1 < drawing.points.len() {
+                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: false, start, end });
+                }
+                self.point += 1;
+                continue;
+            }
+            let shape = Contour::capsule(start, end, 0.);
+            let Some(search) = &mut self.search else {
+                self.search = Some(Search::new(&self.index, &shape, Uuid::nil(), 0.));
+                continue;
+            };
+            let polygon = self.parent.len() - 1;
+            match search.next(&self.index)? {
+                Hit::Pending => (),
+                Hit::Candidate(i) => {
+                    let (edge, other) = self.indexed[i];
+                    let edge = &self.outline.edges[edge];
+                    if other != polygon && courtyard::segments_meet(start, end, edge.start, edge.end) {
+                        self.join(polygon, other);
+                    }
+                }
+                Hit::Done => {
+                    self.search = None;
+                    self.outline.polygons[polygon].push(start);
+                    self.index.insert(&shape, &[Uuid::nil()], self.indexed.len());
+                    self.indexed.push((self.outline.edges.len(), polygon));
+                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: true, start, end });
+                    self.point += 1;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn root(&self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            i = self.parent[i];
+        }
+        i
+    }
+
+    /// Union by size keeps the uncompressed lookup depth logarithmic even for a chain of touches.
+    fn join(&mut self, left: usize, right: usize) {
+        let (mut a, mut b) = (self.root(left), self.root(right));
+        if a != b {
+            if self.size[a] < self.size[b] {
+                std::mem::swap(&mut a, &mut b);
+            }
+            self.parent[b] = a;
+            self.size[a] += self.size[b];
+        }
+    }
+}

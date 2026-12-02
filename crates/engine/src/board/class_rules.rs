@@ -245,6 +245,9 @@ pub(crate) struct NetRules {
     clearances: BTreeMap<usize, i64>,
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static VIA_TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl NetRules {
     /// Unclassified snapshots skip graph/policy construction. Accepted physical membership
     /// remains authoritative while pending schematic changes retain their current class intent.
@@ -279,7 +282,11 @@ impl NetRules {
         }
         let intent = project.board_intent_memberships();
         for address in assigned {
-            if project.via_net_state(address) == "active"
+            #[cfg(test)]
+            VIA_TARGETS.set(VIA_TARGETS.get() + 1);
+            // The projection contains only active identities with a resolved primary.
+            if address.project == project.id
+                && address.scope == project.net_scope()
                 && let Some(member) = intent.ids.get(&address.net)
             {
                 by_membership.entry(*member).or_default().insert(address.net);

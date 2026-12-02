@@ -51,7 +51,12 @@ outline using the same rules as an addition. The native worker builds a
 private per-layer and spanning spatial index in batches. Each taper queries
 the base copper and previously approved tapers, in intent ID order, without
 rescanning the entire list of earlier tapers. Crowded queries can yield
-between groups of spatial visits and clearance decisions. If a surviving taper
+between groups of spatial visits and clearance decisions. The worker collects
+local via net assignments in batches and resolves each distinct target once for
+rule setup. To prepare outline containment, it indexes closed path edges and
+groups paths whose edges actually meet; open paths contribute clearance edges
+but do not change containment. Outline setup can yield during an edge search.
+If a surviving taper
 fails, the edit is refused with the intent, obstacle and rule. Publication
 adopts the checked candidate only if its source snapshot still matches.
 Canceling before publication discards both the candidate copper and any pruned

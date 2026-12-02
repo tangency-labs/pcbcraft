@@ -670,6 +670,7 @@ impl BoardView<'_> {
 /// cut-out is board again, as for the 3D board substrate. Each multi-polygon component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
+#[derive(Default)]
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
@@ -1018,6 +1019,10 @@ pub(crate) mod contour_tests;
 pub(crate) mod short_tests;
 
 mod courtyard;
+mod move_outline;
+pub(super) use move_outline::MoveOutline;
+#[cfg(test)]
+pub(super) use move_outline::STEPS as MOVE_OUTLINE_STEPS;
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};

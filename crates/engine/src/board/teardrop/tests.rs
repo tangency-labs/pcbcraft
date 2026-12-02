@@ -1728,6 +1728,137 @@ mod regeneration {
         assert_eq!(session.snapshot().unwrap().board.setup.as_ref().unwrap().stackup().layer_groups.len(), GROUPS);
     }
 
+    /// The move topology matches the authoring oracle for touching polygons, a nested cutout and an open edge.
+    #[test]
+    fn move_outline_matches_authoring_for_touching_contours() {
+        use crate::board::{drc::MoveOutline, geometry::Contour};
+        use std::sync::Arc;
+        let (session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let drawings = &mut Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let template = drawings[0].clone();
+        drawings.clear();
+        for (i, (x, y, w, h)) in [(0, 0, 100, 100), (100, 10, 50, 50), (130, 30, 50, 50), (10, 10, 30, 30)].into_iter().enumerate() {
+            drawings.push(crate::board::drawing::Drawing {
+                id: Uuid::from_u128(50 + i as u128),
+                points: vec![point(x, y), point(x + w, y), point(x + w, y + h), point(x, y + h)],
+                ..template.clone()
+            });
+        }
+        drawings.push(crate::board::drawing::Drawing {
+            id: Uuid::from_u128(55),
+            points: vec![point(40, 75), point(70, 75)],
+            closed: false,
+            ..template
+        });
+        let board = project.board_view(intent.board).unwrap();
+        let expected = board.outline_edges();
+        let mut build = MoveOutline::new(board);
+        let actual = (0..4096).find_map(|_| build.step(board).unwrap()).unwrap();
+        for (x, y, on_board) in [(5, 5, true), (25, 25, false), (140, 40, true), (170, 75, true), (50, 75, true), (190, 75, false)] {
+            let shape = Contour::capsule(point(x, y), point(x, y), 0.);
+            assert_eq!(actual.contains(&shape), on_board);
+            assert_eq!(actual.contains(&shape), expected.contains(&shape));
+            assert_eq!(actual.blocking_edge(&shape, !on_board), expected.blocking_edge(&shape, !on_board));
+        }
+    }
+
+    /// Cancel a native move during each setup pass, then complete it and restore the exact original bytes.
+    #[test]
+    fn moved_via_steps_outline_topology_and_duplicate_assignments() {
+        use crate::board::{class_rules::VIA_TARGETS, drc::MOVE_OUTLINE_STEPS, track::preparation::VIA_RULE_VISITS};
+        use crate::nets::{Retirement, State};
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let source = session.project().unwrap();
+        let nets = source.inspect_net_registry().unwrap();
+        let (mut project, address) = source.with_via_target(&json!({"kind":"derived","anchor":nets["nets"][0]["anchor"]})).unwrap();
+        let retired =
+            State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let template = registry.record(address.net).unwrap().clone();
+        for i in 0..999u32 {
+            registry.records.push(crate::nets::Record {
+                id: Uuid::from_u128(10_000 + u128::from(i)),
+                generated_number: Some(10_000 + i),
+                state: retired.clone(),
+                ..template.clone()
+            });
+        }
+        registry.records.sort_by_key(|record| record.id);
+        assert!(registry.records.binary_search_by_key(&address.net, |r| r.id).unwrap() >= 999);
+        let board = Arc::make_mut(&mut project.board);
+        let items = &mut board.drawings.as_mut().unwrap().items;
+        let outer = items[0].clone();
+        assert_eq!(items.len(), 1);
+        for i in 0..511i64 {
+            let x = (i % 32) * 500_000;
+            let y = (i / 32) * 500_000;
+            items.push(crate::board::drawing::Drawing {
+                id: Uuid::from_u128(20_000 + i as u128),
+                points: vec![point(x, y), point(x + 100_000, y), point(x + 100_000, y + 100_000), point(x, y + 100_000)],
+                ..outer.clone()
+            });
+        }
+        items.sort_by_key(|item| item.id);
+        let template = board.vias[0].clone();
+        for i in 0..1_000i64 {
+            board.vias.push(crate::board::track::Via {
+                id: Uuid::from_u128(30_000 + i as u128),
+                at: point(50_000_000 + (i % 32) * 2_000_000, (i / 32) * 2_000_000),
+                net_assignment: Some(address),
+                ..template.clone()
+            });
+        }
+        board.vias.sort_by_key(|via| via.id);
+        session.open_snapshot(Arc::new(project));
+        let before = session.snapshot().unwrap();
+        let bytes = encode_documents(before.clone()).unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        for attempt in 0..3 {
+            let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+            let (mut via_total, mut outline_total) = (0, 0);
+            VIA_RULE_VISITS.set(0);
+            VIA_TARGETS.set(0);
+            MOVE_OUTLINE_STEPS.set(0);
+            for _ in 0..250_000 {
+                let budget = match job.progress().stage {
+                    "Validating route" | "Regenerating teardrops" => 1,
+                    _ => 2048,
+                };
+                let done = job.step(budget);
+                let vias = VIA_RULE_VISITS.replace(0);
+                let outline = MOVE_OUTLINE_STEPS.replace(0);
+                assert!(vias <= 1 && outline <= 16);
+                via_total += vias;
+                outline_total += outline;
+                if done || (attempt == 0 && via_total == 500) || (attempt == 1 && outline_total >= 1024) {
+                    break;
+                }
+            }
+            if attempt == 2 {
+                assert_eq!(via_total, 1001);
+                assert_eq!(VIA_TARGETS.get(), 1, "one rule projection for the shared target");
+                assert!(outline_total > 2048);
+                session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+            } else {
+                assert!(if attempt == 0 { via_total == 500 && outline_total == 0 } else { outline_total >= 1024 });
+                assert!(job.take_result().unwrap().is_none());
+                drop(job);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!(session.revision(), revision);
+                assert_eq!((session.undo.len(), session.redo.len()), history);
+            }
+        }
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    }
+
     /// A native move yields inside keepout validation even at the board-wide vertex limit.
     #[test]
     fn moved_via_steps_maximum_keepouts_before_publish() {

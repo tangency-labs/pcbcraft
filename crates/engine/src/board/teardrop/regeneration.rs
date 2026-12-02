@@ -7,8 +7,14 @@ use super::{
 };
 use crate::{
     CommandError, Project,
-    board::{class_rules::NetRules, clearance::BoardGeometry, drc::Outline, geometry::Contour, view::BoardView, work::Source},
-    nets::NetAddress,
+    board::{
+        class_rules::NetRules,
+        clearance::BoardGeometry,
+        drc::{MoveOutline, Outline},
+        geometry::Contour,
+        view::BoardView,
+        work::Source,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,7 +68,7 @@ pub(in crate::board) struct Regeneration {
     kept: Vec<Record>,
     indexed: usize,
     index: Index,
-    assigned: Vec<NetAddress>,
+    building_outline: Option<Box<MoveOutline>>,
     rules: Option<NetRules>,
     outline: Option<Outline>,
     clearance: i64,
@@ -72,10 +78,10 @@ pub(in crate::board) struct Regeneration {
 
 impl Regeneration {
     /// Start without walking the board: derive intent and insert base envelopes in separate units.
-    pub(in crate::board) fn new(project: Project, source: Source, geometry: Arc<BoardGeometry>) -> Self {
+    pub(in crate::board) fn new(project: Project, source: Source, geometry: Arc<BoardGeometry>, rules: Option<NetRules>) -> Self {
         let records = project.board.teardrops.len();
         let capacity = records.min(edit::MAX_INTENTS);
-        let clearance = source.effective.values.clearance_nm;
+        let clearance = rules.as_ref().map_or(source.effective.values.clearance_nm, NetRules::max_clearance);
         Self {
             project,
             source,
@@ -87,8 +93,8 @@ impl Regeneration {
             kept: Vec::with_capacity(capacity),
             indexed: 0,
             index: Index::new(),
-            assigned: Vec::new(),
-            rules: None,
+            building_outline: None,
+            rules,
             outline: None,
             clearance,
             check_next: 0,
@@ -164,21 +170,15 @@ impl Regeneration {
         }
         if let Some(item) = self.geometry.items.get(self.indexed) {
             self.index.insert(&item.contour, &item.layers, self.indexed);
-            let via_offset = self.geometry.lands.len() + board.tracks().len();
-            if let Some(address) = self.indexed.checked_sub(via_offset).and_then(|i| board.vias().get(i)).and_then(|via| via.net_assignment) {
-                self.assigned.push(address);
-            }
             self.indexed += 1;
             #[cfg(test)]
             WORK.with_borrow_mut(|work| work.indexed += 1);
             return Ok(false);
         }
         let Some(outline) = self.outline.as_ref() else {
-            self.rules = NetRules::with_via_assignments(board, self.source.effective.clone(), self.assigned.drain(..))?;
-            if let Some(rules) = &self.rules {
-                self.clearance = rules.max_clearance();
-            }
-            let outline = board.outline_edges();
+            let builder = self.building_outline.get_or_insert_with(|| Box::new(MoveOutline::new(board)));
+            let Some(outline) = builder.step(board)? else { return Ok(false) };
+            self.building_outline = None;
             if outline.polygons.is_empty() {
                 return Err(CommandError::Unavailable("teardrops require a closed Board Outline".into()));
             }

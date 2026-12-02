@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod command;
 pub mod edit;
 mod regeneration;
-mod spatial;
+pub(super) mod spatial;
 pub use command::EDIT_TEARDROPS;
 pub(crate) use command::{Batch, schema};
 

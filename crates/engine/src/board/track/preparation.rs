@@ -123,6 +123,9 @@ impl PreparedCopperEdit {
 
 const PHASE_DONE: u8 = 7;
 
+#[cfg(test)]
+thread_local! { pub(in crate::board) static VIA_RULE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 struct PendingRegeneration {
     state: teardrop::Regeneration,
     highest: u64,
@@ -169,6 +172,8 @@ pub struct CopperEditJob {
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
     regeneration: Option<PendingRegeneration>,
+    via_next: usize,
+    assigned: BTreeMap<Uuid, crate::nets::NetAddress>,
     finalize: Option<PendingFinalize>,
     drag: Option<crate::board::route::Search>,
     displacements: Option<replacements::Changes>,
@@ -317,6 +322,8 @@ impl Session {
             result: None,
             class_islands: None,
             regeneration: None,
+            via_next: 0,
+            assigned: BTreeMap::new(),
             finalize: None,
             drag: None,
             displacements: None,
@@ -522,9 +529,10 @@ impl CopperEditJob {
         &self,
         view: BoardView<'_>,
         geometry: &BoardGeometry,
+        rules: Option<&NetRules>,
         defer_short: bool,
     ) -> Result<(Option<Context>, Option<CommandError>), CommandError> {
-        let context = NetRules::new(view, self.context.source.effective.clone())?.map(|rules| rules.capture(view, geometry)).transpose()?;
+        let context = rules.map(|rules| rules.capture(view, geometry)).transpose()?;
         let mut deferred = None;
         if let Some(context) = &context {
             for item in &geometry.items {
@@ -783,6 +791,26 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
+                // A via address is scoped to the project, not to a particular candidate track.
+                // Enumerate local identities once in cancellable batches before resolving policy.
+                if let Some(project) = &self.candidate
+                    && !project.board.teardrops.is_empty()
+                    && self.via_next < project.board.vias.len()
+                {
+                    let end = self.via_next.saturating_add(budget).min(project.board.vias.len());
+                    for via in &project.board.vias[self.via_next..end] {
+                        #[cfg(test)]
+                        VIA_RULE_VISITS.set(VIA_RULE_VISITS.get() + 1);
+                        if let Some(address) = via.net_assignment
+                            && address.project == project.id
+                            && address.scope == project.net_scope()
+                        {
+                            self.assigned.insert(address.net, address);
+                        }
+                    }
+                    self.via_next = end;
+                    return Ok(false);
+                }
                 if let Some(lands) = &self.lands
                     && self.class_islands.is_some()
                     && !self.builder.as_mut().is_some_and(|builder| builder.step_pads(lands.len(), budget))
@@ -808,7 +836,8 @@ impl CopperEditJob {
                     if view.teardrops().is_empty() {
                         let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
                         let deferred;
-                        (class_rules, deferred) = self.candidate_class_rules(view, &geometry, defer_short)?;
+                        let rules = NetRules::new(view, source.effective.clone())?;
+                        (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
                         if let Some(error) = deferred {
                             self.deferred_short.get_or_insert(error);
                         }
@@ -827,13 +856,10 @@ impl CopperEditJob {
                         )?;
                         let view = next.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                         let geometry = Arc::new(BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged));
-                        if self.check_route_vias
-                            || self.replacement_origins.is_some()
-                            || next.has_dimensional_net_classes()
-                            || view.vias().iter().any(|via| via.net_assignment.is_some())
-                        {
+                        let rules = NetRules::with_via_assignments(view, source.effective.clone(), self.assigned.values().copied())?;
+                        if self.check_route_vias || self.replacement_origins.is_some() || rules.is_some() {
                             let deferred;
-                            (class_rules, deferred) = self.candidate_class_rules(view, &geometry, defer_short)?;
+                            (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
                             if let Some(error) = deferred {
                                 self.deferred_short.get_or_insert(error);
                             }
@@ -842,8 +868,11 @@ impl CopperEditJob {
                         if self.replacement_origins.is_some() {
                             self.replacement_geometry = Some(geometry.clone());
                         }
-                        self.regeneration =
-                            Some(PendingRegeneration { state: teardrop::Regeneration::new(next, source.clone(), geometry), highest, class_rules });
+                        self.regeneration = Some(PendingRegeneration {
+                            state: teardrop::Regeneration::new(next, source.clone(), geometry, rules),
+                            highest,
+                            class_rules,
+                        });
                         self.phase = if self.replacement_origins.is_some() { 4 } else { 5 };
                         self.work = 0;
                         return Ok(false);
