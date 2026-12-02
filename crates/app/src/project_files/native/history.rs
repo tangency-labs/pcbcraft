@@ -40,9 +40,10 @@ impl Job {
                 return Ok(());
             }
             if let Ok(store) = &store
+                && let Some(published) = self.saved.published_archive.as_deref()
                 && self.old.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
             {
-                let _ = store.archive_backup(&self.old.path, &self.old.bytes, &self.saved.bytes);
+                let _ = store.archive_backup(&self.old.path, published, &self.old.bytes, &self.saved.bytes);
             }
             Previous::Archive(&self.old.bytes)
         } else {
@@ -103,13 +104,16 @@ pub(in crate::project_files) fn save_and_report(
 
 /// Deliver the save without consulting history, including when the receiver has closed.
 fn report(
-    result: Result<Outcome, String>,
+    mut result: Result<Outcome, String>,
     previous: Option<(Arc<Project>, Target)>,
     send: mpsc::Sender<Result<Outcome, String>>,
     notify: impl FnOnce(),
     enqueue: impl FnOnce(Job),
 ) {
     let job = Job::after_save(previous, &result);
+    if let Ok(Outcome::Saved(saved, _)) = &mut result {
+        saved.target.published_archive = None;
+    }
     let _ = send.send(result);
     notify();
     if let Some(job) = job {

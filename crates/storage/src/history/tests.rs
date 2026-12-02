@@ -216,15 +216,16 @@ fn refuses_unowned_or_changed_backup() {
     let backup = dir.path().join("design.pc.bak");
     fs::write(&archive, b"second").unwrap();
     fs::write(&backup, b"unrelated data").unwrap();
+    let published = File::open(&archive).unwrap();
     let refusal = "Local history will not replace an unowned archive backup.";
-    assert_eq!(store.archive_backup(&archive, b"first", b"second").unwrap_err(), refusal);
+    assert_eq!(store.archive_backup(&archive, &published, b"first", b"second").unwrap_err(), refusal);
     assert_eq!(fs::read(&backup).unwrap(), b"unrelated data");
 
     fs::remove_file(&backup).unwrap();
-    store.archive_backup(&archive, b"first", b"second").unwrap();
+    store.archive_backup(&archive, &published, b"first", b"second").unwrap();
     fs::write(&backup, b"user replacement").unwrap();
     fs::write(&archive, b"third").unwrap();
-    assert_eq!(store.archive_backup(&archive, b"second", b"third").unwrap_err(), refusal);
+    assert_eq!(store.archive_backup(&archive, &published, b"second", b"third").unwrap_err(), refusal);
     assert_eq!(fs::read(&backup).unwrap(), b"user replacement");
 }
 
@@ -235,10 +236,10 @@ fn rotates_owned_archive_backup() {
     let archive = dir.path().join("design.pc");
     let backup = dir.path().join("design.pc.bak");
     fs::write(&archive, b"second").unwrap();
-    archive_test_store(dir.path()).archive_backup(&archive, b"first", b"second").unwrap();
+    archive_test_store(dir.path()).archive_backup(&archive, &File::open(&archive).unwrap(), b"first", b"second").unwrap();
     assert_eq!(fs::read(&backup).unwrap(), b"first");
     fs::write(&archive, b"third").unwrap();
-    archive_test_store(dir.path()).archive_backup(&archive, b"second", b"third").unwrap();
+    archive_test_store(dir.path()).archive_backup(&archive, &File::open(&archive).unwrap(), b"second", b"third").unwrap();
     assert_eq!(fs::read(&backup).unwrap(), b"second");
     assert_eq!(fs::read(&archive).unwrap(), b"third");
 }
@@ -250,8 +251,9 @@ fn late_archive_backup_does_not_replace_a_newer_one() {
     let archive = dir.path().join("design.pc");
     fs::write(&archive, b"third").unwrap();
     let store = archive_test_store(dir.path());
-    store.archive_backup(&archive, b"second", b"third").unwrap();
-    store.archive_backup(&archive, b"first", b"second").unwrap();
+    let published = File::open(&archive).unwrap();
+    store.archive_backup(&archive, &published, b"second", b"third").unwrap();
+    store.archive_backup(&archive, &published, b"first", b"second").unwrap();
     assert_eq!(fs::read(dir.path().join("design.pc.bak")).unwrap(), b"second");
     assert_eq!(fs::read(archive).unwrap(), b"third");
 }

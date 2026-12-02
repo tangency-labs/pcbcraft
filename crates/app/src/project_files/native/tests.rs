@@ -340,7 +340,7 @@ fn windows_archive_save_lock_is_created_hidden() {
     const HIDDEN: u32 = 0x2;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("board.pc");
-    publish(&archive, None, &encode_packed(decode(TWO_RESISTORS).unwrap()).unwrap(), &mut |_| Ok(())).unwrap();
+    drop(publish(&archive, None, &encode_packed(decode(TWO_RESISTORS).unwrap()).unwrap(), &mut |_| Ok(())).unwrap());
     let attributes = fs::metadata(dir.path().join(".board.pc.pcbcraft-lock")).unwrap().file_attributes();
     assert_ne!(attributes & HIDDEN, 0, "lock attributes {attributes:#x}");
     assert!(load(&archive).is_ok());

@@ -29,6 +29,8 @@ pub(super) struct Target {
     added_manifest: bool,
     deflated: bool,
     archive_cleanup: Option<Result<PathBuf, String>>,
+    // Only carried from a replacement to its history job; never retained by the editor.
+    published_archive: Option<Arc<File>>,
 }
 
 impl Target {
@@ -144,6 +146,7 @@ pub(super) fn load(path: &Path) -> Result<Saved, String> {
             added_manifest: false,
             deflated: packed.deflated,
             archive_cleanup: None,
+            published_archive: None,
         },
     }
     .prepare_open()
@@ -168,6 +171,7 @@ fn load_folder(root: &Path) -> Result<Saved, String> {
             added_manifest: false,
             deflated: false,
             archive_cleanup: None,
+            published_archive: None,
         },
     }
     .prepare_open()
@@ -249,6 +253,7 @@ fn save_new_with(
         added_manifest: false,
         deflated: archive_source.is_some(),
         archive_cleanup: None,
+        published_archive: None,
     };
     let snapshot = folder::layout::prepare(snapshot, (target.encoding == Encoding::Json).then_some(target.path.as_path()), None)?;
     let documents = working_documents(&snapshot, previous.map(|(old, _)| old), previous.and_then(|(_, target)| target.documents.as_deref()))?;
@@ -257,7 +262,7 @@ fn save_new_with(
         if archive_source.is_some() && decode_packed(&target.bytes)?.documents != documents {
             return Err("The archive did not reproduce the saved project documents.".into());
         }
-        publish(&target.path, None, &target.bytes, &mut |_| Ok(()))?;
+        drop(publish(&target.path, None, &target.bytes, &mut |_| Ok(()))?);
     } else {
         folder::save(&target.path, None, &documents, &mut |_| Ok(()))?;
     }
@@ -350,7 +355,7 @@ fn save_target(
             target.documents = Some(Arc::new(documents));
             Arc::from(bytes)
         };
-        publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, checkpoint)?;
+        target.published_archive = publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, checkpoint)?.map(Arc::new);
         target.added_manifest = target.needs_manifest;
         target.needs_manifest = false;
         target.needs_upgrade = false;
@@ -404,7 +409,12 @@ fn lock_archive(path: &Path) -> Result<File, String> {
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,
 /// then atomically publish. Preserve Unix permissions on replacement and leave an unchanged
 /// file untouched. Tests can stop immediately before or after the atomic publication.
-fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+fn publish(
+    path: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<Option<File>, String> {
     let verify = || {
         if existing(path)?.as_deref() != expected {
             let message = if expected.is_some() {
@@ -417,7 +427,7 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], checkpoint: &mut 
         Ok(())
     };
     if expected == Some(bytes) {
-        return verify();
+        return verify().map(|()| None);
     }
     let parent = path.parent().ok_or("Project file has no parent directory")?;
     let _lock = lock_archive(path)?;
@@ -440,14 +450,14 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], checkpoint: &mut 
     verify()?;
     #[cfg(test)]
     checkpoint("verified")?;
-    if expected.is_some() {
-        staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?;
+    let published = if expected.is_some() {
+        staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?
     } else {
-        staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?;
-    }
+        staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?
+    };
     #[cfg(test)]
     checkpoint("published")?;
-    Ok(())
+    Ok(Some(published))
 }
 
 pub(super) mod history;

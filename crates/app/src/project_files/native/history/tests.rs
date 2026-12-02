@@ -81,6 +81,44 @@ fn queued_history_writes_only_to_the_injected_store() {
     assert_eq!(storage::open(&path).unwrap().name, "Second version");
 }
 
+/// A delayed job from the first B must not rotate the backup for the second, byte-identical B.
+#[test]
+fn delayed_job_preserves_backup_when_archive_bytes_recur() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("design.pc");
+    let backup = dir.path().join("design.pc.bak");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"A"})).unwrap();
+    let first = saved(super::super::save_new(session.snapshot().unwrap(), None, SaveFormat::Archive, path.clone()));
+    let project_id = first.0.id().to_string();
+    let store = || Store::new(dir.path(), &project_id, Retention::new(20, 30).unwrap());
+    let replace = |snapshot, previous| {
+        let result = super::super::save(snapshot, Some(&previous), None);
+        let (send, receive) = mpsc::channel();
+        let mut queued = None;
+        report(result, Some(previous), send, || {}, |job| queued = Some(job));
+        let current = saved(receive.try_recv().unwrap());
+        assert!(current.1.published_archive.is_none());
+        (current, queued.unwrap())
+    };
+    session.apply("project.rename", &json!({"name":"B"})).unwrap();
+    let (second, late) = replace(session.snapshot().unwrap(), first);
+    let b = second.0.clone();
+    let b_bytes = fs::read(&path).unwrap();
+    session.apply("project.rename", &json!({"name":"C"})).unwrap();
+    let (third, to_c) = replace(session.snapshot().unwrap(), second);
+    let c_bytes = fs::read(&path).unwrap();
+    to_c.record(store()).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b_bytes);
+    let (_, back_to_b) = replace(b, third);
+    assert_eq!(fs::read(&path).unwrap(), b_bytes);
+    back_to_b.record(store()).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), c_bytes);
+    late.record(store()).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), c_bytes);
+    assert_eq!(fs::read(path).unwrap(), b_bytes);
+}
+
 /// Three native saves can restore the first byte-for-byte in either format. A fourth save
 /// succeeds at a full two-entry cap, evicts the oldest, and leaves the current project intact.
 #[test]

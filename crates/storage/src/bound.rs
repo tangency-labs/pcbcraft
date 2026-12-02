@@ -326,6 +326,26 @@ impl Directory {
     }
 }
 
+/// Compare live handles rather than paths or timestamps. Holding the published file open keeps
+/// its identifier from being recycled while a delayed backup still refers to it.
+#[cfg(unix)]
+pub(super) fn same_open_file(first: &File, second: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (first.metadata()?, second.metadata()?);
+    Ok(a.ino() != 0 && a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(windows)]
+pub(super) fn same_open_file(first: &File, second: &File) -> io::Result<bool> {
+    let a = windows_identity(first)?;
+    Ok(a.1 != 0 && a == windows_identity(second)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn same_open_file(_: &File, _: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Only one portable leaf is accepted by handle-relative operations, never traversal or a prefix.
 fn component(name: &str) -> io::Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
