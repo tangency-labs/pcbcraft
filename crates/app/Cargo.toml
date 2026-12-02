@@ -51,7 +51,8 @@ image = { version = "=0.25.10", default-features = false, features = ["hdr", "pn
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
-solidcore-record = { workspace = true }
+# The viewport uses the Vec3 type from its own SolidCraft revision.
+solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
 craft-agents = { path = "../craft-agents" }
 # Model endpoints in the Assistant, as SolidCraft's agent chat does: HTTPS with rustls and the
 # operating system's certificates, and API keys in the system keychain (Keychain on macOS,

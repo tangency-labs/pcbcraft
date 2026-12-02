@@ -224,7 +224,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -630,6 +630,18 @@ dependencies = [
  "rustix 1.1.6",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "cavalier_contours"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85e06038a969c5e4d93565f12b044814d3b1a48d50c4ef868d588e79956fea51"
+dependencies = [
+ "ahash",
+ "num-traits",
+ "smallvec",
+ "static_aabb2d_index",
 ]
 
 [[package]]
@@ -1262,7 +1274,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2297,7 +2309,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png 0.18.1",
  "thiserror 2.0.21",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2881,7 +2893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2961,7 +2973,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "solidcore-record",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-geom",
  "solidcraft-gpu",
  "solidcraft-render",
@@ -3037,16 +3049,17 @@ dependencies = [
 name = "pcbcraft-geometry"
 version = "0.1.0"
 dependencies = [
+ "cavalier_contours",
  "log",
  "pcbcraft-units",
  "serde",
  "serde_json",
- "solidcore",
- "solidcore-convert",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
  "solidcore-ops",
- "solidcore-record",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
  "solidcore-step",
- "solidcore-tess",
+ "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
  "spade",
 ]
 
@@ -3676,7 +3689,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3733,7 +3746,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4165,23 +4178,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+dependencies = [
+ "serde",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcore-convert"
 version = "0.1.0"
 source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
 dependencies = [
- "solidcore",
- "solidcore-record",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+]
+
+[[package]]
+name = "solidcore-convert"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+dependencies = [
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
 ]
 
 [[package]]
 name = "solidcore-ops"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
 dependencies = [
  "serde",
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
 ]
 
 [[package]]
@@ -4195,14 +4227,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-record"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcore-step"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
 dependencies = [
- "solidcore",
- "solidcore-convert",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
  "solidcore-ops",
- "solidcore-record",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
 ]
 
 [[package]]
@@ -4212,9 +4254,23 @@ source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed
 dependencies = [
  "rayon",
  "serde",
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-tess"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09#f8c2d0d9db0c64e53e885526fed3247143da1c09"
+dependencies = [
+ "rayon",
+ "serde",
+ "solidcore 1.0.1 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-convert 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=f8c2d0d9db0c64e53e885526fed3247143da1c09)",
  "spade",
  "thiserror 2.0.21",
 ]
@@ -4230,8 +4286,8 @@ version = "0.50.0"
 source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8#de3c68956eebed3aa0ac0ba26e91492fa6adaea8"
 dependencies = [
  "serde",
- "solidcore-record",
- "solidcore-tess",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "thiserror 2.0.21",
 ]
 
@@ -4244,7 +4300,7 @@ dependencies = [
  "pollster 0.4.0",
  "robust",
  "serde",
- "solidcore-record",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
  "solidcraft-geom",
  "solidcraft-render",
@@ -4297,7 +4353,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "solidcore-record",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
  "solidcraft-geom",
  "solidcraft-viewport",
@@ -4368,8 +4424,8 @@ source = "git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed
 dependencies = [
  "image",
  "serde",
- "solidcore-record",
- "solidcore-tess",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
 ]
 
@@ -4393,8 +4449,8 @@ dependencies = [
  "log",
  "pollster 0.4.0",
  "serde",
- "solidcore-record",
- "solidcore-tess",
+ "solidcore-record 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
+ "solidcore-tess 0.1.0 (git+https://github.com/tangency-labs/solidcraft.git?rev=de3c68956eebed3aa0ac0ba26e91492fa6adaea8)",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",
@@ -4427,6 +4483,15 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "static_aabb2d_index"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a753368e4dd146a347d0ea692f0f8a37df18df7eee5659d36dd75eb287c6454"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "static_assertions"
@@ -4528,7 +4593,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4805,7 +4870,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5448,7 +5513,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

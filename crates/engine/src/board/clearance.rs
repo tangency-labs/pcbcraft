@@ -4,7 +4,7 @@ use super::{
     arc::geometry::ArcGeometry,
     geometry::Contour,
     pair_index::{PairStep, PairWalk},
-    track::{Land, islands, lands, with_pad_contacts},
+    track::{Copper, Land, Via, islands, lands, with_pad_contacts},
     view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -298,7 +298,10 @@ impl ClearanceQuery {
             revision: self.authority.revision,
             effective: self.authority.rules.clone(),
         };
-        Self::from_geometry(&source, Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), index: OnceLock::new() }))
+        Self::from_geometry(
+            &source,
+            Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), fill_unknown_nodes: Vec::new(), index: OnceLock::new() }),
+        )
     }
 
     /// Share immutable inputs with a topology continuation without retaining the
@@ -508,6 +511,7 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    fill_unknown_nodes: Vec<bool>,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -544,12 +548,26 @@ impl BoardGeometry {
         if view.arc_tracks().is_empty() {
             return Ok(Self::new(view));
         }
+        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Return shared clearance contours plus their original routed islands for fill to merge.
+    /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
+    pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = lands(view);
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let (copper, members) = super::track::islands_with_arc_geoms(items, &arcs);
+        let (copper, members) =
+            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
         let merged = with_pad_contacts(&lands, &copper, members.clone());
-        Ok(Self::project_contacts(view, lands, copper, members, merged, arcs))
+        let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        Ok((geometry, copper, members))
+    }
+
+    /// Keep single-net inheritance conservative in fill on arc boards when a group has a stale via.
+    /// Pad intent and competing net-class requirements still remain visible.
+    pub(super) fn fill_intended_nets(&self, node: usize) -> &[usize] {
+        if self.fill_unknown_nodes.get(node) == Some(&true) { &[] } else { &self.items[node].intended_nets }
     }
 
     /// Complete contour/membership projection from already evaluated legacy copper islands.
@@ -578,21 +596,31 @@ impl BoardGeometry {
         merged: Vec<Vec<usize>>,
         arcs: Vec<ArcGeometry>,
     ) -> Self {
+        Self::project_contact_refs(view, lands, &copper, &members, merged, arcs)
+    }
+
+    /// Project source contacts without transferring the routed roots needed by zone fill.
+    fn project_contact_refs(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: &Copper,
+        members: &[Vec<usize>],
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
         let project = view.project();
         let intent = project.board_intent_memberships();
         let tracks = view.tracks();
         let vias = view.vias();
-        let arc_start = lands.len() + tracks.len() + vias.len();
+        let via_start = lands.len() + tracks.len();
+        let arc_start = via_start + vias.len();
         let arc_tracks = &view.arc_tracks()[..arcs.len()];
         let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks };
         let intrinsic = super::via_nets::node_membership_with_arcs(project, copper_items, &intent);
         let names: Vec<Option<String>> = members
             .iter()
             .map(|nodes| {
-                let unresolved = nodes
-                    .iter()
-                    .filter_map(|n| n.checked_sub(lands.len() + view.tracks().len()).and_then(|i| view.vias().get(i)))
-                    .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
+                let unresolved = has_unresolved_via(project, nodes, vias, via_start);
                 let nets: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
                 if unresolved || nets.len() != 1 {
                     return None;
@@ -602,10 +630,18 @@ impl BoardGeometry {
             .collect();
         let members = merged;
         let mut node_nets = vec![Vec::new(); intrinsic.len()];
+        let mut fill_unknown_nodes = Vec::new();
         for nodes in &members {
             let nets: Vec<_> = nodes.iter().filter_map(|node| intrinsic.get(*node).copied().flatten()).collect::<BTreeSet<_>>().into_iter().collect();
+            let fill_unknown = !arcs.is_empty() && nets.len() == 1 && has_unresolved_via(project, nodes, vias, via_start);
+            if fill_unknown && fill_unknown_nodes.is_empty() {
+                fill_unknown_nodes.resize(intrinsic.len(), false);
+            }
             for &node in nodes {
                 node_nets[node] = nets.clone();
+                if fill_unknown && (node >= lands.len() || intrinsic[node].is_none()) {
+                    fill_unknown_nodes[node] = true;
+                }
             }
         }
         let mut items = Vec::new();
@@ -687,7 +723,7 @@ impl BoardGeometry {
                 }
             }
         }
-        Self { items, lands, members, index: OnceLock::new() }
+        Self { items, lands, members, fill_unknown_nodes, index: OnceLock::new() }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.
@@ -784,6 +820,14 @@ impl BoardGeometry {
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }
         })
     }
+}
+
+/// Only the via index range can carry a stale authored via assignment.
+fn has_unresolved_via(project: &Project, nodes: &[usize], vias: &[Via], via_start: usize) -> bool {
+    nodes
+        .iter()
+        .filter_map(|node| node.checked_sub(via_start).and_then(|index| vias.get(index)))
+        .any(|via| via.net_assignment.is_some_and(|address| project.via_net_state(address) != "active"))
 }
 
 impl Decision {
