@@ -193,8 +193,8 @@ fn pairing_is_case_sensitive_and_ignores_direction_differences() {
     assert_eq!(report.findings[1].child.sheet.path, "Main/Child");
 }
 
-/// A 64-sheet, 6-level hierarchy checks cleanly without stack or time blow-up, produces
-/// byte-identical reports on repeated runs, and reports the full path for deep interfaces.
+/// A 64-sheet, 6-level hierarchy produces identical reports and full interface paths.
+/// Extraction visits the sheet list at most twice, including resolution of all 63 children.
 #[test]
 fn deep_64_sheet_6_level_hierarchy_checks_cleanly_and_reports_paths() {
     let mut s = Session::default();
@@ -232,8 +232,12 @@ fn deep_64_sheet_6_level_hierarchy_checks_cleanly_and_reports_paths() {
     assert_eq!(first, second);
     assert_eq!(check(&project, s.revision()).total_findings, 0);
 
-    // Verify the deepest level-6 sheet path is resolved cleanly.
-    let (pins, _) = extract_interfaces(&project);
+    // Count actual sheet records yielded, including visits through cloned iterators.
+    let visits = std::cell::Cell::new(0);
+    let sheets = project.sheets.iter().inspect(|_| visits.set(visits.get() + 1));
+    let (pins, labels) = extract_from_sheets(project.id(), sheets);
+    assert_eq!((pins.len(), labels.len()), (63, 63));
+    assert!(visits.get() <= 2 * project.sheets.len(), "{} sheet visits", visits.get());
     let l6_pin = pins.iter().find(|pin| pin.name == "SIG_6").unwrap();
     assert_eq!(l6_pin.parent.path, "Main/L2/L3/L4/L5");
     assert_eq!(l6_pin.child.path, "Main/L2/L3/L4/L5/L6");

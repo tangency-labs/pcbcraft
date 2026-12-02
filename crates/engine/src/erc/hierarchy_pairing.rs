@@ -9,7 +9,7 @@
 //! (`Parent/Child/...`), uses a stable key independent of report ordering, and is strictly
 //! read-only.
 
-use crate::{Project, SheetTarget, hierarchy::Direction, schematic::Point};
+use crate::{Project, SheetTarget, hierarchy::Direction, schematic::Point, sheets::SchematicSheet};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -104,15 +104,15 @@ pub struct ChildLabelEntry {
 }
 
 /// Build a deterministic `Root/Child/Grandchild` path for each sheet, guarding against cycles.
-fn sheet_paths(names: &BTreeMap<Uuid, String>, parents: &BTreeMap<Uuid, (Uuid, u64, Point)>) -> BTreeMap<Uuid, String> {
+fn sheet_paths(sheets: &BTreeMap<Uuid, &SchematicSheet>, parents: &BTreeMap<Uuid, (Uuid, u64, Point)>) -> BTreeMap<Uuid, String> {
     let mut paths = BTreeMap::new();
-    for &sheet_id in names.keys() {
+    for &sheet_id in sheets.keys() {
         let mut segments = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor = sheet_id;
         while seen.insert(cursor) {
-            if let Some(name) = names.get(&cursor) {
-                segments.push(name.as_str());
+            if let Some(sheet) = sheets.get(&cursor) {
+                segments.push(sheet.sheet_name.as_str());
             }
             let Some(&(parent_id, _, _)) = parents.get(&cursor) else {
                 break;
@@ -127,47 +127,39 @@ fn sheet_paths(names: &BTreeMap<Uuid, String>, parents: &BTreeMap<Uuid, (Uuid, u
 
 /// Extract all parent sheet pins and child hierarchical labels from a project snapshot.
 pub fn extract_interfaces(project: &Project) -> (Vec<SheetPinEntry>, Vec<ChildLabelEntry>) {
-    let mut targets = BTreeMap::new();
-    let mut names = BTreeMap::new();
+    extract_from_sheets(project.id(), project.sheets.iter())
+}
+
+fn extract_from_sheets<'a>(project: Uuid, sheets: impl Iterator<Item = &'a SchematicSheet> + Clone) -> (Vec<SheetPinEntry>, Vec<ChildLabelEntry>) {
+    let mut by_id = BTreeMap::new();
     let mut parents: BTreeMap<Uuid, (Uuid, u64, Point)> = BTreeMap::new();
 
-    for info in project.sheets() {
-        let sheet_id = info.target.id();
-        targets.insert(sheet_id, info.target);
-        names.insert(sheet_id, info.name.to_owned());
-        if let Some(own) = project.for_sheet(info.target) {
-            for block in own.sheet_symbols() {
-                parents.entry(block.child).or_insert((sheet_id, block.id, block.at));
-            }
+    for own in sheets.clone() {
+        by_id.insert(own.sheet_id, own);
+        for block in own.subsheets.iter() {
+            parents.entry(block.child).or_insert((own.sheet_id, block.id, block.at));
         }
     }
 
-    let paths = sheet_paths(&names, &parents);
-    let sheet_ref = |sheet_id: Uuid| -> Option<SheetRef> {
-        let sheet = *targets.get(&sheet_id)?;
-        let name = names.get(&sheet_id).cloned().unwrap_or_default();
-        let path = paths.get(&sheet_id).cloned().unwrap_or_else(|| name.clone());
-        Some(SheetRef { sheet, name, path })
+    let paths = sheet_paths(&by_id, &parents);
+    let sheet_ref = |own: &SchematicSheet| SheetRef {
+        sheet: SheetTarget { project, sheet: own.sheet_id },
+        name: own.sheet_name.clone(),
+        path: paths[&own.sheet_id].clone(),
     };
 
     let mut pins = Vec::new();
     let mut labels = Vec::new();
 
-    for info in project.sheets() {
-        let sheet_id = info.target.id();
-        let Some(own) = project.for_sheet(info.target) else {
-            continue;
-        };
-        let Some(own_ref) = sheet_ref(sheet_id) else {
-            continue;
-        };
-
-        for block in own.sheet_symbols() {
-            let Some(child_ref) = sheet_ref(block.child) else {
+    for own in sheets {
+        let own_ref = sheet_ref(own);
+        for block in own.subsheets.iter() {
+            let Some(child) = by_id.get(&block.child) else {
                 continue;
             };
+            let child_ref = sheet_ref(child);
             let sheet_symbol = format!("sheet-symbol-{}", block.id);
-            for pin in own.sheet_pins(block) {
+            for pin in block.pins_for_labels(&child.labels) {
                 pins.push(SheetPinEntry {
                     parent: own_ref.clone(),
                     sheet_symbol: sheet_symbol.clone(),
@@ -180,11 +172,11 @@ pub fn extract_interfaces(project: &Project) -> (Vec<SheetPinEntry>, Vec<ChildLa
             }
         }
 
-        let parent_info = parents.get(&sheet_id).and_then(|&(parent_id, block_id, block_at)| {
-            sheet_ref(parent_id).map(|parent_ref| (parent_ref, format!("sheet-symbol-{block_id}"), block_at))
-        });
+        let parent_info = parents
+            .get(&own.sheet_id)
+            .map(|&(parent_id, block_id, block_at)| (sheet_ref(by_id[&parent_id]), format!("sheet-symbol-{block_id}"), block_at));
 
-        for label in own.hierarchical_labels() {
+        for label in own.labels.iter() {
             labels.push(ChildLabelEntry {
                 child: own_ref.clone(),
                 label_id: label.id,
