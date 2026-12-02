@@ -48,10 +48,11 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   A track crossing a zone without an endpoint inside it is `unsupported`,
   because the zone parallels only part of the track.
 - **Mid-span contacts** split the resistance exactly where the track centerlines
-  meet, including a tap landing on an arc's centerline, which splits the arc at
-  that junction into its true swept sub-lengths. Width-only overlaps on straight
-  tracks are approximated with a shift bounded by the overlap length; width-only
-  overlaps on arcs are `unsupported` as ambiguous.
+  meet, whether a tap landing on or a straight crossing another's centerline: an
+  arc involved in the junction splits at that angle into its true swept
+  sub-lengths. Width-only overlaps on straight tracks are approximated with a
+  shift bounded by the overlap length; width-only overlaps on arcs are
+  `unsupported` as ambiguous.
 - **Pad and pin barrels are not modeled**; vias are.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.

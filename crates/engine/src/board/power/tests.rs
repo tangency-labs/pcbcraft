@@ -1011,6 +1011,55 @@ mod command {
             assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
         }
 
+        /// A straight centerline crossing an arc meets it exactly at the crossing:
+        /// both split there, the stub beyond carries no current, and the drop
+        /// matches the sub-arc plus the live half of the straight. Without the
+        /// line-circle witness this fixture refuses as a width-only overlap.
+        #[test]
+        fn crossing_an_arc_midspan_splits_both_at_the_junction() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000004),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A straight from the middle pad — the arc's center — through the arc
+            // and beyond it, crossing the centerline 0.3 rad before the arc's end.
+            let angle = -0.3_f64;
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let beyond = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + 1.3 * radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + 1.3 * radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,beyond],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            let offset = std::f64::consts::TAU - 0.3 - std::f64::consts::PI;
+            let expected = 0.5 * (ohms(radius * offset) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
+        }
+
         /// A comb of one thousand teeth splits the spine at every contact and the
         /// shared listing budget reports the totals with the omitted remainder.
         #[test]

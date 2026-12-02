@@ -491,10 +491,31 @@ fn junction(
         return (left.contour.gap_midpoint(&right.contour), 0.);
     };
     let other = if left_arc.is_some() { right } else { left };
+    let (cx, cy) = arc.center();
     let identity = other.name.parse::<Uuid>().ok();
     let witnesses: Vec<(f64, f64)> = match other.kind {
         ObjectKind::Track => match identity.map(|id| (tracks.get(&id), arcs.get(&id))) {
-            Some((Some(track), _)) => vec![(track.start.x_nm as f64, track.start.y_nm as f64), (track.end.x_nm as f64, track.end.y_nm as f64)],
+            Some((Some(track), _)) => {
+                let mut points = vec![(track.start.x_nm as f64, track.start.y_nm as f64), (track.end.x_nm as f64, track.end.y_nm as f64)];
+                // A straight centerline crossing the arc meets it exactly at the
+                // line-circle intersection, which joins the endpoint witnesses.
+                let (sx, sy) = (track.start.x_nm as f64 - cx, track.start.y_nm as f64 - cy);
+                let (dx, dy) = (track.end.x_nm as f64 - track.start.x_nm as f64, track.end.y_nm as f64 - track.start.y_nm as f64);
+                let (a, b, c) = (dx * dx + dy * dy, 2. * (sx * dx + sy * dy), sx * sx + sy * sy - arc.radius() * arc.radius());
+                let discriminant = b * b - 4. * a * c;
+                if a > 0. && discriminant >= 0. {
+                    for root in [(-b - discriminant.sqrt()) / (2. * a), (-b + discriminant.sqrt()) / (2. * a)] {
+                        if (0. ..=1.).contains(&root) {
+                            let (px, py) = (cx + sx + root * dx, cy + sy + root * dy);
+                            let angle = (py - cy).atan2(px - cx);
+                            if arc.contains_angle(angle) {
+                                points.push((px, py));
+                            }
+                        }
+                    }
+                }
+                points
+            }
             Some((_, Some(arc_track))) => {
                 vec![(arc_track.start.x_nm as f64, arc_track.start.y_nm as f64), (arc_track.end.x_nm as f64, arc_track.end.y_nm as f64)]
             }
@@ -502,7 +523,6 @@ fn junction(
         },
         _ => vec![(other.at.x_nm as f64, other.at.y_nm as f64)],
     };
-    let (cx, cy) = arc.center();
     let mut best: Option<(f64, (f64, f64))> = None;
     for (wx, wy) in witnesses {
         let angle = (wy - cy).atan2(wx - cx);
