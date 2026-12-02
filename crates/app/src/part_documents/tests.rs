@@ -1430,3 +1430,50 @@ fn rejected_keyword_and_description_edits_keep_their_typed_text() {
         assert!(doc.error.as_deref().is_some_and(|error| error.contains("1 MiB")), "{field}: {:?}", doc.error);
     }
 }
+
+/// Edit on a published part that is already open shows that document with its edits instead of
+/// refusing, and the notice says so.
+#[test]
+fn catalog_edit_of_an_open_part_switches_to_it() {
+    use pcbcraft_engine::authoring::{Item, publishing as publisher};
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let path = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&path).unwrap();
+    let symbol = app.session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let footprint = app.session.libraries().footprint("basic-components", "header-1x02-254", 3).unwrap();
+    for mut item in [Item::from_symbol(&symbol).unwrap(), Item::from_footprint(&footprint).unwrap()] {
+        item.id = if item.kind == pcbcraft_engine::authoring::Kind::Symbol { symbol.id.clone() } else { footprint.id.clone() };
+        item.library = "workshop".into();
+        let prepared = publisher::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        pcbcraft_storage::library::publishing::publish(&path, &prepared).unwrap();
+    }
+    app.session.install_library_source("workshop", Arc::new(pcbcraft_storage::library::load(&path).unwrap())).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.symbol = Some(Reference { library: "workshop".into(), id: "connector".into(), revision: 1 });
+    p.packages.get_mut("header").unwrap().footprint = Reference { library: "workshop".into(), id: "header-1x02-254".into(), revision: 1 };
+    app.replace_part_document(id, 2, record).unwrap();
+    app.publish_library_item(&ctx, id, 3, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    // Change the open part again after publishing, so it carries unsaved edits.
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(p) = &mut record else { panic!() };
+    p.name = "Edited connector".into();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.replace_part_document(id, revision, record).unwrap();
+    let reference = app.library_editors.parts[&id].session.record().reference().clone();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop","type":0,"item":reference.id})).unwrap();
+    let before = app.library_editors.parts[&id].session.inspect();
+    let dirty = app.library_editors.parts[&id].dirty();
+    assert!(dirty);
+    for _ in 0..2 {
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        assert_eq!(app.library_editors.parts.len(), 1);
+        assert_eq!(app.views.active.library.as_ref().unwrap().part_document, Some(id));
+        assert_eq!(app.library_editors.parts[&id].session.inspect(), before);
+        assert!(app.library_editors.parts[&id].dirty());
+        assert_eq!(app.library_editors.notice(), Some("Switched to the open part; its edits were kept."));
+    }
+}

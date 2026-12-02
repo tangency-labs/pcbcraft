@@ -516,3 +516,50 @@ fn publication_result_replaces_a_shown_open_error_in_the_editor() {
     assert!(h.query_by_label_contains("Could not publish r2").is_some());
     assert!(h.query_by_label_contains("published footprint").is_none());
 }
+
+/// Edit on an item that is already open shows that document: one document, the same session,
+/// unsaved edit and revision kept, a notice instead of an error. The document limit does not
+/// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
+/// command; the Item menu's Edit row has no named handle of its own.
+#[test]
+fn catalog_edit_of_an_open_item_switches_to_it_even_at_the_document_limit() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, _temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let revision = app.library_editors.documents[&id].session.revision();
+        // Another document takes the focus, then Edit is chosen again for the first item.
+        let other = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        assert_eq!(app.library_editors.active, Some(other));
+        for _ in 0..2 {
+            app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+            app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+            app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+            assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+            assert_eq!(app.library_editors.active, Some(id), "{noun}");
+            assert_eq!(app.views.active.definition, Some(id), "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.revision(), revision, "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+            assert!(app.library_editors.documents[&id].session.dirty(), "{noun}");
+            assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open {noun}; its edits were kept.").as_str()));
+            assert_eq!(app.message, None);
+            app.library_editors.focus(Some(other)).unwrap();
+        }
+        // At the four-document limit the switch still works.
+        for _ in 0..2 {
+            app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        }
+        assert_eq!(app.library_editors.documents.len(), 4);
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        assert_eq!(app.library_editors.active, Some(id), "{noun}");
+        assert_eq!(app.library_editors.documents.len(), 4, "{noun}");
+    }
+}

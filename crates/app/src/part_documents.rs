@@ -111,6 +111,16 @@ impl PcbApp {
             }
             catalog_record(self.session.libraries(), &key)?
         };
+        if !copy && let Some(id) = self.library_editors.open_part_with(&record) {
+            let open = self.library_editors.parts.get(&id).ok_or("Unknown part document.")?.session.record().reference().revision;
+            let noun = if matches!(record, Record::Orderable(_)) { "orderable" } else { "part" };
+            self.library_editors.notice = Some(if open == record.reference().revision {
+                format!("Switched to the open {noun}; its edits were kept.")
+            } else {
+                format!("Switched to the open {noun}, open at revision {open}; its edits were kept.")
+            });
+            return self.place_part_document(ctx, id);
+        }
         let record = if copy { record.copy()? } else { record };
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, !copy, source)?;

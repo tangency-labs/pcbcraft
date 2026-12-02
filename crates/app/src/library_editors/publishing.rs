@@ -790,6 +790,10 @@ impl PcbApp {
         if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy instead.".into());
         }
+        let selected_revision = key.revision;
+        if !copy && let Some(id) = self.library_editors.open_definition_with_key(key) {
+            return self.switch_to_open_definition(ctx, id, selected_revision);
+        }
         let catalog = self.session.libraries();
         if project.is_none() && catalog.conflicting(key) {
             return Err("Resolve this item's conflicting revision before editing.".into());
@@ -823,6 +827,26 @@ impl PcbApp {
         if !copy {
             self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(published_symbol);
         }
+        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Show the already open definition for a Parts Library Edit instead of refusing it. The
+    /// document keeps its edits, history, view and publication binding; the notice names a
+    /// revision that differs from the one selected. Document limits do not apply.
+    fn switch_to_open_definition(&mut self, ctx: &Context, id: u64, selected_revision: u32) -> Result<(), String> {
+        let doc = self.library_editors.documents.get(&id).ok_or("Missing library document.")?;
+        let snapshot = doc.session.snapshot();
+        let noun = if snapshot.kind == Kind::Symbol { "symbol" } else { "footprint" };
+        // An edit draft carries the next revision number; the revision it was opened from is its
+        // published base, which is what the selected catalog revision is compared with.
+        let open_revision = doc.session.published().map_or(snapshot.revision, |address| address.revision);
+        let notice = if open_revision == selected_revision {
+            format!("Switched to the open {noun}; its edits were kept.")
+        } else {
+            format!("Switched to the open {noun}, open at revision {}; its edits were kept.", open_revision)
+        };
+        self.library_editors.focus(Some(id))?;
+        self.library_editors.notice = Some(notice);
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
     }
 
