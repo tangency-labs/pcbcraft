@@ -497,9 +497,13 @@ impl EditorView {
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
             DocumentTarget::Sheet(sheet) => {
+                let was_showing_sheet = self.target() == Some(target);
                 self.switch(Workspace::Schematic, session);
                 self.sheet = Some(sheet);
-                if self.sync(session)
+                self.sync(session);
+                // The PCB workspace can restore this binding before sync runs.
+                if !was_showing_sheet
+                    && self.target() == Some(target)
                     && self.sheet_snapshot.as_ref().is_some_and(|drawing| {
                         !drawing.symbols().is_empty()
                             || !drawing.wires().is_empty()
