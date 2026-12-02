@@ -480,6 +480,7 @@ impl Board {
         let Self {
             relations: _,
             zones,
+            pour_keepouts,
             ownership,
             pad_override_format,
             baseline,
@@ -500,6 +501,7 @@ impl Board {
             by_component,
         } = self;
         zones == &other.zones
+            && pour_keepouts == &other.pour_keepouts
             && ownership == &other.ownership
             && pad_override_format == &other.pad_override_format
             && baseline == &other.baseline

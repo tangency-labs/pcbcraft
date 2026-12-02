@@ -501,17 +501,34 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
     assert_eq!(after, before);
 }
 
+fn triangular_keepout(s: &Session) -> board::zones::PourKeepout {
+    board::zones::PourKeepout {
+        name: "no pour".into(),
+        layers: board::track::tests::copper_layers(s),
+        points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 1_000_000 }],
+        holes: vec![],
+    }
+}
+
+#[test]
+fn keepout_only_edits_change_physical_state() {
+    let s = board::track::tests::routed_fixture();
+    let original = &s.project().unwrap().board;
+    let mut edited = original.as_ref().clone();
+    edited.pour_keepouts.push(triangular_keepout(&s));
+    assert!(!original.same_physical(&edited));
+    let mut moved = edited.clone();
+    assert!(edited.same_physical(&moved));
+    moved.pour_keepouts.last_mut().unwrap().points[0].x_nm += 1;
+    assert!(!edited.same_physical(&moved));
+}
+
 /// An exact reviewed loss survives native save/reopen, Undo/Redo and reappearance
 /// of a datum, never resolves from its witness, and never moves the surviving placement.
 #[test]
 fn a_native_outline_datum_lost_witness_reopen_no_motion() {
     let mut s = board::track::tests::routed_fixture();
-    let keepout = board::zones::PourKeepout {
-        name: "no pour".into(),
-        layers: board::track::tests::copper_layers(&s),
-        points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 1_000_000 }],
-        holes: vec![],
-    };
+    let keepout = triangular_keepout(&s);
     let mut project = s.snapshot().unwrap();
     Arc::make_mut(&mut Arc::make_mut(&mut project).board).pour_keepouts.push(keepout.clone());
     s.open_snapshot(project);
