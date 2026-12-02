@@ -1716,6 +1716,60 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table can be edited through named input only: a name cell, a type option, an added
+/// pin, a deleted pin and OK, applied as one library edit.
+#[test]
+fn named_pin_table_edits_pins_through_named_targets() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.document_revision(document).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"library_pin_list:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for expected in
+        ["library_pin_list:copy", "library_pin_list:import", "library_pin_list:add", "library_pin_list:primary", "library_pin_list:cancel"]
+    {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    let first = names.iter().find_map(|name| name.strip_suffix(":name")).unwrap().to_owned();
+    let second = names.iter().filter_map(|name| name.strip_suffix(":delete")).find(|row| *row != first).unwrap().to_owned();
+    click_handle(&mut h, &format!("{first}:name"));
+    click_handle(&mut h, &format!("{first}:name"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"End"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"X"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    click_handle(&mut h, &format!("{first}:type"));
+    click_handle(&mut h, &format!("{first}:type:input"));
+    click_handle(&mut h, &format!("{second}:delete"));
+    click_handle(&mut h, "library_pin_list:add");
+    click_handle(&mut h, "library_pin_list:primary");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(document), Some(revision + 1), "one library edit");
+    let pins: Vec<_> = h
+        .state()
+        .library_editors
+        .document_snapshot(document)
+        .unwrap()
+        .objects
+        .values()
+        .filter_map(|primitive| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pin { number, name, electrical_type, .. } => {
+                Some((number.clone(), name.clone(), electrical_type.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(pins.contains(&("1".into(), Some("INX".into()), "input")), "{pins:?}");
+    assert_eq!(pins.len(), 2, "one deleted and one added: {pins:?}");
+}
+
 /// Assignment searches and picks a pinned footprint before committing the draft.
 #[test]
 fn named_footprint_assignment_selects_a_pinned_revision() {
