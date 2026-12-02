@@ -1,0 +1,345 @@
+use super::super::tests::{chip_0603, soic8};
+use super::super::{Land, STANDARD_EDITION, calculate};
+use super::*;
+use crate::authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession};
+use crate::board::definition::{PadShape, basic_components, read_saved};
+use crate::library::sources;
+use crate::schematic::Point;
+use crate::{CommandError, Session, SessionScope};
+use serde_json::{Value, json};
+
+/// One synthetic surface pad in the saved footprint encoding.
+fn pad(number: &str, x_nm: i64, y_nm: i64, width_nm: i64, height_nm: i64, rotation: u16) -> Value {
+    json!({
+        "number": number,
+        "center": { "x_nm": x_nm, "y_nm": y_nm },
+        "width_nm": width_nm,
+        "height_nm": height_nm,
+        "rotation": rotation,
+        "shape": "rectangle",
+        "copper": "component_side"
+    })
+}
+
+/// A synthetic footprint read through the same loader as saved library definitions.
+fn fixture(pads: Vec<Value>) -> std::sync::Arc<FootprintDefinition> {
+    let document = json!({
+        "format": "pcbcraft-footprint/1",
+        "library": "deviation-fixture",
+        "id": "two-lands",
+        "revision": 1,
+        "name": "Synthetic deviation fixture",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test fixture", "locator": "land_pattern deviation tests" },
+        "pads": pads,
+        "graphics": []
+    });
+    read_saved(&serde_json::to_vec(&document).unwrap()).unwrap()
+}
+
+/// Expected deviation of a land, written as existing minus computed.
+fn expected(number: &str, center_x_nm: i64, center_y_nm: i64, width_nm: i64, height_nm: i64) -> LandDeviation {
+    LandDeviation { number: number.into(), center_x_nm, center_y_nm, width_nm, height_nm }
+}
+
+/// Done test: a two-land fixture edited through the shared authoring command reports the
+/// known offsets from the computed level B 0603 lands. Both quarter-turns put the pad height
+/// along local X. The footprint stores pad 2 first to test matching by number.
+#[test]
+fn fixture_footprint_reports_per_land_deviation() -> Result<(), Box<dyn std::error::Error>> {
+    let pattern = calculate(&chip_0603())?;
+    let [left, right]: [&Land; 2] = [&pattern.lands[0], &pattern.lands[1]];
+    let surface_pad = |number: &str, center, width_nm, height_nm, rotation| Primitive::Pad {
+        pad: RectPad {
+            number: number.into(),
+            center,
+            width_nm,
+            height_nm,
+            rotation,
+            shape: PadShape::Rectangle,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+        },
+    };
+    let mut editor = AuthoringSession::new(Item::new(Kind::Footprint)?, false)?;
+    for rotation in [90, 270] {
+        let primitives = [
+            (1, surface_pad("2", right.center, right.height_nm + 10_000, right.width_nm - 60_000, rotation)),
+            (2, surface_pad("1", Point { x_nm: left.center.x_nm - 20_000, y_nm: 5_000 }, left.width_nm + 30_000, left.height_nm - 40_000, 0)),
+        ]
+        .into_iter()
+        .collect();
+        editor.execute(editor.revision(), Action::ReplaceMany { primitives })?;
+        let footprint = editor.snapshot().footprint()?;
+        assert_eq!(footprint.pads.iter().map(|pad| pad.number.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+        let report = deviation(&footprint, &pattern)?;
+        assert_eq!(report.lands, vec![expected("1", -20_000, 5_000, 30_000, -40_000), expected("2", 0, 0, -60_000, 10_000)]);
+        assert!(report.missing.is_empty() && report.extra.is_empty());
+        assert_eq!(report.lands[0].largest_nm(), 40_000);
+        assert!(report.within(60_000));
+        assert!(!report.within(59_999));
+    }
+    Ok(())
+}
+
+/// The built-in SOIC-8 against the computed level B lands of `soic8()`: computed lands sit at
+/// X = ±2.367627 mm, 2.180077 mm long and 0.599129 mm wide (see the calculator's done test), so
+/// the 1.55 × 0.60 mm lands at X = ±2.70 mm lie 0.332373 mm further out, 0.630077 mm shorter and
+/// 0.000871 mm wider.
+#[test]
+fn built_in_soic8_reports_its_difference_from_level_b() {
+    let report = deviation(&basic_components("soic8").unwrap(), &calculate(&soic8()).unwrap()).unwrap();
+    assert_eq!(report.lands.len(), 8);
+    for land in &report.lands {
+        let outward = if land.number.parse::<u8>().unwrap() <= 4 { -332_373 } else { 332_373 };
+        assert_eq!(land, &expected(&land.number, outward, 0, -630_077, 871));
+    }
+    assert!(report.missing.is_empty() && report.extra.is_empty());
+}
+
+/// The built-in 0603 resistor against the computed level B 0603 chip lands (X = ±0.753997,
+/// 0.921135 × 0.929129 mm).
+#[test]
+fn built_in_resistor_0603_reports_its_difference_from_level_b() {
+    let report = deviation(&basic_components("resistor-0603").unwrap(), &calculate(&chip_0603()).unwrap()).unwrap();
+    assert_eq!(report.lands, vec![expected("1", 3_997, 0, -171_135, 70_871), expected("2", -3_997, 0, -171_135, 70_871)]);
+}
+
+/// Pads present on only one side are listed in input order, even if they could not be compared.
+#[test]
+fn unmatched_pad_numbers_are_listed() {
+    let pattern = calculate(&chip_0603()).unwrap();
+    let left = &pattern.lands[0];
+    let mut footprint =
+        (*fixture(vec![pad("1", left.center.x_nm, 0, left.width_nm, left.height_nm, 180), pad("4", 0, 1_000_000, 500_000, 500_000, 45)])).clone();
+    let mut through_hole = basic_components("header-1x02-254").unwrap().pads[0].clone();
+    through_hole.number = "3".into();
+    footprint.pads.push(through_hole);
+    let report = deviation(&footprint, &pattern).unwrap();
+    assert_eq!(report.lands, vec![expected("1", 0, 0, 0, 0)]);
+    assert!(!report.within(i64::MAX));
+    assert_eq!((report.missing, report.extra), (vec!["2".to_string()], vec!["4".to_string(), "3".to_string()]));
+}
+
+/// Pads that cannot be compared on the local axes, or that are not surface lands, are refused.
+#[test]
+fn uncomparable_pads_are_refused() {
+    let pattern = calculate(&chip_0603()).unwrap();
+    let left = &pattern.lands[0];
+    let angled = fixture(vec![pad("1", left.center.x_nm, 0, left.width_nm, left.height_nm, 45)]);
+    assert_eq!(deviation(&angled, &pattern).unwrap_err().to_string(), "pad 1 is rotated 45°; only multiples of 90° can be compared");
+    let mut through_hole = (*basic_components("header-1x02-254").unwrap()).clone();
+    through_hole.pads.truncate(1);
+    assert_eq!(deviation(&through_hole, &pattern).unwrap_err().to_string(), "pad 1 is a through-hole land; computed lands are surface-mount");
+    for number in ["1", "3"] {
+        let mut doubled = (*fixture(vec![pad(number, 0, 0, 100_000, 100_000, 0)])).clone();
+        doubled.pads.push(doubled.pads[0].clone());
+        assert_eq!(deviation(&doubled, &pattern).unwrap_err().to_string(), format!("pad {number} appears more than once in the footprint"));
+    }
+}
+
+/// A validated footprint whose pads initially match the computed lands exactly.
+fn matching_footprint(pattern: &LandPattern) -> FootprintDefinition {
+    (*fixture(pattern.lands.iter().map(|land| pad(&land.number, land.center.x_nm, land.center.y_nm, land.width_nm, land.height_nm, 0)).collect()))
+        .clone()
+}
+
+/// Typed footprints can bypass the saved-format geometry checks. Refuse out-of-range
+/// differences in either direction, including sizes projected after rotation.
+#[test]
+fn typed_extreme_geometry_refuses_unrepresentable_deltas() -> Result<(), Box<dyn std::error::Error>> {
+    let pattern = calculate(&chip_0603())?;
+    let [left, right] = pattern.lands.as_slice() else { return Err("expected a two-land chip".into()) };
+    let mut footprint = matching_footprint(&pattern);
+    assert!(deviation(&footprint, &pattern)?.within(0));
+    let overflow = |number: &str, dimension| Err(DeviationError::DeltaOutOfRange { number: number.into(), dimension });
+    footprint.pads[1].center.x_nm = i64::MIN;
+    assert_eq!(deviation(&footprint, &pattern), overflow("2", "centre X"));
+    footprint.pads[1].center.x_nm = right.center.x_nm;
+    footprint.pads[0].center.x_nm = i64::MAX;
+    assert_eq!(deviation(&footprint, &pattern), overflow("1", "centre X"));
+    footprint.pads[0].center.x_nm = left.center.x_nm;
+    footprint.pads[0].rotation = 90;
+    footprint.pads[0].height_nm = i64::MIN;
+    assert_eq!(deviation(&footprint, &pattern), overflow("1", "extent X"));
+    footprint.pads[0].height_nm = left.width_nm;
+    footprint.pads[0].width_nm = i64::MIN;
+    assert_eq!(deviation(&footprint, &pattern), overflow("1", "extent Y"));
+    Ok(())
+}
+
+/// A representable signed minimum still has a magnitude greater than any signed tolerance.
+#[test]
+fn minimum_signed_delta_has_a_total_magnitude() -> Result<(), Box<dyn std::error::Error>> {
+    let pattern = calculate(&chip_0603())?;
+    let mut footprint = matching_footprint(&pattern);
+    footprint.pads[0].center.y_nm = i64::MAX;
+    let at_max = deviation(&footprint, &pattern)?;
+    assert_eq!(at_max.lands[0].largest_nm(), i64::MAX as u64);
+    assert!(at_max.within(i64::MAX));
+    footprint.pads[0].center.y_nm = i64::MIN;
+    let at_min = deviation(&footprint, &pattern)?;
+    assert_eq!(at_min.lands[0].center_y_nm, i64::MIN);
+    assert_eq!(at_min.lands[0].largest_nm(), 1u64 << 63);
+    assert!(!at_min.within(i64::MAX));
+    assert!(!DeviationReport::default().within(-1));
+    Ok(())
+}
+
+/// Shared command checks both an authoring footprint item and a loaded library footprint,
+/// without requiring an open project or mutating session state.
+#[test]
+fn shared_command_checks_authoring_item_and_loaded_footprint_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = Session::with_scope(SessionScope::ReadOnly);
+    assert!(session.available(sources::CHECK_LAND_PATTERN_DEVIATION));
+
+    let chip_input = serde_json::to_value(chip_0603())?;
+    let from_library = session.execute(
+        sources::CHECK_LAND_PATTERN_DEVIATION,
+        &json!({
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "input": chip_input,
+            "tolerance_nm": 171_135
+        }),
+    )?;
+    assert_eq!(from_library["standard_edition"], STANDARD_EDITION);
+    assert_eq!(from_library["footprint"]["library"], "basic-components");
+    assert_eq!(from_library["footprint"]["id"], "resistor-0603");
+    assert_eq!(from_library["footprint"]["revision"], 4);
+    assert_eq!(from_library["largest_deviation_nm"], 171_135);
+    assert_eq!(from_library["tolerance_nm"], 171_135);
+    assert_eq!(from_library["within_tolerance"], true);
+    assert_eq!(from_library["saved"], false);
+    assert_eq!(from_library["report"]["lands"].as_array().map(Vec::len), Some(2));
+
+    let tighter = session.execute(
+        sources::CHECK_LAND_PATTERN_DEVIATION,
+        &json!({
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "input": chip_input,
+            "tolerance_nm": 171_134
+        }),
+    )?;
+    assert_eq!(tighter["within_tolerance"], false);
+
+    // Authoring item path produces identical deviation metrics to the published footprint.
+    let item = Item::from_footprint(&basic_components("soic8").unwrap())?;
+    let item_value: Value = serde_json::from_slice(&item.encode()?)?;
+    let soic_input = serde_json::to_value(soic8())?;
+    let from_item = session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": item_value, "input": soic_input }))?;
+    let from_soic_lib = session.execute(
+        sources::CHECK_LAND_PATTERN_DEVIATION,
+        &json!({
+            "library": "basic-components",
+            "definition": "soic8",
+            "definition_revision": 1,
+            "input": soic_input
+        }),
+    )?;
+    assert_eq!(from_item["report"], from_soic_lib["report"]);
+    assert_eq!(from_item["pattern"], from_soic_lib["pattern"]);
+    assert_eq!(from_item["largest_deviation_nm"], 630_077);
+    assert!(from_item.get("tolerance_nm").is_none());
+    assert!(from_item.get("within_tolerance").is_none());
+    assert_eq!(from_item["saved"], false);
+    Ok(())
+}
+
+/// Shared command refuses ambiguous, missing, wrong-kind, null-field, and out-of-range parameters.
+#[test]
+fn shared_command_refuses_invalid_sources_and_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = Session::default();
+    let chip_input = serde_json::to_value(chip_0603())?;
+    let symbol_item: Value = serde_json::from_slice(&Item::new(Kind::Symbol)?.encode()?)?;
+    let fp_item: Value = serde_json::from_slice(&Item::from_footprint(&basic_components("resistor-0603").unwrap())?.encode()?)?;
+
+    // Missing footprint source
+    assert!(matches!(session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "input": chip_input })), Err(CommandError::InvalidParams(_))));
+    // Partial library reference
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "library": "basic-components", "input": chip_input })),
+        Err(CommandError::InvalidParams(_))
+    ));
+    // Both item and library reference
+    assert!(matches!(
+        session.execute(
+            sources::CHECK_LAND_PATTERN_DEVIATION,
+            &json!({
+                "item": fp_item,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "input": chip_input
+            })
+        ),
+        Err(CommandError::InvalidParams(_))
+    ));
+    // Symbol item instead of footprint
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": symbol_item, "input": chip_input })),
+        Err(CommandError::InvalidParams(message)) if message.contains("footprint")
+    ));
+    // Unknown library footprint
+    assert!(matches!(
+        session.execute(
+            sources::CHECK_LAND_PATTERN_DEVIATION,
+            &json!({ "library": "basic-components", "definition": "missing-fp", "definition_revision": 1, "input": chip_input })
+        ),
+        Err(CommandError::InvalidParams(message)) if message.contains("Unavailable Footprint")
+    ));
+    // Negative tolerance_nm
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": fp_item, "input": chip_input, "tolerance_nm": -1 })),
+        Err(CommandError::InvalidParams(_))
+    ));
+    // Null optional field inside `input` must be rejected to match JSON Schema
+    let mut null_pitch = chip_input.clone();
+    null_pitch["pitch_nm"] = Value::Null;
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": fp_item, "input": null_pitch })),
+        Err(CommandError::InvalidParams(message)) if message.contains("null")
+    ));
+    // Unknown field inside `input`
+    let mut extra_field = chip_input.clone();
+    extra_field["unexpected"] = json!(1);
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": fp_item, "input": extra_field })),
+        Err(CommandError::InvalidParams(_))
+    ));
+    // Reversed limits report the domain error
+    let mut reversed = chip_input.clone();
+    reversed["lead_span"] = json!({ "min_nm": 2_000_000, "max_nm": 1_000_000 });
+    assert!(matches!(
+        session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": fp_item, "input": reversed })),
+        Err(CommandError::InvalidParams(message)) if message.contains("exceeds its maximum")
+    ));
+    Ok(())
+}
+
+/// Running the command with an open project never mutates revision, inspection or undo history.
+#[test]
+fn shared_command_preserves_open_project_and_history() -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let before_inspect = session.inspect();
+    let before_rev = session.revision();
+    let reply = session.execute(
+        sources::CHECK_LAND_PATTERN_DEVIATION,
+        &json!({
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "input": serde_json::to_value(chip_0603())?
+        }),
+    )?;
+    assert_eq!(reply["saved"], false);
+    assert_eq!(session.inspect(), before_inspect);
+    assert_eq!(session.revision(), before_rev);
+    Ok(())
+}

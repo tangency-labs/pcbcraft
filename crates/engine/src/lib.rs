@@ -311,6 +311,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
+    LandPatternInput,
+    /// Non-negative nanometer tolerance limit for land pattern deviation checks.
+    LandPatternTolerance,
 }
 
 impl ParamKind {
@@ -395,6 +399,8 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
+            Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -752,6 +758,10 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::LandPatternInput if board::land_pattern::deviation::validate_input_value(value).is_ok() => Ok(()),
+            Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
+            Self::LandPatternTolerance if value.as_i64().is_some_and(|n| n >= 0) => Ok(()),
+            Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -4105,6 +4115,7 @@ impl Session {
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -5931,6 +5942,8 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::LandPatternInput) {
+            board::land_pattern::deviation::validate_input_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {

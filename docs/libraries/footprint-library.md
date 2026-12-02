@@ -155,6 +155,33 @@ actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
 may give different values.
 
+`board::land_pattern::deviation` compares an existing footprint with a
+previously computed land pattern. It matches pads by number and reports the
+existing minus the computed centre X and Y and bounding-box extents along
+local X and Y. Comparison runs in the footprint's drawn coordinate frame
+against IPC-7351 zero orientation (`orientation.zero` is not read), so a
+footprint drawn rotated 90° reports large centre deltas and swapped extents.
+It does not compare pad shape or corner radius. Matched surface pads at 0° or
+180° keep their width and height; at 90° or 270° the extent comparison swaps
+them. A matched through-hole pad or a matched pad at any other angle is
+refused. Computed lands without a matching pad and pads without a matching
+land are listed separately. Duplicate footprint pad numbers are refused,
+whether or not they match a computed land. A signed centre or extent
+difference outside the 64-bit nanometer range is refused instead of wrapping.
+
+The shared read-only `library.check_land_pattern_deviation` command exposes
+the same calculation and deviation comparison to automation and the Footprint
+Editor. Supply either a captured footprint authoring `item` or a loaded
+`library`, `definition` and `definition_revision`, together with `input` and
+an optional non-negative `tolerance_nm`. It returns `standard_edition`,
+`footprint`, `pattern`, `report`, `largest_deviation_nm`, optional
+`within_tolerance` and `saved: false`, without requiring an open project or
+changing any document or history, including in read-only sessions and live or
+headless MCP with `inspect: false`. In the Footprint Editor, **Library → Check
+land pattern…**, the Library ribbon **Land pattern** action, and the Footprint
+Properties **Land pattern** section open the read-only dialog backed by this
+command.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
