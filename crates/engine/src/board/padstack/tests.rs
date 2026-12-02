@@ -113,6 +113,40 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     session
 }
 
+/// The local via contact scan includes wider opposite copper, also when an explicit layer
+/// override offsets the land beyond the reach of either unshifted pad.
+#[test]
+fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
+    use crate::board::track::{Via, tests::view, via_touches_copper};
+    use serde_json::json;
+
+    let mut session = placed_padstack(FRONT_LAND, LandGeometry { rotation: 0, ..OPPOSITE_LAND });
+    let footprint = view(&session).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let id = footprint.id;
+    let number = pad.number.clone();
+    let mut via = Via {
+        id: uuid::Uuid::nil(),
+        net_assignment: None,
+        locked: false,
+        at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },
+        diameter_nm: 600_000,
+        drill_nm: 300_000,
+        test_points: Default::default(),
+    };
+    assert!(via_touches_copper(view(&session), &via).unwrap());
+
+    let mut properties = view(&session).pad_properties(&id, &number).unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    let LayerFeature::Shape { land } = &mut properties.pad_stack.as_mut().unwrap().copper[0].feature else { panic!("expected opposite copper") };
+    land.offset.y_nm = 300_000;
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":number,"properties":properties,"expected_revision":session.revision()})).unwrap();
+    via.at.y_nm += 400_000;
+    assert!(via_touches_copper(view(&session), &via).unwrap());
+    via.at.y_nm += 200_000;
+    assert!(!via_touches_copper(view(&session), &via).unwrap());
+}
+
 #[test]
 fn a_flip_that_would_detach_an_off_center_track_leaves_the_board_unchanged() {
     use crate::board::track::{ADD_TRACKS, tests::view};

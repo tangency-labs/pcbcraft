@@ -441,19 +441,25 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
     }
 
-    /// Resolve only placements with a physical pad whose copper rectangle meets `reach`
+    /// Resolve only placements with a physical pad whose default or layer-specific copper bounds meet `reach`
     /// (`[min_x, min_y, max_x, max_y]` in nm), so a local contact test projects nearby
     /// footprints alone and builds no accepted-net index when none is near.
     pub(super) fn footprints_meeting(self, reach: [f64; 4]) -> impl Iterator<Item = FootprintView<'a>> {
+        let bounds_meet = move |bounds: [f64; 4]| bounds[0] <= reach[2] && bounds[2] >= reach[0] && bounds[1] <= reach[3] && bounds[3] >= reach[1];
         let meets = move |footprint: &&'a super::Footprint| {
             let definition = self.project.board.definition_for(footprint);
             footprint.projected_pads(definition).any(|(_, _, physical)| {
-                physical.is_some_and(|p| {
-                    let corners = rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation);
-                    let (xs, ys) = (corners.map(|c| c.x_nm as f64), corners.map(|c| c.y_nm as f64));
-                    let low = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
-                    let high = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                    low(xs) <= reach[2] && high(xs) >= reach[0] && low(ys) <= reach[3] && high(ys) >= reach[1]
+                physical.is_some_and(|pad| {
+                    let default = pad.land().place(pad.center, &|point| footprint.point(point));
+                    if bounds_meet(default.contour().bounds()) {
+                        return true;
+                    }
+                    if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
+                        return false;
+                    }
+                    let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
+                    resolve_pad_stack(footprint, pad, &layers)
+                        .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
                 })
             })
         };
