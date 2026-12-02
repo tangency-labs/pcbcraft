@@ -270,6 +270,8 @@ pub struct Item {
     pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_segments: Vec<Vec<Point>>,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -442,9 +444,11 @@ pub enum Action {
         user_layers: Vec<crate::board::user_artwork::Layer>,
         layer_artwork: Vec<crate::board::user_artwork::Artwork>,
     },
-    /// Replace the closed Board Outline cutouts owned by the footprint.
-    SetOutlineCutouts {
+    /// Replace the Board Outline cutouts and optionally its open paths.
+    SetFootprintOutline {
         outline_cutouts: Vec<Vec<Point>>,
+        #[serde(default)]
+        outline_segments: Option<Vec<Vec<Point>>>,
     },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
@@ -506,6 +510,7 @@ impl Item {
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             outline_cutouts: Vec::new(),
+            outline_segments: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -695,6 +700,7 @@ impl Item {
         item.user_layers.clone_from(&definition.user_layers);
         item.layer_artwork.clone_from(&definition.layer_artwork);
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
+        item.outline_segments.clone_from(&definition.outline_segments);
         for primitive in definition
             .pads
             .iter()
@@ -722,7 +728,7 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
-        if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() {
+        if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() || !self.outline_segments.is_empty() {
             return USER_ARTWORK_ITEM_FORMAT;
         }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
@@ -859,7 +865,11 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() {
+            let format = if !self.user_layers.is_empty()
+                || !self.layer_artwork.is_empty()
+                || !self.outline_cutouts.is_empty()
+                || !self.outline_segments.is_empty()
+            {
                 footprint::USER_ARTWORK_FORMAT
             } else if pads.iter().any(footprint::RectPad::has_polygon) {
                 footprint::POLYGON_PAD_FORMAT
@@ -886,6 +896,7 @@ impl Item {
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
                 outline_cutouts: self.outline_cutouts.clone(),
+                outline_segments: self.outline_segments.clone(),
                 graphics,
                 artwork,
                 silkscreen,
@@ -932,7 +943,11 @@ impl Item {
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
-            || (self.kind != Kind::Footprint && (!self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty()))
+            || (self.kind != Kind::Footprint
+                && (!self.user_layers.is_empty()
+                    || !self.layer_artwork.is_empty()
+                    || !self.outline_cutouts.is_empty()
+                    || !self.outline_segments.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1287,11 +1302,14 @@ impl Session {
                         next.user_layers = user_layers;
                         next.layer_artwork = layer_artwork;
                     }
-                    Action::SetOutlineCutouts { outline_cutouts } => {
+                    Action::SetFootprintOutline { outline_cutouts, outline_segments } => {
                         if next.kind != Kind::Footprint {
                             return Err("Board Outline cutouts require a footprint document.".into());
                         }
                         next.outline_cutouts = outline_cutouts;
+                        if let Some(segments) = outline_segments {
+                            next.outline_segments = segments;
+                        }
                     }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
                         if next.kind != Kind::Footprint {
@@ -1416,7 +1434,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
         Action::SetUserArtwork { .. } => "set_user_artwork",
-        Action::SetOutlineCutouts { .. } => "set_outline_cutouts",
+        Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
         Action::Redo => "redo",

@@ -100,6 +100,21 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         };
         let rotation = degrees(footprint.at.angle_mdeg).map_err(|why| error(why.into()))?;
         let id = format!("placement-{next}");
+        let outline::LocalOutline { closed, open } =
+            outline::contours(&footprint.edges, true, &mut imported.report).map_err(|why| error(why.to_string()))?;
+        let normalize_outline = |paths: Vec<Vec<Point>>| {
+            paths
+                .into_iter()
+                .map(|mut ring| {
+                    if bottom {
+                        for point in &mut ring {
+                            point.x_nm = -point.x_nm;
+                        }
+                    }
+                    ring
+                })
+                .collect()
+        };
         let mut definition = FootprintDefinition {
             format: definition::CURRENT_FORMAT.into(),
             library: library.clone(),
@@ -121,18 +136,8 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             non_plated_holes: Vec::new(),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
-            outline_cutouts: outline::contours(&footprint.edges, &mut imported.report)
-                .map_err(|why| error(why.to_string()))?
-                .into_iter()
-                .map(|mut ring| {
-                    if bottom {
-                        for point in &mut ring {
-                            point.x_nm = -point.x_nm;
-                        }
-                    }
-                    ring
-                })
-                .collect(),
+            outline_cutouts: normalize_outline(closed),
+            outline_segments: normalize_outline(open),
             graphics: Vec::new(),
             artwork: Vec::new(),
             silkscreen: Vec::new(),
@@ -241,7 +246,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 omitted_artwork,
             );
         }
-        if !definition.layer_artwork.is_empty() || !definition.outline_cutouts.is_empty() {
+        if !definition.layer_artwork.is_empty() || !definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty() {
             definition.format = definition::USER_ARTWORK_FORMAT.into();
         } else if definition.pads.iter().any(RectPad::has_polygon) {
             definition.format = definition::POLYGON_PAD_FORMAT.into();
@@ -254,6 +259,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             && definition.artwork.is_empty()
             && definition.layer_artwork.is_empty()
             && definition.outline_cutouts.is_empty()
+            && definition.outline_segments.is_empty()
         {
             return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
         }
@@ -277,7 +283,8 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
-    outline::import(&mut project, &source.edges, &mut imported.report)?;
+    let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
+    outline::import(&mut project, &source.edges, allow_open, &mut imported.report)?;
     if source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
         && let Err(error) = view.profile_drawings()
@@ -1319,7 +1326,7 @@ mod tests {
         let view = project.boards().next().unwrap();
         assert_eq!(view.drawings().len(), 1);
         let footprint = view.footprints().next().unwrap();
-        let cuts: Vec<_> = view.footprint_cutouts().collect();
+        let cuts: Vec<_> = view.footprint_outline().collect();
         assert_eq!(cuts.len(), 1);
         assert_eq!(footprint.user_graphics[0].points, cuts[0].points);
         let definition = project.board.definitions.values().next().unwrap();
@@ -1358,7 +1365,7 @@ mod tests {
                 .unwrap();
             let changed = session.snapshot().unwrap();
             let view = changed.boards().next().unwrap();
-            let moved = view.footprint_cutouts().next().unwrap();
+            let moved = view.footprint_outline().next().unwrap();
             assert_eq!(moved.id, cuts[0].id);
             assert!(moved.points.contains(&Point { x_nm: x_nm + 3_000_000, y_nm: y_nm + 2_000_000 }));
             if x_nm < 60_000_000 {
@@ -1381,6 +1388,52 @@ mod tests {
         session.apply(DELETE_FOOTPRINTS, &json!({"footprints":[footprint.id],"expected_revision":session.revision()})).unwrap();
         let snapshot = session.snapshot().unwrap();
         assert_eq!(snapshot.boards().next().unwrap().profile_drawings().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn footprint_segments_close_the_board_profile_and_keep_their_owner() {
+        use crate::{
+            SET_FOOTPRINT_TRANSFORM,
+            persistence::{decode_packed, encode_packed},
+        };
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_line (start 5 5) (end 55 5) (layer "Edge.Cuts"))
+          (gr_line (start 55 5) (end 55 55) (layer "Edge.Cuts"))
+          (gr_line (start 55 55) (end 5 55) (layer "Edge.Cuts"))
+          (footprint "Original:OpenEdge" (layer "F.Cu") (at 15 20) (attr board_only) (property "Reference" "H9")
+            (fp_line (start -10 35) (end -10 -15) (layer "Edge.Cuts"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Joined outline").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("do not form a valid Board Outline")));
+        let bytes = encode_packed(imported.project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), bytes);
+        let view = project.boards().next().unwrap();
+        assert_eq!(view.drawings().iter().filter(|drawing| !drawing.closed).count(), 3);
+        let owned: Vec<_> = view.footprint_outline().collect();
+        assert_eq!(owned.len(), 1);
+        assert!(!owned[0].closed);
+        let profile = view.profile_drawings().unwrap();
+        assert_eq!(profile.len(), 1);
+        assert!(profile[0].closed);
+        assert_eq!(profile[0].points.len(), 4);
+        assert!(view.fabrication_outputs().is_ok());
+
+        let footprint = view.footprints().next().unwrap();
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        session
+            .apply(
+                SET_FOOTPRINT_TRANSFORM,
+                &json!({
+                    "footprint":footprint.id,"x_nm":16_000_000,"y_nm":20_000_000,"rotation":0,"side":"front","expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let changed = session.snapshot().unwrap();
+        let moved = changed.boards().next().unwrap();
+        assert_eq!(moved.footprint_outline().next().unwrap().id, owned[0].id);
+        assert!(moved.fabrication_outputs().unwrap_err().contains("do not form a valid Board Outline"));
     }
 
     /// Multiple authored polygons describe a zone exterior and a separate enclosed hole.

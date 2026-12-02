@@ -40,8 +40,11 @@ to routing and DRC, pour clipping, substrate geometry and the fabrication
 profile. A placed cutout must be enclosed by the authored board material and
 clear of other contours. PCB Layout shows misplaced cutouts for correction,
 and DRC reports them before physical outputs can use the profile.
-The `app.library_edit` action `set_outline_cutouts` replaces these rings in
-one revision-checked edit. Copper artwork names its physical pad or a net-tie group and
+The `app.library_edit` action `set_footprint_outline` replaces these rings in
+one revision-checked edit. The optional `outline_segments` array carries
+open paths. Their placed endpoints join PCBcraft's Board Outline at exact
+coordinates. A profile with unjoined or crossing segments reports the
+problem and remains unavailable for fabrication, pours and substrate geometry. Copper artwork names its physical pad or a net-tie group and
 requires validation of the complete copper contact. Mask, paste and other
 technical artwork retain their independent layer selection.
 

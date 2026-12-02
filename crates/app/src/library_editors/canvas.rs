@@ -802,7 +802,7 @@ impl Document {
             .chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()))
             .chain(labels)
             .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
-        let extents = extents.chain(item.outline_cutouts.iter().flatten().copied());
+        let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
@@ -1316,9 +1316,10 @@ impl Document {
                 Tokens::get().text_dim,
             );
         }
-        for ring in &item.outline_cutouts {
-            let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, true, None, false, false, Tokens::get().board_ink);
+        let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
+        for (points, closed) in outlines {
+            let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, closed, None, false, false, Tokens::get().board_ink);
         }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);

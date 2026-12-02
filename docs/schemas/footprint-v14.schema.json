@@ -85,6 +85,19 @@
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
         }
       }
+    },
+    "outline_segments": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 256,
+        "items": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        }
+      }
     }
   },
   "required": [
@@ -137,6 +150,11 @@
     {
       "required": [
         "outline_cutouts"
+      ]
+    },
+    {
+      "required": [
+        "outline_segments"
       ]
     }
   ],

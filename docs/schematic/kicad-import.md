@@ -98,7 +98,9 @@ Closed cutouts written on a footprint's KiCad `Edge.Cuts` layer follow the
 footprint onto **Board Outline**. Line segments and converted curves use the
 same contour assembly as board-level outline geometry. A cutout's complete
 contour must stay inside the board profile for copper pours, 3D, and
-fabrication to use it.
+fabrication to use it. Open footprint paths can complete the board profile
+when their endpoints meet the other outline paths at the placed coordinates.
+The importer reports an unresolved profile so it can be corrected in Layout.
 
 Single-axis trapezoids and pads with straight chamfers retain their copper
 contours as native polygons. Those contours also carry through to inherited

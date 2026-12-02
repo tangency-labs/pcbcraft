@@ -939,14 +939,11 @@ impl BoardView<'_> {
     /// edges only; closed drawings contribute a polygon and their closing edge.
     pub(super) fn outline_edges(self) -> Outline {
         let mut outline = self.authored_outline();
-        let cutouts: Vec<_> = self.footprint_cutouts().collect();
-        let cutout_error = match Self::check_footprint_cutouts(&outline, &cutouts) {
-            Ok(()) => {
-                outline.extend(cutouts);
-                None
-            }
-            Err(error) => Some((cutouts[0].points[0], cutouts.iter().map(|drawing| drawing.id).collect(), error)),
-        };
+        let owned: Vec<_> = self.footprint_outline().collect();
+        let cutout_error = self
+            .resolve_profile(&mut outline, &owned)
+            .err()
+            .map(|error| (owned[0].points[0], owned.iter().map(|drawing| drawing.id).collect(), error));
         let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
         let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
         let edges = outline

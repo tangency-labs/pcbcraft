@@ -15907,7 +15907,7 @@
                   "array",
                   "metadata",
                   "set_user_artwork",
-                  "set_outline_cutouts",
+                  "set_footprint_outline",
                   "generate_courtyard",
                   "undo",
                   "redo"

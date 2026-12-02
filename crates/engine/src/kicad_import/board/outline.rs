@@ -16,7 +16,7 @@ use pcbcraft_kicad::board::Edge;
 use std::{collections::BTreeMap, f64::consts::TAU, sync::Arc};
 
 /// Place one closed drawing per validated exterior or cutout on the native outline layer.
-pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report) -> Result<(), CommandError> {
+pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<(), CommandError> {
     if edges.is_empty() {
         return Ok(());
     }
@@ -27,10 +27,13 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report)
         .and_then(|setup| setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline))
         .ok_or_else(|| invalid("native Board Outline layer is unavailable"))?
         .id;
-    let contours = contours(edges, report)?;
+    let LocalOutline { closed: contours, open } = contours(edges, allow_open, report)?;
     let mut drawings = Drawings::default();
     for contour in contours {
         drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points: contour, closed: true, filled: false, stroke_nm: None, text: None });
+    }
+    for points in open {
+        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: false, filled: false, stroke_nm: None, text: None });
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;
     Arc::make_mut(&mut project.board).drawings = Some(drawings);
@@ -38,9 +41,15 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report)
 }
 
 /// Assemble either board-space or footprint-local paths with the same endpoint and curve policy.
-pub(super) fn contours(edges: &[Edge], report: &mut Report) -> Result<Vec<Vec<Point>>, CommandError> {
+#[derive(Default)]
+pub(super) struct LocalOutline {
+    pub closed: Vec<Vec<Point>>,
+    pub open: Vec<Vec<Point>>,
+}
+
+pub(super) fn contours(edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<LocalOutline, CommandError> {
     if edges.is_empty() {
-        return Ok(Vec::new());
+        return Ok(LocalOutline::default());
     }
     let mut total_points = 0;
     let mut curved = 0;
@@ -55,18 +64,50 @@ pub(super) fn contours(edges: &[Edge], report: &mut Report) -> Result<Vec<Vec<Po
         paths.push(path);
     }
     let repaired = repair_joins(&mut paths);
-    let contours = pcbcraft_geometry::substrate::outline_contours(&paths)
-        .map_err(|error| invalid(&error.to_string()))?
-        .into_iter()
-        .map(|contour| contour.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect())
-        .collect();
+    let open = if allow_open { take_open_paths(&mut paths)? } else { Vec::new() };
+    let points = |vertices: Vec<BoardPoint>| vertices.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect();
+    let closed = if paths.is_empty() {
+        Vec::new()
+    } else {
+        pcbcraft_geometry::substrate::outline_contours(&paths).map_err(|error| invalid(&error.to_string()))?.into_iter().map(points).collect()
+    };
+    let open = open.into_iter().map(|path| points(path.points)).collect();
     if repaired > 0 {
         report.add("Board Outline joins repaired within 5 µm", repaired);
     }
     if curved > 0 {
         report.add("curved Board Outline segments converted to chords within 10 µm", curved);
     }
-    Ok(contours)
+    Ok(LocalOutline { closed, open })
+}
+
+/// Split paths with free endpoints from components that already close locally.
+fn take_open_paths(paths: &mut Vec<OutlinePath>) -> Result<Vec<OutlinePath>, CommandError> {
+    let mut incident = BTreeMap::<_, Vec<usize>>::new();
+    for (index, path) in paths.iter().enumerate() {
+        if !path.closed && path.points.first() != path.points.last() {
+            for point in [path.points[0], path.points[path.points.len() - 1]] {
+                incident.entry(point).or_default().push(index);
+            }
+        }
+    }
+    if incident.values().any(|edges| edges.len() > 2) {
+        return Err(invalid("Board Outline endpoints must form unbranched paths"));
+    }
+    let mut open = vec![false; paths.len()];
+    let mut stack: Vec<_> = incident.values().filter(|edges| edges.len() == 1).map(|edges| edges[0]).collect();
+    while let Some(index) = stack.pop() {
+        if std::mem::replace(&mut open[index], true) {
+            continue;
+        }
+        let path = &paths[index];
+        for point in [path.points[0], path.points[path.points.len() - 1]] {
+            stack.extend(incident[&point].iter().copied().filter(|&next| !open[next]));
+        }
+    }
+    let (open, closed) = std::mem::take(paths).into_iter().zip(open).partition::<Vec<_>, _>(|(_, open)| *open);
+    paths.extend(closed.into_iter().map(|(path, _)| path));
+    Ok(open.into_iter().map(|(path, _)| path).collect())
 }
 
 /// Close only mutually unique near-misses between otherwise unmatched endpoints. Existing

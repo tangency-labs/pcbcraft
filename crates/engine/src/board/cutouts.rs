@@ -11,21 +11,31 @@ use pcbcraft_geometry::substrate::{self, BoardPoint, OutlinePath};
 
 const MAX_CUTOUTS: usize = 16;
 
-pub(super) fn validate(rings: &[Vec<Point>]) -> Result<(), String> {
+pub(super) fn validate(rings: &[Vec<Point>], segments: &[Vec<Point>]) -> Result<(), String> {
+    if segments.len() > 256
+        || segments.iter().map(Vec::len).sum::<usize>() + rings.iter().map(Vec::len).sum::<usize>() > 4096
+        || segments.iter().any(|line| {
+            !(2..=MAX_POINTS).contains(&line.len())
+                || line.first() == line.last()
+                || line.windows(2).any(|ends| ends[0] == ends[1])
+                || line.iter().any(|p| !bounded(p))
+        })
+    {
+        return Err("footprint outline segments need bounded open paths of 2–256 vertices".into());
+    }
     if rings.is_empty() {
         return Ok(());
     }
-    if rings.len() > MAX_CUTOUTS
-        || rings.iter().any(|ring| {
-            !(3..=MAX_POINTS).contains(&ring.len())
-                || ring.iter().any(|p| !(-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.x_nm) || !(-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.y_nm))
-        })
-    {
+    if rings.len() > MAX_CUTOUTS || rings.iter().any(|ring| !(3..=MAX_POINTS).contains(&ring.len()) || ring.iter().any(|p| !bounded(p))) {
         return Err("footprint cutouts need bounded closed contours of 3–256 vertices".into());
     }
     let paths: Vec<_> = rings.iter().map(|ring| path(ring, true)).collect();
     substrate::outline_contours(&paths).map_err(|error| format!("Invalid footprint cutout: {error}"))?;
     Ok(())
+}
+
+fn bounded(point: &Point) -> bool {
+    (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&point.x_nm) && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&point.y_nm)
 }
 
 fn path(points: &[Point], closed: bool) -> OutlinePath {
@@ -42,23 +52,32 @@ impl BoardView<'_> {
             .collect()
     }
 
-    /// Cutouts with stable derived identities for inspection and DRC.
-    pub fn footprint_cutouts(self) -> impl Iterator<Item = Drawing> {
+    /// Footprint-owned Board Outline paths projected at the current placement.
+    pub fn footprint_outline(self) -> impl Iterator<Item = Drawing> {
         let layer = self.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id);
         let project = self.project();
         project.board.footprints().iter().flat_map(move |footprint| {
             let definition = project.board.definition_for(footprint);
             layer.into_iter().flat_map(move |layer| {
                 definition.into_iter().flat_map(move |definition| {
-                    definition.outline_cutouts.iter().enumerate().map(move |(index, ring)| Drawing {
-                        id: compatibility_id(self.target.board, format!("pcbcraft:footprint-cutout:1:{}:{index}", footprint.id).as_bytes()),
-                        layer,
-                        points: ring.iter().map(|&point| footprint.point(point)).collect(),
-                        closed: true,
-                        filled: false,
-                        stroke_nm: None,
-                        text: None,
-                    })
+                    definition
+                        .outline_cutouts
+                        .iter()
+                        .map(|ring| (ring, true))
+                        .chain(definition.outline_segments.iter().map(|line| (line, false)))
+                        .enumerate()
+                        .map(move |(index, (points, closed))| Drawing {
+                            id: compatibility_id(
+                                self.target.board,
+                                format!("pcbcraft:footprint-outline:1:{}:{closed}:{index}", footprint.id).as_bytes(),
+                            ),
+                            layer,
+                            points: points.iter().map(|&point| footprint.point(point)).collect(),
+                            closed,
+                            filled: false,
+                            stroke_nm: None,
+                            text: None,
+                        })
                 })
             })
         })
@@ -74,12 +93,37 @@ impl BoardView<'_> {
         substrate::validate_outline_cutouts(&stock, &holes).map_err(|error| format!("Invalid footprint cutout placement: {error}"))
     }
 
+    /// Resolve the authored profile and footprint-owned paths without consuming either owner.
+    pub(super) fn resolve_profile(self, outline: &mut Vec<Drawing>, owned: &[Drawing]) -> Result<(), String> {
+        let (cutouts, segments): (Vec<_>, Vec<_>) = owned.iter().cloned().partition(|drawing| drawing.closed);
+        if let Some(first) = segments.first() {
+            let paths: Vec<_> = outline.iter().chain(&segments).map(|drawing| path(&drawing.points, drawing.closed)).collect();
+            let contours = substrate::outline_contours(&paths)
+                .map_err(|error| format!("Footprint outline segments do not form a valid Board Outline: {error}"))?;
+            *outline = contours
+                .into_iter()
+                .enumerate()
+                .map(|(index, points)| Drawing {
+                    id: compatibility_id(self.target.board, format!("pcbcraft:joined-outline:1:{index}").as_bytes()),
+                    layer: first.layer,
+                    points: points.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect(),
+                    closed: true,
+                    filled: false,
+                    stroke_nm: None,
+                    text: None,
+                })
+                .collect();
+        }
+        Self::check_footprint_cutouts(outline, &cutouts)?;
+        outline.extend(cutouts);
+        Ok(())
+    }
+
     /// Project the complete validated profile for physical outputs.
     pub fn profile_drawings(self) -> Result<Vec<Drawing>, String> {
         let mut outline = self.authored_outline();
-        let cutouts: Vec<_> = self.footprint_cutouts().collect();
-        Self::check_footprint_cutouts(&outline, &cutouts)?;
-        outline.extend(cutouts);
+        let owned: Vec<_> = self.footprint_outline().collect();
+        self.resolve_profile(&mut outline, &owned)?;
         Ok(outline)
     }
 }

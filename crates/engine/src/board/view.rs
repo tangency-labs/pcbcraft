@@ -739,14 +739,15 @@ fn user_graphics(
             })
         })
         .collect();
-    if !definition.outline_cutouts.is_empty()
+    if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
     {
-        graphics.extend(definition.outline_cutouts.iter().map(|ring| UserGraphicView {
+        let paths = definition.outline_cutouts.iter().map(|ring| (ring, true)).chain(definition.outline_segments.iter().map(|line| (line, false)));
+        graphics.extend(paths.map(|(points, closed)| UserGraphicView {
             layer: layer.id,
-            points: ring.iter().map(|&point| footprint.point(point)).collect(),
-            closed: true,
+            points: points.iter().map(|&point| footprint.point(point)).collect(),
+            closed,
             stroke_nm: 0,
             triangles: Vec::new(),
         }));

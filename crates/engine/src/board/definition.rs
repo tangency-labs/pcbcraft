@@ -284,6 +284,8 @@ pub struct FootprintDefinition {
     /// Closed through-cutouts in footprint coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_segments: Vec<Vec<Point>>,
     pub graphics: Vec<GraphicRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artwork: Vec<Artwork>,
@@ -626,7 +628,8 @@ impl FootprintDefinition {
     /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
-        let has_format_14_content = !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty();
+        let has_format_14_content =
+            !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() || !self.outline_segments.is_empty();
         if self.format == USER_ARTWORK_FORMAT {
             return Ok(());
         }
@@ -684,7 +687,7 @@ impl FootprintDefinition {
         }
         self.validate_format()?;
         super::user_artwork::validate(&self.user_layers, &self.layer_artwork)?;
-        super::cutouts::validate(&self.outline_cutouts)?;
+        super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
@@ -702,6 +705,7 @@ impl FootprintDefinition {
                 && self.pads.is_empty()
                 && self.non_plated_holes.is_empty()
                 && self.outline_cutouts.is_empty()
+                && self.outline_segments.is_empty()
                 && (self.layer_artwork.is_empty()
                     && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))

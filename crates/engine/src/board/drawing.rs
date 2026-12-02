@@ -124,6 +124,7 @@ impl BoardView<'_> {
             .drawings()
             .into_iter()
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+            .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
             .flat_map(|drawing| drawing.points)
             .collect();
         let first = *points.first()?;
