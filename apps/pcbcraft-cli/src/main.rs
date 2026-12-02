@@ -2,10 +2,10 @@
 //! `pcbcraft-cli snapshot` writes a PNG of a named 3D view.
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     io::{ErrorKind, Write},
-    path::{Component, Path, PathBuf},
+    path::Path,
     process::ExitCode,
 };
 
@@ -209,40 +209,29 @@ fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcb
     }
 }
 
-/// The final name must stay a single ordinary component when joined to its resolved parent.
-fn is_snapshot_filename(name: &OsStr) -> bool {
-    let mut parts = Path::new(name).components();
-    matches!(parts.next(), Some(Component::Normal(part)) if part == name)
-        && parts.next().is_none()
-        && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
-}
-
-/// Resolve the directory that would receive the file, including relative components and
-/// directory aliases. Use that same resolved parent for creation; do not follow a final link.
-fn snapshot_output(output: &Path, source_root: Option<&Path>) -> Result<PathBuf, String> {
-    let name = output.file_name().filter(|name| is_snapshot_filename(name)).ok_or("snapshot output must have an ordinary filename")?;
-    let Some(root) = source_root else { return Ok(output.to_owned()) };
-    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let resolved = fs::canonicalize(parent).map_err(|error| format!("could not resolve output directory {}: {error}", parent.display()))?;
-    let root = fs::canonicalize(root).map_err(|error| format!("could not resolve project folder {}: {error}", root.display()))?;
-    if resolved.starts_with(root) {
-        return Err(format!("snapshot output must be outside the input project folder: {}", output.display()));
-    }
-    Ok(resolved.join(name))
-}
-
 /// Render the project's board from a no-lock preview and create a new output file without
 /// changing the archive or adding files to the input's split project folder.
 fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32; 2], output: &Path) -> Result<(), String> {
     pcbcraft_board_3d::render::check_size(size).map_err(|error| error.to_string())?;
     let (opened, folder_root) =
         pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
-    let destination = snapshot_output(output, folder_root.as_deref())?;
+    if !output.file_name().is_some_and(pcbcraft_storage::ordinary_filename) {
+        return Err("snapshot output must have an ordinary filename".to_owned());
+    }
+    let destination = folder_root
+        .as_deref()
+        .map(|root| pcbcraft_storage::ExternalOutput::bind(output, root))
+        .transpose()
+        .map_err(|error| format!("could not select {}: {error}", output.display()))?;
     let target = opened.board_target().ok_or("the project has no addressed board")?;
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
     let scene = pcbcraft_board_3d::Scene::board(board).map_err(|error| error.to_string())?;
     let png = pcbcraft_board_3d::snapshot(&scene, view, size).and_then(|image| image.to_png()).map_err(|error| error.to_string())?;
-    let mut file = fs::File::create_new(destination).map_err(|error| match error.kind() {
+    let mut file = match destination {
+        Some(bound) => bound.create_new(),
+        None => fs::File::create_new(output),
+    }
+    .map_err(|error| match error.kind() {
         ErrorKind::AlreadyExists => format!("snapshot output already exists: {}", output.display()),
         _ => format!("could not create {}: {error}", output.display()),
     })?;
@@ -297,9 +286,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn snapshot_filename_requires_a_single_windows_file_component() {
-        assert!(is_snapshot_filename(OsStr::new("board.png")));
+        use pcbcraft_storage::ordinary_filename;
+        use std::ffi::OsStr;
+        assert!(ordinary_filename(OsStr::new("board.png")));
         for name in ["C:board.png", "board.png:metadata", r"nested\board.png", ".."] {
-            assert!(!is_snapshot_filename(OsStr::new(name)), "{name}");
+            assert!(!ordinary_filename(OsStr::new(name)), "{name}");
         }
     }
 

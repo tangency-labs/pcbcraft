@@ -82,6 +82,17 @@ fn golden_path(view: NamedView) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots").join(format!("{}.png", view.name()))
 }
 
+fn update_snapshots(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+#[test]
+fn golden_rewrites_require_an_explicit_one() {
+    for (value, rewrite) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true)] {
+        assert_eq!(update_snapshots(value.map(std::ffi::OsStr::new)), rewrite);
+    }
+}
+
 /// The done test: each named view of the command-built fixture renders headlessly to an image
 /// that matches its committed golden PNG within the tolerance. `UPDATE_SNAPSHOTS=1` rewrites
 /// the goldens instead, as for the app's other snapshot tests.
@@ -89,7 +100,7 @@ fn golden_path(view: NamedView) -> std::path::PathBuf {
 fn named_view_snapshots_match_the_committed_goldens() {
     let session = fixture(Some(1_600_000));
     let Some(scene) = scene(&session) else { return };
-    let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
+    let update = update_snapshots(std::env::var_os("UPDATE_SNAPSHOTS").as_deref());
     let mut failures = Vec::new();
     for view in NamedView::ALL {
         let image = snapshot(&scene, view, SIZE).unwrap();

@@ -1,8 +1,8 @@
 //! The reference renderer: a deterministic software rasteriser that draws a scene through a
 //! camera into an RGBA image, plus PNG encoding and the comparison used for golden snapshots.
 //!
-//! It needs no graphics device, so headless runs, agents and CI get the same pixels as the
-//! viewport. Rendering reads the scene and camera only.
+//! This headless renderer needs no graphics device. Its pixels depend on the scene, camera
+//! and image size; the desktop workspace uses a separate GPU renderer.
 
 use crate::{
     Error,
@@ -141,7 +141,7 @@ pub fn check_size(size: [u32; 2]) -> Result<(), Error> {
     if size.iter().all(|side| (1..=MAX_SIDE).contains(side)) { Ok(()) } else { Err(Error::InvalidSize { width: size[0], height: size[1] }) }
 }
 
-/// Fit the named view to the scene and draw it at `size`, as the viewport's view keys do.
+/// Fit the named view to the scene and draw the software snapshot at `size`.
 pub fn snapshot(scene: &Scene, view: NamedView, size: [u32; 2]) -> Result<Image, Error> {
     render(scene, &Camera::named(view, &scene.bounds(), size), size)
 }

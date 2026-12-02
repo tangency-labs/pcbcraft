@@ -11,6 +11,7 @@ use std::{
 };
 
 mod bound;
+pub use bound::{ExternalOutput, ordinary_filename};
 pub mod conversion;
 mod folder;
 pub mod layout;

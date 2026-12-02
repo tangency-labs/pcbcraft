@@ -27,7 +27,7 @@ the viewport's tighter axis (never closer than 1 nm per pixel for sub-pixel
 solids, and never clipping on tiny accepted viewports such as 1 × 1).
 `Camera::orbit` keeps the screen-right axis level, so the board turns like a
 turntable and stops at straight down or straight up instead of rolling over.
-`Camera::pan` and `Camera::zoom_about` support orthographic panning and zooming
+`Camera::pan` and `Camera::zoom` support orthographic panning and zooming
 from 1 nm per pixel out to at least 10 mm per pixel (or the fitted scale when
 already fitted farther out). A board without a declared finished thickness is
 drawn 1.6 mm thick and reported as `Thickness::NominalFallback` (labelled
@@ -62,7 +62,7 @@ an intended change to the drawing.
   mask are not.
 - There is no picking, measuring or sectioning in `pcbcraft-board-3d`, and no
   live MCP 3D snapshot command yet.
-- The display chord is 10 µm, coarser on boards over 10 m. Holes are exact in the
+- The display chord is 10 µm, coarser when the board's largest extent is 10 m or more. Holes are exact in the
   solid; the chord limits only how round they look.
 - `render_cancellable` checks a caller-supplied cancellation predicate during
   rasterisation so library callers can drop superseded frames cleanly. Builds

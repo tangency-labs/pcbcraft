@@ -103,6 +103,27 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
         fs::write(path, bytes)?;
     }
     let split_before = inventory(&folder)?;
+    // Between selection and PNG creation, replacing the selected directory with an unrelated
+    // empty directory must not grant permission to write there. Windows pins the name instead.
+    let selected = dir.path().join("exports");
+    let moved = dir.path().join("moved-exports");
+    fs::create_dir(&selected)?;
+    let bound = pcbcraft_storage::ExternalOutput::bind(&selected.join("frame.png"), &folder)?;
+    #[cfg(unix)]
+    {
+        fs::rename(&selected, &moved)?;
+        fs::create_dir(&selected)?;
+        assert!(bound.create_new().is_err());
+        assert!(fs::read_dir(&moved)?.next().is_none());
+        assert!(fs::read_dir(&selected)?.next().is_none());
+    }
+    #[cfg(windows)]
+    {
+        assert!(fs::rename(&selected, &moved).is_err());
+        drop(bound.create_new()?);
+        assert!(selected.join("frame.png").is_file());
+    }
+    assert_eq!(inventory(&folder)?, split_before);
     let run_view = |source: &Path, view: &str, destination: &Path, size: &str| {
         Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(source).arg(view).arg(destination).args(["--size", size]).output()
     };

@@ -57,7 +57,7 @@ impl NamedView {
         Self::ALL.into_iter().find(|view| view.name() == name)
     }
 
-    /// The key that selects this view in the 3D viewport: 1 to 6 for the six sides, 0 for iso.
+    /// The library's character identifier for this view: 1 to 6 for the six sides, 0 for iso.
     pub const fn key(self) -> char {
         match self {
             Self::Top => '1',
