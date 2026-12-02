@@ -201,6 +201,59 @@ fn file_menu_comparison_keeps_open_project_history_and_saved_bytes() {
     assert_eq!(fs::read(&pair.after).unwrap(), pair.bytes[1]);
 }
 
+/// Reach design comparison from the real File menu in a short window and leave the open
+/// editor and both inputs untouched. The bounded result presents the changed part directly.
+#[test]
+fn file_menu_design_comparison_shows_one_value_change_without_editing() {
+    use pcbcraft_engine::{INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, SET_SYMBOL_FIELDS};
+
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.pc");
+    let schematic = dir.path().join("schematic.pc");
+    let (mut input, _) = session();
+    edit(&mut input, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let inspected = input.project().unwrap().inspect_schematic();
+    let symbol = inspected["symbols"][0]["uuid"].as_str().unwrap();
+    edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
+    edit(&mut input, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","pin_1_pad":1,"x_nm":0,"y_nm":0}));
+    edit(&mut input, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board_bytes = save(&input, &board);
+    edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
+    let schematic_bytes = save(&input, &schematic);
+    let (mut editor, _) = session();
+    edit(&mut editor, "project.rename", json!({"name":"Keep this unsaved"}));
+    let original = editor.snapshot().unwrap();
+    let revision = editor.revision();
+    let app = PcbApp { session: editor, ..PcbApp::default() };
+    let mut harness = Harness::builder().with_size(vec2(620.0, 360.0)).with_max_steps(64).build_ui_state(|ui, app| app.frame(ui), app);
+    harness.run();
+    harness.get_by_label("File").click();
+    harness.run();
+    crate::tests::click(&mut harness, "Compare Boards…");
+    for (label, path) in [("Before revision path", &board), ("After revision path", &schematic)] {
+        harness.get_by_role_and_label(egui::Role::TextInput, label).type_text(path.to_str().unwrap());
+        harness.run();
+    }
+    crate::tests::click(&mut harness, "Compare board with schematic and library");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.state().board_compare.pending.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        harness.run();
+    }
+    harness.get_by_label("Component differences: 1");
+    harness.get_by_label("Changed: value");
+    harness.get_by_label("Copy design comparison JSON");
+    harness.key_press(Key::Escape);
+    harness.run();
+    let app = harness.state();
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &original));
+    assert!(app.session.available("edit.undo"));
+    assert_eq!(fs::read(board).unwrap(), board_bytes);
+    assert_eq!(fs::read(schematic).unwrap(), schematic_bytes);
+}
+
 /// An identical pair is empty, reversing promotes the removed track to added, and bad paths or
 /// separately created boards cannot produce a partial preview. Host-specific input checks
 /// refuse linked files on Unix and special path namespaces on Windows.
@@ -277,7 +330,8 @@ fn refused_non_regular_archive_releases_the_comparison_slot() {
     state.before = pair.before.to_str().unwrap().to_owned();
     state.start(&ctx);
     finish_comparison(&mut state, &ctx);
-    let preview = state.result.take().unwrap().unwrap();
+    let report = state.result.take().unwrap().unwrap();
+    let Report::Board(preview) = report else { panic!("board comparison returned a design report") };
     assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 0, removed: 1, changed: 1 });
 }
 

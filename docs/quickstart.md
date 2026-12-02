@@ -41,7 +41,10 @@ revisions of the same board. The [JSON reports and limits](pcb/board-object-diff
 explain what is compared; neither input is changed. On desktop, use
 **File → Compare Boards…** and enter the two packed `.pc` paths to see the
 [object changes on a canvas](pcb/board-object-diff.md#see-the-changes-in-the-desktop-app)
-without replacing your current project.
+without replacing your current project. If the board has accepted schematic
+history, select **Compare board with schematic and library** in the same dialog
+or run `./target/debug/pcbcraft-cli compare-design board.pc schematic.pc` to
+[check logical and pinned footprint differences](pcb/board-object-diff.md#compare-a-board-with-a-schematic-and-its-saved-library).
 
 If your existing project uses the previous `project.pc` folder or `.pc.zip`
 package layout, open it normally. Its first Save upgrades it automatically;

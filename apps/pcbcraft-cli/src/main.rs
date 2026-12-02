@@ -19,6 +19,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Serve a read-only comparison of two packed .pc archives over MCP.
        pcbcraft-cli compare BEFORE AFTER
                         Compare two packed .pc archives and print the JSON report.
+       pcbcraft-cli compare-design BOARD SCHEMATIC
+                        Compare accepted board design with schematic intent and its library in two packed archives.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
         [command, before, after] if command == "compare" => compare::run(Path::new(before), Path::new(after)),
+        [command, board, schematic] if command == "compare-design" => compare::run_design(Path::new(board), Path::new(schematic)),
         [command, flag, before, after] if command == "mcp" && flag == "--compare" => {
             compare::SavedBoards::open(Path::new(before), Path::new(after)).and_then(|boards| serve(Box::new(boards)))
         }

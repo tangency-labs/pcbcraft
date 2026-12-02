@@ -30,6 +30,7 @@ fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], ef
 }
 
 const COMPARE_BOARDS: &str = "compare_boards";
+const COMPARE_DESIGN: &str = "compare_design";
 
 /// The standard project tools, as `tools/list` gives them outside comparison sessions.
 pub fn tool_definitions() -> Vec<Value> {
@@ -86,18 +87,28 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Comparison sessions expose only one tool. Neither the normal headless nor the live
-/// editor tool catalog grants access to saved revisions outside its existing scope.
+/// Comparison sessions expose only read-only reports over the two launch inputs.
+/// Ordinary headless and live sessions cannot access these tools.
 pub(crate) fn session_tools(backend: &dyn Backend) -> Vec<Value> {
     if backend.is_board_comparison() {
-        vec![tool(
-            COMPARE_BOARDS,
-            "Compare saved board revisions",
-            "Compare the two saved board revisions selected at launch without changing either input.",
-            json!({}),
-            &[],
-            Effect::ReadOnly,
-        )]
+        vec![
+            tool(
+                COMPARE_BOARDS,
+                "Compare saved board revisions",
+                "Compare the two saved board revisions selected at launch without changing either input.",
+                json!({}),
+                &[],
+                Effect::ReadOnly,
+            ),
+            tool(
+                COMPARE_DESIGN,
+                "Compare a board with a schematic and its saved library",
+                "Compare the first revision's accepted board input with the second revision's schematic and pinned footprint definitions.",
+                json!({}),
+                &[],
+                Effect::ReadOnly,
+            ),
+        ]
     } else {
         tool_definitions()
     }
@@ -220,11 +231,12 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
 /// Run a tool whose arguments have been checked. Comparison is only dispatched in an
 /// explicitly configured comparison session, which cannot dispatch the ordinary tools.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
-    if backend.is_board_comparison() != (name == COMPARE_BOARDS) {
+    if backend.is_board_comparison() != matches!(name, COMPARE_BOARDS | COMPARE_DESIGN) {
         return failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")));
     }
     let result = match name {
         COMPARE_BOARDS => backend.call("board.compare", Value::Null),
+        COMPARE_DESIGN => backend.call("board.compare_design", Value::Null),
         "list_commands" => {
             return match backend.command_catalog() {
                 Ok((all, metadata)) => {

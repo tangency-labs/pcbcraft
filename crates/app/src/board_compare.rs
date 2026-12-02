@@ -23,6 +23,7 @@ use pcbcraft_engine::{
 };
 use uuid::Uuid;
 
+mod design;
 #[cfg(test)]
 mod tests;
 
@@ -38,21 +39,43 @@ const PREVIOUS: Color32 = Color32::from_rgb(175, 126, 52);
 pub(super) struct State {
     before: String,
     after: String,
-    pending: Option<mpsc::Receiver<Result<Preview, String>>>,
-    result: Option<Result<Preview, String>>,
+    pending: Option<mpsc::Receiver<Result<Report, String>>>,
+    result: Option<Result<Report, String>>,
     view: View,
 }
 
+#[derive(Debug)]
+enum Report {
+    Board(Preview),
+    Design(design::Preview),
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Board,
+    Design,
+}
+
 impl State {
-    /// Start a bounded preview read on a worker, never on the editor thread.
+    /// Start the existing board overlay comparison.
     fn start(&mut self, ctx: &egui::Context) {
+        self.start_mode(ctx, Mode::Board);
+    }
+
+    /// Start a bounded preview read on a worker, never on the editor thread.
+    fn start_mode(&mut self, ctx: &egui::Context, mode: Mode) {
         let (before, after) = (self.before.trim().to_owned(), self.after.trim().to_owned());
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         self.result = None;
         self.view = View::default();
         match std::thread::Builder::new().name("pcbcraft-board-compare".into()).spawn(move || {
-            let _ = send.send(Preview::read(Path::new(&before), Path::new(&after)));
+            let (before, after) = (Path::new(&before), Path::new(&after));
+            let result = match mode {
+                Mode::Board => Preview::read(before, after).map(Report::Board),
+                Mode::Design => design::Preview::read(before, after).map(Report::Design),
+            };
+            let _ = send.send(result);
             ctx.request_repaint();
         }) {
             Ok(_) => self.pending = Some(receive),
@@ -79,8 +102,11 @@ impl State {
         self.poll(ctx);
         let mut close = false;
         let dismissed = shell::dialog_width(ctx, "compare_saved_boards", "Compare Boards", 720.0, |ui| {
-            if let Some(Ok(preview)) = &self.result {
-                preview.show(ui, &mut self.view);
+            if let Some(Ok(report)) = &self.result {
+                match report {
+                    Report::Board(preview) => preview.show(ui, &mut self.view),
+                    Report::Design(preview) => preview.show(ui),
+                }
                 ui.horizontal_wrapped(|ui| {
                     if controls::button(ui, "Compare another pair").clicked() {
                         self.result = None;
@@ -97,9 +123,17 @@ impl State {
                     let after = ui.label("After revision path");
                     ui.add(egui::TextEdit::singleline(&mut self.after).desired_width(f32::INFINITY)).labelled_by(after.id);
                     let ready = !self.before.trim().is_empty() && !self.after.trim().is_empty();
-                    if ui.add_enabled_ui(ready, |ui| controls::button(ui, "Compare saved boards")).inner.clicked() {
-                        self.start(ctx);
-                    }
+                    ui.add_enabled_ui(ready, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if controls::button(ui, "Compare saved boards").clicked() {
+                                self.start(ctx);
+                            }
+                            if controls::button(ui, "Compare board with schematic and library").clicked() {
+                                self.start_mode(ctx, Mode::Design);
+                            }
+                        });
+                    });
+                    ui.label("For the design comparison, use the first path for the board and the second for the schematic and its saved library.");
                 });
                 if self.pending.is_some() {
                     ui.label("Reading saved revisions…");

@@ -10,7 +10,7 @@ use std::{
 };
 
 use pcbcraft_engine::{
-    INITIALIZE_BOARD_SETUP, Session,
+    INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, SET_SYMBOL_FIELDS, Session,
     board::{setup::LayerPurpose, track},
     persistence,
 };
@@ -108,9 +108,10 @@ fn board_compare_reports_the_saved_change_without_writing_inputs() {
     );
     assert_eq!(replies.len(), 5);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "compare_boards");
-    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[1]["name"], "compare_design");
+    assert!(tools.iter().all(|entry| entry["annotations"]["readOnlyHint"] == true));
     let mcp_report: Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(report, mcp_report);
     assert_eq!(replies[3]["error"]["code"], -32602);
@@ -135,10 +136,63 @@ fn board_compare_is_not_exposed_in_ordinary_mcp() {
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"compare_boards","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"compare_design","arguments":{}}}),
         ],
     );
     assert_eq!(replies[0]["result"]["tools"], json!(pcbcraft_mcp::tool_definitions()));
     assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(replies[2]["error"]["code"], -32602);
+}
+
+/// Compare a schematic-only value edit through both launch surfaces without granting path
+/// replacement or write access. Legacy board history failures produce no partial CLI JSON.
+#[test]
+fn design_compare_cli_and_mcp_return_the_same_read_only_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.pc");
+    let schematic = dir.path().join("schematic.pc");
+    let legacy = dir.path().join("without baseline.pc");
+    let mut session = project(true);
+    let edit = |session: &mut Session, command, mut params: Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    };
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let inspected = session.project().unwrap().inspect_schematic();
+    let symbol = inspected["symbols"][0]["uuid"].as_str().unwrap();
+    edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"10k"}));
+    edit(&mut session, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","pin_1_pad":1,"x_nm":0,"y_nm":0}));
+    let legacy_bytes = save(&session, &legacy);
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board_bytes = save(&session, &board);
+    edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"20k"}));
+    let schematic_bytes = save(&session, &schematic);
+    let run = |before: &Path| Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare-design").args([before, &schematic]).output().unwrap();
+    let cli = run(&board);
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    let report: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(report["components"]["total"], 1);
+    assert_eq!(report["components"]["rows"][0]["fields"], json!(["value"]));
+    assert_eq!(report["components"]["rows"][0]["before"]["value"], "10k");
+    assert_eq!(report["components"]["rows"][0]["after"]["value"], "20k");
+    let replies = mcp(
+        &[OsStr::new("--compare"), board.as_os_str(), schematic.as_os_str()],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"compare_design","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"compare_design","arguments":{"board":"another.pc"}}}),
+        ],
+    );
+    let remote: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report, remote);
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    let cli = run(&legacy);
+    assert_eq!(cli.status.code(), Some(1));
+    assert!(cli.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("no accepted schematic baseline"));
+    for (path, bytes) in [(board, board_bytes), (schematic, schematic_bytes), (legacy, legacy_bytes)] {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 /// Comparison has no project resources, even when a client already knows their URIs.

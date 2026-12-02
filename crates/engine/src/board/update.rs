@@ -302,6 +302,12 @@ pub struct Baseline {
     pub nets: Vec<NetState>,
 }
 
+/// Logical board input, independent of the saved baseline envelope or a capture ID.
+pub(crate) struct LogicalInput {
+    pub components: BTreeMap<u64, PartInstanceState>,
+    pub nets: Vec<NetState>,
+}
+
 impl Baseline {
     /// Create an empty accepted input for a newly created board with no prior forward update.
     pub fn empty(project: Uuid, board: Uuid, source: SourceCapture) -> Result<Self, String> {
@@ -327,6 +333,36 @@ impl Baseline {
         if desired.keys().any(|id| !project.components.contains_key(id)) {
             return Err("desired package points to an unknown live component".into());
         }
+        let LogicalInput { components, nets } = Self::logical_input(project, desired, adopt_placed);
+        let format = if nets.iter().any(|net| net.origin.is_some()) {
+            NET_ORIGIN_FORMAT
+        } else if nets.iter().any(|net| net.display_name.is_some()) {
+            DISPLAY_FORMAT
+        } else if components.values().any(|part| part.primary_quantity.is_some()) {
+            QUANTITY_FORMAT
+        } else if components.values().any(|component| component.package.as_ref().is_some_and(Package::extended)) {
+            MULTIPAD_FORMAT
+        } else {
+            FORMAT
+        };
+        let baseline = Self { format: format.into(), project: target.project, board: target.board, source, components, nets };
+        baseline.validate()?;
+        baseline.validate_assets(project)?;
+        baseline.encode()?;
+        for (&id, component) in &baseline.components {
+            if let Some(package) = &component.package
+                && package.library.is_none()
+                && !project.board.footprints().iter().any(|footprint| footprint.component == id && Package::from_footprint(footprint) == *package)
+            {
+                return Err("a legacy marker choice requires its existing accepted placement".into());
+            }
+        }
+        Ok(baseline)
+    }
+
+    /// Project the same eligible components, package intent and terminal groups used by
+    /// the board update. Comparison can use this without hashing or encoding a save.
+    pub(crate) fn logical_input(project: &Project, desired: &BTreeMap<u64, Package>, adopt_placed: bool) -> LogicalInput {
         let mut components = BTreeMap::new();
         let mut terminal_keys = BTreeMap::new();
         for (&id, component) in project.components.iter() {
@@ -392,30 +428,7 @@ impl Baseline {
             }
         }
         nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
-        let format = if nets.iter().any(|net| net.origin.is_some()) {
-            NET_ORIGIN_FORMAT
-        } else if nets.iter().any(|net| net.display_name.is_some()) {
-            DISPLAY_FORMAT
-        } else if components.values().any(|part| part.primary_quantity.is_some()) {
-            QUANTITY_FORMAT
-        } else if components.values().any(|component| component.package.as_ref().is_some_and(Package::extended)) {
-            MULTIPAD_FORMAT
-        } else {
-            FORMAT
-        };
-        let baseline = Self { format: format.into(), project: target.project, board: target.board, source, components, nets };
-        baseline.validate()?;
-        baseline.validate_assets(project)?;
-        baseline.encode()?;
-        for (&id, component) in &baseline.components {
-            if let Some(package) = &component.package
-                && package.library.is_none()
-                && !project.board.footprints().iter().any(|footprint| footprint.component == id && Package::from_footprint(footprint) == *package)
-            {
-                return Err("a legacy marker choice requires its existing accepted placement".into());
-            }
-        }
-        Ok(baseline)
+        LogicalInput { components, nets }
     }
 
     /// Collect existing assignment intent, falling back to an unchanged placed

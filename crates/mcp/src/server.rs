@@ -331,7 +331,7 @@ impl Server {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
                 let instructions = if self.backend.is_board_comparison() {
-                    "Use compare_boards to compare the two saved revisions selected at launch. This session has no editable project."
+                    "Use compare_boards for board revisions or compare_design for the first board versus the second schematic and its saved library. This session has no editable project."
                 } else {
                     INSTRUCTIONS
                 };

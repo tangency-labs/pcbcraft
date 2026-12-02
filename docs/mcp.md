@@ -34,17 +34,21 @@ destination creates a ZIP; other destinations create a new working folder. See
 
 ## Compare two saved board revisions
 
-Start the local stdio server with `pcbcraft-cli mcp --compare BEFORE AFTER`, where
-both paths are packed native `.pc` archives of the same board. This session
-provides only the read-only `compare_boards` tool and no project resources. Call
-it with `{}` and parse the JSON in its first text result; the report matches
-`pcbcraft-cli compare BEFORE AFTER`. See [report fields and input errors](pcb/board-object-diff.md).
+Start the local stdio server with `pcbcraft-cli mcp --compare BEFORE AFTER`,
+where both paths select packed native `.pc` archives. The session provides
+only two read-only reporting tools and no project resources. Call either with
+`{}` and parse the JSON in its first text result:
 
-The process reads both archives before accepting MCP requests. It does not edit
-either archive or accept split project folders. Clients cannot select other
-paths, edit either revision, or inspect an open editor. Restart with both paths
-to read them again. Regular headless project sessions and live editor
-connections do not expose this tool.
+- `compare_boards` expects revisions of the same board and matches
+  `pcbcraft-cli compare BEFORE AFTER`. See [report fields and input errors](pcb/board-object-diff.md).
+- `compare_design` treats the first path as the board and the second as the
+  schematic and its pinned library. It matches `pcbcraft-cli compare-design BOARD SCHEMATIC`.
+  See [design comparison inputs and limits](pcb/board-object-diff.md#compare-a-board-with-a-schematic-and-its-saved-library).
+
+The process reads both archives before accepting MCP requests. It does not
+edit either archive or accept split project folders. Clients cannot select other paths, edit either revision,
+or inspect an open editor. Restart with both paths to read them again. Regular
+headless project sessions and live editor connections do not expose these tools.
 
 ## Assistant in the desktop editor
 

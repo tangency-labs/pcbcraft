@@ -38,6 +38,13 @@ impl SavedBoards {
         let electrical = serde_json::to_value(electrical).map_err(|error| format!("could not encode electrical differences: {error}"))?;
         Ok(json!({"objects": objects, "electrical": electrical}))
     }
+
+    /// Compare accepted board input with the selected schematic and its saved library.
+    fn design_report(&self) -> Result<Value, String> {
+        let board = self.before.resolve_board(None).map_err(|error| format!("board revision: {error}"))?;
+        let report = diff::design::compare(&self.before, &self.after, board)?;
+        serde_json::to_value(report).map_err(|error| format!("could not encode design differences: {error}"))
+    }
 }
 
 impl Backend for SavedBoards {
@@ -45,6 +52,7 @@ impl Backend for SavedBoards {
     fn call(&mut self, method: &str, _params: Value) -> Result<Value, Failure> {
         match method {
             "board.compare" => self.report().map_err(Failure::from),
+            "board.compare_design" => self.design_report().map_err(Failure::from),
             _ => Err(Failure::new(ErrorCode::Unavailable, "the comparison session has no open project or editor")),
         }
     }
@@ -62,6 +70,12 @@ impl Backend for SavedBoards {
 pub(crate) fn run(before: &Path, after: &Path) -> Result<(), String> {
     let report = SavedBoards::open(before, after)?.report()?;
     writeln!(std::io::stdout().lock(), "{report}").map_err(|error| format!("could not write comparison: {error}"))
+}
+
+/// Run the same design comparison as the read-only MCP tool.
+pub(crate) fn run_design(board: &Path, schematic: &Path) -> Result<(), String> {
+    let report = SavedBoards { before: read_revision("board", board)?, after: read_revision("schematic", schematic)? }.design_report()?;
+    writeln!(std::io::stdout().lock(), "{report}").map_err(|error| format!("could not write design comparison: {error}"))
 }
 
 /// Attach the input side and path without changing the shared archive diagnostic.

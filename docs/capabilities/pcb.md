@@ -215,7 +215,12 @@ and `pcbcraft-cli compare` and `pcbcraft-cli mcp --compare` compare two packed
 folders and boards with circular arc tracks or via teardrops. On desktop,
 **File → Compare Boards…** shows a [read-only object overlay](../pcb/board-object-diff.md#see-the-changes-in-the-desktop-app)
 with separate colors for added, removed and changed geometry. The overlay does
-not show electrical deltas or rules and does not export an image.
+not show electrical deltas or rules and does not export an image. A separate
+[design comparison](../pcb/board-object-diff.md#compare-a-board-with-a-schematic-and-its-saved-library)
+from the same dialog, `pcbcraft-cli compare-design` or `compare_design` in the
+read-only MCP session reports component, value, footprint and logical connection
+differences against the board's accepted baseline, and checks accepted footprint
+pins against the selected schematic save's embedded library.
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`

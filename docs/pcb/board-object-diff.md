@@ -43,6 +43,52 @@ both snapshots at launch; restart it to select different revisions or pick up
 new saves. The [comparison session](../mcp.md#compare-two-saved-board-revisions)
 has no edit tools or open project.
 
+## Compare a board with a schematic and its saved library
+
+```sh
+pcbcraft-cli compare-design board.pc schematic.pc
+```
+
+Use the first save for the board and the second for the schematic and its
+pinned project library. The board needs an [accepted schematic baseline](single-board-update.md);
+without one, the command refuses rather than treating the board revision's
+current schematic as accepted history. The two saves must belong to the same
+project. The second save can be schematic-only, but if it contains a board,
+that board must match the first save's board address.
+
+On desktop, choose **Compare board with schematic and library** in
+**File → Compare Boards…** with the same input order and packed paths. Read the
+summary and component details in the dialog, or copy the JSON. In the
+read-only MCP session, launch `pcbcraft-cli mcp --compare board.pc schematic.pc`
+and call `compare_design` with `{}`. It returns the same JSON as the CLI.
+
+- **Components:** compare board-eligible intent with the accepted baseline,
+  using stable component UUIDs rather than references or placement coordinates.
+  Rows list the changed fields and both saved states, including the reference,
+  value, symbol, terminals, footprint pin and terminal-to-pad mapping. An
+  absent state means the component occurs only on the other side. A historical
+  board part instance with no recoverable UUID appears under
+  `unresolved_board_part_instances`; its numeric handle does not establish a
+  cross-revision match.
+- **Connections:** compare complete groups of two or more logical terminals,
+  using component UUID plus logical pin number. A changed group's old membership
+  is removed and its new membership added. Label text and single-terminal groups
+  are not reported, but labels that join or separate distinct terminals do
+  change membership. Physical copper continuity is not part of this report.
+  If a historical group of two or more terminals lacks a resolvable component
+  UUID, connections are reported as unavailable, not as agreement or removal.
+- **Saved library:** check the board's accepted real footprint pins against
+  the footprint definitions embedded in the second save. Missing exact pins,
+  different content at the same revision and newer embedded revisions are
+  reported without substituting a definition. A missing pin says nothing about
+  an installed or remote library. Standalone libraries, supplier records and
+  unpinned items are not searched.
+
+Each category counts all differences and retains up to 64 detail rows. A changed
+connection group includes its full terminal count and at most 16 terminal
+addresses. This report is read-only: it does not run Apply, change history, or
+migrate either input. The desktop reads and compares on the preview worker.
+
 ## Compare authored objects by ID
 
 The engine's `board::diff::compare` takes two immutable project revisions and
