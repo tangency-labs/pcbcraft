@@ -38,6 +38,10 @@ out and listed.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
 
+Ordinary symbol pins that touch in the KiCad schematic keep their electrical
+connection in PCBcraft. The import preserves their original positions and draws
+no extra wire at the contact.
+
 To import the matching board's embedded packages, routed copper, and board outline at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
 converted footprints in the project, including front and back placements,
@@ -197,8 +201,6 @@ file, sheet occurrence, and contact coordinates.
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
 - Diagonal wires, and symbols turned by other than a quarter turn.
-- Pins of two ordinary symbols touching without a wire. Power symbols and labels
-  on pins connect as in KiCad.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.

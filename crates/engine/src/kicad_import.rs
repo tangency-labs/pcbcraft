@@ -8,8 +8,8 @@
 //!
 //! The import is exact or refused. Whatever would change which pins connect refuses the whole
 //! file with a list of up to 20 reasons: sub-sheets, buses, hierarchical labels, diagonal wires, symbols
-//! the native format can't represent, parts shown in another body style than the normal one,
-//! and pins that touch without a wire. The finished project
+//! the native format can't represent, and parts shown in another body style than the normal one.
+//! The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
 //! appearance the native model doesn't hold are left out and listed in the [`Report`].
 
@@ -987,7 +987,7 @@ impl Builder {
         self.apply(crate::SET_SYMBOL_FIELDS, params, &format!("setting the fields of {}", symbol.reference))
     }
 
-    /// Draw the wires, place the labels and mark the no-connects.
+    /// Draw the wires, connect touching pins, place the labels and mark the no-connects.
     fn wire(
         &mut self,
         schematic: &Schematic,
@@ -1034,34 +1034,20 @@ impl Builder {
         let mut stops = cuts.clone();
         stops.extend(no_connects.iter());
 
-        // Pins that touch another pin connect in KiCad; native pins only connect through wires.
-        let mut refusals = Refusals::default();
-        for (at, here) in &pins_at {
-            let power = |(symbol, _, _): &(u64, u64, String)| {
-                placed
-                    .iter()
-                    .find(|p| p.symbol == *symbol)
-                    .and_then(|p| schematic.symbols.get(p.source))
-                    .is_some_and(|s| converted.get(s.lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some()))
-            };
-            let mut ordinary = here.iter().filter(|pin| !power(pin));
-            if let Some((first, _, first_pin)) = ordinary.next()
-                && let Some((second, _, second_pin)) = ordinary.find(|(symbol, _, _)| symbol != first)
-            {
-                let reference =
-                    |id| placed.iter().find(|p| p.symbol == id).and_then(|p| schematic.symbols.get(p.source)).map_or("?", |s| s.reference.as_str());
-                refusals.add(format!(
-                    "{} pin {} touches {} pin {} at ({:.2} mm, {:.2} mm). Separate the pins in KiCad and connect them with a wire before importing.",
-                    reference(*first),
-                    first_pin,
-                    reference(*second),
-                    second_pin,
-                    at.x_nm as f64 / 1e6,
-                    at.y_nm as f64 / 1e6
-                ));
+        // Keep the source's exact pin contacts as explicit edges between terminals.
+        let power_symbols: BTreeSet<_> = placed
+            .iter()
+            .filter(|p| converted.get(schematic.symbols[p.source].lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some()))
+            .map(|p| p.symbol)
+            .collect();
+        let mut touching = Vec::new();
+        for here in pins_at.values() {
+            let mut ordinary = here.iter().filter(|(symbol, _, _)| !power_symbols.contains(symbol));
+            if let Some((first, _, first_pin)) = ordinary.next() {
+                // Shared pins on the same symbol already connect through their definition.
+                touching.extend(ordinary.filter(|(symbol, _, _)| symbol != first).map(|(symbol, _, pin)| [(*first, first_pin), (*symbol, pin)]));
             }
         }
-        refusals.check()?;
 
         // A wire end touching nothing is legal, but it is also what a pin put in the wrong place
         // would leave behind, so the report counts them.
@@ -1096,10 +1082,11 @@ impl Builder {
         }
         refusals.check()?;
         let routes = wiring::plan(&pieces, &stops);
-        if routes.len() > crate::schematic::wiring::MAX_WIRES {
+        let edge_count = routes.len() + touching.len();
+        if edge_count > crate::schematic::wiring::MAX_WIRES {
             return Err(CommandError::CapExceeded(format!(
                 "This KiCad schematic needs {} native wires; a sheet holds at most {}.",
-                routes.len(),
+                edge_count,
                 crate::schematic::wiring::MAX_WIRES
             )));
         }
@@ -1125,6 +1112,11 @@ impl Builder {
                     junctions.entry(*end).or_insert(id);
                 }
             }
+        }
+
+        for [from, to] in touching {
+            let endpoint = |(symbol, number)| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": number});
+            self.apply(crate::CONNECT_PINS, json!({"from": endpoint(from), "to": endpoint(to)}), "connecting touching pins")?;
         }
 
         for label in &schematic.labels {

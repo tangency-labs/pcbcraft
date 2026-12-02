@@ -302,11 +302,30 @@ fn what_would_change_connections_refuses_the_whole_file() {
     assert!(refused(&wire(&[(0.0, 0.0), (2.54, 2.54)])).contains("diagonal"));
     assert!(refused(&place("T:Missing", "U1", 0.0, 0.0, 0, "")).contains("doesn't hold"));
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
-    // Two resistors touching pin to pin, with no wire between them.
-    let touching = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
-    let reason = refused(&touching);
-    assert!(reason.contains("R1 pin 2 touches R2 pin 1 at (0.00 mm, 3.81 mm)"), "{reason}");
-    assert!(reason.contains("connect them with a wire"), "{reason}");
+}
+
+/// Preserve the direct contact both on its own and when a wire branches from it.
+#[test]
+fn touching_pins_stay_connected_after_save_and_reopen() {
+    for branch in [false, true] {
+        let mut items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
+        let mut pins = vec!["R1.2", "R2.1"];
+        if branch {
+            items.push_str(&place("T:R", "R3", 10.16, 0.0, 0, ""));
+            items.push_str(&wire(&[(0.0, 3.81), (10.16, 3.81)]));
+            pins.push("R3.2");
+        }
+        let project = import(&file(&items), "Touching pins").unwrap().project;
+        let expected = BTreeSet::from([net(&pins)]);
+        assert_eq!(nets(&project), expected);
+        assert_eq!(project.wires().len(), 1 + usize::from(branch));
+        let contact = project.wires().last().unwrap();
+        assert_eq!(project.wire_path(contact), [crate::schematic::Point { x_nm: 0, y_nm: 3_810_000 }]);
+
+        let reopened = decode_documents(&encode_documents(project).unwrap()).unwrap();
+        assert_eq!(nets(&reopened), expected);
+        assert_eq!(reopened.wire_path(reopened.wires().last().unwrap()).len(), 1);
+    }
 }
 
 #[test]
