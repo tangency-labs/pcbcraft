@@ -698,6 +698,7 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let new = setup.project().unwrap().symbols()[0].id();
     setup.apply(SET_SYMBOL_FIELDS, &json!({"symbol":new,"reference":"R1","value":"1k","expected_revision":setup.revision()})).unwrap();
     let snapshot = setup.snapshot().unwrap();
+    let mut read_only = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(snapshot.clone()));
     let mut headless = Headless::with_project(snapshot.clone());
     let mut session = Session::default();
     session.open_snapshot(snapshot);
@@ -706,6 +707,21 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let revision = before["revision"].clone();
     assert_eq!(editor.session.revision(), revision.as_u64().unwrap());
     let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision,"relink_by_designator":true},"inspect":false});
+    let ro_preview = read_only.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
+    for inspect in [true, false] {
+        let refused = read_only
+            .call(
+                "engine.execute",
+                json!({"command":APPLY_UPDATE,"inspect":inspect,"params":{
+                    "plan_token":ro_preview["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code(), "out_of_scope");
+    }
+    let ro_after = read_only.call("project.inspect", json!({})).unwrap();
+    assert_eq!(ro_after["project"], before["project"]);
+    assert_eq!(ro_after["revision"], revision);
+    assert_eq!(ro_after["can_undo"], false);
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
     assert_eq!(headless_report["changes"]["components"].as_array().unwrap().len(), 1);
@@ -725,14 +741,20 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let adopted = call_editor(&mut editor, &own).unwrap();
     assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
     assert!(adopted["board_update_preview"].is_null());
+    let live_residual = &adopted["board_update_residual"];
+    assert_eq!(live_residual["status"], "compared");
+    assert_eq!(live_residual["change_count"], 0);
+    assert!(live_residual.get("plan_token").is_none());
     let adopted = headless
         .call(
             "engine.execute",
-            json!({"command":APPLY_UPDATE,"params":{
+            json!({"command":APPLY_UPDATE,"inspect":false,"params":{
             "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
         )
         .unwrap();
-    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert!(adopted.get("project").is_none());
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert_eq!(&adopted["board_update_residual"], live_residual);
     assert!(
         headless
             .call(

@@ -2227,7 +2227,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept a current preview atomically, optionally excluding choices. Over-limit part removals require explicit confirmation. Stale, replaced or foreign-session tokens are refused.",
+        summary: "Accept a current preview atomically, optionally excluding choices, and report remaining differences. Over-limit part removals require explicit confirmation. Stale, replaced or foreign-session tokens are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4400,7 +4400,8 @@ impl Session {
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
-    /// review report. Queries never change authored project state or history.
+    /// review report. Board-update Apply adds its tokenless residual report.
+    /// Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
@@ -4594,6 +4595,9 @@ impl Session {
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
+        }
+        if id == APPLY_UPDATE {
+            return self.execute_board_update(params, true);
         }
         self.apply(id, params)?;
         if id == no_connect::CHECK {

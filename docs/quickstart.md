@@ -615,12 +615,17 @@ designator** to review exact, unambiguous matches without replacing compatible
 footprints. Leave it off for ordinary updates and recheck your choices after
 changing it.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
-rows are checked together. Missing packages skip only the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. If
-the dialog warns about too many removals, uncheck enough removal choices or check
-**Confirm part removals**. Choose **Update PCB** to accept the remaining checked changes; reopen
-the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
-click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
+rows are checked together. Missing packages skip only the related choices.
+Uncheck the removal of a locked footprint, or Update PCB refuses and names it.
+If the dialog warns about too many removals, uncheck enough removal choices or
+check **Confirm part removals**. Choose **Update PCB**
+to accept the remaining checked changes. To see or copy **Remaining differences**
+immediately after Apply, turn off **Place new footprints after updating** before
+applying. The report also stays open if there is nothing to place or the comparison
+is unavailable. It shows zero when nothing remains. Choose **Review again** to
+make another selection. When automatic placement starts, the PCB opens with
+accepted new footprints on the cursor. Click to place the group, **R**/**Shift+R**
+to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
 **Place footprints** to resume. Package assignment returns to the review; if
 changes were unchecked, choose **Review again** and reselect them before applying.

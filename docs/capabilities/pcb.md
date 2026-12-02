@@ -302,9 +302,10 @@ the dialog hands accepted unplaced parts to a spaced cursor group for one-click
 placement, with quarter-turn rotation and cancellation. Package assignment returns
 to the review; previously unchecked choices require a fresh review. Compatible
 pad numbers are preselected for named and unnamed terminals, with
-saved choices taking precedence over revision-qualified library defaults. Full change
-records remain available in the report, and a placement option can leave the
-updated report open. Atomic group placement shares the engine and
+saved choices taking precedence over revision-qualified library defaults. Apply
+reports remaining differences in the command response and in the copyable dialog
+when placement does not start. A new preview is required before applying any
+further changes. Atomic group placement shares the engine and
 live/headless MCP command, while the individual X/Y chooser remains available. Stale or replaced previews require
 re-review; legacy current-state adoption and board creation remain separate
 explicit edits.

@@ -219,6 +219,80 @@ fn removal_safety_counts_each_part_in_a_selected_group() {
     assert_eq!(session.project().unwrap().board.footprints().len(), 2);
 }
 
+/// Apply a bounded 80-part command-built design and check that re-comparing finds
+/// no component or connection rows, including after a native save/reopen.
+#[test]
+fn apply_reports_no_residual_on_bounded_connected_board() {
+    let mut session = removal_fixture(40, false);
+    stage_parts(&mut session, 40, true);
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    assert_eq!(symbols.len(), 80);
+    for pair in symbols.as_chunks::<2>().0 {
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"}}));
+    }
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let review = plan(&mut session);
+    assert_eq!(review["changes"]["components"].as_array().unwrap().len(), 40);
+    assert_eq!(review["changes"]["added_nets"].as_array().unwrap().len(), 40);
+    let revision = session.revision();
+    let applied = session.execute(APPLY_UPDATE, &json!({"plan_token":review["plan_token"],"expected_revision":revision})).unwrap();
+    assert_eq!(applied["revision"], revision + 1);
+    assert_eq!(
+        applied["board_update_residual"],
+        json!({"status":"compared","change_count":0,"changes":{"components":[],"removed_nets":[],"added_nets":[],"blockers":[]},"component_details":{}})
+    );
+    assert!(session.cached_board_update().is_none(), "a residual is not an approval plan");
+    let applied_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    session.open_snapshot(decode_documents(&applied_bytes).unwrap());
+    let reopened = plan(&mut session);
+    assert_eq!(reopened["changes"], applied["board_update_residual"]["changes"]);
+}
+
+/// A one-byte report overflow must not mask a committed edit, fabricate a zero
+/// count or leave the old token in force; the exact-fit report succeeds normally.
+#[test]
+fn apply_report_budget_failure_preserves_committed_edit() {
+    let mut fixture = initialized();
+    let added = stage_parts(&mut fixture, 1, true)[0];
+    let staged = fixture.snapshot().unwrap();
+    let before = encode_documents(staged.clone()).unwrap();
+    let empty_report = json!({"changes":{"components":[],"removed_nets":[],"added_nets":[],"blockers":[]},"component_details":{}});
+    let limit = empty_report.to_string().len();
+    for (budget, expected_status) in [(limit, "compared"), (limit - 1, "unavailable")] {
+        let mut session = Session::default();
+        session.open_snapshot(staged.clone());
+        let proposal = plan(&mut session);
+        let revision = session.revision();
+        let mut params = json!({"plan_token":proposal["plan_token"],"expected_revision":revision});
+        let result = session.execute_board_update_with_budget(&params, false, budget).unwrap();
+        assert_eq!(result["revision"], revision + 1);
+        assert_eq!(session.revision(), revision + 1);
+        let report = &result["board_update_residual"];
+        assert_eq!(report["status"], expected_status);
+        if expected_status == "unavailable" {
+            assert!(report["reason"].as_str().unwrap().contains(&format!("{budget}-byte report budget")));
+            assert!(report.get("change_count").is_none());
+        } else {
+            assert_eq!(report["change_count"], 0);
+            assert_eq!(report["changes"], empty_report["changes"]);
+        }
+        let committed = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_ne!(committed, before);
+        let reopened = decode_documents(&committed).unwrap();
+        assert!(reopened.board.baseline.as_ref().unwrap().components.contains_key(&added));
+        assert!(session.cached_board_update().is_none());
+        params["expected_revision"] = json!(revision + 1);
+        let error = session.execute(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("unknown or replaced board update preview"), "{error}");
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), committed);
+        session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        assert_eq!(session.inspect()["can_undo"], false);
+    }
+}
+
 /// Leave one of five independent changes pending across save/reopen, with exactly one undo step.
 #[test]
 fn selective_apply_leaves_one_of_five_pending() {
@@ -230,7 +304,8 @@ fn selective_apply_leaves_one_of_five_pending() {
     let skipped = &choices[2]["id"];
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let revision = session.revision();
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skipped]}));
+    let applied =
+        session.execute(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[skipped],"expected_revision":revision})).unwrap();
     assert_eq!(session.revision(), revision + 1);
     let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
     for (index, id) in ids.iter().enumerate() {
@@ -244,6 +319,10 @@ fn selective_apply_leaves_one_of_five_pending() {
     session.open_snapshot(decode_documents(&partial).unwrap());
     let residual = plan(&mut session);
     assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":ids[2]}]));
+    assert_eq!(applied["board_update_residual"]["status"], "compared");
+    assert_eq!(applied["board_update_residual"]["change_count"], 1);
+    assert_eq!(applied["board_update_residual"]["changes"], residual["changes"]);
+    assert!(applied["board_update_residual"].get("change_choices").is_none());
     assert_eq!(residual["change_choices"].as_array().unwrap().len(), 1);
     assert_eq!(residual["can_apply"], true);
 }
@@ -268,7 +347,10 @@ fn selective_apply_validates_ids_and_preserves_noop_bytes() {
         assert_eq!(session.board_update_report().unwrap(), report);
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
     }
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[id]}));
+    let noop =
+        session.execute(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[id],"expected_revision":revision})).unwrap();
+    assert_eq!(noop["board_update_residual"]["change_count"], 1);
+    assert_eq!(noop["board_update_residual"]["changes"], report["changes"]);
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
     assert_eq!(session.revision(), revision);
     assert!(session.cached_board_update().is_none());
@@ -303,7 +385,9 @@ fn selective_apply_skips_blocked_connection_group_and_keeps_pending_intent() {
     assert_eq!(choices[0]["id"], choices[2]["id"]);
     assert_eq!(choices[2]["blocked_by"], blocked);
     assert_eq!(report["can_apply"], false);
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    let revision = session.revision();
+    let applied =
+        session.execute(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap();
     let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
     assert!(baseline.components.contains_key(&independent));
     assert!(!baseline.components.contains_key(&blocked));
@@ -311,6 +395,9 @@ fn selective_apply_skips_blocked_connection_group_and_keeps_pending_intent() {
     let residual = plan(&mut session);
     assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":blocked}]));
     assert_eq!(residual["changes"]["added_nets"].as_array().unwrap().len(), 1);
+    assert_eq!(applied["board_update_residual"]["change_count"], 2);
+    assert_eq!(applied["board_update_residual"]["changes"], residual["changes"]);
+    assert_eq!(applied["board_update_residual"]["changes"]["blockers"], json!([{"kind":"missing_package","component":blocked}]));
 }
 
 /// Build a large, valid board input without incurring thousands of fixture-only edit heals.
@@ -911,7 +998,7 @@ fn failed_candidate_validation_is_atomic_and_uninitialized_legacy_is_explicit() 
     let report = plan(&mut session);
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
-    let proposed = &mut session.update_plan.as_mut().unwrap().proposed;
+    let proposed = &mut session.update_plan.as_mut().unwrap().compared.proposed;
     proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
     assert!(session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).is_err());
     assert_eq!(session.revision(), revision);
@@ -921,7 +1008,7 @@ fn failed_candidate_validation_is_atomic_and_uninitialized_legacy_is_explicit() 
 /// Counting serialization stops before oversized complete reports can be cached.
 #[test]
 fn complete_report_limit_is_enforced_without_retaining_payload() {
-    let mut writer = ReportSize { bytes: MAX_PREVIEW_BYTES - 1 };
+    let mut writer = ReportSize { bytes: MAX_PREVIEW_BYTES - 1, limit: MAX_PREVIEW_BYTES };
     writer.write_all(b"x").unwrap();
     assert!(writer.write_all(b"x").is_err());
     assert_eq!(writer.bytes, MAX_PREVIEW_BYTES);

@@ -180,7 +180,7 @@ pub fn report(
     let mut action = ReportAction::default();
     let errors = messages.iter().filter(|m| m.kind == Kind::Error).count();
     let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
-    ui.strong("Changes to Be Applied");
+    ui.strong(if selection.as_ref().is_none_or(|selection| selection.editable) { "Changes to Be Applied" } else { "Remaining differences" });
     let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
     kit::report_list(ui, "pcb_update_report", height, |ui| {
         ui.set_min_height(height);

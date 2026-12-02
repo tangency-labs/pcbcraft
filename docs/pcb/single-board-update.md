@@ -46,8 +46,12 @@ Compatible terminal and pad numbers are preselected, including named terminals;
 revision-qualified library data handles known alternative numbering. Existing mappings for the
 selected package take precedence, and every default remains editable. Terminal
 functions stay visible beside the controls.
-The current placement option controls whether acceptance starts the cursor tool;
-turning it off leaves the updated report open so placement can resume later.
+The current placement option controls whether acceptance starts the cursor tool.
+If placement is off or no footprints are ready to place, **Remaining differences**
+stays open so you can read or copy the re-compare. Accepted changes disappear
+from this report. Deferred or blocked changes remain, with reasons for blockers.
+An unavailable comparison also stays visible rather than starting placement.
+Choose **Review again** for a new selectable plan.
 Reference/value fields remain shared project data. Group transfer and selective
 field synchronization are not options in this dialog. It does not remove locked
 footprints.
@@ -62,9 +66,10 @@ count and disables **Update PCB** until you uncheck enough removals or check
 **Confirm part removals**. Changing the selection or reviewing a new plan clears
 that confirmation. It does not override locks or other blockers.
 
-**Update PCB** accepts the captured plan and opens PCB layout in the originating
-pane. New accepted footprints follow the cursor together in an initial spaced
-grid. Click to place, **R**/**Shift+R** to rotate, or **Esc**/right-click to cancel.
+**Update PCB** accepts the captured plan. When automatic placement starts, it
+opens PCB layout in the originating pane and accepted footprints follow the
+cursor together in an initial spaced grid. Click to place, **R**/**Shift+R** to
+rotate, or **Esc**/right-click to cancel.
 The canvas click makes one atomic group-placement edit; cancelling retains the
 accepted assignments without placing them. Reopen Update PCB and choose
 **Place footprints** to resume unplaced work, including after save/reopen. If
@@ -136,11 +141,26 @@ or refuses it if there are blockers. Pass `exclude_changes`
 with unique choice IDs to omit those choices and skip blocked groups;
 `[]` explicitly accepts all unblocked choices. Unknown IDs are
 refused. Any accepted removal of a locked footprint refuses the whole Apply
-with the footprint named, without partial changes. Skipped package choices remain pending and skipped connectivity remains
-unchanged. A fresh preview shows what is still pending. A partial acceptance
-records the source of the proposal, not an assertion that the entire proposal
-was accepted. A no-op consumes the token without changing bytes, history,
-accepted capture identity or revision.
+with the footprint named, without partial changes. Skipped package choices remain
+pending and skipped connectivity remains unchanged. A partial acceptance records
+the source of the proposal, not an assertion that the entire proposal was
+accepted. A no-op consumes the token without changing bytes, history, accepted
+capture identity or revision.
+
+The Apply response adds `board_update_residual` alongside the resulting revision.
+The engine compares the committed board with the current schematic and package
+intent using the applied preview's relink option. A successful comparison has
+`status: "compared"`, `change_count`, `changes` and `component_details`. The count
+is for component and net rows, not for dependency groups or their explanatory
+blocker messages. A full acceptance reports zero remaining differences when both
+inputs agree. The report is read-only: it has neither a plan token nor choice IDs.
+If a complete re-compare cannot be returned, it has `status: "unavailable"` and a
+`reason`; Apply has still succeeded. Request a fresh preview to review or apply
+anything further. Live and headless MCP return the same report; set `inspect` to
+`false` to omit full project inspection while retaining the result on a large design.
+If the combined live reply exceeds the transport limit, it returns the revision
+and report with `inspection_omitted: true` instead of full inspection.
+The added result does not change Apply's inputs or command API version.
 
 A partial Apply can be refused on an older board if it would mix net records
 with and without saved display names, or keep an unnamed one-pin net with no

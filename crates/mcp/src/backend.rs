@@ -170,8 +170,8 @@ impl Backend for Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property and annotation previews, connection unroute and the KiCad import's report retain
-/// their result data even when project inspection is suppressed.
+/// property and annotation previews, connection unroute, KiCad import and board-update
+/// reports retain their result data even when project inspection is suppressed.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
@@ -197,6 +197,9 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
+            }
+            if id == pcbcraft_engine::APPLY_UPDATE && params.get("inspect").and_then(Value::as_bool) == Some(false) {
+                return session.execute_board_update(params.get("params").unwrap_or(&Value::Null), false).map_err(Failure::from);
             }
             if params["inspect"].as_bool() == Some(false)
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])

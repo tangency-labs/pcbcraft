@@ -27,7 +27,7 @@ mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
-pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalSafety};
+pub use commands::{APPLY_UPDATE, BoardUpdateDifferences, BoardUpdatePreview, BoardUpdateResidual, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalSafety};
 mod relink;
 mod selection;
 pub use selection::ChangeChoice;

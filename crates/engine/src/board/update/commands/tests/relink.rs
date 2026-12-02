@@ -317,7 +317,6 @@ fn relink_choice_can_be_deferred_with_dependent_net_changes() {
     let residual = recovery(&mut session);
     assert_eq!(residual["changes"]["components"].as_array().unwrap().len(), 2);
 }
-
 /// Designator relink preserves locked board-only footprints and refuses non-boolean flags cleanly.
 #[test]
 fn relink_preserves_locked_board_only_footprint() {
@@ -369,4 +368,45 @@ fn relink_preserves_locked_board_only_footprint() {
     let roundtrip = decode_documents(&encode_documents(project).unwrap()).unwrap();
     assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.component == 0 && footprint.locked));
     assert_eq!(plan(&mut session)["changes"]["components"], json!([]));
+}
+
+/// After accepting independent work, the immediate residual uses the original
+/// recovery policy and never converts a deferred relink into add/remove rows.
+#[test]
+fn apply_residual_preserves_the_reviewed_relink_policy() {
+    let mut fixture = initialized();
+    let old = *fixture.project().unwrap().components.first_key_value().unwrap().0;
+    let new = replace_part(&mut fixture, old, "R1");
+    let independent = stage_parts(&mut fixture, 1, true)[0];
+    let staged = fixture.snapshot().unwrap();
+    for (recover, expected) in [
+        (true, json!([{"kind":"relinked","previous_part_instance":old,"component":new}])),
+        (false, json!([{"kind":"added","component":new},{"kind":"removed","component":old}])),
+    ] {
+        let mut session = Session::default();
+        session.open_snapshot(staged.clone());
+        let proposal = if recover { recovery(&mut session) } else { plan(&mut session) };
+        let excluded: Vec<_> = proposal["changes"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(proposal["change_choices"].as_array().unwrap())
+            .filter(|(row, _)| row["component"] != independent)
+            .map(|(_, choice)| choice["id"].as_u64().unwrap())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let revision = session.revision();
+        let result = session
+            .execute(APPLY_UPDATE, &json!({"plan_token":proposal["plan_token"],"exclude_changes":excluded,"expected_revision":revision}))
+            .unwrap();
+        assert_eq!(result["revision"], revision + 1);
+        assert_eq!(result["board_update_residual"]["status"], "compared");
+        assert_eq!(result["board_update_residual"]["changes"]["components"], expected);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(baseline.components.contains_key(&independent));
+        assert!(baseline.components.contains_key(&old));
+        assert!(!baseline.components.contains_key(&new));
+        assert!(session.cached_board_update().is_none());
+    }
 }

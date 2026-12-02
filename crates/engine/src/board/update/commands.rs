@@ -30,13 +30,62 @@ pub(crate) struct CachedPlan {
     revision: u64,
     opening: u64,
     snapshot: Arc<Project>,
-    // Compared in the proposed ID space; original authority stays in snapshot.
+    compared: ComparedUpdate,
+    relink_by_designator: bool,
+    selection: Selection,
+    removal_safety: RemovalSafety,
+}
+
+/// A validated comparison in proposed ID space; original authority stays in the snapshot.
+#[derive(Debug)]
+struct ComparedUpdate {
     accepted: Arc<Baseline>,
     proposed: Baseline,
     has_relinks: bool,
     changes: Preview,
-    selection: Selection,
-    removal_safety: RemovalSafety,
+}
+
+/// A read-only re-compare of the actual accepted board after a successful Apply.
+/// This is not a preview and contains no approval capability or choice IDs.
+#[derive(Debug)]
+pub struct BoardUpdateResidual(ComparedUpdate);
+
+impl BoardUpdateResidual {
+    /// Borrow the remaining rows and their display metadata.
+    pub fn differences(&self) -> BoardUpdateDifferences<'_> {
+        self.0.differences()
+    }
+}
+
+/// Rows shared by preview and residual reports, without authority to apply them.
+#[derive(Debug, Serialize)]
+pub struct BoardUpdateDifferences<'a> {
+    /// Remaining component, net and blocker rows.
+    pub changes: &'a Preview,
+    #[serde(rename = "component_details")]
+    details: ComponentDetails<'a>,
+}
+
+impl BoardUpdateDifferences<'_> {
+    /// Borrow proposed metadata when available, falling back to the accepted predecessor.
+    pub fn component(&self, id: u64) -> Option<&PartInstanceState> {
+        self.proposed_component(id).or_else(|| self.accepted_component(id))
+    }
+
+    /// Borrow the accepted predecessor's metadata for this part, if any.
+    pub fn accepted_component(&self, id: u64) -> Option<&PartInstanceState> {
+        self.details.accepted.get(&id)
+    }
+
+    /// Borrow the proposed metadata for this part, if any.
+    pub fn proposed_component(&self, id: u64) -> Option<&PartInstanceState> {
+        self.details.proposed.get(&id)
+    }
+
+    /// Count change rows, not dependency groups. Blocker messages annotate changes.
+    pub fn change_count(&self) -> usize {
+        self.changes.components.len() + self.changes.removed_nets.len() + self.changes.added_nets.len()
+    }
 }
 
 /// Complete bounded review information without duplicating the whole project inspection.
@@ -66,6 +115,11 @@ pub struct BoardUpdatePreview<'a> {
 }
 
 impl<'a> BoardUpdatePreview<'a> {
+    /// Borrow the review rows and metadata without their approval capability.
+    pub fn differences(&self) -> BoardUpdateDifferences<'a> {
+        BoardUpdateDifferences { changes: self.changes, details: self.details }
+    }
+
     /// Resolve stable part metadata from this captured plan, including parts
     /// removed from the current schematic. It is safe to use for review labels.
     pub fn component(&self, id: u64) -> Option<&'a PartInstanceState> {
@@ -119,7 +173,7 @@ impl RemovalSafety {
 
 /// Serialize old/new metadata only for changed parts, without copying whole maps
 /// into a native view or repeating unchanged parts in every MCP response.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ComponentDetails<'a> {
     accepted: &'a BTreeMap<u64, PartInstanceState>,
     proposed: &'a BTreeMap<u64, PartInstanceState>,
@@ -143,6 +197,45 @@ impl Serialize for ComponentDetails<'_> {
     }
 }
 
+impl ComparedUpdate {
+    /// Capture the live logical input and compare it with the accepted board using the
+    /// requested correspondence policy. The source is already captured by the caller;
+    /// comparing a just-applied board does not require hashing the bundle again.
+    fn new(snapshot: &Project, source: SourceCapture, recover_links: bool) -> Result<Self, CommandError> {
+        let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
+            Arc::clone(baseline)
+        } else if snapshot.board.footprints().is_empty() {
+            let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
+            Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
+        } else {
+            return Err(CommandError::Unavailable(
+                "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
+            ));
+        };
+        let mut desired = Baseline::current_choices(snapshot);
+        let recovered =
+            if recover_links && !accepted.components.is_empty() { relink::pairs(snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
+        let has_relinks = !recovered.is_empty();
+        let proposed = Baseline::proposed(snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
+        if has_relinks {
+            relink::remap(Arc::make_mut(&mut accepted), &recovered);
+        }
+        let mut changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        changes
+            .components
+            .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
+        Ok(Self { accepted, proposed, has_relinks, changes })
+    }
+
+    /// Borrow only the comparison rows and the metadata needed to label them.
+    fn differences(&self) -> BoardUpdateDifferences<'_> {
+        BoardUpdateDifferences {
+            changes: &self.changes,
+            details: ComponentDetails { proposed: &self.proposed.components, accepted: &self.accepted.components, changes: &self.changes.components },
+        }
+    }
+}
+
 impl CachedPlan {
     /// Require the exact immutable opening/input, not merely coincident UUIDs or revisions.
     fn matches(&self, session: &Session) -> bool {
@@ -154,10 +247,11 @@ impl CachedPlan {
     /// Build the selected input, reversing only the skipped pairs. Changed nets
     /// touching a pair share its choice; unchanged nets can retain either address.
     fn accept_relinks(&self, excluded: &BTreeSet<u32>) -> Result<Option<Project>, String> {
-        let accepted = self.snapshot.board.baseline.as_deref().ok_or("relinked update requires the original accepted board baseline")?;
+        let ComparedUpdate { accepted, proposed, changes, .. } = &self.compared;
+        let original = self.snapshot.board.baseline.as_deref().ok_or("relinked update requires the original accepted board baseline")?;
         let mut recovered = BTreeMap::new();
         let mut skipped = BTreeMap::new();
-        for (row, change) in self.changes.components.iter().enumerate() {
+        for (row, change) in changes.components.iter().enumerate() {
             if let ComponentChange::Relinked { previous_part_instance, component } = *change {
                 if self.selection.includes(row, excluded) {
                     recovered.insert(previous_part_instance, component);
@@ -166,26 +260,27 @@ impl CachedPlan {
                 }
             }
         }
-        let selected = self.selection.baseline(&self.accepted, &self.proposed, &self.changes, excluded)?;
+        let selected = self.selection.baseline(accepted, proposed, changes, excluded)?;
         let Some(mut selected) = selected else { return Ok(None) };
-        let preserve_intent = !skipped.is_empty() || selected != self.proposed;
+        let preserve_intent = !skipped.is_empty() || selected != *proposed;
         relink::remap(&mut selected, &skipped);
-        apply_selected_candidate(&self.snapshot, accepted, &selected, preserve_intent, &recovered).map(Some)
+        apply_selected_candidate(&self.snapshot, original, &selected, preserve_intent, &recovered).map(Some)
     }
 
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
+        let differences = self.compared.differences();
         BoardUpdatePreview {
             plan_token: self.token,
             revision: self.revision,
-            project: self.proposed.project,
-            board: self.proposed.board,
-            source: &self.proposed.source,
-            changes: &self.changes,
+            project: self.compared.proposed.project,
+            board: self.compared.proposed.board,
+            source: &self.compared.proposed.source,
+            changes: differences.changes,
             change_choices: &self.selection.choices,
-            can_apply: self.changes.blockers.is_empty(),
+            can_apply: differences.changes.blockers.is_empty(),
             removal_safety: &self.removal_safety,
-            details: ComponentDetails { proposed: &self.proposed.components, accepted: &self.accepted.components, changes: &self.changes.components },
+            details: differences.details,
         }
     }
 }
@@ -207,9 +302,10 @@ impl Session {
     /// full net membership responses after unrelated inspect operations.
     pub fn board_update_summary(&self) -> Option<Value> {
         let plan = self.update_plan.as_ref().filter(|plan| plan.matches(self))?;
-        Some(json!({"plan_token":plan.token,"board":plan.proposed.board,"revision":plan.revision,
-            "component_changes":plan.changes.components.len(),"removed_nets":plan.changes.removed_nets.len(),
-            "added_nets":plan.changes.added_nets.len(),"blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
+        let ComparedUpdate { proposed, changes, .. } = &plan.compared;
+        Some(json!({"plan_token":plan.token,"board":proposed.board,"revision":plan.revision,
+            "component_changes":changes.components.len(),"removed_nets":changes.removed_nets.len(),
+            "added_nets":changes.added_nets.len(),"blockers":changes.blockers,"can_apply":changes.blockers.is_empty()}))
     }
 
     /// Replace the one runtime preview only after its immutable input, complete
@@ -218,48 +314,25 @@ impl Session {
         self.check_revision(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let source = super::capture_source(&snapshot)?;
-        let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
-            Arc::clone(baseline)
-        } else if snapshot.board.footprints().is_empty() {
-            let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
-            Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
-        } else {
-            return Err(CommandError::Unavailable(
-                "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
-            ));
-        };
         let relink_by_designator = match params.get("relink_by_designator") {
             None => false,
             Some(Value::Bool(enabled)) => *enabled,
             Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
         };
-        let mut desired = Baseline::current_choices(&snapshot);
-        let recovered =
-            if relink_by_designator && !accepted.components.is_empty() { relink::pairs(&snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
-        let has_relinks = !recovered.is_empty();
-        let proposed = Baseline::proposed(&snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
-        if has_relinks {
-            relink::remap(Arc::make_mut(&mut accepted), &recovered);
-        }
-        let mut changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
-        changes
-            .components
-            .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
-        let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
-        let removal_safety = RemovalSafety::new(accepted.components.len(), &changes, &selection);
+        let compared = ComparedUpdate::new(&snapshot, source, relink_by_designator)?;
+        let selection = Selection::new(&compared.accepted, &compared.proposed, &compared.changes).map_err(CommandError::InvalidParams)?;
+        let removal_safety = RemovalSafety::new(compared.accepted.components.len(), &compared.changes, &selection);
         let plan = CachedPlan {
             token: crate::fresh_id()?,
             revision: self.revision,
             opening: self.history_root_revision,
             snapshot,
-            accepted,
-            proposed,
-            has_relinks,
-            changes,
+            compared,
+            relink_by_designator,
             selection,
             removal_safety,
         };
-        serde_json::to_writer(ReportSize { bytes: 0 }, &plan.report())
+        serde_json::to_writer(ReportSize { bytes: 0, limit: MAX_PREVIEW_BYTES }, &plan.report())
             .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))?;
         self.update_plan = Some(plan);
         Ok(())
@@ -279,10 +352,11 @@ impl Session {
             self.update_plan = None;
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
+        let ComparedUpdate { accepted, proposed, changes, has_relinks } = &plan.compared;
         let excluded = params.get("exclude_changes").map(excluded_changes).transpose()?;
         if let Some(excluded) = &excluded {
             plan.selection.validate_excluded(excluded).map_err(CommandError::InvalidParams)?;
-        } else if !plan.changes.blockers.is_empty() {
+        } else if !changes.blockers.is_empty() {
             return Err(CommandError::Unavailable("resolve the preview's board update blockers and preview again".into()));
         }
         let safety = &plan.removal_safety;
@@ -293,7 +367,7 @@ impl Session {
                 safety.accepted_parts, safety.limit
             )));
         }
-        let next = if plan.has_relinks {
+        let next = if *has_relinks {
             let empty = BTreeSet::new();
             let Some(next) = plan.accept_relinks(excluded.as_ref().unwrap_or(&empty)).map_err(CommandError::InvalidParams)? else {
                 self.update_plan = None;
@@ -301,27 +375,83 @@ impl Session {
             };
             Ok(next)
         } else if let Some(excluded) = &excluded {
-            let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, excluded).map_err(CommandError::InvalidParams)?;
+            let selected = plan.selection.baseline(accepted, proposed, changes, excluded).map_err(CommandError::InvalidParams)?;
             match selected {
-                Some(selected) if selected == plan.proposed => apply_candidate(&plan.snapshot, &plan.accepted, &selected).map(|(next, _)| next),
-                Some(selected) => apply_selected_candidate(&plan.snapshot, &plan.accepted, &selected, true, &BTreeMap::new()),
+                Some(selected) if selected == *proposed => apply_candidate(&plan.snapshot, accepted, &selected).map(|(next, _)| next),
+                Some(selected) => apply_selected_candidate(&plan.snapshot, accepted, &selected, true, &BTreeMap::new()),
                 None => {
                     self.update_plan = None;
                     return Ok(());
                 }
             }
         } else {
-            if plan.changes.is_noop() {
+            if changes.is_noop() {
                 self.update_plan = None;
                 return Ok(());
             }
-            apply_candidate(&plan.snapshot, &plan.accepted, &plan.proposed).map(|(next, _)| next)
+            apply_candidate(&plan.snapshot, accepted, proposed).map(|(next, _)| next)
         }
         .map_err(CommandError::InvalidParams)?;
         let (next, highest) = self.prepare_change_with_board_check(next, false)?;
         crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
         self.commit_change(next, highest);
         Ok(())
+    }
+
+    /// Run the shared Apply command, then re-compare the actual post-Apply state.
+    /// The outer error means Apply failed; the inner error means Apply succeeded
+    /// but a complete re-compare was unavailable. No new plan or undo is created.
+    pub fn apply_board_update_with_report(&mut self, params: &Value) -> Result<Result<BoardUpdateResidual, CommandError>, CommandError> {
+        self.apply_board_update_with_budget(params, MAX_PREVIEW_BYTES)
+    }
+
+    /// Apply first, then enforce the report budget independently of the commit.
+    fn apply_board_update_with_budget(
+        &mut self,
+        params: &Value,
+        report_limit: usize,
+    ) -> Result<Result<BoardUpdateResidual, CommandError>, CommandError> {
+        let input = self.update_plan.as_ref().map(|plan| (plan.compared.proposed.source.clone(), plan.relink_by_designator));
+        self.apply(APPLY_UPDATE, params)?;
+        Ok(input
+            .and_then(|(source, recover)| self.project().map(|project| (project, source, recover)))
+            .ok_or_else(|| CommandError::Unavailable("board update comparison inputs are unavailable".into()))
+            .and_then(|(project, source, recover)| {
+                let compared = ComparedUpdate::new(project, source, recover)?;
+                let report = compared.differences();
+                serde_json::to_writer(ReportSize { bytes: 0, limit: report_limit }, &report)
+                    .map_err(|_| CommandError::Unavailable(format!("remaining board changes exceed the {report_limit}-byte report budget")))?;
+                Ok(BoardUpdateResidual(compared))
+            }))
+    }
+
+    /// Apply with a bounded JSON residual. Clients can omit full project inspection
+    /// without discarding the re-compare, keeping the response small on large designs.
+    pub fn execute_board_update(&mut self, params: &Value, inspect: bool) -> Result<Value, CommandError> {
+        self.execute_board_update_with_budget(params, inspect, MAX_PREVIEW_BYTES)
+    }
+
+    /// Distinguish a failed edit from a committed edit whose report exceeds the budget.
+    fn execute_board_update_with_budget(&mut self, params: &Value, inspect: bool, report_limit: usize) -> Result<Value, CommandError> {
+        let residual = self.apply_board_update_with_budget(params, report_limit)?;
+        let report = match residual {
+            Ok(residual) => {
+                let differences = residual.differences();
+                let mut report = json!(differences);
+                if let Some(fields) = report.as_object_mut() {
+                    fields.insert("status".into(), json!("compared"));
+                    fields.insert("change_count".into(), json!(differences.change_count()));
+                }
+                report
+            }
+            Err(error) => json!({"status":"unavailable","reason":error.to_string()}),
+        };
+        let mut result = if inspect { self.inspect() } else { json!({"revision":self.revision}) };
+        if let Some(fields) = result.as_object_mut() {
+            fields.insert("board_update_residual".into(), report);
+            return Ok(result);
+        }
+        Ok(json!({"revision":self.revision,"board_update_residual":report}))
     }
 
     /// Revoke only the named current capability. Cancel cannot delete another
@@ -358,6 +488,7 @@ fn plan_token(params: &Value) -> Result<Uuid, CommandError> {
 /// Count serialized output without retaining an oversized intermediate report.
 struct ReportSize {
     bytes: usize,
+    limit: usize,
 }
 impl Write for ReportSize {
     /// Stop before a preview could exceed the bounded complete-review response.
@@ -365,8 +496,8 @@ impl Write for ReportSize {
         self.bytes = self
             .bytes
             .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_PREVIEW_BYTES)
-            .ok_or_else(|| io::Error::other("complete preview exceeds 8 MiB"))?;
+            .filter(|size| *size <= self.limit)
+            .ok_or_else(|| io::Error::other("complete report exceeds its byte limit"))?;
         Ok(bytes.len())
     }
     /// The size-only sink has no buffered output to publish.
