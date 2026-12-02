@@ -100,11 +100,18 @@ impl Image {
         Ok(bytes)
     }
 
-    /// Decode an 8-bit RGB or RGBA PNG no larger than [`MAX_SIDE`] on either side. Other colour
-    /// types and bit depths are refused rather than converted.
+    /// Decode an 8-bit RGB or RGBA PNG no larger than [`MAX_SIDE`] on either side, preserving
+    /// RGB transparency keys. Other source colour types and bit depths are refused.
     pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
-        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().map_err(|error| Error::Png(error.to_string()))?;
-        let (width, height) = reader.info().size();
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().map_err(|error| Error::Png(error.to_string()))?;
+        let info = reader.info();
+        let (color, depth) = (info.color_type, info.bit_depth);
+        if !matches!(color, png::ColorType::Rgb | png::ColorType::Rgba) || depth != png::BitDepth::Eight {
+            return Err(Error::Png(format!("unsupported PNG colour type {color:?} at depth {depth:?}")));
+        }
+        let (width, height) = info.size();
         check_size([width, height])?;
         let size = reader.output_buffer_size().ok_or_else(|| Error::Png("image too large".into()))?;
         let mut buffer = vec![0; size];

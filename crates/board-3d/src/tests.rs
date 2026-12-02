@@ -334,6 +334,40 @@ fn png_round_trip_keeps_every_pixel() {
     assert!(matches!(Image::from_png(b"not a png"), Err(Error::Png(_))));
 }
 
+/// RGB transparency affects exactly the keyed colour, including when comparing golden images.
+#[test]
+fn rgb_png_transparency_key_is_preserved_in_golden_comparisons() {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_trns([0, 1, 0, 2, 0, 3].as_slice());
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1, 2, 3, 1, 2, 4]).unwrap();
+    writer.finish().unwrap();
+
+    let golden = Image::from_png(&bytes).unwrap();
+    let mut rendered = Image::filled([2, 1], [1, 2, 3, 255]).unwrap();
+    rendered.set_pixel(1, 0, [1, 2, 4, 255]);
+    assert!(!rendered.difference(&golden).unwrap().within(MAX_CHANNEL, MAX_FRACTION));
+    rendered.set_pixel(0, 0, [1, 2, 3, 0]);
+    assert_eq!(rendered, golden);
+}
+
+/// Expanding a transparency key must not implicitly enable paletted source images.
+#[test]
+fn indexed_png_is_still_refused_before_expansion() {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_palette([1, 2, 3].as_slice());
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[0]).unwrap();
+    writer.finish().unwrap();
+    assert!(matches!(Image::from_png(&bytes), Err(Error::Png(message)) if message.contains("unsupported PNG colour type Indexed")));
+}
+
 /// Tiny accepted viewports (such as 1×1 on a 20×10 mm board) still frame the entire bounding box
 /// at 90% of the tighter axis without clipping, and sub-pixel solids clamp to 1 nm/px without
 /// overflowing the frame.
