@@ -24,6 +24,23 @@ fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> St
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
+/// The native SMD pad anchor must be on the finished land, including its authored stroke.
+#[test]
+fn native_smd_polygon_contains_its_anchor() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = POLYGON_PAD_FORMAT.into();
+    let points = [Point { x_nm: 100, y_nm: -200 }, Point { x_nm: 300, y_nm: -200 }, Point { x_nm: 100, y_nm: 200 }];
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+    definition.pads[0].corner_radius_nm = 0;
+    let raw = serde_json::to_vec(&definition).unwrap();
+    assert!(read_saved(&raw).is_err());
+    assert!(definition.validate().is_err());
+
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 202 };
+    let raw = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&raw).unwrap(), definition);
+}
+
 /// Isolate footprint codec boundaries from the editor and project integration.
 #[test]
 fn circular_npth_native_codec_is_lazy_and_closed() {

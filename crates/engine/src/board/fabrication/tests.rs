@@ -8,7 +8,7 @@ use std::io::Read as _;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
-    aperture_fixture_with_pads(&[(shape, width, height, pad_rotation); 2], rotation, bottom)
+    aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
 }
 
 /// Author lands through the library editor, load its production encoding, then assign
@@ -46,7 +46,8 @@ fn aperture_fixture_with_pitch(
 ) -> Session {
     let pads: Vec<_> = pads
         .iter()
-        .map(|&(shape, width, height, pad_rotation)| {
+        .cloned()
+        .map(|(shape, width, height, pad_rotation)| {
             let radius = if shape == PadShape::RoundedRectangle { (width.min(height) / 4).max(1) } else { 0 };
             (shape, width, height, pad_rotation, radius)
         })
@@ -66,7 +67,8 @@ fn decorated_aperture_fixture(
 ) -> Session {
     let pads: Vec<_> = pads
         .iter()
-        .map(|&(shape, width, height, pad_rotation)| {
+        .cloned()
+        .map(|(shape, width, height, pad_rotation)| {
             let radius = if shape == PadShape::RoundedRectangle { (width.min(height) / 4).max(1) } else { 0 };
             (shape, width, height, pad_rotation, radius)
         })
@@ -129,7 +131,7 @@ fn build_footprint_fixture(
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![2, 3] }).unwrap();
     let Primitive::Pad { pad: template } = editor.snapshot().objects[&1].clone() else { panic!("pad") };
-    for (index, &(shape, width, height, pad_rotation, corner_radius_nm)) in pads.iter().enumerate() {
+    for (index, (shape, width, height, pad_rotation, corner_radius_nm)) in pads.iter().cloned().enumerate() {
         let mut pad = template.clone();
         pad.number = (index + 1).to_string();
         pad.center = Point { x_nm: index as i64 * pitch.x_nm + offset.x_nm, y_nm: index as i64 * pitch.y_nm + offset.y_nm };
@@ -214,7 +216,7 @@ fn add_assembly_resistor(s: &mut Session, schematic_x: i64, at: Point, rotation:
 #[test]
 fn gerber_x3_places_one_main_flash_per_part_on_its_own_side() {
     let mut s = aperture_fixture_with_pitch(
-        &[(PadShape::Oval, 800_000, 900_000, 37); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Oval, 800_000, 900_000, 37)),
         30,
         true,
         (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 1_000_000 }),
@@ -352,7 +354,7 @@ fn gerber_x3_pins_and_closed_outlines_use_the_placed_package_geometry() {
     };
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let mut s = decorated_aperture_fixture(
-        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
         (90, true),
         (p(123, 457), p(2_000_000, 0)),
         p(31_000_001, -21_000_003),
@@ -476,7 +478,15 @@ fn gerber_x3_rejects_a_reference_reused_while_removal_is_pending() {
 #[test]
 fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let mut s = aperture_fixture_at(&[(PadShape::Circle, 800_000, 800_000, 0); 2], 30, true, p(0, 0), p(31_000_001, -21_000_003), None, None);
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
     let bottom_symbol = s.project().unwrap().symbols[0].id();
     add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
     let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
@@ -1085,7 +1095,7 @@ fn standard_pad_apertures_read_back_on_copper_mask_and_paste() {
     ] {
         for (pad_rotation, rotation) in [(0, 0), (90, 0), (0, 90), (90, 90), (0, 270)] {
             for bottom in [false, true] {
-                let s = aperture_fixture(shape, width, height, pad_rotation, rotation, bottom);
+                let s = aperture_fixture(shape.clone(), width, height, pad_rotation, rotation, bottom);
                 let outputs = view(&s).fabrication_outputs().unwrap();
                 let pads: Vec<_> = view(&s).footprints().flat_map(|f| f.pads).collect();
                 for (output, function) in surface_files(bottom).into_iter().zip(["SMDPad,CuDef", "Material", "Material"]) {
@@ -1199,7 +1209,7 @@ fn rotated_rectangular_and_obround_pad_fallbacks_retain_geometry() {
     for shape in [PadShape::Rectangle, PadShape::Oval] {
         for (pad_rotation, rotation) in [(45, 0), (0, 37), (13, 90)] {
             for bottom in [false, true] {
-                let s = aperture_fixture(shape, 800_000, 400_000, pad_rotation, rotation, bottom);
+                let s = aperture_fixture(shape.clone(), 800_000, 400_000, pad_rotation, rotation, bottom);
                 let outputs = view(&s).fabrication_outputs().unwrap();
                 assert_eq!(outputs, view(&s).fabrication_outputs().unwrap());
                 assert_eq!(zip(&outputs).unwrap(), zip(&view(&s).fabrication_outputs().unwrap()).unwrap());
@@ -1493,7 +1503,7 @@ fn tiny_rounded_pad_flashes_its_clamped_point_core() {
     let pads = view(&s).footprints().next().unwrap().pads;
     assert_eq!(pads.len(), 2);
     assert!(pads.iter().all(|pad| pad.corner_radius_nm == 1));
-    let contour = Contour::pad(pads[0].center, pads[0].copper.unwrap(), pads[0].shape, pads[0].corner_radius_nm, pads[0].size_nm);
+    let contour = Contour::pad(pads[0].center, pads[0].copper.unwrap(), &pads[0].shape, pads[0].corner_radius_nm, pads[0].size_nm);
     assert!((contour.radius - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
     let outputs = view(&s).fabrication_outputs().unwrap();
     let read = read_gerber(&outputs, TOP_COPPER);
@@ -1520,13 +1530,13 @@ fn rotated_maximum_radius_pads_keep_circular_corners() {
         (30, 0, false, (0, 0), 400_000),
         (18, 32, false, (3, 11), 399_998),
     ] {
-        let pads = [(PadShape::RoundedRectangle, 600_000, 400_000, local, 200_000); 2];
+        let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 400_000, local, 200_000));
         let offset = Point { x_nm: offset.0, y_nm: offset.1 };
         let s = aperture_fixture_with_radii(&pads, placed, bottom, offset, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
         let fabrication = view(&s).fabrication().unwrap();
         let pads = view(&s).footprints().next().unwrap().pads;
         let contours: Vec<_> =
-            pads.iter().map(|pad| Contour::pad(pad.center, pad.copper.unwrap(), pad.shape, pad.corner_radius_nm, pad.size_nm)).collect();
+            pads.iter().map(|pad| Contour::pad(pad.center, pad.copper.unwrap(), &pad.shape, pad.corner_radius_nm, pad.size_nm)).collect();
         // The second pad's different local center can cause different placement rounding.
         assert!(contours[0].radius < 200_000., "the first pad must clamp the radius");
         if (local, placed) == (18, 32) {
@@ -1566,7 +1576,7 @@ fn rotated_maximum_radius_pads_keep_circular_corners() {
 #[test]
 fn rounded_pad_macros_omit_the_outline_of_a_core_narrower_than_the_diameter() {
     for local in [0, 90] {
-        let pads = [(PadShape::RoundedRectangle, 600_000, 400_000, local, 199_999); 2];
+        let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 400_000, local, 199_999));
         let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
         let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
         assert!(read.regions.is_empty() && read.strokes.is_empty() && read.flashes.is_empty());
@@ -1587,7 +1597,7 @@ fn rounded_pad_macros_omit_the_outline_of_a_core_narrower_than_the_diameter() {
 fn rounded_pad_macros_keep_the_outline_when_strip_overlap_is_too_small() {
     for local in [0, 90] {
         for (height, keep_outline) in [(199_996, true), (198_998, true), (198_500, true), (198_498, false)] {
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, 50_000); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, 50_000));
             let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
             assert!(read.regions.is_empty() && read.strokes.is_empty() && read.flashes.is_empty());
@@ -1606,7 +1616,7 @@ fn rounded_pad_macros_keep_the_outline_when_strip_overlap_is_too_small() {
 fn fabrication_refuses_axis_aligned_narrow_cores_where_corner_circles_can_separate() {
     for local in [0, 90] {
         for (height, radius) in [(1_500, 300), (1_501, 300), (1_000, 200), (1_600, 300), (3_300, 1_200)] {
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, radius); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, radius));
             let mut s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let before = s.revision();
             let error = view(&s).fabrication_outputs().unwrap_err();
@@ -1631,7 +1641,7 @@ fn rounded_pad_macro_emits_when_corner_circles_stay_connected_at_narrow_core_bou
     for local in [0, 90] {
         for (height, radius, expect_outline) in [(3_299, 1_200, false), (3_302, 1_201, false), (1_601, 300, true)] {
             let diameter = 2 * radius;
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, radius); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, radius));
             let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let outputs = view(&s).fabrication_outputs().unwrap();
             for output in surface_files(false) {
@@ -1664,7 +1674,7 @@ fn rounded_pad_macro_emits_when_corner_circles_stay_connected_at_narrow_core_bou
 /// produce a partial file set or an archive if no safe exact fill is available.
 #[test]
 fn fabrication_refuses_a_narrow_core_without_an_exact_gerber_fill() {
-    let pads = [(PadShape::RoundedRectangle, 600_000, 1_500, 37, 300); 2];
+    let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 1_500, 37, 300));
     let mut s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
     let before = s.revision();
     let error = view(&s).fabrication_outputs().unwrap_err();
@@ -1718,7 +1728,7 @@ fn tiny_rounded_pad_with_non_strict_core_retains_region() {
     );
     let pads = view(&s).footprints().next().unwrap().pads;
     let first = &pads[0];
-    let contour = Contour::pad(first.center, first.copper.unwrap(), first.shape, first.corner_radius_nm, first.size_nm);
+    let contour = Contour::pad(first.center, first.copper.unwrap(), &first.shape, first.corner_radius_nm, first.size_nm);
     assert_eq!(contour.radius, 1.);
     let at = Point { x_nm: first.center.x_nm, y_nm: -first.center.y_nm };
     let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
@@ -1746,7 +1756,7 @@ fn tiny_and_composed_rotations_do_not_flash_rectangular_or_obround_apertures() {
         (PadShape::Oval, 800_000, 400_000, 45, 45, true, Point { x_nm: 0, y_nm: 0 }),
     ] {
         let s = aperture_fixture_at(
-            &[(shape, width, height, local); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, local)),
             rotation,
             bottom,
             offset,
@@ -1815,7 +1825,7 @@ fn obround_capsules_match_land_geometry_across_parity_sides_and_output_origins()
             for rotation in [0, 90] {
                 for bottom in [false, true] {
                     let mut s = aperture_fixture_at(
-                        &[(PadShape::Oval, width, height, 0); 2],
+                        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Oval, width, height, 0)),
                         rotation,
                         bottom,
                         Point { x_nm: 0, y_nm: 0 },
@@ -1919,7 +1929,7 @@ fn through_hole_pad_flashes_are_excluded_from_paste() {
     for (shape, kind) in [(PadShape::Circle, 'C'), (PadShape::Rectangle, 'R'), (PadShape::Oval, 'O')] {
         let width = if shape == PadShape::Circle { 400_000 } else { 800_000 };
         let s = aperture_fixture_at(
-            &[(shape, width, 400_000, 0); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, 400_000, 0)),
             90,
             true,
             Point { x_nm: 0, y_nm: 0 },
@@ -1978,7 +1988,7 @@ fn gerber_distinguishes_unwired_multi_pad_groups_without_baseline() {
 /// one group through the back layer. The baseline toggle changes where intent is sourced.
 fn check_unwired_multi_pad_terminal_groups(accept_baseline: bool) {
     let mut s = aperture_fixture_at(
-        &[(PadShape::Circle, 400_000, 400_000, 0); 4],
+        &std::array::from_fn::<_, 4, _>(|_| (PadShape::Circle, 400_000, 400_000, 0)),
         0,
         false,
         Point { x_nm: 0, y_nm: 0 },
@@ -2228,7 +2238,7 @@ fn gerber_object_field_escaping_is_reversible_and_keeps_reserved_names_distinct(
 fn equal_size_copper_uses_distinct_aperture_functions() {
     let size = 600_000;
     let mut s = aperture_fixture_at(
-        &[(PadShape::Circle, size, size, 0); 4],
+        &std::array::from_fn::<_, 4, _>(|_| (PadShape::Circle, size, size, 0)),
         0,
         false,
         Point { x_nm: 0, y_nm: 0 },
@@ -2588,7 +2598,7 @@ fn a_routed_board_produces_gerber_and_drill_files() {
 /// Exercise one bottom-side, quarter-turned footprint with plated lands and a board via.
 fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
     let mut s = footprint_fixture(
-        &[(PadShape::Circle, 2_000_000, 2_000_000, 0, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 2_000_000, 2_000_000, 0, 0)),
         (90, true),
         (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }),
         Point { x_nm: 30_000_000, y_nm: -25_000_000 },
@@ -2881,7 +2891,7 @@ fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     let fixture = |size| {
         aperture_fixture_at(
-            &[(PadShape::Circle, size, size, 0); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, size, size, 0)),
             0,
             false,
             Point { x_nm: 0, y_nm: 0 },
@@ -3270,7 +3280,7 @@ fn configured_fabrication_appends_registered_x3_assembly_layers() {
     };
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let mut s = decorated_aperture_fixture(
-        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
         (0, true),
         (p(0, 0), p(2_000_000, 0)),
         p(31_000_001, -21_000_003),
@@ -3492,7 +3502,7 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     // 250 courtyards of radius 11 mm flatten to about 233 chords each, about 58,000 marks a part.
     let mut s = decorated_aperture_fixture(
-        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
         (0, false),
         (p(0, 0), p(2_000_000, 0)),
         p(31_000_001, -21_000_003),

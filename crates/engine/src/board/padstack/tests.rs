@@ -50,7 +50,7 @@ fn plated_stack_resolves_different_surfaces_and_one_hole_on_two_boards() {
 #[test]
 fn rejects_invalid_opposite_geometry_and_unsafe_placement() {
     let too_small = LandGeometry { width_nm: DRILL_NM, ..OPPOSITE_LAND };
-    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(too_small), DRILL_NM).unwrap_err().contains("opposite"));
+    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(too_small.clone()), DRILL_NM).unwrap_err().contains("opposite"));
     assert!(PlatedPadStack::new(CENTER, too_small, Some(OPPOSITE_LAND), DRILL_NM).unwrap_err().contains("default"));
     assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(OPPOSITE_LAND), 0).is_err());
 
@@ -206,7 +206,7 @@ fn opposite_obround_flash_and_mask_use_their_own_rotation() {
     let opposite = LandGeometry { shape: PadShape::Oval, height_nm: 1_500_000, rotation: 0, ..OPPOSITE_LAND };
     for bottom in [false, true] {
         let export = |rotation| {
-            let mut session = placed_padstack(LandGeometry { rotation, ..FRONT_LAND }, opposite);
+            let mut session = placed_padstack(LandGeometry { rotation, ..FRONT_LAND }, opposite.clone());
             outline(&mut session);
             if bottom {
                 let footprint = view(&session).footprints().next().unwrap();
@@ -256,8 +256,8 @@ fn version_eight_refuses_null_or_unqualified_overrides() {
 #[test]
 fn odd_rectangular_land_needs_a_positive_projected_ring() {
     let tangent = LandGeometry { width_nm: DRILL_NM + 1, rotation: 0, ..OPPOSITE_LAND };
-    let positive = LandGeometry { width_nm: DRILL_NM + 2, ..tangent };
-    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(tangent), DRILL_NM).is_err());
+    let positive = LandGeometry { width_nm: DRILL_NM + 2, ..tangent.clone() };
+    assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(tangent.clone()), DRILL_NM).is_err());
     assert!(PlatedPadStack::new(CENTER, tangent, Some(OPPOSITE_LAND), DRILL_NM).is_err());
     assert!(PlatedPadStack::new(CENTER, FRONT_LAND, Some(positive), DRILL_NM).is_ok());
 }

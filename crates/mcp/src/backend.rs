@@ -208,6 +208,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::nets::SHEET_OVERVIEW
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                        | pcbcraft_engine::board::power::TRACK_CAPACITY
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT

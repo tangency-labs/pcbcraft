@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// A concentric copper land. Rotation is counterclockwise around the pad center.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LandGeometry {
     pub width_nm: i64,
@@ -57,7 +57,7 @@ impl CopperSelector {
 }
 
 /// A land or process aperture with an offset from the physical pad center.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OffsetLand {
     pub geometry: LandGeometry,
@@ -66,26 +66,26 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    pub(super) fn center(self, pad: Point) -> Option<Point> {
+    pub(super) fn center(&self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
 
     /// Validate shape and position, including the complete opening when this land surrounds a drill.
-    pub(super) fn valid(self, pad: Point, drill_nm: Option<i64>) -> bool {
+    pub(super) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
         let Some(center) = self.center(pad) else { return false };
         self.geometry.valid(center)
             && drill_nm.is_none_or(|diameter| self.geometry.place(center, &|point| point).contour().boundary_margin_nm(pad) > diameter as f64 / 2.)
     }
 
     /// Project the feature with the same footprint transform as the pad and the drill.
-    pub fn place(self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub fn place(&self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         Some(self.geometry.place(self.center(pad)?, transform))
     }
 }
 
 /// Explicit geometry or an explicitly absent feature. Omitted overrides inherit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayerFeature {
     Omitted,
@@ -94,7 +94,7 @@ pub enum LayerFeature {
 
 impl LayerFeature {
     /// Project a feature that has geometry and keep a deliberate omission empty.
-    pub(super) fn place(self, center: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         match self {
             Self::Shape { land } => land.place(center, transform),
             Self::Omitted => None,
@@ -102,7 +102,7 @@ impl LayerFeature {
     }
 
     /// Check geometry whenever the override defines a physical shape.
-    fn valid(self, center: Point, drill_nm: Option<i64>) -> bool {
+    fn valid(&self, center: Point, drill_nm: Option<i64>) -> bool {
         match self {
             Self::Shape { land } => land.valid(center, drill_nm),
             Self::Omitted => true,
@@ -111,7 +111,7 @@ impl LayerFeature {
 }
 
 /// A copper override independent of the shared default land and hole.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopperOverride {
     pub layer: CopperSelector,
@@ -135,6 +135,15 @@ pub struct PadStack {
 }
 
 impl PadStack {
+    /// Whether any explicit copper or process feature needs polygon support.
+    pub(super) fn has_polygon(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.is_polygon()))
+    }
+
     /// Transform the authored orientations and offset vectors around the pad's own center.
     pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
         let zero = Point { x_nm: 0, y_nm: 0 };
@@ -147,6 +156,7 @@ impl PadStack {
             if let LayerFeature::Shape { land } = feature {
                 land.offset = vector.point(land.offset)?;
                 land.geometry.rotation = transform.angle(land.geometry.rotation as i16);
+                land.geometry.shape = land.geometry.shape.reflected_local(transform);
             }
         }
         Ok(self)
@@ -166,12 +176,12 @@ impl PadStack {
                     }
                     && !(binding == CopperBinding::ComponentSide
                         && entry.feature == LayerFeature::Omitted
-                        && ![self.mounting_mask, self.opposite_mask, self.mounting_paste, self.opposite_paste]
+                        && ![&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                             .into_iter()
                             .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
                     && entry.feature.valid(center, drill)
             })
-            && [self.mounting_mask, self.opposite_mask, self.mounting_paste, self.opposite_paste]
+            && [&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                 .into_iter()
                 .flatten()
                 .all(|feature| feature.valid(center, None))
@@ -201,17 +211,18 @@ fn zero(value: &i64) -> bool {
 
 impl LandGeometry {
     /// Check local placement, dimensions, rotation, and the selected shape's corner radius.
-    pub(super) fn valid(self, center: Point) -> bool {
+    pub(super) fn valid(&self, center: Point) -> bool {
         rectangle(center, self.width_nm, self.height_nm, self.rotation)
-            && match self.shape {
+            && match &self.shape {
                 PadShape::Rectangle | PadShape::Oval => self.corner_radius_nm == 0,
                 PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
                 PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
+                PadShape::Polygon { points, stroke_nm } => self.corner_radius_nm == 0 && PadShape::valid_polygon(points, *stroke_nm),
             }
     }
 
     /// Project a local land without changing the center or diameter of its physical hole.
-    pub(super) fn local_corners(self, center: Point) -> [Point; 4] {
+    pub(super) fn local_corners(&self, center: Point) -> [Point; 4] {
         let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
         let (right, bottom) = (left + self.width_nm, top + self.height_nm);
         [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
@@ -221,12 +232,15 @@ impl LandGeometry {
     }
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
-    pub(super) fn place(self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
+    pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
         PadLand {
             center: transform(center),
             corners: self.local_corners(center).map(transform),
             size_nm: (self.width_nm, self.height_nm),
-            shape: self.shape,
+            shape: self.shape.map_polygon(|p| {
+                let (x_nm, y_nm) = super::rotate(p.x_nm, p.y_nm, self.rotation);
+                transform(Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm })
+            }),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.rotation.is_multiple_of(90),
         }
@@ -235,7 +249,7 @@ impl LandGeometry {
 
 /// One circular plated through-hole pad. The default land covers the mounting face and all
 /// inner layers. An override applies only to the face opposite the mounting face.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlatedPadStack {
     center: Point,
     default_land: LandGeometry,
@@ -246,17 +260,17 @@ pub struct PlatedPadStack {
 impl PlatedPadStack {
     /// Validate both lands against the same local center and finished circular hole.
     pub fn new(center: Point, default_land: LandGeometry, opposite_land: Option<LandGeometry>, drill_nm: i64) -> Result<Self, &'static str> {
-        let valid = |land: LandGeometry| {
+        let valid = |land: &LandGeometry| {
             // Integer rotation can round the projected land in either direction.
             land.valid(center)
                 && drill_nm > 0
                 && drill_nm < land.width_nm.min(land.height_nm)
                 && land.place(center, &|point| point).contour().boundary_margin_nm(center) > drill_nm as f64 / 2.
         };
-        if !valid(default_land) {
+        if !valid(&default_land) {
             return Err("the default copper land must enclose the plated drill with a positive annular ring");
         }
-        if opposite_land.is_some_and(|land| !valid(land)) {
+        if opposite_land.as_ref().is_some_and(|land| !valid(land)) {
             return Err("the opposite copper land must enclose the plated drill with a positive annular ring");
         }
         Ok(Self { center, default_land, opposite_land, drill_nm })
@@ -265,7 +279,7 @@ impl PlatedPadStack {
     /// Resolve one placement against a validated stackup. Both lands use the same placement
     /// transform, with bottom-side mirror before rotation. Flipping swaps the relative faces,
     /// while the physical drill span and layer order stay fixed.
-    pub fn resolve(self, setup: &BoardSetup, origin: Point, rotation: u16, bottom: bool) -> Result<ResolvedPlatedPadStack, &'static str> {
+    pub fn resolve(&self, setup: &BoardSetup, origin: Point, rotation: u16, bottom: bool) -> Result<ResolvedPlatedPadStack, &'static str> {
         if !crate::wire::valid_point(&origin) || rotation >= 360 {
             return Err("the footprint placement is outside supported bounds");
         }
@@ -279,7 +293,7 @@ impl PlatedPadStack {
             drill_center: transform(self.center),
             drill_nm: self.drill_nm,
             default_land: self.default_land.place(self.center, &transform),
-            opposite_land: self.opposite_land.map(|land| (opposite_layer, land.place(self.center, &transform))),
+            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place(self.center, &transform))),
         })
     }
 }
@@ -311,7 +325,7 @@ impl ResolvedPlatedPadStack {
         if !self.layers.contains(&layer) {
             return None;
         }
-        Some(self.opposite_land.filter(|(candidate, _)| *candidate == layer).map_or(self.default_land, |(_, land)| land))
+        Some(self.opposite_land.as_ref().filter(|(candidate, _)| *candidate == layer).map_or(&self.default_land, |(_, land)| land).clone())
     }
 }
 

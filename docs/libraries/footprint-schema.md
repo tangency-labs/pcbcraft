@@ -30,6 +30,7 @@ original formats and addresses.
 | Current footprint definition, with an optional assembly orientation statement | `pcbcraft-footprint/7` | [Format 7 schema](../schemas/footprint-v7.schema.json) |
 | Footprint definition with an opposite-face copper land | `pcbcraft-footprint/8` | [Format 8 schema](../schemas/footprint-v8.schema.json) |
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
+| Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -373,6 +374,24 @@ common way to break the symmetry.
 `pcb.check_assembly` reports a warning for each polarized package placed on a board
 that shows no mark and states no `zero`; see
 [assembly orientation check](../automation/board-commands.md#assembly-orientation-check).
+
+## Polygon pads
+
+A polygon land stores 3–32 distinct, strictly convex vertices in nanometres
+relative to the pad anchor before rotation. Its optional visual expansion is
+the authored `stroke_nm` diameter, with zero for a sharp boundary. The filled
+land and the round boundary stroke together define the Gerber aperture, flashed
+at the pad anchor. The default surface-mount land must contain that anchor.
+The same contour is used for clearance, routing contact, and zone refill.
+Gerber export can omit a narrow core outline when the stroke covers the core.
+If the outline is too narrow for Gerber and the stroke cannot cover it, export
+reports the pad location.
+
+In the Footprint Editor, choose **Polygon pad**, click the vertices, and press
+Enter or click the first vertex to close. The editor assigns the next free pad
+number. If the outline is invalid, press Backspace to remove the last vertex
+and continue drawing. Open **More properties** to enter precise vertex
+coordinates and a boundary stroke.
 
 ## Per-layer pad stacks
 

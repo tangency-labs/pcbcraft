@@ -490,6 +490,14 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
     )
     .unwrap();
     let drawing = view(&s).drawings().into_iter().find(|d| d.filled).unwrap();
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"board":target.board,"layer":silk,"points":[polygon[0]],"closed":false,"stroke_nm":150_000,
+            "text":{"content":"R1","height_nm":1_000_000,"width_nm":1_000_000,"rotation_mdeg":0,
+                "horizontal":"start","vertical":"top","mirrored":false},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let label = view(&s).drawings().into_iter().find(|d| d.text.is_some()).unwrap();
     s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
 
     // Copying only the filled silkscreen polygon keeps /12 and omits arcs.
@@ -519,6 +527,22 @@ fn clipboard_combines_arcs_and_filled_silkscreen_in_format_14() {
     let mut no_arcs_v14 = envelope.clone();
     no_arcs_v14["arcs"] = json!([]);
     assert_invalid_params(BoardFragment::from_text(&no_arcs_v14.to_string()).unwrap_err(), "circular copper arcs");
+
+    // Text and fill select /13 without arcs; a mixed selection must preserve all three in /14.
+    let mut selection = BoardSelection { drawings: [label.id, drawing.id].into(), ..Default::default() };
+    for format in ["pcbcraft-clipboard/13", "pcbcraft-clipboard/14"] {
+        if format == "pcbcraft-clipboard/14" {
+            selection.arcs.insert(arc.id);
+        }
+        let clip = s.execute(COPY, &json!({"board": target.board, "items": selection, "expected_revision":s.revision()})).unwrap();
+        let text = clip["clipboard"].as_str().unwrap();
+        let mut envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["format"], format);
+        assert!(envelope["drawings"].as_array().unwrap().iter().any(|d| d["text"]["content"] == "R1"));
+        assert_eq!(BoardFragment::from_text(text).unwrap().to_text().unwrap(), text);
+        envelope["format"] = json!(if selection.arcs.is_empty() { "pcbcraft-clipboard/14" } else { "pcbcraft-clipboard/13" });
+        assert!(BoardFragment::from_text(&envelope.to_string()).is_err());
+    }
 
     let at = Point { x_nm: 35_000_000, y_nm: 35_000_000 };
     s.apply(PASTE, &json!({"board": target.board, "text": text, "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()})).unwrap();

@@ -129,7 +129,8 @@ struct Obstacle {
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
 fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     let (core, radius) = contour.rounded_core().ok_or("Circular copper has no convex core")?;
-    Regions::rounded_core(&core.map(|p| [p.x_nm, p.y_nm]), radius + margin as f64).map_err(|e| e.to_string())
+    let points: Vec<_> = core.iter().map(|p| [p.x_nm, p.y_nm]).collect();
+    Regions::rounded_core(&points, radius + margin as f64).map_err(|e| e.to_string())
 }
 
 /// Test the actual copper boundary, including a circular track's authored end cap.
@@ -249,6 +250,13 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
+    for keepout in view.pour_keepouts().iter().filter(|area| area.layers.contains(&zone.layer)) {
+        check_cancel(canceled)?;
+        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
+            cuts.push(Keepout::plane(region));
+        }
+    }
     for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);

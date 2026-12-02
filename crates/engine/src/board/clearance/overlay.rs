@@ -122,9 +122,10 @@ impl Overlay<'_> {
         item.contour = contour;
         item.layers = layers;
         item.at = item.contour.arc_geometry().map_or_else(
-            || Point {
-                x_nm: item.contour.core.iter().map(|p| p.x_nm).sum::<i64>() / 4,
-                y_nm: item.contour.core.iter().map(|p| p.y_nm).sum::<i64>() / 4,
+            || {
+                let vertices = item.contour.vertices();
+                let count = vertices.len() as i64;
+                Point { x_nm: vertices.iter().map(|p| p.x_nm).sum::<i64>() / count, y_nm: vertices.iter().map(|p| p.y_nm).sum::<i64>() / count }
             },
             |arc| arc.midpoint(),
         );

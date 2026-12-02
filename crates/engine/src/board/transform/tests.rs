@@ -310,6 +310,42 @@ fn center_alignment_is_idempotent_across_zero() {
     }
 }
 
+/// For an asymmetric land, Align Left uses the stroked copper edge.
+#[test]
+fn selection_alignment_uses_polygon_copper_extent() {
+    use crate::board::{
+        definition::PadShape,
+        track::tests::{routed_fixture, view},
+    };
+    let session = routed_fixture();
+    let board = view(&session);
+    let mut footprint = board.footprints().next().unwrap();
+    footprint.graphics.clear();
+    footprint.pads.truncate(1);
+    let pad = &mut footprint.pads[0];
+    let center = pad.center;
+    let at = |x, y| Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y };
+    pad.copper = Some([at(-3_050_000, -1_050_000), at(3_050_000, -1_050_000), at(3_050_000, 1_050_000), at(-3_050_000, 1_050_000)]);
+    pad.shape =
+        PadShape::Polygon { points: [at(-1_000_000, -1_000_000), at(3_000_000, -1_000_000), at(-1_000_000, 1_000_000)].into(), stroke_nm: 100_000 };
+    let polygon = super::bounds(&footprint);
+    assert_eq!(polygon[0], center.x_nm - 1_050_000);
+    let other = [center.x_nm + 500_000, polygon[1], center.x_nm + 1_000_000, polygon[3]];
+    assert_eq!(super::alignment(AlignMode::Left, &[polygon, other], None).unwrap(), vec![(0, 0), (-1_550_000, 0)]);
+
+    // An explicit layer polygon can be offset from the physical pad origin.
+    let pad = &mut footprint.pads[0];
+    let mut land = pad.default_copper_land().unwrap();
+    land.shape = land.shape.map_polygon(|p| Point { x_nm: p.x_nm + 2_000_000, ..p });
+    pad.shape = PadShape::Rectangle;
+    pad.copper = None;
+    let mut stack = crate::board::view::ResolvedPadStack::default();
+    stack.copper.push((uuid::Uuid::nil(), Some(land)));
+    pad.stack = Some(Box::new(stack));
+    assert_eq!(super::bounds(&footprint)[0], center.x_nm + 950_000);
+    assert_eq!(super::contour_bounds(&footprint)[0], center.x_nm + 950_000);
+}
+
 /// An offset odd-diameter opening extends the alignment edge, not just the displayed outline.
 #[test]
 fn alignment_uses_the_outer_edge_of_a_non_plated_hole() {

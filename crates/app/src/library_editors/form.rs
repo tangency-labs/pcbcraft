@@ -89,6 +89,9 @@ impl Draft {
             if self.value["pad"]["shape"] != "rounded_rectangle" {
                 hidden.push("corner_radius_nm");
             }
+            if self.value["pad"]["shape"].get("polygon").is_some() {
+                hidden.extend(["width_nm", "height_nm"]);
+            }
             if self.value["pad"]["shape"] == "circle" {
                 hidden.push("height_nm");
             }
@@ -137,7 +140,7 @@ impl Draft {
             self.numbers.remove(".pad.corner_radius_nm");
         }
         if pad && let Some(mut authored) = self.pad_for_stack() {
-            let before = (authored.pad_stack.clone(), authored.opposite_copper);
+            let before = (authored.pad_stack.clone(), authored.opposite_copper.clone());
             crate::pad_properties::stack_fields(
                 ui,
                 ui.make_persistent_id(("pad-stack", self.object)),
@@ -146,7 +149,7 @@ impl Draft {
                 None,
                 Some(&format!("{scope}:stack")),
             );
-            if (&before.0, before.1) != (&authored.pad_stack, authored.opposite_copper)
+            if (&before.0, &before.1) != (&authored.pad_stack, &authored.opposite_copper)
                 && let Some(fields) = self.value["pad"].as_object_mut()
             {
                 for (key, value) in [("pad_stack", json!(authored.pad_stack)), ("opposite_copper", json!(authored.opposite_copper))] {
@@ -197,7 +200,10 @@ impl Draft {
             value["pad"]["height_nm"] = value["pad"]["width_nm"].clone();
         }
         if let Some(object) = self.object {
-            let primitive: pcbcraft_engine::authoring::Primitive = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let mut primitive: pcbcraft_engine::authoring::Primitive = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            if let pcbcraft_engine::authoring::Primitive::Pad { pad } = &mut primitive {
+                pad.update_polygon_envelope();
+            }
             if let Some((points, stroke_nm)) = pcbcraft_engine::authoring::courtyard::courtyard_polygon(&primitive) {
                 let original_stroke = serde_json::from_value::<pcbcraft_engine::authoring::Primitive>(self.original.clone())
                     .ok()
@@ -741,7 +747,7 @@ mod pad_type_tests {
         assert!(draft.action().unwrap_err().contains("whole number"));
         draft.numbers.remove(".pad.rotation");
         let Action::Replace { primitive: Primitive::Pad { pad }, .. } = draft.action().unwrap() else { panic!("expected updated pad") };
-        let LayerFeature::Shape { land } = pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
+        let LayerFeature::Shape { land } = &pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
         assert_eq!((pad.width_nm, pad.height_nm), (2_400_000, 1_800_000));
         assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
     }

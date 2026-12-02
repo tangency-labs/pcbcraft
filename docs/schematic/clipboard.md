@@ -234,7 +234,7 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
 selection if removing a locked track or via would be required. Without circular
-arcs, filled silkscreen drawings, pinned holes or slots, or device supply ranges,
+arcs, filled or text silkscreen drawings, pinned holes or slots, or device supply ranges,
 board fragments with locked copper use `pcbcraft-clipboard/3`; fragments with
 explicit via targets use `pcbcraft-clipboard/4` and can also carry copper locks.
 A board fragment whose circuit embeds a rated schematic fragment uses the board
@@ -313,9 +313,10 @@ part of the pinned device definition.
 
 Board fragments carrying [circular copper arcs](../pcb/circular-copper-records.md)
 use `pcbcraft-clipboard/14`, which can also carry track/via locks, explicit
-via assignments, and filled silkscreen drawings. Combining arcs with any of the
-pinned features in the table is refused. Fragments with filled silkscreen
-drawings and no arcs keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
+via assignments, filled silkscreen drawings and editable silkscreen text. Combining
+arcs with any of the pinned features in the table is refused. Without arcs,
+text drawings select `pcbcraft-clipboard/13`, even alongside filled drawings;
+filled drawings without text keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
 arcs in exact integer quarter turns; PCB Layout renders arc boards view-only
 (without canvas picking or editing), and boards with both arcs and teardrops
 show an unsupported-geometry notice.
