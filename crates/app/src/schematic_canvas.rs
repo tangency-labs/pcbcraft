@@ -23,7 +23,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -325,6 +325,7 @@ pub(crate) fn show(
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
     overlap_cache: &mut OverlapCache,
+    preview_cache: &mut PreviewCache,
     tool: Option<Tool>,
     selected: &Selection,
     selected_leg: Option<&LegTarget>,
@@ -406,17 +407,17 @@ pub(crate) fn show(
         (Some(Tool::Move { symbol, turns, disconnect, .. }), _, _) => moved.as_ref().and_then(|(_, point)| {
             let (id, turns, mirrored) = (symbol.id(), (symbol.turns() + turns) % 4, symbol.is_mirrored());
             let key = wires::PreviewKey::Symbol { id: id.clone(), to: *point, turns, mirrored, disconnect: *disconnect, auto_heal };
-            draft.preview(project, revision, key, || {
+            preview_cache.get(project, revision, key, || {
                 project.transformed_symbol(&id, *point, Some(turns), Some(mirrored), *disconnect, revision, auto_heal).ok()
             })
         }),
         (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => {
             let key = wires::PreviewKey::Items { items: items.clone(), delta, disconnect: *disconnect, auto_heal };
-            draft.preview(project, revision, key, || items.transformed(project, delta, *disconnect, revision, auto_heal).ok())
+            preview_cache.get(project, revision, key, || items.transformed(project, delta, *disconnect, revision, auto_heal).ok())
         }
         (Some(Tool::Reshape { drag, .. }), _, Some(to)) => {
             let key = wires::PreviewKey::Reshape { edit: drag.edit.clone(), to, connection_ends: drag.connection_ends(), auto_heal };
-            draft.preview(project, revision, key, || drag.preview(project, to, revision, auto_heal))
+            preview_cache.get(project, revision, key, || drag.preview(project, to, revision, auto_heal))
         }
         _ => None,
     };

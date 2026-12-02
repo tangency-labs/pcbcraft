@@ -1,8 +1,8 @@
-//! Static 2D bounding-box index for sparse wire-overlap queries.
+//! Static 2D bounding-box index for sparse wire contact and overlap queries.
 //!
-//! Built once per overlap pass when more than a handful of wires are touched, so dragging a
-//! large selection of disjoint wires prunes non-meeting subtrees instead of scanning every
-//! `(touched, wire)` pair.
+//! Built on demand during wire contact resolution and overlap discovery when more than a handful
+//! of symbols or wires are involved, so dragging a large disjoint selection prunes non-meeting
+//! subtrees instead of scanning every `(symbol, wire)` or `(touched, wire)` pair.
 
 use super::super::boxes_meet;
 use crate::schematic::Point;
@@ -37,7 +37,7 @@ enum NodeKind {
 #[inline]
 pub(super) fn check_boxes_meet(a: Box2, b: Box2) -> bool {
     #[cfg(test)]
-    crate::wire::OVERLAP_BOX_CHECKS.set(crate::wire::OVERLAP_BOX_CHECKS.get() + 1);
+    crate::wire::HEAL_BOX_CHECKS.set(crate::wire::HEAL_BOX_CHECKS.get() + 1);
     boxes_meet(a, b)
 }
 

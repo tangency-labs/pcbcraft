@@ -25,30 +25,69 @@ pub(crate) enum PreviewKey {
 /// The last preview and the inputs it was built from. Keeping the committed snapshot alive also
 /// keeps its collection addresses from being reused by a later snapshot.
 #[derive(Debug, Default)]
-pub(super) struct PreviewCache {
+pub(crate) struct PreviewCache {
     base: Option<Project>,
     revision: u64,
     key: Option<PreviewKey>,
     preview: Option<Project>,
+    #[cfg(test)]
+    builds: usize,
+    #[cfg(test)]
+    hits: usize,
 }
 
 impl PreviewCache {
+    /// Drop any remembered preview snapshot without disturbing test hit/build counters.
+    pub(crate) fn clear(&mut self) {
+        self.base = None;
+        self.revision = 0;
+        self.key = None;
+        self.preview = None;
+    }
+
     /// Return the cached candidate when `base`, `revision` and `key` all match the last build;
     /// otherwise build, remember and return a fresh one. A refused candidate (`None`) is cached
     /// too, so an invalid position is not rebuilt on every repaint.
-    pub(super) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
+    pub(crate) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
         let same_base = self.base.as_ref().is_some_and(|cached| {
             cached.same_document(base)
                 && cached.sheet_target() == base.sheet_target()
                 && std::ptr::eq(cached.wires(), base.wires())
                 && std::ptr::eq(cached.symbols(), base.symbols())
                 && std::ptr::eq(cached.net_labels(), base.net_labels())
+                && std::ptr::eq(cached.texts(), base.texts())
         });
         if same_base && self.revision == revision && self.key.as_ref() == Some(&key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
             return self.preview.clone();
         }
         let preview = build();
-        *self = Self { base: Some(base.clone()), revision, key: Some(key), preview: preview.clone() };
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
+        self.base = Some(base.clone());
+        self.revision = revision;
+        self.key = Some(key);
+        self.preview = preview.clone();
         preview
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builds(&self) -> usize {
+        self.builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> usize {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.base.is_some()
     }
 }

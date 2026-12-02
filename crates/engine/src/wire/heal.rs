@@ -132,6 +132,24 @@ fn path_overlap(budget: &mut usize, a: &[Point], b: &[Point]) -> Result<Option<(
     Ok(None)
 }
 
+/// Reusable broad-phase query state for pin-contact and part-insertion wire lookups.
+struct WireQuery {
+    use_index: bool,
+    index: Option<box_index::BoxIndex>,
+    stack: Vec<usize>,
+    hits: Vec<usize>,
+}
+
+impl WireQuery {
+    fn new(use_index: bool) -> Self {
+        Self { use_index, index: None, stack: Vec::new(), hits: Vec::new() }
+    }
+
+    fn invalidate(&mut self) {
+        self.index = None;
+    }
+}
+
 impl Edit {
     /// Finish a candidate with optional normalization. With cleanup disabled, retain authored
     /// paths but reject graph shapes the native format cannot represent; never save invalid
@@ -151,12 +169,41 @@ impl Edit {
         self.project.sheet_mut().connectivity = Arc::default();
         Ok(self.project)
     }
+
+    /// Collect indices of wires whose route box meets `target`, lazily indexing route boxes on
+    /// larger selections and counting every broad-phase box test in test builds.
+    fn wires_meeting(&self, target: box_index::Box2, query: &mut WireQuery) {
+        query.hits.clear();
+        if self.project.wires.is_empty() {
+            return;
+        }
+        if query.use_index {
+            let index = query.index.get_or_insert_with(|| {
+                box_index::BoxIndex::build(self.project.wires.iter().enumerate().filter_map(|(i, wire)| self.route_box(wire).map(|b| (i, b))))
+            });
+            index.query(target, 0, &mut query.stack, |i| {
+                query.hits.push(i);
+                true
+            });
+        } else {
+            for (i, wire) in self.project.wires.iter().enumerate() {
+                if self.route_box(wire).is_some_and(|at| box_index::check_boxes_meet(at, target)) {
+                    query.hits.push(i);
+                }
+            }
+        }
+    }
+
     /// Find one unambiguous electrical identity or interior route at a contact point, excluding
     /// routes already attached to the moving symbol. A crossing has no preferred branch.
-    fn contact(&self, point: Point, symbol: u64) -> Result<Option<Anchor>, CommandError> {
+    fn contact_at(&self, point: Point, symbol: u64, query: &mut WireQuery) -> Result<Option<Anchor>, CommandError> {
+        self.wires_meeting((point, point), query);
         let mut found = None;
-        let near = |wire: &Wire| self.route_box(wire).is_some_and(|at| super::boxes_meet(at, (point, point)));
-        for wire in self.project.wires.iter().filter(|w| near(w) && !w.terminals().iter().any(|p| p.symbol == symbol)) {
+        for &i in &query.hits {
+            let wire = &self.project.wires[i];
+            if wire.terminals().iter().any(|p| p.symbol == symbol) {
+                continue;
+            }
             let path = self.route(wire);
             if !path.windows(2).any(|s| on_segment(point, s[0], s[1])) {
                 continue;
@@ -198,16 +245,20 @@ impl Edit {
             })
             .cloned()
             .collect();
+        let total_pins: usize = moved.iter().map(|s| s.terminals().len()).sum();
+        let mut query = WireQuery::new(moved.len() > DIRECT_TOUCHED_LIMIT || total_pins > 2 * DIRECT_TOUCHED_LIMIT);
         for symbol in moved {
-            let named = self
-                .project
-                .power_terminals()
-                .find(|(end, _, _)| matches!(end, WireEndpoint::Terminal(pin) if pin.symbol == symbol.ordinal))
-                .map(|(end, _, at)| (end, at));
+            let named = symbol
+                .definition
+                .power_terminal()
+                .and_then(|number| symbol.unit_definition().pin_index(number))
+                .filter(|_| self.project.component(&symbol).is_some())
+                .map(|index| (WireEndpoint::Terminal(symbol.terminals()[index]), symbol.pins()[index]));
             if let Some((end, at)) = named
                 && before.endpoint_position(end).is_none()
             {
                 self.capture_named_contact(end, at)?;
+                query.invalidate();
             }
             // An explicit naming role joins every exact contact in the named graph, including
             // branches/crossings. Capture those routes only when it moves, just as legacy labels
@@ -217,33 +268,33 @@ impl Edit {
                 .into_iter()
                 .map(WireEndpoint::Terminal)
                 .zip(symbol.pins())
-                .filter(|(end, _)| !self.project.power_terminals().any(|(named, _, _)| named == *end))
+                .filter(|(end, _)| named.is_none_or(|(power_end, _)| power_end != *end))
                 .collect();
-            let contacts = pins.iter().map(|(_, point)| self.contact(*point, symbol.ordinal)).collect::<Result<Vec<_>, _>>()?;
+            let mut contacts = Vec::with_capacity(pins.len());
+            for &(_, point) in &pins {
+                contacts.push(self.contact_at(point, symbol.ordinal, &mut query)?);
+            }
+            let mut mutated = false;
             if pins.len() == 2 && pins[0].1 != pins[1].1 {
                 // A route can span or overlap the pins' run only when its box meets that run's box.
                 let run = super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None }, pins[0].1, pins[1].1);
-                let near = |w: &Wire| self.route_box(w).is_some_and(|at| super::boxes_meet(at, run));
-                let spans: Vec<_> = self
-                    .project
-                    .wires
-                    .iter()
-                    .filter(|w| {
-                        near(w)
-                            && !w.terminals().iter().any(|p| p.symbol == symbol.ordinal)
-                            && self.route(w).windows(2).any(|s| on_segment(pins[0].1, s[0], s[1]) && on_segment(pins[1].1, s[0], s[1]))
-                    })
-                    .map(|w| w.ordinal)
-                    .collect();
-                if spans.is_empty()
-                    && contacts.iter().all(Option::is_some)
-                    && self
-                        .project
-                        .wires
-                        .iter()
-                        .filter(|w| near(w) && !w.terminals().iter().any(|p| p.symbol == symbol.ordinal))
-                        .any(|w| self.route(w).windows(2).any(|pair| overlap(pair, &[pins[0].1, pins[1].1]).is_some()))
-                {
+                self.wires_meeting(run, &mut query);
+                let mut spans = Vec::new();
+                let mut crosses_branch = false;
+                let check_branch = contacts.iter().all(Option::is_some);
+                for &i in &query.hits {
+                    let w = &self.project.wires[i];
+                    if w.terminals().iter().any(|p| p.symbol == symbol.ordinal) {
+                        continue;
+                    }
+                    let route = self.route(w);
+                    if route.windows(2).any(|s| on_segment(pins[0].1, s[0], s[1]) && on_segment(pins[1].1, s[0], s[1])) {
+                        spans.push(w.ordinal);
+                    } else if check_branch && !crosses_branch && route.windows(2).any(|pair| overlap(pair, &[pins[0].1, pins[1].1]).is_some()) {
+                        crosses_branch = true;
+                    }
+                }
+                if spans.is_empty() && crosses_branch {
                     return Err(CommandError::InvalidParams("part insertion crosses a wire branch; separate that run first".into()));
                 }
                 if spans.len() > 1 {
@@ -254,12 +305,17 @@ impl Edit {
                     Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|w| w.endpoints != [a, b] && w.endpoints != [b, a]);
                     self.merge(a, pins[0].0)?;
                     self.merge(b, pins[1].0)?;
+                    query.invalidate();
+                    mutated = true;
                 }
             }
-            for (pin, point) in pins {
-                if let Some(anchor) = self.contact(point, symbol.ordinal)? {
+            for ((pin, point), initial_contact) in pins.into_iter().zip(contacts) {
+                let anchor = if mutated { self.contact_at(point, symbol.ordinal, &mut query)? } else { initial_contact };
+                if let Some(anchor) = anchor {
                     let other = self.resolve(anchor)?;
                     self.merge(other, pin)?;
+                    query.invalidate();
+                    mutated = true;
                 }
             }
         }

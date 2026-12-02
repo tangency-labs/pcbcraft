@@ -268,8 +268,9 @@ fn interior(piece: &[Point]) -> Result<Vec<Point>, CommandError> {
 thread_local! {
     /// Routes built on this thread, so tests can bound the work of one edit independently of timing.
     pub(crate) static ROUTES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Box-intersection checks run by overlap discovery on this thread, including broad-phase rejections.
-    pub(crate) static OVERLAP_BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Box-intersection checks run by wire healing broad-phase queries (pin contacts and overlap
+    /// discovery) on this thread, including rejections.
+    pub(crate) static HEAL_BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Produce a wire's display path at supplied endpoints, including disposable symbol-move previews.

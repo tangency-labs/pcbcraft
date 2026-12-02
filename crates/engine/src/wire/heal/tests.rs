@@ -425,9 +425,9 @@ fn multi_wire_disjoint_selection_drag_avoids_quadratic_box_checks() {
     let items = crate::selection::Selection { wires: selected, ..crate::selection::Selection::default() };
     let delta = p(0, 1);
 
-    crate::wire::OVERLAP_BOX_CHECKS.set(0);
+    crate::wire::HEAL_BOX_CHECKS.set(0);
     let preview = items.transformed(&before, delta, false, s.revision(), true).unwrap();
-    let box_checks = crate::wire::OVERLAP_BOX_CHECKS.get();
+    let box_checks = crate::wire::HEAL_BOX_CHECKS.get();
 
     // Naive T*(W-T) + T*(T-1)/2 enumeration performs 3,595,500 box tests for 1,000 of 4,096 wires.
     assert!(box_checks > 0, "multi-wire drag must exercise indexed overlap box checks");
@@ -519,6 +519,116 @@ fn indexed_next_overlap_preserves_stable_pair_order_and_budget() {
     // Two overlapping pairs merge (8 -> 6 wires); the point-contact wire at (20, 0) stays separate.
     assert_eq!(healed.wires.len(), 6);
     assert_eq!(healed.connectivity().nets.len(), 6);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// Dragging 1,000 disjoint two-pin symbols interleaved among 4,096 wires must index wire route
+/// boxes and reuse pin contact queries instead of running 5 * S * W linear wire scans.
+#[test]
+fn multi_symbol_disjoint_selection_drag_avoids_quadratic_contact_scans() {
+    let mut s = session();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let mut project = s.project().unwrap().clone();
+    let template_sym = project.symbols[0].clone();
+    let template_comp = project.components.get(&template_sym.component).unwrap().clone();
+    let mut high = project.allocation_high_water();
+
+    let mut symbols = Vec::with_capacity(1_000);
+    let mut components = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    let mut wires = Vec::with_capacity(MAX_WIRES);
+    let mut junctions = BTreeMap::new();
+
+    let cols: i64 = 64;
+    for idx in 0..MAX_WIRES {
+        let col = (idx as i64) % cols - cols / 2;
+        let row = (idx as i64) / cols - cols / 2;
+        let from = p(col * 12, row * 8);
+        let to = p(col * 12 + 2, row * 8);
+        high += 1;
+        let a = high;
+        junctions.insert(a, from);
+        high += 1;
+        let b = high;
+        junctions.insert(b, to);
+        high += 1;
+        let ordinal = high;
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()) });
+    }
+    // Interleave 1,000 two-pin resistors inside the same 2D extent as the 4,096 wires (odd rows).
+    for idx in 0..1_000 {
+        let col = (idx as i64) % cols - cols / 2;
+        let row = (idx as i64) / cols - cols / 2;
+        high += 1;
+        let comp_id = high;
+        let mut comp = template_comp.clone();
+        comp.ordinal = comp_id;
+        comp.reference_number = idx + 1;
+        comp.reference = format!("R{}", idx + 1);
+        components.insert(comp_id, comp);
+        high += 1;
+        let sym_id = high;
+        let mut sym = template_sym.clone();
+        sym.ordinal = sym_id;
+        sym.component = comp_id;
+        sym.position = p(col * 12, row * 8 + 4);
+        selected.insert(sym.id());
+        symbols.push(sym);
+    }
+
+    project.components = Arc::new(components);
+    let sheet = project.sheet_mut();
+    sheet.symbols = Arc::new(symbols);
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let items = crate::selection::Selection { symbols: selected, ..crate::selection::Selection::default() };
+    let delta = p(0, 1);
+
+    crate::wire::HEAL_BOX_CHECKS.set(0);
+    let preview = items.transformed(&before, delta, false, s.revision(), true).unwrap();
+    let box_checks = crate::wire::HEAL_BOX_CHECKS.get();
+
+    // Naive 5 * S * W linear contact scans perform 20,480,000 box tests for 1,000 symbols on 4,096 wires.
+    assert!(box_checks > 0, "multi-symbol drag must exercise indexed wire contact box checks");
+    assert!(box_checks < 250_000, "disjoint 1,000-symbol drag ran {box_checks} box checks; expected sub-quadratic pruning");
+    assert_eq!(preview.symbols.len(), 1_000);
+    assert_eq!(preview.wires.len(), MAX_WIRES);
+    for (old, new) in before.symbols.iter().zip(preview.symbols.iter()) {
+        assert_eq!(old.ordinal, new.ordinal);
+        assert_eq!(new.position, Point { x_nm: old.position.x_nm + delta.x_nm, y_nm: old.position.y_nm + delta.y_nm });
+    }
+}
+
+/// A multi-symbol selection drag above the index threshold still invalidates its wire index on
+/// insertions and pin merges, producing the exact contacts and clean undo.
+#[test]
+fn indexed_multi_symbol_drag_connects_and_inserts_with_undo() {
+    let mut s = session();
+    // Wire 1: straight run that symbol 0 will insert into after moving down by 4 grid steps.
+    draw(&mut s, p(0, 0), p(30, 0));
+    // Wire 2: free end at (40, 0) that symbol 1's left pin will attach to after moving down by 4.
+    draw(&mut s, p(34, 0), p(40, 0));
+    // Place 6 resistors (> DIRECT_TOUCHED_LIMIT) at y = -4.
+    for x in [15, 44, 70, 90, 110, 130] {
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x, -4).x_nm,"y_nm":p(x, -4).y_nm}));
+    }
+    let before = s.snapshot().unwrap();
+    let moved_symbols: Vec<_> = before.symbols.iter().map(|sym| sym.id()).collect();
+    run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":moved_symbols,"wires":[]},"dx_nm":0,"dy_nm":p(0, 4).y_nm}));
+    let after = s.project().unwrap();
+    // Symbol 0 split wire 1 into two separate nets (1 -> 2 wires); symbol 1 attached to wire 2.
+    assert_eq!(after.wires.len(), 3);
+    let sym0_pins = after.symbols[0].terminals();
+    let sym1_pins = after.symbols[1].terminals();
+    assert_ne!(after.connectivity().net_for(sym0_pins[0]), after.connectivity().net_for(sym0_pins[1]));
+    assert!(after.wires.iter().any(|w| w.endpoints.contains(&WireEndpoint::Terminal(sym1_pins[0]))));
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
 }

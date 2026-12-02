@@ -540,7 +540,7 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let h = harness();
     let project = h.state().session.project().unwrap().clone();
     let revision = h.state().session.revision();
-    let draft = super::Draft::default();
+    let mut cache = super::PreviewCache::default();
     let builds = std::cell::Cell::new(0);
     let symbol_key = |x: i64, auto_heal| super::PreviewKey::Symbol {
         id: "symbol-1".into(),
@@ -556,40 +556,139 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
         Some(pcbcraft_engine::Project::clone(&project))
     };
 
-    let first = draft.preview(&project, revision, key(1), build).unwrap();
-    let again = draft.preview(&project, revision, key(1), build).unwrap();
+    let first = cache.get(&project, revision, key(1), build).unwrap();
+    let again = cache.get(&project, revision, key(1), build).unwrap();
     assert_eq!(builds.get(), 1, "the same snapped inputs must reuse the candidate");
+    assert_eq!(cache.hits(), 1);
     assert!(std::ptr::eq(first.wires(), again.wires()));
 
-    draft.preview(&project, revision, key(2), build);
+    cache.get(&project, revision, key(2), build);
     assert_eq!(builds.get(), 2, "a new snapped position builds a new candidate");
-    draft.preview(&project, revision + 1, key(2), build);
+    cache.get(&project, revision + 1, key(2), build);
     assert_eq!(builds.get(), 3, "a new revision builds a new candidate");
     let mut session = pcbcraft_engine::Session::default();
     session.apply("project.new", &json!({"name":"Other"})).unwrap();
     let other = session.project().unwrap().clone();
-    draft.preview(&other, revision + 1, key(2), build);
+    cache.get(&other, revision + 1, key(2), build);
     assert_eq!(builds.get(), 4, "another committed snapshot builds a new candidate");
 
     // Two distinct empty projects share dangling empty-slice addresses, so document identity must still miss.
     let mut second_empty = pcbcraft_engine::Session::default();
     second_empty.apply("project.new", &json!({"name":"Third"})).unwrap();
     let third = second_empty.project().unwrap().clone();
-    draft.preview(&third, revision + 1, key(2), build);
+    cache.get(&third, revision + 1, key(2), build);
     assert_eq!(builds.get(), 5, "another empty project at the same revision must not reuse the cached candidate");
 
     let refused = || {
         builds.set(builds.get() + 1);
         None
     };
-    assert!(draft.preview(&project, revision, key(3), refused).is_none());
-    assert!(draft.preview(&project, revision, key(3), refused).is_none());
+    assert!(cache.get(&project, revision, key(3), refused).is_none());
+    assert!(cache.get(&project, revision, key(3), refused).is_none());
     assert_eq!(builds.get(), 6, "a refused position is not rebuilt on every repaint");
 
     // Toggling auto-heal at the same snapped position must also invalidate a cached refusal.
-    assert!(draft.preview(&project, revision, symbol_key(3, false), build).is_some());
-    assert!(draft.preview(&project, revision, symbol_key(3, false), build).is_some());
+    assert!(cache.get(&project, revision, symbol_key(3, false), build).is_some());
+    assert!(cache.get(&project, revision, symbol_key(3, false), build).is_some());
     assert_eq!(builds.get(), 7, "the new gesture settings replace the refused candidate once");
+}
+
+/// Live `PcbApp` frames run `EditorView::sync` several times per repaint; drag previews must
+/// survive `sync` across all three drag tools (`Tool::Move`, `Tool::MoveItems`, `Tool::Reshape`)
+/// while snapped inputs are unchanged, rebuild on a snapped move or `auto_heal_wires` toggle,
+/// and clear on cancel or a revision change.
+#[test]
+fn drag_preview_cache_survives_app_sync_for_all_drag_tools() {
+    // 1. Tool::Reshape
+    let mut h = harness();
+    select_wire(&mut h);
+    let p1 = screen(&h, grid(11, 4));
+    drag(&mut h, grid(8, 3), p1);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Reshape { .. })));
+    assert!(h.state().views.active.schematic.preview_cache.is_populated());
+    let builds_at_p1 = h.state().views.active.schematic.preview_cache.builds();
+    let hits_before = h.state().views.active.schematic.preview_cache.hits();
+    assert!(builds_at_p1 >= 1);
+    {
+        let app = h.state_mut();
+        app.views.sync(&app.session);
+    }
+    assert!(h.state().views.active.schematic.preview_cache.is_populated(), "EditorView::sync must not wipe preview_cache during Tool::Reshape");
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1, "stationary repaint must reuse Tool::Reshape preview");
+    assert!(h.state().views.active.schematic.preview_cache.hits() > hits_before);
+    let hits_after_stationary = h.state().views.active.schematic.preview_cache.hits();
+    h.hover_at(p1 + vec2(1.0, 0.0));
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1, "sub-grid pointer jitter must stay a cache hit");
+    assert!(h.state().views.active.schematic.preview_cache.hits() > hits_after_stationary);
+    h.hover_at(screen(&h, grid(13, 4)));
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1 + 1, "a new snapped target must rebuild the preview");
+    h.state_mut().preferences.auto_heal_wires = !h.state().preferences.auto_heal_wires;
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1 + 2, "toggling auto_heal_wires must invalidate the cache");
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(DRAW_WIRE, &json!({"from":grid(-8, 10),"to":grid(8, 10),"bends":[],"expected_revision":revision})).unwrap();
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(!h.state().views.active.schematic.preview_cache.is_populated(), "a session revision change must clear preview_cache");
+
+    // 2. Tool::MoveItems
+    let mut h = harness();
+    right_click(&mut h, grid(8, 3), egui::Vec2::ZERO);
+    click(&mut h, "Select Wire");
+    let p1 = screen(&h, grid(8, 5));
+    drag(&mut h, grid(8, 3), p1);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::MoveItems { .. })));
+    assert!(h.state().views.active.schematic.preview_cache.is_populated());
+    let builds_at_p1 = h.state().views.active.schematic.preview_cache.builds();
+    let hits_before = h.state().views.active.schematic.preview_cache.hits();
+    {
+        let app = h.state_mut();
+        app.views.sync(&app.session);
+    }
+    assert!(h.state().views.active.schematic.preview_cache.is_populated(), "EditorView::sync must not wipe preview_cache during Tool::MoveItems");
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1, "stationary repaint must reuse Tool::MoveItems preview");
+    assert!(h.state().views.active.schematic.preview_cache.hits() > hits_before);
+    h.hover_at(screen(&h, grid(8, 7)));
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1 + 1);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(!h.state().views.active.schematic.preview_cache.is_populated(), "cancelling a drag must clear preview_cache");
+
+    // 3. Tool::Move
+    let mut h = harness();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(PLACE_RESISTOR, &json!({"x_nm":grid(0, -4).x_nm,"y_nm":grid(0, -4).y_nm,"expected_revision":revision})).unwrap();
+    h.run();
+    let p1 = screen(&h, grid(4, -4));
+    drag(&mut h, grid(0, -4), p1);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Move { .. })));
+    assert!(h.state().views.active.schematic.preview_cache.is_populated());
+    let builds_at_p1 = h.state().views.active.schematic.preview_cache.builds();
+    let hits_before = h.state().views.active.schematic.preview_cache.hits();
+    {
+        let app = h.state_mut();
+        app.views.sync(&app.session);
+    }
+    assert!(h.state().views.active.schematic.preview_cache.is_populated(), "EditorView::sync must not wipe preview_cache during Tool::Move");
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1, "stationary repaint must reuse Tool::Move preview");
+    assert!(h.state().views.active.schematic.preview_cache.hits() > hits_before);
+    h.hover_at(screen(&h, grid(6, -4)));
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1 + 1);
+    h.state_mut().preferences.auto_heal_wires = !h.state().preferences.auto_heal_wires;
+    h.step();
+    assert_eq!(h.state().views.active.schematic.preview_cache.builds(), builds_at_p1 + 2);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(!h.state().views.active.schematic.preview_cache.is_populated(), "cancelling Tool::Move must clear preview_cache");
 }
 
 /// The paint cache reuses one derivation for the same committed snapshot and revision, sharing

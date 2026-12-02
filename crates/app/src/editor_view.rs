@@ -186,6 +186,8 @@ pub(super) struct CopperConnectivityCache {
 pub(super) struct SchematicState {
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
+    /// Last drag preview, preserved across sync while a drag tool stays active.
+    pub(super) preview_cache: crate::schematic_canvas::PreviewCache,
     pub(super) clipboard: crate::clipboard::State,
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
@@ -881,6 +883,7 @@ impl EditorView {
         self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
+        self.schematic.preview_cache.clear();
         self.schematic.rotate_requested = false;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
@@ -1010,6 +1013,9 @@ impl EditorView {
         }
         if !matches!(self.schematic.tool, Some(Tool::Wire { .. })) {
             self.schematic.wire_draft = Draft::default();
+        }
+        if !matches!(self.schematic.tool, Some(Tool::Move { .. } | Tool::MoveItems { .. } | Tool::Reshape { .. })) {
+            self.schematic.preview_cache.clear();
         }
         if let Some(project) = session.project() {
             if let Some(sheet) = &self.sheet_snapshot {
