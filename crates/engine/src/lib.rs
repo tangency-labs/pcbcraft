@@ -2896,7 +2896,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REFILL_ZONES,
         title: "Pour Copper",
-        summary: "Recalculate source-owned copper zones without changing native files, dirty state or undo. Headless execution returns ready fill; a live editor may return pending while its worker calculates.",
+        summary: "Refill authored copper zones around straight and circular tracks. Headless execution returns the completed fill. A live editor may return pending while the worker runs. Refilling preserves native files, dirty state and undo history.",
         params: &[BOARD],
     },
     Command {

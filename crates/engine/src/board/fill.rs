@@ -1,7 +1,7 @@
 //! Source-owned copper fill derived from authored zones and existing physical copper contours.
 //! Nothing in this module is encoded in a native project document.
 use super::{
-    clearance::{BoardGeometry, Object},
+    clearance::{BoardGeometry, Object, ObjectKind},
     geometry::Contour,
     track::Copper,
     view::{BoardTarget, BoardView},
@@ -127,7 +127,16 @@ struct Obstacle {
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
 fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
-    Regions::rounded_core(&contour.core.map(|p| [p.x_nm, p.y_nm]), contour.radius + margin as f64).map_err(|e| e.to_string())
+    let (core, radius) = contour.rounded_core().ok_or("Circular copper has no convex core")?;
+    Regions::rounded_core(&core.map(|p| [p.x_nm, p.y_nm]), radius + margin as f64).map_err(|e| e.to_string())
+}
+
+/// Test the actual copper boundary, including a circular track's authored end cap.
+fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
+    if let Some(arc) = contour.arc_geometry() {
+        return arcs::intersects(island, arc, margin);
+    }
+    Ok(!clip(island, &region(contour, margin)?, Operation::Intersection)?.is_empty())
 }
 
 /// Clip without translating a kernel refusal into empty material.
@@ -181,23 +190,25 @@ fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<
     Ok(membership)
 }
 
-/// Pair each linear copper obstacle with its fill net and effective clearance.
+/// Pair each shared copper or mechanical contour with its fill net and effective clearance.
 fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
     let membership = persistent_memberships(view)?;
-    let class_rules = super::class_rules::NetRules::new(view, view.effective_rules()).map_err(|e| e.to_string())?;
-    let pads: BTreeSet<_> = geometry.lands.iter().map(|land| format!("{}:{}", land.key.0, land.key.1)).collect();
+    let effective = view.effective_rules();
+    let default_clearance = effective.values.clearance_nm;
+    let class_rules = super::class_rules::NetRules::new(view, effective).map_err(|e| e.to_string())?;
     Ok(geometry
         .items
         .iter()
         .cloned()
-        .map(|object| {
-            let net = match object.intended_nets.as_slice() {
+        .enumerate()
+        .map(|(node, object)| {
+            let intended_nets = geometry.fill_intended_nets(node);
+            let net = match intended_nets {
                 [index] => membership.get(index).copied().flatten(),
                 _ => None,
             };
-            let pad = pads.contains(&object.name);
-            let clearance_nm =
-                class_rules.as_ref().map_or(view.effective_rules().values.clearance_nm, |rules| rules.clearance(&object.intended_nets));
+            let pad = object.kind == ObjectKind::Pad;
+            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(intended_nets));
             Obstacle { object, net, pad, clearance_nm }
         })
         .collect())
@@ -225,7 +236,7 @@ fn zone_fill(
     view: BoardView<'_>,
     zone: &Zone,
     inset: &Regions,
-    (objects, arcs): (&[Obstacle], &[arcs::ArcObstacle]),
+    objects: &[Obstacle],
     fill: &mut Fill,
     memo: &Memo,
     canceled: Option<&AtomicBool>,
@@ -241,13 +252,6 @@ fn zone_fill(
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
         if bounds.is_some_and(|b| near(b, other.object.contour.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::physical(&other.object.contour, margin, memo)?);
-        }
-    }
-    for arc in arcs.iter().filter(|arc| arc.layer == zone.layer && arc.net != Some(zone.net)) {
-        check_cancel(canceled)?;
-        let margin = clearance.max(arc.clearance_nm + CLEARANCE_RESERVE_NM);
-        if bounds.is_some_and(|b| near(b, arc.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
-            cuts.push(Keepout::plane(arc.exclusion(margin)?));
         }
     }
     let peers: Vec<_> = view
@@ -328,21 +332,11 @@ fn zone_fill(
             let center = [object.object.at.x_nm, object.object.at.y_nm];
             // The resolved center is interior to each physical pad, via or track contour.
             // For boundary/partial contacts keep the exact positive-area intersection test.
-            if island.contains(center).map_err(|e| e.to_string())? == Some(true)
+            if (object.object.contour.arc_geometry().is_none() && island.contains(center).map_err(|e| e.to_string())? == Some(true))
                 || (island.may_intersect_box(object.object.contour.bounds()).map_err(|e| e.to_string())?
-                    && !clip(&island, &region(&object.object.contour, 0)?, Operation::Intersection)
-                        .map_err(|err| format!("contact with {}: {err}", object.object.name))?
-                        .is_empty())
+                    && intersects_copper(&island, &object.object.contour, 0).map_err(|err| format!("contact with {}: {err}", object.object.name))?)
             {
                 contacts.push(index);
-            }
-        }
-        for arc in
-            arcs.iter().filter(|arc| arc.layer == zone.layer && arc.net == Some(zone.net) && near(bounds, arc.bounds(), cuts::BOUND_RESERVE_NM))
-        {
-            check_cancel(canceled)?;
-            if arc.contacts(&island).map_err(|err| format!("Arc {} contact: {err}", arc.id))? {
-                contacts.push(arc.node);
             }
         }
         let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
@@ -382,16 +376,8 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
 fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
     view.require_no_teardrops()?;
-    let lands = super::track::lands(view);
-    let (copper, members) = super::track::islands(&lands, view.tracks(), view.vias());
-    let mut geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
-    let (copper, members, roots, arcs) = if view.arc_tracks().is_empty() {
-        (copper, members, None, Vec::new())
-    } else {
-        let prepared = arcs::prepare(view, &mut geometry)?;
-        (prepared.copper, prepared.members, Some(prepared.roots), prepared.obstacles)
-    };
-    let root = |node: usize| roots.as_ref().map_or_else(|| geometry.items[node].island, |roots| roots[node]);
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     if view.zones().is_empty() {
@@ -421,8 +407,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let result =
-                zone_fill(view, zone, inset, (&objects, &arcs), &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
+            let result = zone_fill(view, zone, inset, &objects, &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);
@@ -589,9 +574,8 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                     let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
                     if rules.clearance_nm > guaranteed
                         && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && !clip(&island.region, &region(&other.object.contour, rules.clearance_nm)?, Operation::Intersection)
+                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
                             .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
-                            .is_empty()
                     {
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,

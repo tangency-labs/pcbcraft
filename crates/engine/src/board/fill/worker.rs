@@ -148,12 +148,9 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         let mut diagnostics = None;
         let result = decode_documents(&documents).and_then(|project| {
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
-            if request.diagnostics.is_some() {
-                view.require_linear_copper()?;
-            }
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
-                diagnostics = Some(super::diagnostics(view, &BoardGeometry::new(view), rules));
+                diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
             }
             encode_fill(filled.as_ref())
         });

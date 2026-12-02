@@ -1054,3 +1054,52 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     assert_eq!(s.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
     assert_eq!(revision, s.revision());
 }
+
+/// Board checks use the retained curved clearance cut, including when zone diagnostics
+/// are calculated in the browser worker under a stricter request rule.
+#[test]
+fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
+    use super::super::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        drc::CHECK_DESIGN,
+        zones::SET_ZONE,
+    };
+
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let zone = &view(&s).zones()[0];
+    let zone_id = zone.id;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: zone.layer,
+        width_nm: 200_000,
+        center: point(8_000_000, 14_000_000),
+        start: point(8_000_000, 12_000_000),
+        end: point(10_000_000, 14_000_000),
+        direction: Direction::Clockwise,
+    };
+    let pair = json!([zone_id.to_string(), arc.id.to_string()]);
+    // The zone approaches the middle of the sweep and is over 1 mm from both endpoint centers.
+    let points = [point(9_200_000, 11_800_000), point(9_800_000, 11_800_000), point(9_800_000, 12_800_000), point(9_200_000, 12_800_000)];
+    s.apply(SET_ZONE, &json!({"zone":zone_id, "points":points, "expected_revision":s.revision()})).unwrap();
+    s.apply(SET_ARCS, &json!({"board":board, "arcs":[arc], "expected_revision":s.revision()})).unwrap();
+
+    let params = json!({"clearance_nm":500_000});
+    let mut job = s.design_check_job(&params).unwrap();
+    let request = job.browser_zone_request().unwrap().unwrap();
+    job.accept_browser_zones(&super::worker::execute(&request)).unwrap();
+    while !job.step(7) {}
+
+    let arc_zone_clearance = |report: &serde_json::Value| {
+        assert!(report["counts"]["unsupported_geometry"].is_null(), "{report:#}");
+        assert!(report["counts"]["zone_fill_unavailable"].is_null(), "{report:#}");
+        report["violations"].as_array().unwrap().iter().any(|finding| finding["kind"] == "clearance" && finding["items"] == pair)
+    };
+    let normal = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    assert!(!arc_zone_clearance(&normal["design_check"]), "{normal:#}");
+    let stricter = s.execute(CHECK_DESIGN, &params).unwrap();
+    let report = &stricter["design_check"];
+    assert!(arc_zone_clearance(report), "{report:#}");
+    assert_eq!(json!(job.take_report().unwrap()), *report);
+}
