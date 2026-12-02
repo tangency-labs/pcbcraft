@@ -41,7 +41,18 @@ pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> 
 /// Import the board, resolve process clearances in pad, footprint, then board order, and
 /// recompute zone comparisons. Unsupported pad classes receive addressed omission notes.
 /// Unrepresentable apertures return the footprint, pad and process layer without publishing a partial project.
-pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
+pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
+    import_with_model_files(imported, text, settings, &mut |_| None)
+}
+
+/// Import native file identities supplied by the storage caller's explicit source context.
+/// Unresolved model paths are preserved as provenance.
+pub fn import_with_model_files(
+    mut imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
@@ -115,6 +126,18 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 })
                 .collect()
         };
+        let mut assets = Vec::new();
+        let mut imported_body_models = Vec::with_capacity(footprint.models.len());
+        for source_model in &footprint.models {
+            let mut model = convert_body_model(source_model);
+            if let Some(asset) = resolve_model(&source_model.path) {
+                model.asset = Some(asset.id.clone());
+                if !assets.iter().any(|existing| existing == &asset) {
+                    assets.push(asset);
+                }
+            }
+            imported_body_models.push(model);
+        }
         let mut definition = FootprintDefinition {
             format: definition::CURRENT_FORMAT.into(),
             library: library.clone(),
@@ -135,8 +158,8 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
             mechanical_slots: Vec::new(),
-            assets: Vec::new(),
-            imported_body_models: footprint.models.iter().map(convert_body_model).collect(),
+            assets,
+            imported_body_models,
             reference_images: Vec::new(),
             rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
             user_layers: Vec::new(),
@@ -152,8 +175,9 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             reference_offset: None,
             orientation: None,
         };
-        if !definition.imported_body_models.is_empty() {
-            imported.report.add("footprint model references retained without resolving model files", definition.imported_body_models.len());
+        let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
+        if unresolved_models != 0 {
+            imported.report.add("footprint model references retained without resolving model files", unresolved_models);
         }
         let mut mapping = BTreeMap::<String, Vec<String>>::new();
         let mut unconnected = Vec::new();

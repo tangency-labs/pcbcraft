@@ -107,7 +107,7 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
             || kinds.insert(asset.id.as_str(), asset.media_type).is_some()
             || asset.sha256.len() != 64
             || !asset.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || !relative_path(&asset.path)
+            || !is_portable_path(&asset.path)
         {
             return Err(format!("Invalid or duplicate footprint asset {:?}.", asset.id));
         }
@@ -143,7 +143,7 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
 }
 
 /// Require an ordinary relative locator before passing any asset record to a future resolver.
-fn relative_path(path: &str) -> bool {
+pub fn is_portable_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && path.split('/').all(|part| {

@@ -150,7 +150,9 @@ checking.
 
 Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
-The import report identifies model files that need an explicit asset binding.
+Desktop and CLI import identify regular model files under the selected KiCad
+board's directory by their SHA-256 and retain relative links. The import report
+identifies model files that still need an explicit binding.
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the
