@@ -98,6 +98,47 @@
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
         }
       }
+    },
+    "mechanical_slots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "center",
+          "width_nm",
+          "length_nm",
+          "rotation_mdeg"
+        ],
+        "properties": {
+          "center": {
+            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+          },
+          "width_nm": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000000
+          },
+          "length_nm": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000000
+          },
+          "rotation_mdeg": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 359999
+          },
+          "mounting_mask": {
+            "type": "boolean"
+          },
+          "opposite_mask": {
+            "type": "boolean"
+          }
+        }
+      }
     }
   },
   "required": [
@@ -155,6 +196,11 @@
     {
       "required": [
         "outline_segments"
+      ]
+    },
+    {
+      "required": [
+        "mechanical_slots"
       ]
     }
   ],

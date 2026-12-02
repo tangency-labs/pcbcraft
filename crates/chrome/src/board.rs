@@ -132,6 +132,17 @@ pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
     p.circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink));
 }
 
+/// Paint the capsule of a finished non-plated slot.
+pub fn non_plated_slot(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool) {
+    if ends[0] == ends[1] {
+        non_plated_hole(p, ends[0], radius, selected);
+        return;
+    }
+    let t = Tokens::get();
+    let ink = if selected { t.icon_active_2 } else { t.board_ink };
+    p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)));
+}
+
 /// Paint a through via: a round pad of `radius` with its drill hole, never smaller than a dot.
 /// Selection lightens through-hole copper without an accent ring. Net focus takes precedence
 /// over selection, matching pads; the placement preview retains its separate ghost color.

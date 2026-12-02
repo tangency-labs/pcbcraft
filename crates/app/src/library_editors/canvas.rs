@@ -803,6 +803,12 @@ impl Document {
             .chain(labels)
             .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
         let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
+        let extents = extents.chain(item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
+            let r = (slot.width_nm() + 1) / 2;
+            slot.cap_centres()
+                .into_iter()
+                .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
+        }));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
@@ -1315,6 +1321,10 @@ impl Document {
                 path.stroke_nm as f32 * scale,
                 Tokens::get().text_dim,
             );
+        }
+        for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+            let ends = slot.cap_centres().map(|point| self.camera.screen(point, area));
+            board::non_plated_slot(&painter, ends, slot.width_nm() as f32 * scale / 2., false);
         }
         let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
         for (points, closed) in outlines {

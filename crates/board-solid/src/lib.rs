@@ -10,7 +10,7 @@ use pcbcraft_engine::board::view::{BoardTarget, BoardView};
 use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{
     Body, ErrorCode, GeometryError, Result, Transform,
-    substrate::{self, BoardPoint, OutlinePath, RoundDrill},
+    substrate::{self, BoardPoint, OutlinePath, RoundDrill, SlotDrill},
 };
 
 /// The nominal fallback used when the stackup has no finished thickness declaration.
@@ -58,7 +58,11 @@ impl BoardSolid {
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let (thickness, outline, drills) = board_profile(board)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
-        let body = substrate::build(&outline, &drills, thickness.nm())?.transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
+        let body = substrate::build_with_slots(&outline, &drills, &slot_drills(board), thickness.nm())?.transformed(&Transform::translation([
+            0,
+            0,
+            -thickness.nm(),
+        ]))?;
         Ok(Self { target: board.target, thickness, body })
     }
 }
@@ -66,12 +70,27 @@ impl BoardSolid {
 /// Build a disposable 3D display mesh and report the same thickness source as the solid.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
     let (thickness, outline, drills) = board_profile(board)?;
-    Ok((substrate::display_board(&outline, &drills, thickness.nm(), chord_nm)?, thickness))
+    Ok((substrate::display_board_with_slots(&outline, &drills, &slot_drills(board), thickness.nm(), chord_nm)?, thickness))
 }
 
 /// Return planar board stock for surface artwork in the same frame as the display mesh.
 pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar::Regions> {
-    substrate::planar_outline(&outline_paths(board)?)
+    use pcbcraft_geometry::planar::{Operation, Regions};
+    let stock = substrate::planar_outline(&outline_paths(board)?)?;
+    let slots = slot_drills(board);
+    if slots.is_empty() {
+        return Ok(stock);
+    }
+    let cutters = slots.into_iter().map(SlotDrill::profile).collect::<Result<Vec<_>>>()?;
+    stock.boolean(&Regions::union_all(&cutters)?, Operation::Difference)
+}
+
+fn slot_drills(board: BoardView<'_>) -> Vec<SlotDrill> {
+    board
+        .footprints()
+        .flat_map(|footprint| footprint.mechanical_slots)
+        .map(|slot| SlotDrill { ends: slot.cap_centres().map(board1_point), width_nm: slot.width_nm() })
+        .collect()
 }
 
 /// Collect the board/1 outline for both the substrate and surface artwork.

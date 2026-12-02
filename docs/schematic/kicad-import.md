@@ -104,6 +104,14 @@ fabrication to use it. Open footprint paths can complete the board profile
 when their endpoints meet the other outline paths at the placed coordinates.
 The importer reports an unresolved profile so it can be corrected in Layout.
 
+Centered non-plated oval drills retain their finished width, length, centre and
+angle as mechanical slots. Fabrication writes the slots to the non-plated
+drill file as linear routes, using [Ucamco XNC 2021.11 §§3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=15).
+Footprint and board previews show the finished capsule, and the 3D substrate
+subtracts the same opening. A requested mask opening that matches the slot
+is retained for its original face. The import report identifies different
+mask geometry that still needs conversion.
+
 Single-axis trapezoids and pads with straight chamfers retain their copper
 contours as native polygons. Those contours also carry through to inherited
 mask and paste openings. Pads with both rounded and chamfered corners still

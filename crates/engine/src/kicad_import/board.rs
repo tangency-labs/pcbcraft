@@ -134,6 +134,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             },
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
+            mechanical_slots: Vec::new(),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             outline_cutouts: normalize_outline(closed),
@@ -180,10 +181,34 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             }
             if pad.kind == PadKind::NonPlated {
                 let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
-                if drill.oval || drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
-                    return Err(pad_error("only centered circular non-plated holes are supported"));
+                if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
+                    return Err(pad_error("offset non-plated drills are unsupported"));
                 }
-                definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0] });
+                if drill.oval {
+                    let [x, y] = drill.size_nm;
+                    let local_angle = if bottom { 180_000 - angle } else { angle };
+                    let has_mask = |side| pad.layers.iter().any(|layer| layer == side || layer == "*.Mask");
+                    let mounting_mask = has_mask(if bottom { "B.Mask" } else { "F.Mask" });
+                    let opposite_mask = has_mask(if bottom { "F.Mask" } else { "B.Mask" });
+                    let mask_matches_slot = pad.shape == "oval" && pad.size_nm == drill.size_nm;
+                    if (mounting_mask || opposite_mask) && !mask_matches_slot {
+                        imported.report.note(&format!(
+                            "footprint {:?}, pad record {}: mask opening differs from its non-plated slot and was left out",
+                            footprint.reference,
+                            index + 1
+                        ));
+                    }
+                    definition.mechanical_slots.push(board::slot::MechanicalSlot {
+                        center: anchor,
+                        width_nm: x.min(y),
+                        length_nm: x.max(y),
+                        rotation_mdeg: (local_angle + if x < y { 90_000 } else { 0 }).rem_euclid(360_000) as u32,
+                        mounting_mask: mounting_mask && mask_matches_slot,
+                        opposite_mask: opposite_mask && mask_matches_slot,
+                    });
+                } else {
+                    definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0] });
+                }
                 continue;
             }
             let source_number = PinNumber::new(&pad.number).is_some();
@@ -246,7 +271,11 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 omitted_artwork,
             );
         }
-        if !definition.layer_artwork.is_empty() || !definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty() {
+        if !definition.layer_artwork.is_empty()
+            || !definition.outline_cutouts.is_empty()
+            || !definition.outline_segments.is_empty()
+            || !definition.mechanical_slots.is_empty()
+        {
             definition.format = definition::USER_ARTWORK_FORMAT.into();
         } else if definition.pads.iter().any(RectPad::has_polygon) {
             definition.format = definition::POLYGON_PAD_FORMAT.into();
@@ -256,6 +285,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         if owner.is_none()
             && definition.pads.is_empty()
             && definition.non_plated_holes.is_empty()
+            && definition.mechanical_slots.is_empty()
             && definition.artwork.is_empty()
             && definition.layer_artwork.is_empty()
             && definition.outline_cutouts.is_empty()
@@ -1312,6 +1342,54 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn non_plated_slot_reopens_and_exports_as_a_routed_opening() {
+        use crate::{
+            board::fabrication::{
+                review::{LayerRole, Mark, Package},
+                zip,
+            },
+            persistence::{decode_packed, encode_packed},
+        };
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Slot" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "" np_thru_hole oval (at 2 3 90) (size 2 1.5) (drill oval 2 1.5) (layers "*.Cu" "*.Mask"))
+            (pad "" np_thru_hole circle (at 8 3) (size 1.5 1.5) (drill 1.5) (layers "*.Cu" "*.Mask"))))"#;
+        let project = import(super::super::import(MECHANICAL_SCHEMATIC, "Non-plated slot").unwrap(), source).unwrap().project;
+        let packed = encode_packed(project).unwrap();
+        let project = decode_packed(&packed).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), packed);
+        let definition = project.board.definitions.values().next().unwrap();
+        let item = crate::authoring::Item::from_footprint(definition).unwrap();
+        let draft = crate::authoring::Item::decode(&item.encode().unwrap()).unwrap();
+        assert_eq!(draft.footprint().unwrap().mechanical_slots, definition.mechanical_slots);
+        let view = project.boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        assert!(footprint.pads.is_empty());
+        let [slot] = footprint.mechanical_slots.as_slice() else { panic!("expected one non-plated slot") };
+        let [a, b] = slot.cap_centres();
+        assert_eq!((a.x_nm, b.x_nm, (a.y_nm - b.y_nm).abs()), (12_000_000, 12_000_000, 500_000));
+        assert_eq!(slot.width_nm(), 1_500_000);
+        let outputs = view.fabrication_outputs().unwrap();
+        let drill = &outputs.iter().find(|output| output.name.ends_with("-NPTH.drl")).unwrap().contents;
+        assert!(drill.contains("T1C1.500"));
+        assert!(drill.contains("M15\nG01") && drill.contains("M16\nG05"));
+        for suffix in ["-Mask_Top.gbr", "-Mask_Bottom.gbr"] {
+            let mask = &outputs.iter().find(|output| output.name.ends_with(suffix)).unwrap().contents;
+            assert!(mask.contains("C,1.500000") && mask.contains("D01*"), "{suffix}");
+        }
+        let package = Package::read(&zip(&outputs).unwrap()).unwrap();
+        let npth = package.layers.iter().find(|layer| layer.role == LayerRole::NonPlatedDrill).unwrap();
+        assert_eq!(npth.tools[0].hits, 2);
+        assert!(npth.marks.iter().any(|mark| match mark {
+            Mark::Stroke { ends: [a, b], diameter_nm: 1_500_000 } => a.x_nm == b.x_nm && (a.y_nm - b.y_nm).abs() == 500_000,
+            _ => false,
+        }));
+        assert!(!outputs.iter().find(|output| output.name.ends_with("-PTH.drl")).unwrap().contents.contains("M15"));
+    }
 
     /// The rounded exterior and separate circular cutout remain native Board Outline loops.
     #[test]

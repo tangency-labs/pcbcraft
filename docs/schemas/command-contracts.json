@@ -15908,6 +15908,7 @@
                   "metadata",
                   "set_user_artwork",
                   "set_footprint_outline",
+                  "set_mechanical_slots",
                   "generate_courtyard",
                   "undo",
                   "redo"

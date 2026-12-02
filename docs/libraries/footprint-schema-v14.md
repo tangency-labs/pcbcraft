@@ -71,7 +71,18 @@ routing, DRC, pours and fabrication. Existing convex polygon and ordinary
 shape records retain their meaning.
 
 `mechanical_slots` carries non-plated obround openings independent of the
-electrical pads. Machining records carry the side and the applicable diameter,
+electrical pads. The centre, width, length and rotation of a finished slot are
+native format 14 data. Layout, clearance, substrate and non-plated drill
+output use the same placed capsule. Optional mounting-face and opposite-face
+mask flags open the same capsule on the selected faces. The
+`app.library_edit` action `set_mechanical_slots` replaces the slot records in
+one revision-checked edit.
+
+Import takes the finished slot dimensions from the source footprint. The
+non-plated drill writer uses the straight routing cycle in
+[Ucamco XNC 2021.11, sections 3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=13).
+
+The extended machining records carry the side and the applicable diameter,
 depth, angle or stop layer. Backdrill uses the board-resolved copper selector
 and requires a round plated opening. Both plated and non-plated slots retain
 their independent dimensions and rotation. The checker compares basic hole

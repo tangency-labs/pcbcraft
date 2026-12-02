@@ -705,7 +705,7 @@ impl BoardGeometry {
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
-        if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty()) {
+        if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {
             for footprint in project.board.footprints() {
                 let Some(definition) = project.board.definition_for(footprint) else { continue };
                 for (index, hole) in footprint.non_plated_holes(definition).enumerate() {
@@ -718,6 +718,19 @@ impl BoardGeometry {
                         intended_nets: Vec::new(),
                         net: None,
                         at: hole.center,
+                        mechanical: true,
+                    });
+                }
+                for (index, (at, slot)) in footprint.mechanical_slots(definition).enumerate() {
+                    items.push(Object {
+                        name: format!("footprint-{}:np_slot:{}", footprint.id, index + 1),
+                        kind: ObjectKind::Other,
+                        contour: slot.contour(),
+                        layers: layers.clone(),
+                        island: usize::MAX,
+                        intended_nets: Vec::new(),
+                        net: None,
+                        at,
                         mechanical: true,
                     });
                 }

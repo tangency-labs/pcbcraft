@@ -272,6 +272,8 @@ pub struct Item {
     pub outline_cutouts: Vec<Vec<Point>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_segments: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -450,6 +452,10 @@ pub enum Action {
         #[serde(default)]
         outline_segments: Option<Vec<Vec<Point>>>,
     },
+    /// Replace the finished non-plated slots on the footprint.
+    SetMechanicalSlots {
+        mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
         clearance_nm: i64,
@@ -511,6 +517,7 @@ impl Item {
             layer_artwork: Vec::new(),
             outline_cutouts: Vec::new(),
             outline_segments: Vec::new(),
+            mechanical_slots: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -701,6 +708,7 @@ impl Item {
         item.layer_artwork.clone_from(&definition.layer_artwork);
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
         item.outline_segments.clone_from(&definition.outline_segments);
+        item.mechanical_slots.clone_from(&definition.mechanical_slots);
         for primitive in definition
             .pads
             .iter()
@@ -728,7 +736,12 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
-        if !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() || !self.outline_segments.is_empty() {
+        if !self.user_layers.is_empty()
+            || !self.layer_artwork.is_empty()
+            || !self.outline_cutouts.is_empty()
+            || !self.outline_segments.is_empty()
+            || !self.mechanical_slots.is_empty()
+        {
             return USER_ARTWORK_ITEM_FORMAT;
         }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
@@ -869,6 +882,7 @@ impl Item {
                 || !self.layer_artwork.is_empty()
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
+                || !self.mechanical_slots.is_empty()
             {
                 footprint::USER_ARTWORK_FORMAT
             } else if pads.iter().any(footprint::RectPad::has_polygon) {
@@ -893,6 +907,7 @@ impl Item {
                 source: footprint::Source { kind: "native-editor".into(), reference: self.source.clone(), locator: self.id.clone() },
                 pads,
                 non_plated_holes,
+                mechanical_slots: self.mechanical_slots.clone(),
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
                 outline_cutouts: self.outline_cutouts.clone(),
@@ -947,7 +962,8 @@ impl Item {
                 && (!self.user_layers.is_empty()
                     || !self.layer_artwork.is_empty()
                     || !self.outline_cutouts.is_empty()
-                    || !self.outline_segments.is_empty()))
+                    || !self.outline_segments.is_empty()
+                    || !self.mechanical_slots.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1311,6 +1327,12 @@ impl Session {
                             next.outline_segments = segments;
                         }
                     }
+                    Action::SetMechanicalSlots { mechanical_slots } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Mechanical slots require a footprint document.".into());
+                        }
+                        next.mechanical_slots = mechanical_slots;
+                    }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
@@ -1435,6 +1457,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Metadata { .. } => "metadata",
         Action::SetUserArtwork { .. } => "set_user_artwork",
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
+        Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
         Action::Redo => "redo",

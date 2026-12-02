@@ -278,6 +278,8 @@ pub struct FootprintDefinition {
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nonempty_mechanical_holes")]
     pub non_plated_holes: Vec<CircularNpth>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_slots: Vec<super::slot::MechanicalSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_layers: Vec<super::user_artwork::Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_artwork: Vec<super::user_artwork::Artwork>,
@@ -628,13 +630,16 @@ impl FootprintDefinition {
     /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
-        let has_format_14_content =
-            !self.user_layers.is_empty() || !self.layer_artwork.is_empty() || !self.outline_cutouts.is_empty() || !self.outline_segments.is_empty();
+        let has_format_14_content = !self.user_layers.is_empty()
+            || !self.layer_artwork.is_empty()
+            || !self.outline_cutouts.is_empty()
+            || !self.outline_segments.is_empty()
+            || !self.mechanical_slots.is_empty();
         if self.format == USER_ARTWORK_FORMAT {
             return Ok(());
         }
         if has_format_14_content {
-            return Err(format!("footprint user artwork and cutouts require {USER_ARTWORK_FORMAT}"));
+            return Err(format!("footprint user artwork, outline paths and mechanical slots require {USER_ARTWORK_FORMAT}"));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
@@ -691,6 +696,9 @@ impl FootprintDefinition {
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
         }
+        if self.mechanical_slots.len() > MAX_MECHANICAL_HOLES || self.mechanical_slots.iter().any(|slot| !slot.valid()) {
+            return Err("invalid non-plated slot count, centre or finished dimensions".into());
+        }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
@@ -704,6 +712,7 @@ impl FootprintDefinition {
             || (!draft
                 && self.pads.is_empty()
                 && self.non_plated_holes.is_empty()
+                && self.mechanical_slots.is_empty()
                 && self.outline_cutouts.is_empty()
                 && self.outline_segments.is_empty()
                 && (self.layer_artwork.is_empty()

@@ -777,7 +777,9 @@ pub(super) fn show(
             } else {
                 rect.intersects(board::footprint_reference_bounds(&p, bounds, editor_label))
             };
-        if (pads.is_empty() && graphics.is_empty() && footprint.non_plated_holes.is_empty()) || !label_visible {
+        if (pads.is_empty() && graphics.is_empty() && footprint.non_plated_holes.is_empty() && footprint.mechanical_slots.is_empty())
+            || !label_visible
+        {
             continue;
         }
         if let Some(net_colors) = net_colors {
@@ -1063,6 +1065,9 @@ fn place_group(
             transform_preview_artwork(&mut footprint, transform);
             for hole in &mut footprint.non_plated_holes {
                 hole.center = transform(hole.center);
+            }
+            for slot in &mut footprint.mechanical_slots {
+                *slot = slot.map_cap_centres(transform);
             }
             footprint.position = transform(footprint.position);
             footprint.rotation = placement.rotation;
@@ -1410,6 +1415,9 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
     for hole in &mut footprint.non_plated_holes {
         hole.center = transform(hole.center);
     }
+    for slot in &mut footprint.mechanical_slots {
+        *slot = slot.map_cap_centres(transform);
+    }
     transform_preview_artwork(footprint, transform);
     if flip {
         let side = if draft.bottom { Side::Back } else { Side::Front };
@@ -1471,21 +1479,31 @@ fn visible_footprint_bounds(
     } else {
         board::footprint_bounds(pads, graphics, camera.screen(footprint.position, rect))
     };
-    footprint.non_plated_holes.iter().fold(base, |bounds, hole| {
+    let base = footprint.non_plated_holes.iter().fold(base, |bounds, hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
         bounds.union(Rect::from_center_size(center, egui::Vec2::splat(radius * 2.)))
+    });
+    footprint.mechanical_slots.iter().fold(base, |bounds, &slot| {
+        let (ends, radius) = slot_screen(slot, camera, rect);
+        bounds.union(Rect::from_two_pos(ends[0], ends[1]).expand(radius))
     })
+}
+
+fn slot_screen(slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, camera: &Camera, rect: Rect) -> ([Pos2; 2], f32) {
+    let radius = slot.width_nm() as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32 / 2.;
+    (slot.cap_centres().map(|end| camera.screen(end, rect)), radius)
 }
 
 /// When copper is hidden, keep through openings interactive; preserve copper-only behavior otherwise.
 fn footprint_interactive(copper_visible: bool, footprint: &FootprintView<'_>) -> bool {
-    copper_visible || !footprint.non_plated_holes.is_empty()
+    copper_visible || !footprint.non_plated_holes.is_empty() || !footprint.mechanical_slots.is_empty()
 }
 
 /// A through opening held back until every footprint in the pass has painted its copper.
 enum Opening {
     /// Projected centre, radius and selection of a non-plated hole.
     Hole(Pos2, f32, bool),
+    MechanicalSlot([Pos2; 2], f32, bool),
     /// A plated slot with its pad label, styled by its own footprint's pass.
     Slot(board::SlotOpening),
 }
@@ -1505,6 +1523,10 @@ fn collect_openings(
         let (center, radius) = hole_circle(hole, camera, rect);
         Opening::Hole(center, radius, selected)
     }));
+    openings.extend(footprint.mechanical_slots.iter().map(|&slot| {
+        let (ends, radius) = slot_screen(slot, camera, rect);
+        Opening::MechanicalSlot(ends, radius, selected)
+    }));
 }
 
 /// Paint openings after every footprint in this pass, including copper from other footprints.
@@ -1512,6 +1534,7 @@ fn paint_openings(painter: &egui::Painter, openings: Vec<Opening>) {
     for opening in openings {
         match opening {
             Opening::Hole(center, radius, selected) => board::non_plated_hole(painter, center, radius, selected),
+            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(painter, ends, radius, selected),
             Opening::Slot(slot) => board::slot_opening(painter, &slot),
         }
     }

@@ -354,4 +354,7 @@ fn footprint_preview(
     for hole in &footprint.non_plated_holes {
         preview.opening(hole.center, hole.diameter_nm);
     }
+    for &slot in &footprint.mechanical_slots {
+        preview.slot(slot);
+    }
 }

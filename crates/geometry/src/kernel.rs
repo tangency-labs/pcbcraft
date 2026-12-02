@@ -7,7 +7,7 @@ use solidcore_record::step::product::{ItemKind, MAX_ASSEMBLY_DEPTH, MAX_VISITS, 
 use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Header};
 
 use crate::guard::guard;
-use crate::substrate::{BoardMesh, BoardPoint, Region, RoundDrill};
+use crate::substrate::{BoardMesh, BoardPoint, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
 
 /// Written into the STEP header as the originating system.
@@ -23,7 +23,7 @@ pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
 
 /// Extrude the resolved material regions after subtracting the union of round drill profiles
 /// in the same XY plane. Keep the circular boundaries analytic until tessellation.
-pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickness_nm: i64) -> Result<KernelBody> {
+pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness_nm: i64) -> Result<KernelBody> {
     use solidcore_ops::{BooleanOp, prism};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
@@ -47,10 +47,14 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, thickn
     guard("build board substrate", || {
         let regions: Vec<_> =
             regions.iter().map(|r| Region2 { outer: polygon(&r.outer, true), holes: r.holes.iter().map(|h| polygon(h, false)).collect() }).collect();
-        let drills: Vec<_> = drills
+        let mut drills: Vec<_> = drills
             .into_iter()
             .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
             .collect();
+        let slots: BTreeSet<_> = slots.iter().copied().collect();
+        for slot in slots {
+            drills.extend(slot.profile()?.into_profiles());
+        }
         let remaining = if drills.is_empty() {
             regions
         } else {

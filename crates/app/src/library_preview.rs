@@ -122,6 +122,11 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom
     for hole in &definition.non_plated_holes {
         extent = extent.max(hole.center.x_nm.abs().max(hole.center.y_nm.abs()) as f32 + hole.diameter_nm as f32 / 2.0);
     }
+    for slot in definition.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+        for p in slot.cap_centres() {
+            extent = extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + slot.width_nm() as f32 / 2.);
+        }
+    }
     FootprintProjection { origin: rect.center() + pan, scale: rect.width().min(rect.height()) / (2.0 * extent) * zoom }
 }
 
@@ -203,6 +208,9 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     board::footprint(painter, &pads, &graphics, "", projection.origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
     for hole in &definition.non_plated_holes {
         board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2.0, false);
+    }
+    for slot in definition.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+        board::non_plated_slot(painter, slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2., false);
     }
     projection
 }

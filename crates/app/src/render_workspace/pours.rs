@@ -33,7 +33,10 @@ pub(super) fn visit(
     for ([x, y], diameter) in copper::round_drills(board, &footprints) {
         openings.push(Regions::circle([x, -y], diameter).map_err(|error| error.to_string())?);
     }
-    for slot in footprints.iter().flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot)) {
+    let slots = footprints
+        .iter()
+        .flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots.iter().copied()));
+    for slot in slots {
         let ends = slot.cap_centres().map(|Point { x_nm, y_nm }| [x_nm, y_nm]);
         openings.push(Regions::rounded_core(&ends, slot.width_nm() as f64 * 0.5).map_err(|error| error.to_string())?);
     }

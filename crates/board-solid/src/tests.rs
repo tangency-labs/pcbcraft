@@ -74,6 +74,28 @@ fn footprint_cutout_moves_the_substrate_opening() {
     assert_eq!(vertical_hits(&mesh, new), [false; 2]);
 }
 
+#[test]
+fn substrate_uses_the_finished_non_plated_slot() {
+    use pcbcraft_engine::kicad_import;
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    let source = r#"(kicad_pcb (version 20260206)
+        (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+        (footprint "Original:Slot" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "" np_thru_hole oval (at 0 0) (size 4 2) (drill oval 4 2) (layers "*.Cu" "*.Mask"))))"#;
+    let project = kicad_import::board::import(kicad_import::import(schematic, "Slot mesh").unwrap(), source).unwrap().project;
+    let board = project.boards().next().unwrap();
+    let result = display_board(board, 10_000);
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let mesh = result.unwrap().0;
+    assert_eq!(vertical_hits(&mesh, [8_200_000, 10_000_123]), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, [11_800_000, 10_000_123]), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, [10_000_123, 11_200_000]), [true; 2]);
+    assert_eq!(vertical_hits(&mesh, [12_200_000, 10_000_123]), [true; 2]);
+}
+
 /// The command-built 50 × 30 mm test board, deliberately away from board zero, with a 3 mm via.
 /// The cut-out surrounds a separate material island that must survive drill subtraction.
 #[test]

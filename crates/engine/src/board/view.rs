@@ -311,6 +311,7 @@ pub struct FootprintView<'a> {
     pub pads: Vec<PadView>,
     /// Circular through openings in board coordinates, with no copper or net membership.
     pub non_plated_holes: Vec<super::definition::CircularNpth>,
+    pub mechanical_slots: Vec<super::slot::ResolvedPlatedSlot>,
     pub graphics: Vec<GraphicView>,
     pub user_graphics: Vec<UserGraphicView>,
     /// Use generated silk rather than an editor-only label. A definition-owned reference
@@ -570,6 +571,7 @@ impl<'a> BoardView<'a> {
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
+                mechanical_slots: definition.into_iter().flat_map(|d| footprint.mechanical_slots(d)).map(|(_, slot)| slot).collect(),
                 graphics: paths.physical,
                 user_graphics: paths.user,
                 physical_reference: definition

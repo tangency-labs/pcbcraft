@@ -336,6 +336,15 @@ class Footprint14CandidateTests(unittest.TestCase):
         ring.append(ring[0])
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_footprint_slot_can_be_the_only_placement_geometry(self):
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        slot = dict(self.example()["mechanical_slots"][0], mounting_mask=True)
+        document.update(format="pcbcraft-footprint/14", pads=[], graphics=[], mechanical_slots=[slot])
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        slot["mounting_mask"] = "open"
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
     def test_candidate_supports_extended_land_shapes_in_the_pad_stack(self):
         """Use extended lands on an inner layer and an independently derived mask opening."""
         document = self.example()

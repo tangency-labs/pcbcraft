@@ -344,6 +344,17 @@ impl Footprint {
 
     /// Publish immutable identity, mapping and resolved centers for GUI and MCP clients.
     /// Always include the `locked` boolean, including when false.
+    /// Finished non-plated openings in board coordinates.
+    fn mechanical_slots<'a>(
+        &'a self,
+        definition: &'a definition::FootprintDefinition,
+    ) -> impl Iterator<Item = (Point, slot::ResolvedPlatedSlot)> + 'a {
+        definition.mechanical_slots.iter().filter_map(move |slot| {
+            let at = self.point(slot.center);
+            Some((at, slot.resolve(at, self.rotation, self.bottom)?))
+        })
+    }
+
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
@@ -404,6 +415,15 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if !definition.mechanical_slots.is_empty() {
+                value["mechanical_slots"] = json!(
+                    self.mechanical_slots(definition)
+                        .map(|(center, slot)| json!({
+                            "center": center, "ends": slot.cap_centres(), "width_nm": slot.width_nm()
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({

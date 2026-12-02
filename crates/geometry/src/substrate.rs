@@ -24,6 +24,13 @@ pub struct RoundDrill {
     pub diameter_nm: i64,
 }
 
+/// A straight routed opening, described by the two tool centres and tool width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SlotDrill {
+    pub ends: [BoardPoint; 2],
+    pub width_nm: i64,
+}
+
 /// A derived triangle mesh, in board coordinates rounded to whole nanometres.
 #[derive(Debug)]
 pub struct BoardMesh {
@@ -41,22 +48,40 @@ pub struct BoardMesh {
 /// A build without a kernel returns [`ErrorCode::KernelUnavailable`] for valid inputs.
 /// Kernel modelling tolerances can refuse features that are too small or close to resolve.
 pub fn build(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<Body> {
+    build_with_slots(paths, drills, &[], thickness_nm)
+}
+
+/// Build the board substrate with both round drills and straight slots.
+pub fn build_with_slots(paths: &[OutlinePath], drills: &[RoundDrill], slots: &[SlotDrill], thickness_nm: i64) -> Result<Body> {
     let (regions, unique) = inputs(paths, drills, thickness_nm)?;
-    let solid = kernel::substrate(&regions, unique, thickness_nm)?;
+    let solid = kernel::substrate(&regions, unique, slots, thickness_nm)?;
     Ok(Body { name: "Board substrate".into(), solid })
 }
 
 /// Mesh the board with Z = 0 at the top. Use direct profile triangulation for separated
 /// holes and fall back to the solid kernel when a drill crosses a boundary or another drill.
 pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64, chord_nm: i64) -> Result<BoardMesh> {
+    display_board_with_slots(paths, drills, &[], thickness_nm, chord_nm)
+}
+
+/// Mesh the same substrate used for STEP, including straight slots.
+pub fn display_board_with_slots(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    thickness_nm: i64,
+    chord_nm: i64,
+) -> Result<BoardMesh> {
     if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
         return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
     }
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
-    if let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm) {
+    if slots.is_empty()
+        && let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm)
+    {
         return Ok(mesh);
     }
-    let solid = kernel::substrate(&regions, drills, thickness_nm)?;
+    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
     let mut mesh = kernel::substrate_mesh(&solid, chord_nm)?;
     for point in &mut mesh.positions_nm {
         point[2] -= thickness_nm;
@@ -67,6 +92,21 @@ pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm:
 /// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
 pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
     crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
+}
+
+impl SlotDrill {
+    /// Build the exact round-ended cutter profile in the substrate plane.
+    pub fn profile(self) -> Result<crate::planar::Regions> {
+        if !(1..=MAX_LENGTH_NM).contains(&self.width_nm)
+            || self
+                .ends
+                .iter()
+                .any(|&end| !bounded(end) || end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm > MAX_LENGTH_NM * 2)
+        {
+            return Err(invalid("through slot must be positive and lie within the geometry range"));
+        }
+        crate::planar::Regions::rounded_core(&self.ends.map(|end| end.0), self.width_nm as f64 / 2.)
+    }
 }
 
 /// Assemble and validate outline centerlines, returning each exterior and cutout as a
