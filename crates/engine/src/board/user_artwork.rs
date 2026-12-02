@@ -45,6 +45,7 @@ pub enum LayerRef {
 pub enum TechnicalPurpose {
     Mask,
     Paste,
+    Fabrication,
 }
 
 impl TechnicalPurpose {
@@ -53,6 +54,7 @@ impl TechnicalPurpose {
         match self {
             Self::Mask => LayerPurpose::Mask,
             Self::Paste => LayerPurpose::Paste,
+            Self::Fabrication => LayerPurpose::Fabrication,
         }
     }
 }
@@ -66,6 +68,11 @@ pub enum LocalSide {
 }
 
 impl LayerRef {
+    /// Annotation carries documentation and may not serve as a manufacturing opening.
+    fn allows_annotations(&self) -> bool {
+        matches!(self, Self::User { .. } | Self::Technical { purpose: TechnicalPurpose::Fabrication, .. })
+    }
+
     /// Resolve sided technical artwork on the installed board stack.
     pub(super) fn technical_layer(&self, layers: &[super::setup::Layer], bottom: bool) -> Option<Uuid> {
         let Self::Technical { purpose, side } = self else { return None };
@@ -343,8 +350,12 @@ pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) 
             return Err("invalid or duplicate footprint field".into());
         }
         if let Some((layer, text)) = field.text() {
-            let LayerRef::User { id } = layer else { return Err("positioned fields require a user layer".into()) };
-            if !ids.contains(id.as_str()) {
+            if !layer.allows_annotations() {
+                return Err("positioned fields require a user or fabrication layer".into());
+            }
+            if let LayerRef::User { id } = layer
+                && !ids.contains(id.as_str())
+            {
                 return Err(format!("unknown footprint field layer {id}"));
             }
             text.validate(fields)?;

@@ -30,8 +30,8 @@ impl Note {
     /// Resolve local geometry and styled label paths. Invalid local coordinates, annotation text
     /// or a manufacturing layer prevent an authored dimension from reaching a board.
     pub(super) fn paths(&self) -> Result<Vec<Path>, String> {
-        if !matches!(self.layer, LayerRef::User { .. }) {
-            return Err("footprint dimensions require a user layer".into());
+        if !self.layer.allows_annotations() {
+            return Err("footprint dimensions require a user or fabrication layer".into());
         }
         let valid_text = |value: &str| !value.is_empty() && value.chars().count() <= 128 && !value.chars().any(char::is_control);
         if self.precision.is_some_and(|precision| precision > 6)

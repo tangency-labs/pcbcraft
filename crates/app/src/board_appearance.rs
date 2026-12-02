@@ -169,8 +169,10 @@ impl FootprintColors {
             .layers()
             .into_iter()
             .filter(|layer| {
-                matches!(layer.purpose, LayerPurpose::User | LayerPurpose::Outline | LayerPurpose::Mask | LayerPurpose::Paste)
-                    && !hidden.contains(&layer.id.to_string())
+                matches!(
+                    layer.purpose,
+                    LayerPurpose::User | LayerPurpose::Outline | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication
+                ) && !hidden.contains(&layer.id.to_string())
             })
             .map(|layer| (layer.id, appearance.color(view, &layer)))
             .collect();

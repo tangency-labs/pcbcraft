@@ -481,12 +481,12 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     })
 }
 
-/// Keep custom property metadata and user-layer text. Other positioned fields remain reportable omissions.
+/// Keep custom property metadata and positioned text on supported documentation layers.
 fn read_field(item: &Node<'_>) -> Option<Field> {
     let name = item.text(0)?;
     let value = item.text(1)?;
-    let user_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_user_artwork_layer(layer));
-    if matches!(name, "Reference" | "Value") && user_layer.is_none() {
+    let annotation_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_annotation_layer(layer));
+    if matches!(name, "Reference" | "Value") && annotation_layer.is_none() {
         return None;
     }
     if name.trim().is_empty()
@@ -501,7 +501,7 @@ fn read_field(item: &Node<'_>) -> Option<Field> {
     let visible = !(item.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
         || item.args().iter().skip(2).any(|part| part.word() == Some("hide"))
         || item.child("effects").is_some_and(|effects| effects.flag("hide")));
-    let artwork = user_layer.and_then(|layer| {
+    let artwork = annotation_layer.and_then(|layer| {
         let text = silkscreen::property_text(item).ok()?;
         Some(Artwork { layer: layer.into(), stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) })
     });
@@ -519,20 +519,29 @@ pub fn is_process_artwork_layer(layer: &str) -> bool {
     layer.split_once('.').is_some_and(|(face, kind)| matches!(face, "F" | "B") && matches!(kind, "Mask" | "Paste"))
 }
 
+/// Whether the source layer is a sided fabrication drawing.
+pub fn is_fabrication_artwork_layer(layer: &str) -> bool {
+    matches!(layer, "F.Fab" | "B.Fab")
+}
+
+fn is_annotation_layer(layer: &str) -> bool {
+    is_user_artwork_layer(layer) || is_fabrication_artwork_layer(layer)
+}
+
 /// Decode supported footprint geometry and literal user-layer text.
 fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     let layer = required_word(node, "layer").ok()?.to_owned();
-    if node.head() == Some("dimension") && is_user_artwork_layer(&layer) {
+    if node.head() == Some("dimension") && is_annotation_layer(&layer) {
         let dimension = dimension::read(node)?;
         return Some(Artwork { layer, stroke_nm: dimension.stroke_nm, filled: false, shape: ArtworkShape::Dimension(Box::new(dimension)) });
     }
-    if node.head() == Some("fp_text") && node.text(0) == Some("user") && is_user_artwork_layer(&layer) {
+    if node.head() == Some("fp_text") && node.text(0) == Some("user") && is_annotation_layer(&layer) {
         let text = silkscreen::text(node, false).ok()?;
         return Some(Artwork { layer, stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) });
     }
     let filled = match optional_word(node, "fill").ok()? {
         None | Some("none" | "no") => false,
-        Some("solid" | "yes") if is_user_artwork_layer(&layer) || is_process_artwork_layer(&layer) => true,
+        Some("solid" | "yes") if is_annotation_layer(&layer) || is_process_artwork_layer(&layer) => true,
         _ => return None,
     };
     let at = |key| node.child(key).and_then(point);

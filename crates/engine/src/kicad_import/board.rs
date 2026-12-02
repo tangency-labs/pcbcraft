@@ -256,14 +256,13 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 } else {
                     omitted_artwork += 1;
                 }
-            } else if source::is_process_artwork_layer(&artwork.layer) {
-                if let Some(item) = convert_process_artwork(artwork, bottom) {
-                    definition.layer_artwork.push(item);
-                } else {
-                    omitted_artwork += 1;
-                }
             } else if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
+            } else if let Some(item) = convert_technical_artwork(artwork, footprint.at.position, rotation, bottom) {
+                if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
+                    imported.report.note("footprint dimension presentation converted to native reference style");
+                }
+                definition.layer_artwork.push(item);
             } else {
                 omitted_artwork += 1;
             }
@@ -287,11 +286,16 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             };
             if let Some(artwork) = &source.artwork {
                 let private = footprint.private_layers.contains(&artwork.layer);
-                if let Some((layer, Artwork::Text { layer: address, text })) =
-                    convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private)
-                {
+                let converted = if source::is_fabrication_artwork_layer(&artwork.layer) {
+                    convert_technical_artwork(artwork, footprint.at.position, rotation, bottom)
+                } else if let Some((layer, item)) = convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private) {
                     bind_user_layer(&mut definition, &mut board, target.board, layer)?;
-                    field.layer = Some(address);
+                    Some(item)
+                } else {
+                    None
+                };
+                if let Some(Artwork::Text { layer, text }) = converted {
+                    field.layer = Some(layer);
                     field.at = Some(text.at);
                     field.style = Some(text.style);
                 } else {
@@ -453,6 +457,7 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
         return None;
     }
     let purpose = match layer {
+        "Fab" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,
         "CrtYd" => GraphicPurpose::Courtyard,
@@ -514,19 +519,26 @@ fn convert_pad_process(source: source::PadProcess) -> Option<board::pad_process:
     (process != Process::default()).then_some(process)
 }
 
-/// Decode independent process graphics with the face relative to the source mounting side.
-fn convert_process_artwork(source: &source::Artwork, bottom: bool) -> Option<board::user_artwork::Artwork> {
-    use board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose};
+/// Decode sided technical artwork in the footprint's mounting frame.
+fn convert_technical_artwork(
+    source: &source::Artwork,
+    origin: pcbcraft_kicad::Point,
+    rotation: u16,
+    bottom: bool,
+) -> Option<board::user_artwork::Artwork> {
+    use board::user_artwork::{LayerRef, LocalSide, TechnicalPurpose};
     let (face, kind) = source.layer.split_once('.')?;
+    if !matches!(face, "F" | "B") {
+        return None;
+    }
     let purpose = match kind {
         "Mask" => TechnicalPurpose::Mask,
         "Paste" => TechnicalPurpose::Paste,
+        "Fab" => TechnicalPurpose::Fabrication,
         _ => return None,
     };
     let side = if (face == "B") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
-    let artwork = Artwork::Shape { layer: LayerRef::Technical { purpose, side }, shape: convert_artwork_shape(source, bottom)? };
-    artwork.validate().ok()?;
-    Some(artwork)
+    convert_layer_artwork(source, LayerRef::Technical { purpose, side }, origin, rotation, bottom)
 }
 
 /// Preserve literal user-layer lettering and shared outline geometry under a stable local layer ID.
@@ -548,6 +560,19 @@ fn convert_user_artwork(
     let id = name.to_ascii_lowercase().replace([' ', '.'], "-");
     let address = user::LayerRef::User { id: id.clone() };
     let layer = user::Layer { id, name: name.into(), visibility: if private { user::Visibility::FootprintOnly } else { user::Visibility::Board } };
+    let item = convert_layer_artwork(source, address, origin, rotation, bottom)?;
+    Some((layer, item))
+}
+
+/// Reuse the same text and dimension transforms for user and fabrication layers.
+fn convert_layer_artwork(
+    source: &source::Artwork,
+    address: board::user_artwork::LayerRef,
+    origin: pcbcraft_kicad::Point,
+    rotation: u16,
+    bottom: bool,
+) -> Option<board::user_artwork::Artwork> {
+    use board::user_artwork as user;
     let item = match &source.shape {
         source::ArtworkShape::Text(text) => user::Artwork::Text {
             layer: address,
@@ -567,7 +592,7 @@ fn convert_user_artwork(
         _ => user::Artwork::Shape { layer: address, shape: convert_artwork_shape(source, bottom)? },
     };
     item.validate().ok()?;
-    Some((layer, item))
+    Some(item)
 }
 
 /// Convert the source's written text style to footprint-local rotation and reflection.
@@ -1631,6 +1656,61 @@ mod tests {
         let moved = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
         let moved_span = vec![point(21_000_000, 19_000_000), point(25_000_000, 19_000_000)];
         assert!(moved.user_graphics.iter().any(|graphic| graphic.points == moved_span));
+    }
+
+    #[test]
+    fn footprint_fabrication_artwork_dimensions_and_fields_follow_their_faces() {
+        use crate::board::{
+            setup::{LayerPurpose, Side},
+            user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        };
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Fab notes" (layer "F.Cu") (at 10 10 90) (attr board_only) (property "Reference" "H1")
+            (fp_rect (start -2 -1) (end 2 1) (stroke (width 0) (type solid)) (fill yes) (layer "F.Fab"))
+            (property "Material" "Copper" (at 0 -4 0) (layer "B.Fab")
+               (effects (font (size 1 1) (thickness 0.15)) (justify mirror)))
+            (dimension (type aligned) (layer "B.Fab")
+              (pts (xy 11 12) (xy 15 12)) (height 2)
+              (gr_text "4.00 mm" (at 13 14.8) (layer "B.Fab") (effects (font (size 1 1) (thickness 0.15))))
+              (format (units 2) (units_format 1) (precision 2))
+              (style (thickness 0.15) (arrow_length 0.6) (text_position_mode 2) (extension_height 0) (extension_offset 0)))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Fabrication artwork").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork left out") || note.contains("unsupported layer")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().next().unwrap();
+        let fabrication = |side| LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side };
+        let [Artwork::Shape { layer, .. }, Artwork::Dimension(note)] = definition.layer_artwork.as_slice() else {
+            panic!("expected the filled outline and reference dimension")
+        };
+        assert_eq!(*layer, fabrication(LocalSide::Mounting));
+        assert_eq!(note.layer, fabrication(LocalSide::Opposite));
+        assert_eq!(definition.fields[0].layer, Some(fabrication(LocalSide::Opposite)));
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let face = |side| view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).unwrap().id;
+        let (front, back) = (face(Side::Front), face(Side::Back));
+        let placed = view.footprints().next().unwrap();
+        assert!(placed.user_graphics.iter().any(|path| path.layer == front && !path.triangles.is_empty()));
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        assert!(placed.user_graphics.iter().any(|path| path.layer == back && path.points == [p(11_000_000, 14_000_000), p(15_000_000, 14_000_000)]));
+        let id = placed.id.clone();
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint": id, "x_nm": 10_000_000, "y_nm": 10_000_000, "rotation": 270, "side": "back",
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let flipped = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        assert!(flipped.user_graphics.iter().any(|path| path.layer == back && !path.triangles.is_empty()));
+        assert!(flipped.user_graphics.iter().any(|path| path.layer == front && path.points == [p(9_000_000, 14_000_000), p(5_000_000, 14_000_000)]));
     }
 
     #[test]

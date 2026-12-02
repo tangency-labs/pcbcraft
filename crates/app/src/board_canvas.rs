@@ -1425,7 +1425,7 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
             graphic.side = side;
         }
         if let Some(setup) = setup {
-            flip_process_layers(&mut footprint.user_graphics, setup.layers());
+            flip_technical_artwork_layers(&mut footprint.user_graphics, setup.layers());
         }
     }
     footprint.position = draft.position;
@@ -1443,11 +1443,11 @@ fn transform_preview_artwork(footprint: &mut FootprintView<'_>, transform: impl 
     }
 }
 
-/// Move process artwork to the matching opposite board face. User and outline layers stay fixed.
-fn flip_process_layers(graphics: &mut Vec<pcbcraft_engine::board::view::UserGraphicView>, layers: &[pcbcraft_engine::board::setup::Layer]) {
+/// Move technical artwork to the matching opposite board face. User and outline layers stay fixed.
+fn flip_technical_artwork_layers(graphics: &mut Vec<pcbcraft_engine::board::view::UserGraphicView>, layers: &[pcbcraft_engine::board::setup::Layer]) {
     graphics.retain_mut(|graphic| {
         let Some(layer) = layers.iter().find(|layer| layer.id == graphic.layer) else { return true };
-        if !matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Paste) {
+        if !matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication) {
             return true;
         }
         let Some(other) = layers.iter().find(|other| other.purpose == layer.purpose && other.side != layer.side) else { return false };

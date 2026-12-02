@@ -57,11 +57,12 @@ fields stay available in the definition. A positioned field can follow the live
 component designator or value, and hidden fields retain their presentation
 settings. The `app.library_edit` action `set_footprint_fields` replaces fields
 in one revision-checked edit and refuses changes that leave dangling text
-references. KiCad board import preserves supported user-layer property
-presentations and custom property metadata. Technical-layer field presentation
-is described in the extended candidate.
+references. KiCad board import preserves supported property presentations on
+user and fabrication layers, as well as custom property metadata. Fabrication
+drawings bind to the matching face after placement or a flip and stay separate
+from exported mask and paste geometry.
 
-User-layer reference dimensions keep their measured anchors and optional
+Reference dimensions on user and fabrication layers keep their measured anchors and optional
 label placement. Aligned and orthogonal dimensions measure distance, radial
 dimensions measure radius, and leaders and centre marks annotate the drawing.
 The importer converts board-coordinate anchors inside placed footprints to

@@ -251,7 +251,8 @@
             "purpose": {
               "enum": [
                 "mask",
-                "paste"
+                "paste",
+                "fabrication"
               ]
             },
             "side": {
@@ -553,7 +554,7 @@
               "const": "dimension"
             },
             "layer": {
-              "$ref": "#/$defs/user_layer_ref"
+              "$ref": "#/$defs/annotation_layer"
             },
             "dimension": {
               "$ref": "#/$defs/dimension"
@@ -619,7 +620,7 @@
           "maxLength": 2048
         },
         "layer": {
-          "$ref": "#/$defs/user_layer_ref"
+          "$ref": "#/$defs/annotation_layer"
         },
         "at": {
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
@@ -659,6 +660,17 @@
           "layer"
         ]
       }
+    },
+    "annotation_layer": {
+      "oneOf": [
+        {"$ref": "#/$defs/user_layer_ref"},
+        {
+          "allOf": [
+            {"$ref": "#/$defs/layer"},
+            {"type": "object", "properties": {"purpose": {"const": "fabrication"}}, "required": ["purpose"]}
+          ]
+        }
+      ]
     },
     "user_layer_ref": {
       "type": "object",
