@@ -35,7 +35,43 @@ performance-harness --example board_perf`. Run `board_perf run` and
 record from the raw report, ten iterations and an output path. See the
 [CPU replay guide](../../../../docs/testing/performance-testing.md#record-native-evidence).
 
-The arc fixture in [the engine regressions](../../../../crates/engine/src/board/arc/tests/clearance.rs)
-uses 272 long sweeps over two layers and checks candidate completeness,
-overlay probes and local invalidation. The timing series uses straight copper
-because the baseline refuses arc clearance. The measurements cover native CPU work on the linear workload.
+## Native circular copper
+
+The same [command-generated archive](dense-arc-v1.pc) contains 272 long
+concentric sweeps on two copper layers. Its SHA-256 is
+`d90408e8960a0307bc93b0f48de8cfaae37c21f4cba29dcb6b732013ad1dd8f2`. Both release builds ran the same
+[measurement source](../../../../crates/engine/examples/arc_clearance_perf.rs)
+for ten iterations. The base at `e0a886aed92e290d5f24f5348f007d4ca625281e` measured its
+existing arc bounding boxes and returned the documented refusal for arc
+clearance and DRC. The candidate at `d8d215cad3c00e4a1d30dd50440669fd9cc12e79` completed
+the new operations.
+
+| Boundary | Base p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Bounds for all 272 arcs | 0.01162 / 0.01594 | 0.01127 / 0.01239 |
+| Fresh-session clearance preparation | Refused | 2.21560 / 2.29617 |
+| Indexed clearance pairs | Refused | 1.84229 / 2.35639 |
+| Indexed local candidates | Refused | 0.00360 / 0.01408 |
+| Local probe | Refused | 0.01684 / 0.01991 |
+| Local invalidation across an arc edit | Refused | 0.21163 / 0.22620 |
+| Synchronous DRC | Refused | 4.65330 / 4.70431 |
+
+Each block of four arcs has three same-layer gaps of 180 µm. Outside the
+timers, the runner requires all 204 expected pairs, checks the local
+candidates against exhaustive geometry, verifies the two intended probe
+neighbors and the DRC clearance count, and checks that flipping one sweep
+invalidates its old neighborhood. The invalidation timer starts with two
+prepared queries that share the same board history. The archive generation,
+edit, re-preparation, and correctness checks sit outside that timer.
+
+The native CPU [base report](arc-base.json), [candidate report](arc-candidate.json)
+and [environment and binary hashes](arc-environment.json) retain the samples
+and provenance. The linear timing series above independently checks the
+pre-existing workload.
+
+```sh
+cargo build --offline --locked --release -p pcbcraft-engine --example arc_clearance_perf
+target/release/examples/arc_clearance_perf run \
+  tools/performance/baselines/issue259/dense-arc-v1.pc 10 \
+  "$(git rev-parse HEAD)" arc-timing-new.json
+```
