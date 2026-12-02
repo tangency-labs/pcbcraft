@@ -208,7 +208,7 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
                 _ => None,
             };
             let pad = object.kind == ObjectKind::Pad;
-            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(intended_nets));
+            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(&object.intended_nets));
             Obstacle { object, net, pad, clearance_nm }
         })
         .collect())

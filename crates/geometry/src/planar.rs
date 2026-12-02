@@ -23,6 +23,8 @@ mod stroke;
 /// must account for approximation and rounding at their own output/contact boundary.
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
+// Match the six SolidCore dependencies in the workspace Cargo.toml.
+const WORKER_KERNEL_PIN: &str = "f8c2d0d9db0c64e53e885526fed3247143da1c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.
@@ -122,7 +124,7 @@ impl Regions {
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(1_u32, "73bdb6cdd39efc3899fb54e7217289a630a89efe", &self.regions)).map_err(|e| invalid(&e.to_string()))
+        serde_json::to_vec(&(1_u32, WORKER_KERNEL_PIN, &self.regions)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Validate ephemeral worker transport before admitting it to the geometry cache. The
@@ -132,7 +134,7 @@ impl Regions {
             return Err(invalid("planar worker payload is too large"));
         }
         let (version, pin, regions): (u32, String, Vec<Region2>) = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if version != 1 || pin != "73bdb6cdd39efc3899fb54e7217289a630a89efe" {
+        if version != 1 || pin != WORKER_KERNEL_PIN {
             return Err(invalid("incompatible planar worker payload"));
         }
         guard("planar worker transport", || checked_assembled(regions))

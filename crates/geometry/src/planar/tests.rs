@@ -492,3 +492,15 @@ fn circular_stroke_supports_long_sweeps_and_large_expansion() {
     assert_eq!(wide.contains([-2 * MM, -2 * MM]).unwrap(), Some(false));
     assert!(Regions::circular_stroke([0, 0], MM as f64, 0., 2. * PI, MM as f64).is_err());
 }
+
+/// Payloads from the previous preparation contract must be refused before use.
+#[test]
+fn worker_rejects_a_stale_kernel_pin() {
+    let stock = rectangle(0, 0, MM, MM);
+    let bytes = stock.worker_bytes().unwrap();
+    let (version, pin, regions): (u32, String, serde_json::Value) = serde_json::from_slice(&bytes).unwrap();
+    assert!(include_str!("../../../../Cargo.toml").contains(&format!("rev = \"{pin}\"")));
+    let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
+    assert!(Regions::from_worker_bytes(&stale).is_err());
+    assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
+}

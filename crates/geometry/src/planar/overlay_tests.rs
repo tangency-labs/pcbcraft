@@ -161,3 +161,15 @@ fn sub_nanometre_split_declines_the_arrangement() {
     assert_eq!(result.contains([4, 250_000]).unwrap(), Some(true));
     assert_eq!(result.contains([12, 250_000]).unwrap(), Some(false));
 }
+
+/// Keep the short closing arc separate when the kernel would treat the merge as a circle.
+#[test]
+fn nearly_full_turn_remains_split() {
+    use solidcore_record::Seg2;
+    let center = super::super::Vec2::new(0.0, 0.0);
+    let arc = |start: f64, sweep: f64| Seg2::Arc { center, radius: 1.0, start: start.to_radians(), sweep: sweep.to_radians() };
+    let first = arc(0.0, 180.0);
+    assert!(super::merge_edges(first, arc(180.0, 179.995)).is_none());
+    assert!(super::merge_edges(first, arc(180.0, 179.98)).is_some());
+    assert!(super::merge_edges(first, arc(180.0, 180.0)).is_some());
+}

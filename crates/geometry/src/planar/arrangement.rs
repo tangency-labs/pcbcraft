@@ -47,6 +47,7 @@ struct SharedSpan {
 }
 
 impl Boundary {
+    /// Normalize the boundary winding and decline spans the analytic overlay cannot represent.
     fn new(boundary: &Loop2, positive: bool) -> Option<Self> {
         let boundary = oriented_loop(boundary, positive).ok()??;
         let polyline = bulge::to_polyline(&boundary)?;
@@ -76,6 +77,7 @@ impl Boundary {
         Some(Self { polyline, segments: split.segs, bounds, sample, positive, cuts })
     }
 
+    /// Test loop membership. An ambiguous point returns `None`.
     fn contains(&self, point: Vec2) -> Option<bool> {
         if !bounds::near(self.bounds, [point.x, point.y, point.x, point.y], TOLERANCE_MM) {
             return Some(false);
@@ -130,6 +132,7 @@ struct Operand {
 }
 
 impl Operand {
+    /// Keep each normalized outer loop with its oppositely oriented holes.
     fn new(regions: &Regions) -> Option<Self> {
         let mut operand = Self::default();
         let mut segments = 0;
@@ -151,6 +154,7 @@ impl Operand {
         Some(operand)
     }
 
+    /// Test material membership within budget. An ambiguous or over-budget test returns `None`.
     fn contains(&self, point: Vec2, work: &mut usize) -> Option<bool> {
         spend(work, self.groups.len())?;
         for range in &self.groups {
@@ -182,6 +186,7 @@ impl Operand {
     }
 }
 
+/// Return proven analytic material, or `None` to let the caller try the kernel.
 pub(super) fn boolean(a: &Regions, b: &Regions, op: Operation) -> Option<Regions> {
     if a.is_empty() || b.is_empty() {
         return None;
@@ -189,6 +194,7 @@ pub(super) fn boolean(a: &Regions, b: &Regions, op: Operation) -> Option<Regions
     guard("analytic region overlay", || Ok(many(a, &[b], op))).ok().flatten()
 }
 
+/// Record supported intersections and shared spans. Ambiguous or over-budget events return `None`.
 fn intersect(
     first: &mut Boundary,
     second: &mut Boundary,
@@ -247,17 +253,22 @@ fn intersect(
 pub(super) fn difference_many(stock: &Regions, cuts: &[Regions]) -> Option<Regions> {
     guard("analytic many-cut overlay", || {
         const MAX_CURVED_EXCEPTIONS: usize = 4;
-        let (analytic, exceptional): (Vec<_>, Vec<_>) = cuts.iter().partition(|cut| {
-            cut.regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).all(|seg| matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }))
-        });
+        let stock_bounds = stock.bounds_nm();
+        let (analytic, exceptional): (Vec<_>, Vec<_>) =
+            cuts.iter().filter(|cut| relevant_cut(stock_bounds, cut, Operation::Difference)).partition(|cut| {
+                cut.regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).all(|seg| matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }))
+            });
         if exceptional.len() > MAX_CURVED_EXCEPTIONS {
             return Ok(None);
         }
-        let Some(mut result) = many(stock, &analytic, Operation::Difference) else { return Ok(None) };
+        let Some(mut result) = many_relevant(stock, &analytic, Operation::Difference) else { return Ok(None) };
         // The stock already contains the exact analytic cuts. Apply the small
         // remaining set to one prepared multi-loop face, preserving its curves.
         for cutter in exceptional {
-            result.assembled = true;
+            // An unchanged result can still share the original stock's cache.
+            if !result.assembled && !std::sync::Arc::ptr_eq(&result.prepared, &stock.prepared) {
+                result.assembled = true;
+            }
             let Ok(next) = super::kernel::boolean(&result, cutter, Operation::Difference) else { return Ok(None) };
             result = next;
         }
@@ -276,19 +287,20 @@ pub(super) fn union(inputs: &[Regions]) -> Option<Regions> {
 
 /// Overlay supported boundaries within the work budget, returning refusal on ambiguity.
 fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
-    let stock_bounds = stock.bounds_nm().map(|b| b.map(|value| value / 1e6));
-    if cuts.len() > MAX_LOOPS {
+    let stock_bounds = stock.bounds_nm();
+    let relevant: Vec<_> = cuts.iter().copied().filter(|cut| relevant_cut(stock_bounds, cut, op)).take(MAX_LOOPS + 1).collect();
+    many_relevant(stock, &relevant, op)
+}
+
+/// Build and classify an arrangement from already filtered cutters.
+fn many_relevant(stock: &Regions, relevant: &[&Regions], op: Operation) -> Option<Regions> {
+    if relevant.len() > MAX_LOOPS {
         return None;
     }
-    let relevant = cuts.iter().copied().filter(|cut| {
-        cut.bounds_nm().is_some_and(|b| {
-            op == Operation::Union || stock_bounds.is_some_and(|stock| bounds::near(stock, b.map(|value| value / 1e6), TOLERANCE_MM))
-        })
-    });
     let mut operands = Vec::new();
     let mut boundaries = Vec::new();
     let mut segments = 0;
-    for region in std::iter::once(stock).chain(relevant) {
+    for region in std::iter::once(stock).chain(relevant.iter().copied()) {
         let operand = Operand::new(region)?;
         for (index, boundary) in operand.boundaries.iter().enumerate() {
             segments += boundary.segments.len();
@@ -394,7 +406,7 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
     let result = checked(assemble(stitch(pieces)?, &mut work)?).ok()?;
     let area = result.area().ok()?;
     let stock_area = stock.area().ok()?;
-    let (cutters_area, largest_cutter) = cuts.iter().try_fold((0.0, 0.0_f64), |(sum, largest), cut| {
+    let (cutters_area, largest_cutter) = relevant.iter().try_fold((0.0, 0.0_f64), |(sum, largest), cut| {
         let area = cut.area().ok()?.value_nm2;
         Some((sum + area, largest.max(area)))
     })?;
@@ -406,6 +418,11 @@ fn many(stock: &Regions, cuts: &[&Regions], op: Operation) -> Option<Regions> {
         Operation::Intersection => (0.0, stock_area.value_nm2.min(cutters_area)),
     };
     (area.value_nm2 <= max + reserve && area.value_nm2 + reserve >= min).then_some(result)
+}
+
+/// Distant or empty cutters cannot contribute intersections or consume the overlay budget.
+fn relevant_cut(stock: Option<Bounds>, cut: &Regions, op: Operation) -> bool {
+    cut.bounds_nm().is_some_and(|bounds| op == Operation::Union || stock.is_some_and(|stock| bounds::near(stock, bounds, super::TOLERANCE_NM)))
 }
 
 fn make_index(bounds: impl ExactSizeIterator<Item = Bounds>) -> Option<StaticAABB2DIndex<f64>> {
@@ -565,6 +582,7 @@ impl SegmentCuts {
     }
 }
 
+/// Check whether coincident segments lie on the same infinite line or circle.
 fn same_support(first: Seg2, second: Seg2) -> bool {
     match (first, second) {
         (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => {
@@ -651,6 +669,7 @@ fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
     Some(loops)
 }
 
+/// Assign each negative loop to the smallest containing positive outline. Decline unowned holes.
 fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
     struct Outline {
         region: Region2,
@@ -702,6 +721,7 @@ mod tests {
         Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap()
     }
 
+    /// Holes and independent islands retain their material across all three operations.
     #[test]
     fn overlay_matches_kernel_for_holes_and_separate_islands() {
         let stock = rectangle(-4_000_000, -4_000_000, 4_000_000, 4_000_000);
@@ -721,6 +741,7 @@ mod tests {
         }
     }
 
+    /// A shared edge contributes only where material differs between its two sides.
     #[test]
     fn shared_lines_follow_material_on_both_sides() {
         let stock = rectangle(0, 0, 2_000_000, 2_000_000);
@@ -749,6 +770,7 @@ mod tests {
         assert_eq!(difference.contains([0, 0]).unwrap(), Some(false));
     }
 
+    /// Batched duplicate and crossing cuts agree with sequential subtraction.
     #[test]
     fn many_difference_matches_sequential_kernel_with_duplicate_shared_and_crossing_cuts() {
         let stock = rectangle(-3_000_000, -3_000_000, 3_000_000, 3_000_000);
@@ -819,9 +841,28 @@ mod tests {
         .unwrap();
         let linear = super::super::kernel::boolean(&stock, &circle, Operation::Difference).unwrap();
         let expected = super::super::kernel::boolean(&linear, &cubic, Operation::Difference).unwrap();
+        // With no nearby analytic cut, kernel preparation must follow the stock's mode.
+        // The distant analytic cutter must not make the original stock assembled.
+        let distant = Regions::circle([40_000_000, 0], 1_200_000).unwrap();
+        let untouched_stock = rectangle(-4_000_000, -4_000_000, 4_000_000, 4_000_000);
+        let curved_only = difference_many(&untouched_stock, &[distant, cubic.clone()]).unwrap();
+        assert_eq!(curved_only.regions[0].holes.len(), 1);
+        assert!(!untouched_stock.assembled);
+
         let actual = difference_many(&stock, &[circle, cubic]).unwrap();
         assert_eq!(actual.regions[0].holes.len(), 2);
         assert!((actual.area().unwrap().value_nm2 - expected.area().unwrap().value_nm2).abs() < 100.0);
         assert!(actual.regions.iter().flat_map(Region2::loops).flat_map(|lp| &lp.segs).any(|s| matches!(s, Seg2::Cubic { .. })));
+    }
+    #[test]
+    fn distant_cutters_do_not_consume_the_arrangement_budget() {
+        let stock = rectangle(-4_000_000, -4_000_000, 4_000_000, 4_000_000);
+        let distant = Regions::circle([40_000_000, 0], 1_200_000).unwrap();
+        let local = Regions::circle([0, 0], 1_200_000).unwrap();
+        let mut cutters = vec![distant; MAX_LOOPS + 1];
+        cutters.push(local);
+        let cut = difference_many(&stock, &cutters).expect("a single relevant cutter fits the budget");
+        assert_eq!(cut.regions[0].holes.len(), 1);
+        assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
     }
 }

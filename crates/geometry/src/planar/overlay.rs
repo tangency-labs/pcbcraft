@@ -8,6 +8,7 @@ pub(super) fn union(regions: &[Region2]) -> Result<Regions> {
     unite_parts(&mut parts)
 }
 
+/// Recursively unite nearby inputs while retaining the holes of untouched regions.
 fn unite_parts(parts: &mut [(bounds::Bounds, &Region2)]) -> Result<Regions> {
     match parts {
         [] => return Ok(Regions::default()),
@@ -22,6 +23,7 @@ fn unite_parts(parts: &mut [(bounds::Bounds, &Region2)]) -> Result<Regions> {
     boolean(&unite_parts(left)?, &unite_parts(right)?, Operation::Union)
 }
 
+/// Carry distant regions through and send declined analytic operations to SolidCore.
 pub(super) fn boolean(a: &Regions, b: &Regions, op: Operation) -> Result<Regions> {
     if a.is_empty() || b.is_empty() {
         return Ok(match op {
@@ -121,6 +123,8 @@ pub(super) fn assembled(result: Regions) -> Result<Regions> {
     distinct(regions)
 }
 
+/// Merge consecutive pieces only when their support, direction and endpoints agree
+/// within tolerance and the combined edge can be built by SolidCore.
 fn merge_edges(first: solidcore_record::Seg2, second: solidcore_record::Seg2) -> Option<solidcore_record::Seg2> {
     use solidcore_record::Seg2;
     const JOIN: f64 = super::TOLERANCE_MM * 0.0001;
@@ -137,7 +141,12 @@ fn merge_edges(first: solidcore_record::Seg2, second: solidcore_record::Seg2) ->
             let at = |o: super::Vec2, r: f64, t: f64| o + super::Vec2::new(t.cos(), t.sin()) * r;
             let full = std::f64::consts::TAU;
             let angle = total.clamp(-full, full);
-            (sweep.signum() == s.signum()
+            // SolidCore treats arcs inside its 0.01-degree window as circles,
+            // which requires the endpoint mismatch to be within the model tolerance.
+            let gap = full - angle.abs();
+            let buildable = gap > (0.01_f64 + 1e-11).to_radians() || gap * radius <= super::TOLERANCE_MM;
+            (buildable
+                && sweep.signum() == s.signum()
                 && (total.abs() - full) * radius <= JOIN
                 && dist(center, c) + (radius - r).abs() <= JOIN
                 && dist(at(center, radius, start + sweep), at(c, r, t)) <= JOIN

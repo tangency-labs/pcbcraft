@@ -45,7 +45,8 @@ fn interrupted_copy() -> crate::GeometryError {
 }
 
 /// Copy a prepared operand into a fresh operation context. Never reuse poisoned topology after
-/// an unwound copy, and never let an operation mutate another reader's source body.
+/// an unwound copy, and never let an operation mutate another reader's source body. A cached
+/// preparation error is returned directly, and a poisoned body lock refuses further copies.
 fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<Brep>> {
     if regions.is_empty() {
         return Ok(None);
@@ -102,7 +103,8 @@ pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::
 }
 
 /// Validate analytic output before retaining its already constructed operand. The body belongs
-/// only to this new value, so subsequent queries need no profile-to-topology reconstruction.
+/// only to this new value. Cache the original body, including when readback used a scratch
+/// copy, so subsequent operations can copy the existing topology.
 pub(super) fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
     let regions = super::checked(read(kernel, &body).map_err(super::kernel_error)?)?;
     let _ = regions.prepared.set(Ok(Some(Prepared { body: Mutex::new(body) })));
@@ -110,7 +112,8 @@ pub(super) fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
 }
 
 /// Read analytic loops, accepting empty material only after the topology walk proves it has
-/// no faces. A generic status/error from either the Boolean or traversal is never swallowed.
+/// no faces. If signed area and turning cannot classify a loop, retry on a scratch copy
+/// after removing isolated vertex loops. Other errors propagate directly.
 pub(super) fn read(kernel: &Kernel, body: &Brep) -> Result<Vec<Region2>> {
     if solidcore::topology::brep::p1::faces(body, None)?.is_empty() {
         return Ok(Vec::new());
