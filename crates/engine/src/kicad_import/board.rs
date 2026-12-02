@@ -38,7 +38,9 @@ pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> 
     import_with_settings(imported, text, None)
 }
 
-/// Assign the source defaults before bringing in copper and recomputing the zone comparisons.
+/// Import the board, resolve process clearances in pad, footprint, then board order, and
+/// recompute zone comparisons. Unsupported pad classes receive addressed omission notes.
+/// Unrepresentable apertures return the footprint, pad and process layer without publishing a partial project.
 pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
@@ -138,8 +140,12 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             if owner.is_none() && net.is_some() {
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
-            let mut clearances =
-                process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances);
+            let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
+            let mut clearances = if has_copper {
+                process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
+            } else {
+                process::Clearances::default()
+            };
             if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
                 if clearances.affects(&pad.layers) {
                     let reference: String = footprint.reference.chars().take(64).collect();

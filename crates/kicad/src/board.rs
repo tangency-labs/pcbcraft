@@ -163,7 +163,8 @@ pub enum PadNet {
     CodeAndName { code: u32, name: String },
 }
 
-/// Read embedded footprints and routed copper. A malformed record stops the read with its source address.
+/// Read embedded footprints, routed copper and default process clearances. Malformed or repeated
+/// setup fields stop the read with the field name. Invalid footprint and pad records include their address.
 pub fn read_board(text: &str) -> Result<Board, Error> {
     if text.len() > MAX_BYTES {
         return Err(Error::TooLarge(format!("the board is larger than {} MiB", MAX_BYTES >> 20)));
@@ -313,7 +314,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     })
 }
 
-/// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
+/// Read the placement and its local clearance overrides. Invalid footprint settings name the
+/// footprint, and invalid pad settings also include the pad number or record index.
 fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Footprint, Error> {
     let reference_properties = node.all("property").filter(|p| p.text(0) == Some("Reference"));
     let mut references = reference_properties.peekable();
@@ -422,7 +424,8 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     Some(Artwork { layer, stroke_nm, shape })
 }
 
-/// Identify settings that require separate conversion at the footprint or pad level.
+/// Identify unsupported settings such as unused copper removal, thermal rules and machining.
+/// Mask margin, paste margin and paste ratio are read separately and produce no omission note here.
 fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
         matches!(
@@ -445,7 +448,8 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     })
 }
 
-/// Read physical pad geometry, retaining source numbering and attachment as separate data.
+/// Read physical geometry, attachment and local mask and paste overrides. A malformed or
+/// repeated field, or a footprint-only paste ratio token, is returned to the caller for an addressed error.
 fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let number = node.text(0).ok_or("number")?.to_owned();
     let kind = match node.text(1) {

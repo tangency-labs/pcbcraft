@@ -60,9 +60,11 @@ The board importer resolves solder-mask and paste clearances from the pad,
 footprint and board setup, in that order. For board formats older than
 `20240202`, a written zero in a pad or footprint inherits the next setting.
 On later formats it overrides that setting. Paste combines its absolute
-clearance with its relative clearance along each pad axis. The resulting openings
-are pinned as native geometry, so they keep their size when the copper is edited
-later. If a clearance closes an opening, the imported pad keeps the opening
+clearance with its relative clearance along each pad axis. Openings that differ
+from the copper land are pinned as native geometry. When the clearances cancel
+and leave the same shape and size, the opening follows later copper edits.
+Pads on process layers only keep their written shape and size.
+If a clearance closes an opening, the imported pad keeps the opening
 omitted. The report names any non-plated hole or layered copper pad stack whose
 clearance was left out. Unsupported aperture geometry stops import with the
 footprint, pad and process layer in the error.
