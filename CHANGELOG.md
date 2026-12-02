@@ -132,6 +132,14 @@ canvas. The choice is remembered with your settings and available
 through `app.set_preferences`; each view keeps its saved dock side and floating
 positions, and project data and history are unchanged.
 
+`nets.set_classes_bulk` and `part_instances.set_groups_bulk` replace up to 4096
+explicit membership sets in one revision and Undo step. A no-op creates no Undo
+step; one invalid target refuses the entire request. Existing origins and generated
+net numbers are retained. `dry_run` previews before/after sets without an edit.
+The new commands are additive to command API 1, and live MCP requests still need
+to fit the authenticated frame. For relative class edits, use `nets.set_properties`
+or the schematic Properties panel.
+
 Real removal of net classes or part groups with authored references is refused
 with the referencing record IDs unless an explicit `rebind` moves those references
 to another class or group in one undo step. A read-only `dry_run` returns the

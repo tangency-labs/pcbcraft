@@ -292,8 +292,8 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
 /// Document/presentation commands obey the editor's refusal; UI automation uses its own input
 /// lifecycle and returns query data or a queue ticket. Other window commands answer with editor
 /// inspection (or only the unchanged revision when `inspect` is false); document commands answer
-/// as in a headless session. A symbol-field preview that exceeds the live reply limit
-/// returns a tool error without applying the edit. Headless-only engine commands are left out
+/// as in a headless session. A symbol-field or assignment preview that exceeds the live reply
+/// limit returns a tool error without applying the edit. Headless-only engine commands are left out
 /// of the catalog and refused as unavailable before any other check or work.
 pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Failure> {
     call_editor_with_package_commit(editor, request, || Ok(()))
@@ -308,6 +308,25 @@ pub fn call_editor_with_package_commit(
     authorize: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
+}
+
+/// Check an assignment `dry_run` preview against the live reply budget, reporting the exact
+/// limit in structured details without mutating the project.
+pub fn check_assignment_preview_reply_size_limit(preview: &Value, reply_limit: usize) -> Result<(), Failure> {
+    check_reply_size_within(preview, reply_limit, 0).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            format!("Assignment preview exceeds the live reply limit of {reply_limit} bytes. Preview fewer targets in each request."),
+        )
+        .with_details(serde_json::Map::from_iter([("max_reply_bytes".into(), json!(reply_limit))]))
+    })
+}
+
+/// Bound read-only assignment previews with an explicit byte budget; other commands keep their
+/// normal behaviour.
+#[cfg(test)]
+pub(crate) fn call_editor_with_preview_budget(editor: &mut dyn Editor, request: &Value, max_reply_bytes: usize) -> Result<Value, Failure> {
+    call_editor_with_commit_limit(editor, request, max_reply_bytes, || Ok(()))
 }
 
 /// Dispatch a live request using the given success-frame budget for bounded command results.
@@ -373,6 +392,31 @@ pub(crate) fn call_editor_with_commit_limit(
                 let revision = session.commit_group_rebind(prepared)?;
                 return Ok(if params["inspect"].as_bool() == Some(false) { json!({"revision": revision}) } else { session.inspect() });
             }
+            if matches!(id, pcbcraft_engine::nets::SET_CLASSES_BULK | pcbcraft_engine::part_groups::SET_GROUPS_BULK) {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let inspect = params["inspect"].as_bool() != Some(false);
+                let preview = if id == pcbcraft_engine::nets::SET_CLASSES_BULK {
+                    let prepared = session.prepare_net_class_bulk(&params["params"])?.finish()?;
+                    if let Some(preview) = prepared.preview() {
+                        check_assignment_preview_reply_size_limit(preview, reply_limit)?;
+                    }
+                    if prepared.is_effectful() {
+                        authorize()?;
+                    }
+                    session.commit_net_class_bulk(prepared)?
+                } else {
+                    let prepared = session.prepare_part_group_bulk(&params["params"])?.finish()?;
+                    if let Some(preview) = prepared.preview() {
+                        check_assignment_preview_reply_size_limit(preview, reply_limit)?;
+                    }
+                    if prepared.is_effectful() {
+                        authorize()?;
+                    }
+                    session.commit_part_group_bulk(prepared)?
+                };
+                return Ok(preview.unwrap_or_else(|| if inspect { session.inspect() } else { json!({"revision": session.revision()}) }));
+            }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 check_deferred_version(id, params)?;
                 return editor.session().set_part_fields_with_commit(&params["params"], |reply, effectful| {
@@ -392,6 +436,11 @@ pub(crate) fn call_editor_with_commit_limit(
                 let result = call_session(editor.session(), method, params)?;
                 if matches!(id, "edit.undo" | "edit.redo") {
                     editor.restore_local_history();
+                }
+                if matches!(id, pcbcraft_engine::nets::SET_CLASSES | pcbcraft_engine::part_groups::SET_GROUPS)
+                    && params["params"]["dry_run"].as_bool() == Some(true)
+                {
+                    check_assignment_preview_reply_size_limit(&result, reply_limit)?;
                 }
                 // This dry run cannot publish an edit. Refuse an oversized reply before the
                 // host writes its frame, rather than truncating the proposed documents.

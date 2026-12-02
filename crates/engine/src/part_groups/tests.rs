@@ -9,6 +9,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod bulk;
+
 mod candidates;
 
 /// Apply a revision-checked command exactly as GUI and MCP callers do.

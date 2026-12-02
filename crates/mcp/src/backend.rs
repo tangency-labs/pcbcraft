@@ -198,10 +198,18 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
                 command_api::check_version(id, &params["version"], api_version)?;
             }
-            let removal_preview = matches!(id, pcbcraft_engine::net_classes::REMOVE | pcbcraft_engine::part_groups::REMOVE)
-                && params["params"]["dry_run"].as_bool() == Some(true);
+            // Removal and assignment previews carry command data even when inspection is disabled.
+            let command_preview = matches!(
+                id,
+                pcbcraft_engine::net_classes::REMOVE
+                    | pcbcraft_engine::part_groups::REMOVE
+                    | pcbcraft_engine::nets::SET_CLASSES
+                    | pcbcraft_engine::nets::SET_CLASSES_BULK
+                    | pcbcraft_engine::part_groups::SET_GROUPS
+                    | pcbcraft_engine::part_groups::SET_GROUPS_BULK
+            ) && params["params"]["dry_run"].as_bool() == Some(true);
             if params["inspect"].as_bool() == Some(false)
-                && !removal_preview
+                && !command_preview
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
                 && !matches!(
