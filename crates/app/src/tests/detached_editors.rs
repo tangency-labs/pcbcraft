@@ -2100,6 +2100,8 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.state().session.next_undo_is_authored());
+    assert!(!h.state().session.available("edit.redo"));
 
     let app = h.state_mut();
     app.views.active.switch(Workspace::Schematic, &app.session);
@@ -2109,8 +2111,15 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
     }
     click(&mut h, "Remove marker");
-    let session = &h.state().session;
-    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
+    let marker_count = |app: &PcbApp| app.session.project().unwrap().check_no_connects(app.session.revision()).total_markers;
+    assert_eq!(marker_count(h.state()), 0);
+
+    // Undo must reach the original placement in exactly two steps: no refused PCB action
+    // may add a history entry between the real placement and removal.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 1, "first Undo reverses the schematic removal");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 0, "second Undo reverses the original placement");
 }
 
 /// Detached PCB tools use that host's input, cancel on focus loss, and commit through the shared
