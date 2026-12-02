@@ -422,7 +422,7 @@ impl PcbApp {
     /// Snapshot each native host separately after its accepted UI pass, including definition views.
     /// Logical coordinates belong to this window; another window can publish identical names.
     /// Retire injected button ownership only after its release frame has been accepted.
-    pub(super) fn automation_painted(&mut self, ctx: &egui::Context) {
+    pub(super) fn automation_painted(&mut self, ctx: &egui::Context, painted_dialog: std::mem::Discriminant<crate::Dialog>) {
         if !self.automation.observing || ctx.will_discard() {
             return;
         }
@@ -444,6 +444,11 @@ impl PcbApp {
             self.automation.release = None;
         }
         let Some(authority) = self.automation_authority(host) else { return };
+        // Targets and overlays on this pass were painted under `painted_dialog`. If a dialog
+        // opened, closed, or switched mid-frame, keep the painted discriminant on the snapshot
+        // so `automation_current` treats it as stale until the settling pass paints.
+        let mut snapshot_authority = authority.clone();
+        snapshot_authority.dialog = painted_dialog;
         let targets = pcbcraft_chrome::automation::targets(ctx);
         let rect = ctx.content_rect();
         let canvases = self.automation_canvases(host);
@@ -455,10 +460,9 @@ impl PcbApp {
                 .collect()
         });
         let window = self.automation_measure(ctx, host);
-        let changed =
-            self.automation.snapshots.get(&host).is_none_or(|s| {
-                s.rect != rect || s.targets != targets || s.authority != authority || s.canvases != canvases || s.overlays != overlays
-            });
+        let changed = self.automation.snapshots.get(&host).is_none_or(|s| {
+            s.rect != rect || s.targets != targets || s.authority != snapshot_authority || s.canvases != canvases || s.overlays != overlays
+        });
         if changed {
             self.automation.next_layout = self.automation.next_layout.saturating_add(1);
         }
@@ -473,12 +477,15 @@ impl PcbApp {
                 pointer_down: ctx.input(|i| i.pointer.any_down()),
                 scale: ctx.pixels_per_point(),
                 targets,
-                authority: authority.clone(),
+                authority: snapshot_authority,
                 canvases,
                 overlays,
                 window,
             },
         );
+        if painted_dialog != authority.dialog {
+            self.repaint_editors(ctx);
+        }
         if let Some(job) = &mut self.automation.job
             && job.host == host
             && job.issued

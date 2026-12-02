@@ -2092,6 +2092,12 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     let wait_revision = |h: &mut Harness<'_, PcbApp>, expected: u64| {
         for _ in 0..128 {
             if h.state().session.revision() == expected && matches!(h.state().dialog, crate::Dialog::None) {
+                // Closing the modal mid-frame must leave its pre-close targets stale until the
+                // settling pass repaints the re-enabled workspace controls.
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).unwrap_err().contains("stale"));
+                assert!(command(h, "ui.handles", json!({"window":0,"prefix":"differential_pairs:"})).unwrap_err().contains("stale"));
+                h.run();
+                assert!(command(h, "ui.at", json!({"window":0,"handle":"toolbar:Electrical:Rules"})).is_ok());
                 return;
             }
             h.step();

@@ -3140,6 +3140,8 @@ impl PcbApp {
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
         let observing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
         self.editor_host_contents(ui, integrated_titlebar);
         // Native host gestures remain outside every workspace's early return,
@@ -3149,7 +3151,7 @@ impl PcbApp {
         }
         self.editor_drag_cursor(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.automation_painted(ui.ctx());
+        self.automation_painted(ui.ctx(), painted_dialog);
     }
 
     /// Dispatch workspace content without bypassing the common native-host epilogue.
