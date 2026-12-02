@@ -66,12 +66,49 @@ edit, re-preparation, and correctness checks sit outside that timer.
 
 The native CPU [base report](arc-base.json), [candidate report](arc-candidate.json)
 and [environment and binary hashes](arc-environment.json) retain the samples
-and provenance. The linear timing series above independently checks the
-pre-existing workload.
+and provenance. The candidate ran first on a shared workstation, so the
+bounds timings can reflect run order and background load. The linear timing
+series above independently checks the pre-existing workload.
+
+### Run on the checked-out revision
+
+From the repository root, rebuild the runner and use the saved archive.
 
 ```sh
 cargo build --offline --locked --release -p pcbcraft-engine --example arc_clearance_perf
 target/release/examples/arc_clearance_perf run \
   tools/performance/baselines/issue259/dense-arc-v1.pc 10 \
   "$(git rev-parse HEAD)" arc-timing-new.json
+```
+
+### Reproduce the base report
+
+The base build used a detached worktree at `e0a886aed92e290d5f24f5348f007d4ca625281e`
+with the exact benchmark source from `d8d215cad3c00e4a1d30dd50440669fd9cc12e79`.
+The commands below copy that single example into the base checkout, build it
+with the base lockfile, and feed it the same saved archive. The report stays
+in the new output directory after the checkout is removed.
+
+```sh
+(
+set -eu
+repo=$(git rev-parse --show-toplevel)
+base=e0a886aed92e290d5f24f5348f007d4ca625281e
+measured=d8d215cad3c00e4a1d30dd50440669fd9cc12e79
+example=crates/engine/examples/arc_clearance_perf.rs
+fixture=tools/performance/baselines/issue259/dense-arc-v1.pc
+mkdir -p "$repo/target"
+output=$(mktemp -d "$repo/target/arc-clearance-base.XXXXXX")
+git -C "$repo" worktree add --detach "$output/source" "$base"
+git -C "$repo" show "$measured:$example" > "$output/source/$example"
+(
+  cd "$output/source"
+  CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$repo/target" cargo build --offline --locked --release \
+    -p pcbcraft-engine --example arc_clearance_perf
+  "$repo/target/release/examples/arc_clearance_perf" run \
+    "$repo/$fixture" 10 "$base" "$output/arc-base.json"
+)
+rm -- "$output/source/$example"
+git -C "$repo" worktree remove "$output/source"
+)
 ```
