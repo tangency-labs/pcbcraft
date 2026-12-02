@@ -347,7 +347,7 @@ jobs:
 
   nightly-packages:
     name: Nightly desktop packages
-    needs: changes
+    needs: [changes]
     if: ${{ needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
