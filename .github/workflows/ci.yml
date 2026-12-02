@@ -285,7 +285,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.wasi == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    # A cold cache must build the engine and geometry test dependency graphs.
+    timeout-minutes: 40
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs
