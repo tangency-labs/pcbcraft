@@ -5,9 +5,9 @@
 //! exact case-sensitive interface name on the child sheet. This rule does not evaluate direction
 //! compatibility across the boundary.
 //!
-//! Every finding names both sides of the boundary together with the hierarchical sheet path
-//! (`Parent/Child/...`), uses a stable key independent of report ordering, and is strictly
-//! read-only.
+//! Each finding includes the child sheet and its path (`Parent/Child/...`). A label on a
+//! sheet with no parent placement has no `parent` field in the report. Finding keys are
+//! independent of report ordering, and the check does not modify the project.
 
 use crate::{Project, SheetTarget, hierarchy::Direction, schematic::Point, sheets::SchematicSheet};
 use serde::Serialize;
@@ -59,7 +59,7 @@ pub struct Appearance {
     pub at: Point,
 }
 
-/// One sheet pin / child label pairing error naming both sides of the boundary.
+/// A pairing error identifying the child sheet and, if present, the parent placement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -195,8 +195,8 @@ fn extract_from_sheets<'a>(project: Uuid, sheets: impl Iterator<Item = &'a Schem
 
 /// Evaluate sheet pin / child label pairing over extracted interface records.
 ///
-/// Pairing matches by `(child sheet UUID, exact case-sensitive interface name)`. Direction
-/// differences on matched names are not pairing errors; they belong to the conflict-table rule.
+/// Pairing matches by `(child sheet UUID, exact case-sensitive interface name)` without
+/// comparing pin and label directions.
 pub fn check_interfaces(project_id: Uuid, revision: u64, pins: &[SheetPinEntry], labels: &[ChildLabelEntry]) -> Report {
     let label_keys: BTreeSet<(Uuid, &str)> = labels.iter().map(|label| (label.child.sheet.id(), label.name.as_str())).collect();
     let pin_keys: BTreeSet<(Uuid, &str)> = pins.iter().map(|pin| (pin.child.sheet.id(), pin.name.as_str())).collect();

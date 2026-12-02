@@ -149,10 +149,8 @@ fn unmatched_hierarchical_labels_on_unparented_and_detached_sheets_are_reported(
     assert_eq!(promoted.findings[0].child.sheet.path, "Frontend");
 }
 
-/// Pairing is exact case-sensitive by name: case differences produce errors on both sides
-/// (ordered with `unmatched_sheet_pin` before `unmatched_hierarchical_label`), while direction
-/// differences on the same name are paired cleanly because direction conflicts belong to the
-/// conflict-table rule.
+/// A case mismatch produces two findings: the unmatched pin first, then the unmatched label.
+/// A direction mismatch alone leaves the pin and label paired.
 #[test]
 fn pairing_is_case_sensitive_and_ignores_direction_differences() {
     let mut s = Session::default();
