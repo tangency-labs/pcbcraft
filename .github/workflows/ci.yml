@@ -347,8 +347,8 @@ jobs:
 
   nightly-packages:
     name: Nightly desktop packages
-    needs: [changes, checks]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-preview.yml
@@ -358,8 +358,8 @@ jobs:
 
   nightly-release:
     name: Publish Nightly prerelease
-    needs: [nightly-packages]
-    if: ${{ !cancelled() && needs.nightly-packages.result == 'success' }}
+    needs: [checks, nightly-packages]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.nightly-packages.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
