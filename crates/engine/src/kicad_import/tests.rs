@@ -3,6 +3,46 @@ use crate::persistence::{decode_documents, encode_documents};
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
+#[test]
+fn imported_filled_arc_keeps_its_solid_segment() {
+    use crate::{
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Shape,
+    };
+    let source = file(&place("T:Tri", "Q1", 20., 20., 0, "")).replace(
+        "(rectangle (start -1.27 -1.27) (end 1.27 1.27))",
+        "(arc (start -1 0) (mid 0 1) (end 1 0) (stroke (width 0.2)) (fill (type outline)))",
+    );
+    let imported = import(&source, "Filled segment").unwrap();
+    assert!(imported.project.symbols()[0].unit_definition().graphics().iter().any(|shape| matches!(
+        shape, Shape::Graphic(Graphic { geometry: Geometry::Polyline { closed: true, points }, fill: Fill::Solid, .. })
+        if points.len() > 3
+    )));
+}
+
+#[test]
+fn imported_local_label_keeps_text_above_its_wire_at_either_end() {
+    let source = file(
+        r#"(wire (pts (xy 20 30) (xy 40 30)))
+           (label "Signal" (at 20 30 0) (effects (font (size 1.27 1.27)) (justify left bottom)))
+           (label "Signal" (at 40 30 180) (effects (font (size 1.27 1.27)) (justify right bottom)))"#,
+    );
+    let imported = import(&source, "Label direction").unwrap();
+    let saved = encode_documents(imported.project).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let [left, right] = reopened.net_labels() else { panic!("expected both labels") };
+    let left_text = left.text.as_ref().unwrap();
+    let right_text = right.text.as_ref().unwrap();
+    assert_eq!((left.at, left.rotation, left_text.align), (crate::schematic::Point { x_nm: 20_000_000, y_nm: 30_000_000 }, 0, TextAlign::Start));
+    assert_eq!((right.at, right.rotation, right_text.align), (crate::schematic::Point { x_nm: 40_000_000, y_nm: 30_000_000 }, 180, TextAlign::End));
+    let left_offset = left_text.offset.unwrap();
+    let right_offset = right_text.offset.unwrap();
+    assert_eq!(left_offset.x_nm, right_offset.x_nm);
+    assert_eq!(left_offset.y_nm, -right_offset.y_nm);
+    assert!(left_offset.x_nm > 0 && left_offset.y_nm < 0);
+    assert_eq!((left_text.rotation, right_text.rotation), (0, 0));
+}
+
 /// The nets of a project as sorted groups of `reference.pin`, unconnected pins left out.
 fn nets(project: &Project) -> BTreeSet<BTreeSet<String>> {
     let connectivity = project.connectivity();
@@ -262,9 +302,30 @@ fn what_would_change_connections_refuses_the_whole_file() {
     assert!(refused(&wire(&[(0.0, 0.0), (2.54, 2.54)])).contains("diagonal"));
     assert!(refused(&place("T:Missing", "U1", 0.0, 0.0, 0, "")).contains("doesn't hold"));
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
-    // Two resistors touching pin to pin, with no wire between them.
-    let touching = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
-    assert!(refused(&touching).contains("pins touch without a wire"));
+}
+
+/// Preserve the direct contact both on its own and when a wire branches from it.
+#[test]
+fn touching_pins_stay_connected_after_save_and_reopen() {
+    for branch in [false, true] {
+        let mut items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 7.62, 0, "")].concat();
+        let mut pins = vec!["R1.2", "R2.1"];
+        if branch {
+            items.push_str(&place("T:R", "R3", 10.16, 0.0, 0, ""));
+            items.push_str(&wire(&[(0.0, 3.81), (10.16, 3.81)]));
+            pins.push("R3.2");
+        }
+        let project = import(&file(&items), "Touching pins").unwrap().project;
+        let expected = BTreeSet::from([net(&pins)]);
+        assert_eq!(nets(&project), expected);
+        assert_eq!(project.wires().len(), 1 + usize::from(branch));
+        let contact = project.wires().last().unwrap();
+        assert_eq!(project.wire_path(contact), [crate::schematic::Point { x_nm: 0, y_nm: 3_810_000 }]);
+
+        let reopened = decode_documents(&encode_documents(project).unwrap()).unwrap();
+        assert_eq!(nets(&reopened), expected);
+        assert_eq!(reopened.wire_path(reopened.wires().last().unwrap()).len(), 1);
+    }
 }
 
 #[test]
@@ -424,14 +485,14 @@ fn pin_labels_keep_source_scale_rotation_and_inset() {
     let (at, _, rotation, align) = text("V-");
     assert_eq!((at.y_nm, rotation, align), (1_143_000, 270, TextAlign::Start));
     let (at, height, rotation, align) = text("1");
-    assert!(at.x_nm > 0);
+    assert!(at.x_nm < 0);
     assert_eq!((height, rotation, align), (800_000, 270, TextAlign::Middle));
 
     let beside = import(&source.replace("(offset 0.127)", "(offset 0)"), "Pin text").unwrap();
     let graphics = beside.project.symbols()[0].unit_definition().graphics();
     assert!(graphics.iter().any(|shape| matches!(shape,
         Shape::Graphic(graphic) if matches!(&graphic.geometry,
-            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm < 0 && at.y_nm == -2_540_000))));
+            Geometry::Text { text, at, rotation: 270, align: TextAlign::Middle, .. } if text == "V+" && at.x_nm > 0 && at.y_nm == -2_540_000))));
 
     let default = import(&source.replace("(pin_names (offset 0.127))", ""), "Pin text").unwrap();
     let unit = default.project.symbols()[0].unit_definition();
@@ -483,6 +544,12 @@ fn shared_symbol_contacts_preserve_pin_identity_and_nets_through_reopen() {
     let project = session.project().unwrap();
     assert_eq!(project.wires()[0].terminals().len(), 1);
     assert_eq!(nets(project), separate);
+
+    let touching = import(&fixture("").replace("(at 20 0 0)", "(at 0 0 0)"), "Touching shared pins").unwrap().project;
+    let expected_touch = BTreeSet::from([net(&["U1.1", "U1.2", "U2.1", "U2.2"])]);
+    assert_eq!(nets(&touching), expected_touch);
+    let reopened_touch = decode_documents(&encode_documents(touching).unwrap()).unwrap();
+    assert_eq!(nets(&reopened_touch), expected_touch);
 
     let wired = import(&fixture(&wire(&[(0.0, 0.0), (20.0, 0.0)])), "Wired contacts").unwrap().project;
     let saved = encode_documents(wired).unwrap();

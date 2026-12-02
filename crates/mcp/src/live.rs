@@ -274,6 +274,9 @@ pub fn success_reply(request: &Value, result: Value) -> Value {
 /// Why an open editor refuses a headless-only command; the same answer whether the editor or
 /// the client in front of it refuses.
 fn headless_only_refusal(id: &str) -> Failure {
+    if id == pcbcraft_engine::library::check::CHECK {
+        return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
+    }
     Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
 }
 
@@ -383,13 +386,11 @@ fn call_editor_with_commit_limit(
                 }
                 // This dry run cannot publish an edit. Refuse an oversized reply before the
                 // host writes its frame, rather than truncating the proposed documents.
-                if id == pcbcraft_engine::SET_SYMBOL_FIELDS
-                    && params["params"]["dry_run"].as_bool() == Some(true)
-                    && check_reply_size(&result).is_err()
-                {
+                if pcbcraft_engine::is_document_preview(id, &params["params"]) && check_reply_size(&result).is_err() {
+                    let what = if id == pcbcraft_engine::SET_SYMBOL_FIELDS { "symbol-field" } else { "net-label" };
                     return Err(Failure::new(
                         ErrorCode::CapExceeded,
-                        "The symbol-field preview exceeds the 16 MiB live reply limit; no edit was applied.",
+                        format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
                     ));
                 }
                 return match id {
@@ -499,6 +500,25 @@ mod reply_size_tests {
         fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
             Ok(())
         }
+    }
+
+    /// Live discovery must not offer the synchronous checker, and execution must refuse
+    /// before validating even a malformed document map or touching history.
+    #[test]
+    fn library_check_is_not_dispatched_synchronously_in_live_editor() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let snapshot = editor.0.snapshot().unwrap();
+        let before = editor.0.inspect();
+        let command = pcbcraft_engine::library::check::CHECK;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(!list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":{"documents":{"bad.json":"{}"}}}});
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
+        assert!(error.message().contains("headless MCP"));
+        assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.inspect(), before);
     }
 
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte

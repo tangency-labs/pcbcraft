@@ -1,8 +1,11 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
 use crate::Tokens;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
+
+/// Traditional green used for both solder-mask faces unless a layer has a personal color.
+pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
 
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
 pub fn copper_emphasis(color: Color32, emphasized: Option<bool>) -> Color32 {
@@ -245,16 +248,20 @@ fn slot_polygon([a, b]: [Pos2; 2], radius: f32) -> Vec<Pos2> {
 }
 
 /// Physical land contour, with screen-projected radius independent of UI corner tokens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum PadContour {
     Rectangle,
     RoundedRectangle { radius: f32 },
     Circle,
     Oval,
+    Polygon { points: Vec<Pos2>, radius: f32 },
 }
 
 /// Tessellate a physical contour in its own rotated axes without inflating its copper bounds.
 pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
+    if let PadContour::Polygon { points, radius } = &pad.contour {
+        return rounded_polygon(points, *radius);
+    }
     let Some(corners) = pad.copper else { return Vec::new() };
     let u = corners[1] - corners[0];
     let v = corners[3] - corners[0];
@@ -266,6 +273,7 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
     let at = |x: f32, y: f32| corners[0] + u * (x / width) + v * (y / height);
     match pad.contour {
         PadContour::Rectangle => corners.to_vec(),
+        PadContour::Polygon { .. } => Vec::new(),
         PadContour::Circle => (0..64)
             .map(|i| {
                 let angle = i as f32 * std::f32::consts::TAU / 64.;
@@ -288,6 +296,55 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
                 })
                 .collect()
         }
+    }
+}
+
+/// Sample the outward round stroke at each vertex of a strictly convex screen polygon.
+fn rounded_polygon(points: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if radius <= f32::EPSILON || points.len() < 3 {
+        return points.to_vec();
+    }
+    let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+    let orient = cross(points[1] - points[0], points[2] - points[1]).signum();
+    let normal = |edge: egui::Vec2| vec2(edge.y, -edge.x).normalized() * orient;
+    let mut outline = Vec::with_capacity(points.len() * 9);
+    for (i, &corner) in points.iter().enumerate() {
+        let from = normal(corner - points[(i + points.len() - 1) % points.len()]);
+        let to = normal(points[(i + 1) % points.len()] - corner);
+        let start = from.y.atan2(from.x);
+        let sweep = cross(from, to).atan2(from.dot(to));
+        outline.extend((0..=8).map(|step| {
+            let angle = start + sweep * step as f32 / 8.;
+            corner + vec2(angle.cos(), angle.sin()) * radius
+        }));
+    }
+    outline
+}
+
+/// Shrink an anchor-centered label rectangle until all its corners fit the convex copper core.
+fn polygon_label_scale(points: &[Pos2], center: Pos2, axis: Vec2, width: f32, height: f32) -> f32 {
+    let along = axis.normalized() * (width * 0.5);
+    let across = axis.rot90().normalized() * (height * 0.5);
+    let centroid = points.iter().fold(Vec2::ZERO, |sum, p| sum + (*p - center)) / points.len() as f32;
+    points.iter().zip(points.iter().cycle().skip(1)).fold(1_f32, |scale, (&a, &b)| {
+        let normal = (b - a).rot90();
+        let reach = normal.dot(along).abs() + normal.dot(across).abs();
+        if reach == 0. {
+            return scale;
+        }
+        let inward = normal.dot(centroid + (center - a)).signum();
+        let distance = inward * normal.dot(center - a);
+        scale.min((distance / reach).max(0.))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn polygon_pad_label_is_limited_by_copper_at_the_anchor() {
+    let points = [egui::pos2(-2., -2.), egui::pos2(98., -2.), egui::pos2(-2., 98.)];
+    for points in [points, [points[2], points[1], points[0]]] {
+        let scale = polygon_label_scale(&points, Pos2::ZERO, Vec2::X, 200., 200.);
+        assert!((scale - 0.02).abs() < 1e-6);
     }
 }
 
@@ -314,6 +371,11 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
             let inset = 2. * radius.min(width.min(height) / 2.) * (1. - std::f32::consts::FRAC_1_SQRT_2);
             width -= inset;
             height -= inset;
+        }
+        PadContour::Polygon { ref points, .. } => {
+            let scale = polygon_label_scale(points, pad.center, axis, width, height);
+            width *= scale;
+            height *= scale;
         }
         PadContour::Rectangle => {}
     }
@@ -345,6 +407,9 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
     let canvas = Tokens::get().board_canvas;
     let label_ink = copper_label_ink(if opening { canvas } else { copper });
     let galley = crate::canvas_text::layout(p, text, FontId::monospace(size), label_ink, egui::Align::Center);
+    if matches!(pad.contour, PadContour::Polygon { .. }) && (galley.rect.width() > width - 2. || galley.rect.height() > height - 2.) {
+        return;
+    }
     let pos = pad.center - galley.rect.center().to_vec2();
     let text = egui::epaint::TextShape::new(pos, galley, label_ink).with_angle_and_anchor(angle, Align2::CENTER_CENTER);
     p.add(if opening { outlined_copper_label(text, canvas) } else { egui::Shape::Text(text) });
@@ -392,7 +457,7 @@ impl GraphicDrawing {
 /// Bounds include pads and fixed technical graphics. Legacy markers retain their
 /// generous selection affordance; physical dimensions are never inflated to match that affordance.
 pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center: Pos2) -> Rect {
-    if pads.iter().all(|p| p.copper.is_none()) && graphics.is_empty() {
+    if pads.iter().all(|p| p.copper.is_none() && p.drill_radius.is_none() && p.plated_slot.is_none()) && graphics.is_empty() {
         return marker_bounds(&pads.iter().map(|p| p.center).collect::<Vec<_>>(), center);
     }
     let mut bounds = Rect::from_pos(center);
@@ -402,6 +467,10 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
             for point in points {
                 bounds = bounds.union(Rect::from_pos(point));
             }
+        } else if let Some((ends, radius)) = pad.plated_slot {
+            bounds = bounds.union(Rect::from_two_pos(ends[0], ends[1]).expand(radius));
+        } else if let Some(radius) = pad.drill_radius {
+            bounds = bounds.union(Rect::from_pos(pad.center).expand(radius));
         }
     }
     for graphic in graphics.iter().filter(|graphic| !graphic.reference) {
@@ -453,6 +522,28 @@ pub struct SlotOpening {
     dimmed: bool,
 }
 
+/// Paint a polyline as a round aperture of diameter `width` sweeps it, as Gerber plots it.
+///
+/// Each adjacent pair is drawn as its own segment at exactly `width`, and a disc of half that
+/// width fills each vertex once. A multi-point egui stroke would miter its joins, leaving a
+/// corner outside the swept stroke. A closed path also joins its last vertex to the first. A
+/// one-point path draws just its disc, so dots such as those of `i` and `j` survive.
+pub fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
+    let stroke = Stroke::new(width, color);
+    for pair in points.windows(2) {
+        p.line_segment([pair[0], pair[1]], stroke);
+    }
+    if closed
+        && points.len() > 2
+        && let (Some(last), Some(first)) = (points.last(), points.first())
+    {
+        p.line_segment([*last, *first], stroke);
+    }
+    for point in points {
+        p.circle_filled(*point, width / 2., color);
+    }
+}
+
 /// Paint a deferred slot opening and its pad label exactly as its own footprint pass would have.
 pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
     land_opening(p, &context_painter(p, opening.dimmed), &opening.pad, opening.corners, opening.color);
@@ -488,15 +579,15 @@ pub fn footprint_in_bounds(
         };
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
         let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        let stroke = Stroke::new(graphic.stroke_width.unwrap_or(width), color);
-        context.add(if graphic.closed {
-            egui::Shape::closed_line(graphic.points.clone(), stroke)
-        } else {
-            egui::Shape::line(graphic.points.clone(), stroke)
-        });
-        if let Some(width) = graphic.stroke_width {
-            for point in &graphic.points {
-                context.circle_filled(*point, width / 2., color);
+        match graphic.stroke_width {
+            Some(width) => physical_stroke(&context, &graphic.points, graphic.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if graphic.closed {
+                    egui::Shape::closed_line(graphic.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(graphic.points.clone(), stroke)
+                });
             }
         }
     }
@@ -519,9 +610,11 @@ pub fn footprint_in_bounds(
                 _ => land_opening(p, &context, pad, points, color),
             }
         } else {
-            p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
-            p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
-            p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            if !plated_opening(p, &context, pad) {
+                p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
+                p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
+                p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            }
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), t.board_ink);
         }
     }
@@ -536,6 +629,14 @@ pub fn footprint_in_bounds(
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.
 fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2; 4], color: Color32) {
+    plated_opening(p, context, pad);
+    let mut label_painter = p.clone();
+    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
+    pad_label(&label_painter, pad, points, color);
+}
+
+/// Paint a physical plated opening even when its displayed layer omits copper.
+fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
     let t = Tokens::get();
     let hole_edge = Stroke::new(0.7, t.board_ink.gamma_multiply(0.5));
     if let Some((ends, radius)) = pad.plated_slot.filter(|(ends, _)| ends[0] != ends[1]) {
@@ -545,10 +646,10 @@ fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2;
     } else if let Some(radius) = pad.plated_slot.map(|(_, radius)| radius).or(pad.drill_radius) {
         p.circle_filled(pad.center, radius, t.board_canvas);
         context.circle_stroke(pad.center, radius, hole_edge);
+    } else {
+        return false;
     }
-    let mut label_painter = p.clone();
-    label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
-    pad_label(&label_painter, pad, points, color);
+    true
 }
 
 /// Explain an empty board once in the canvas; normal populated views need no instructional copy.
@@ -568,8 +669,9 @@ pub enum LayerColorAction {
     Cancel,
 }
 
-/// Use the existing modal surface and egui color picker for an opaque copper color draft.
+/// Use the shared modal surface and egui picker for an opaque PCB color draft.
 /// Hex edits stay pending until Apply; Cancel never changes any layer appearance.
+#[allow(clippy::too_many_arguments)]
 pub fn color_dialog(
     ctx: &egui::Context,
     title: &str,
@@ -578,38 +680,31 @@ pub fn color_dialog(
     rgb: &mut [u8; 3],
     hex: &mut String,
     error: Option<&str>,
+    scope: &str,
 ) -> LayerColorAction {
     let mut action = LayerColorAction::None;
     let closing = crate::shell::scrolling_dialog(ctx, "board_color", title, |ui| {
         ui.label(name);
-        let mut color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        let changed = ui
-            .scope(|ui| {
-                let t = Tokens::get();
-                ui.spacing_mut().slider_width =
-                    ui.available_width().min((ctx.content_rect().height() - t.control_height * 10.0 - t.space_8).max(t.control_height * 4.0));
-                egui::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque)
-            })
-            .inner;
-        if changed {
-            let [r, g, b, _] = color.to_array();
-            *rgb = [r, g, b];
+        let previous = *rgb;
+        ui.scope(|ui| crate::settings::color_picker(ui, rgb, scope));
+        if *rgb != previous {
+            let [r, g, b] = *rgb;
             *hex = format!("#{r:02X}{g:02X}{b:02X}");
         }
-        if crate::properties::text(ui, "Hex", hex).changed() {
+        if crate::properties::named_text(ui, "Hex", hex, format!("{scope}:hex")).changed() {
             action = LayerColorAction::HexChanged;
         }
         if let Some(error) = error {
             ui.label(crate::shell::error(error));
         }
         ui.horizontal(|ui| {
-            if crate::controls::button(ui, "Apply color").clicked() {
+            if crate::controls::named_button(ui, true, "Apply color", format!("{scope}:apply")).clicked() {
                 action = LayerColorAction::Apply;
             }
-            if crate::controls::button(ui, reset).clicked() {
+            if crate::controls::named_button(ui, true, reset, format!("{scope}:reset")).clicked() {
                 action = LayerColorAction::Reset;
             }
-            if crate::controls::button(ui, "Cancel").clicked() {
+            if crate::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
                 action = LayerColorAction::Cancel;
             }
         });
@@ -798,6 +893,9 @@ fn outlined_copper_label(text: egui::epaint::TextShape, halo: Color32) -> egui::
 mod net_label_tests;
 
 #[cfg(test)]
+mod stroke_tests;
+
+#[cfg(test)]
 mod slot_tests {
     use super::*;
 
@@ -822,7 +920,12 @@ mod slot_tests {
 /// Short diagonal strokes at the real polygon boundary distinguish zone intent from fill.
 /// Screen-space spacing stays stable while panning; viewport clipping never creates fake edges.
 pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
-    zone_hatch_segments(points, p.clip_rect(), |segment| {
+    zone_hatch_with_holes(p, points, &[], color);
+}
+
+/// Hatch the material between the exterior and any interior zone boundaries.
+pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
+    zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {
         p.line_segment(segment, Stroke::new(0.7, color.gamma_multiply(0.5)));
     });
 }
@@ -830,7 +933,13 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
 /// Scan globally phased 45-degree lines through the polygon, retaining only bounded end strokes.
 /// Pairing half-open edge intersections handles concavity and either winding. Work is bounded
 /// by the visible diagonal range and 512 scan lines, independently of offscreen polygon area.
-fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
+#[cfg(test)]
+fn zone_hatch_segments(points: &[Pos2], clip: Rect, emit: impl FnMut([Pos2; 2])) {
+    zone_hatch_segments_with_holes(points, &[], clip, emit);
+}
+
+/// Pair crossings of the exterior and interior paths in the same scan.
+fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
     const SPACING: f32 = 18.;
     const LENGTH: f32 = 18.;
     if points.len() < 3 {
@@ -846,7 +955,10 @@ fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 
     for index in 0..count {
         let diagonal = first + index as f32 * SPACING;
         intersections.clear();
-        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
+        let edges = std::iter::once(points)
+            .chain(holes.iter().map(Vec::as_slice))
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
+        for (a, b) in edges {
             let (start, end) = (a.x + a.y, b.x + b.y);
             if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
                 intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));

@@ -52,6 +52,8 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 layers: if k % 3 == 0 { layers.to_vec() } else { vec![layers[k % 2]] },
                 net: None,
                 plated_slot: None,
+                group: 0,
+                asymmetric_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
                 corner_radius_nm: 0,
@@ -125,6 +127,8 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             layers: vec![layers[0]],
             net: None,
             plated_slot: None,
+            group: 0,
+            asymmetric_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
             corner_radius_nm: 0,
@@ -686,6 +690,8 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
     assert_eq!(session.undo.len(), undo + 1);
     let edited = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(fits[&path].len() < edited[&path].len() && edited[&path].len() <= MAX_DOCUMENT_BYTES);
+    let reopened = decode_documents(&edited).unwrap();
+    assert_eq!(reopened.board_view(target).unwrap().teardrops(), &[intent]);
     session.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), fits);
 }

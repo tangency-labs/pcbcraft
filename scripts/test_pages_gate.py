@@ -1,4 +1,4 @@
-"""Check the full CI gates for Pages and nightly packages."""
+"""Check when Pages, Nightly and release drafts can publish."""
 import ast
 import os
 from pathlib import Path
@@ -11,11 +11,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+PAGES_RELEASE = WORKFLOW.with_name("pages-release.yml")
+WEB_BUILD = WORKFLOW.with_name("web-build.yml")
 
 
-def jobs():
+def jobs(workflow=WORKFLOW):
     """Read this workflow's top-level job blocks without adding a YAML dependency to CI."""
-    source = WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+    source = workflow.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
     starts = list(re.finditer(r"^  ([A-Za-z_][A-Za-z0-9_-]*):\s*$", source, re.MULTILINE))
     return {match[1]: source[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(source)]
             for index, match in enumerate(starts)}
@@ -27,7 +29,7 @@ def needs(block):
     return {item.strip() for item in match[1].split(",")} if match else set()
 
 
-def job_allowed(job, *, ancestor_results=(), cancelled=False, **changes):
+def job_allowed(job, *, workflow=WORKFLOW, ancestor_results=(), cancelled=False, **changes):
     """Evaluate a job guard, including Actions' implicit ancestor success check.
 
     This bounded evaluator supports the workflow's boolean/comparison grammar and
@@ -38,8 +40,9 @@ def job_allowed(job, *, ancestor_results=(), cancelled=False, **changes):
               "needs.web.result": "success",
               "needs.nightly-packages.result": "success",
               "github.ref": "refs/heads/main", "github.event_name": "push",
-              "github.event.repository.private": False, **changes}
-    block = jobs()[job]
+              "github.event.repository.private": False, "github.event.release.draft": False,
+              "github.event.release.prerelease": False, **changes}
+    block = jobs(workflow)[job]
     ancestor_results = (*ancestor_results, *(values[f"needs.{name}.result"] for name in needs(block)))
     match = re.search(r"^    if: \$\{\{ (.*?) \}\}$", block, re.MULTILINE)
     expression = match[1] if match else "True"
@@ -59,12 +62,13 @@ def job_allowed(job, *, ancestor_results=(), cancelled=False, **changes):
                ast.Compare, ast.Eq, ast.NotEq, ast.Constant)
     if any(not isinstance(node, allowed) for node in ast.walk(tree)):
         raise ValueError("Unsupported Pages guard expression")
-    return eval(compile(tree, str(WORKFLOW), "eval"), {"__builtins__": {}}, {})
+    return eval(compile(tree, str(workflow), "eval"), {"__builtins__": {}}, {})
 
 
-def deploy_allowed(**changes):
-    """Evaluate the deployment guard for the public-main publication policy cases."""
-    return job_allowed("pages-deploy", **changes)
+def shell_step(block, name):
+    """Extract the actual bash body from a workflow step."""
+    step = block.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
 
 
 class PagesGateTests(unittest.TestCase):
@@ -72,98 +76,149 @@ class PagesGateTests(unittest.TestCase):
 
     def test_all_validation_jobs_feed_the_gate_without_a_deployment_cycle(self):
         graph = jobs()
-        validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "pages-deploy"}
+        validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "prepare-release"}
         self.assertEqual(needs(graph["checks"]), validation)
-        self.assertEqual(needs(graph["nightly-packages"]), {"changes", "checks"})
-        self.assertEqual(needs(graph["nightly-release"]), {"nightly-packages"})
-        self.assertEqual(needs(graph["pages-deploy"]), {"changes", "checks", "web"})
+        self.assertEqual(needs(graph["nightly-packages"]), {"changes"})
+        self.assertEqual(needs(graph["nightly-release"]), {"checks", "nightly-packages"})
+        self.assertEqual(needs(jobs(PAGES_RELEASE)["pages-deploy"]), {"web"})
+        self.assertEqual(needs(graph["prepare-release"]), {"changes", "checks"})
 
-    def test_intentional_upstream_skip_does_not_suppress_qualified_pages_deploy(self):
-        # Full main CI skips quick-compile, then the aggregate checks job succeeds.
-        self.assertTrue(deploy_allowed(ancestor_results=("success", "skipped", "success")))
-
-    def test_failed_or_unfinished_dependencies_and_cancellation_cannot_publish(self):
-        for dependency in ("checks", "web"):
-            for result in ("failure", "cancelled", "skipped", "in_progress", "", None):
-                with self.subTest(dependency=dependency, result=result):
-                    self.assertFalse(deploy_allowed(ancestor_results=("skipped",),
-                                                    **{f"needs.{dependency}.result": result}))
-        self.assertFalse(deploy_allowed(cancelled=True))
-
-    def test_only_successful_full_main_pushes_and_manual_runs_can_publish(self):
-        self.assertTrue(deploy_allowed())
-        self.assertTrue(deploy_allowed(**{"github.event_name": "workflow_dispatch"}))
-        for mode in ("docs", "quick", "approved", "carry", "draft", "", None):
-            with self.subTest(mode=mode):
-                self.assertFalse(deploy_allowed(**{"needs.changes.outputs.mode": mode}))
-        for event in ("pull_request", "pull_request_target", "schedule", "merge_group", "workflow_run"):
-            self.assertFalse(deploy_allowed(**{"github.event_name": event}))
-        self.assertFalse(deploy_allowed(**{"github.ref": "refs/heads/topic"}))
-        self.assertFalse(deploy_allowed(**{"github.event.repository.private": True}))
-
-    def test_build_uses_tested_commit_and_no_independent_workflow_can_deploy(self):
-        web = jobs()["web"]
-        self.assertIn("ref: ${{ github.sha }}", web)
-        self.assertIn("actions/upload-pages-artifact@", web)
-        self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count("trunk build --release --locked"), 1)
-        self.assertFalse((WORKFLOW.parent / "pages.yml").exists())
-        for workflow in WORKFLOW.parent.glob("*.yml"):
-            if workflow != WORKFLOW:
-                self.assertNotIn("actions/deploy-pages@", workflow.read_text(encoding="utf-8"))
-
-    def test_nightlies_require_full_main_ci(self):
-        for event in ("push", "schedule", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertTrue(job_allowed("nightly-packages", ancestor_results=("skipped",),
-                                            **{"github.event_name": event}))
+    def test_release_drafts_require_full_release_branch_ci(self):
+        release = {"github.ref": "refs/heads/release"}
+        for event in ("push", "workflow_dispatch"):
+            self.assertTrue(job_allowed("prepare-release", **{**release, "github.event_name": event}))
         for changes in (
-            {"github.ref": "refs/heads/topic"},
+            {"github.ref": "refs/heads/main"},
             {"github.event_name": "pull_request"},
-            {"github.event_name": "merge_group"},
+            {"github.event_name": "schedule"},
             {"needs.changes.outputs.mode": "docs"},
             {"needs.checks.result": "failure"},
             {"needs.checks.result": "skipped"},
             {"cancelled": True},
         ):
+            self.assertFalse(job_allowed("prepare-release", **{**release, **changes}))
+
+    def test_pages_workflow_runs_only_for_published_stable_public_releases(self):
+        source = PAGES_RELEASE.read_text(encoding="utf-8")
+        triggers = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0].strip()
+        self.assertEqual(triggers, "release:\n    types: [published]")
+        self.assertTrue(job_allowed("web", workflow=PAGES_RELEASE))
+        for flag in ("github.event.release.draft", "github.event.release.prerelease", "github.event.repository.private"):
+            with self.subTest(flag=flag):
+                self.assertFalse(job_allowed("web", workflow=PAGES_RELEASE, **{flag: True}))
+
+    def test_failed_or_skipped_web_build_cannot_publish(self):
+        self.assertTrue(job_allowed("pages-deploy", workflow=PAGES_RELEASE))
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertFalse(job_allowed("pages-deploy", workflow=PAGES_RELEASE, **{"needs.web.result": result}))
+        self.assertFalse(job_allowed("pages-deploy", workflow=PAGES_RELEASE, cancelled=True))
+
+    def test_pages_deploy_keeps_pending_jobs_when_builds_finish_out_of_order(self):
+        deploy = jobs(PAGES_RELEASE)["pages-deploy"]
+        concurrency = re.search(r"^    concurrency:\n((?:^      .+\n)+)", deploy, re.MULTILINE)
+        self.assertIsNotNone(concurrency)
+        self.assertCountEqual(concurrency[1].splitlines(), [
+            "      group: pages",
+            "      cancel-in-progress: false",
+            "      queue: max",
+        ])
+
+    def test_ci_and_pages_share_one_web_build_and_only_releases_upload(self):
+        ci_web = jobs()["web"]
+        release_web = jobs(PAGES_RELEASE)["web"]
+        for web in (ci_web, release_web):
+            self.assertIn("uses: ./.github/workflows/web-build.yml", web)
+        self.assertNotIn("stage-pages:", ci_web)
+        self.assertIn("stage-pages: true", release_web)
+        build = jobs(WEB_BUILD)["build"]
+        self.assertIn("stage-pages:\n        type: boolean\n        default: false", WEB_BUILD.read_text(encoding="utf-8"))
+        self.assertIn("ref: ${{ github.sha }}", build)
+        self.assertIn("if: inputs.stage-pages\n        uses: actions/upload-pages-artifact@", build)
+        sources = {path: path.read_text(encoding="utf-8") for path in WORKFLOW.parent.glob("*.yml")}
+        self.assertEqual(sum(source.count("trunk build --release --locked") for source in sources.values()), 1)
+        self.assertEqual({path for path, source in sources.items() if "actions/deploy-pages@" in source}, {PAGES_RELEASE})
+
+    def test_nightly_packages_start_during_full_main_ci(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertTrue(job_allowed("nightly-packages", **{
+                    "github.event_name": event, "needs.checks.result": "in_progress",
+                }))
+        for changes in (
+            {"github.ref": "refs/heads/topic"},
+            {"github.event_name": "pull_request"},
+            {"github.event_name": "merge_group"},
+            {"needs.changes.outputs.mode": "docs"},
+            {"needs.changes.result": "failure"},
+            {"needs.changes.result": "skipped"},
+            {"cancelled": True},
+        ):
             with self.subTest(changes=changes):
                 self.assertFalse(job_allowed("nightly-packages", **changes))
 
-    def test_nightly_release_requires_successful_packaging(self):
+    def test_nightly_release_requires_successful_checks_and_packaging(self):
         self.assertTrue(job_allowed("nightly-release", ancestor_results=("skipped",)))
-        for result in ("failure", "cancelled", "skipped"):
-            with self.subTest(result=result):
-                self.assertFalse(job_allowed("nightly-release", **{"needs.nightly-packages.result": result}))
+        for dependency in ("checks", "nightly-packages"):
+            for result in ("failure", "cancelled", "skipped", "in_progress", "", None):
+                with self.subTest(dependency=dependency, result=result):
+                    self.assertFalse(job_allowed("nightly-release", **{f"needs.{dependency}.result": result}))
         self.assertFalse(job_allowed("nightly-release", cancelled=True))
 
-    def revision_check(self, current, exit_code=0):
-        """Run the real final-revision shell check against a local API stub, never GitHub."""
-        deploy = jobs()["pages-deploy"]
-        script = textwrap.dedent(deploy.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
+    def revision_check(self, *, latest="42\tv0.1.1", tagged="a" * 40, failed=""):
+        """Exercise the final release check with a local stand-in for GitHub."""
+        script = shell_step(jobs(PAGES_RELEASE)["pages-deploy"], "Check current stable release and tagged revision")
         with tempfile.TemporaryDirectory(prefix="pcbcraft-pages-gate-") as temporary:
             directory = Path(temporary)
             stub = directory / "gh"
-            stub.write_text(f"#!/bin/sh\nprintf '%s\\n' '{current}'\nexit {exit_code}\n", encoding="utf-8")
+            stub.write_text(textwrap.dedent("""\
+                #!/bin/sh
+                case "$2" in
+                    */releases/latest) kind=latest; value=$TEST_LATEST ;;
+                    */commits/refs/tags/v0.1.1) kind=tag; value=$TEST_TAGGED ;;
+                    *) exit 2 ;;
+                esac
+                test "$kind" != "$TEST_FAILED" || exit 1
+                printf '%s\\n' "$value"
+                """), encoding="utf-8")
             stub.chmod(0o700)
             output = directory / "outputs"
             environment = {**os.environ, "PATH": str(directory) + os.pathsep + os.defpath,
                            "GITHUB_REPOSITORY": "example/pcbcraft", "GITHUB_OUTPUT": str(output),
-                           "PAGES_DEPLOY_SHA": "a" * 40}
+                           "GITHUB_SHA": "a" * 40, "PAGES_RELEASE_ID": "42", "PAGES_RELEASE_TAG": "v0.1.1",
+                           "TEST_LATEST": latest, "TEST_TAGGED": tagged, "TEST_FAILED": failed}
             result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
                                     env=environment, capture_output=True, text=True)
             return result, output.read_text(encoding="utf-8") if output.exists() else ""
 
     @unittest.skipIf(os.name == "nt", "the deployment check runs on Ubuntu's bash")
-    def test_superseded_commits_skip_and_api_failures_cannot_publish(self):
-        result, output = self.revision_check("a" * 40)
+    def test_superseded_releases_skip_and_moved_tags_or_api_failures_cannot_publish(self):
+        result, output = self.revision_check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, "current=true\n")
-        result, output = self.revision_check("b" * 40)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, "current=false\n")
-        result, output = self.revision_check("a" * 40, exit_code=1)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("current=true", output)
-        self.assertIn("if: steps.revision.outputs.current == 'true'", jobs()["pages-deploy"])
+        for latest in ("43\tv0.1.2", "42\tv0.1.2"):
+            result, output = self.revision_check(latest=latest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output, "")
+        for options in ({"tagged": "b" * 40}, {"failed": "latest"}, {"failed": "tag"}):
+            result, output = self.revision_check(**options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output, "")
+        deploy = jobs(PAGES_RELEASE)["pages-deploy"]
+        self.assertIn("if: steps.revision.outputs.current == 'true'\n        uses: actions/deploy-pages@", deploy)
+
+    @unittest.skipIf(os.name == "nt", "the release tag check runs on Ubuntu's bash")
+    def test_web_build_qualifies_the_exact_stable_workspace_version(self):
+        script = shell_step(jobs(WEB_BUILD)["build"], "Verify the release tag matches the workspace version")
+        with tempfile.TemporaryDirectory(prefix="pcbcraft-pages-version-") as temporary:
+            manifest = Path(temporary) / "Cargo.toml"
+            manifest.write_text('[workspace.package]\nversion = "0.1.1"\n\n[package]\nversion = "0.2.0"\n', encoding="utf-8")
+            for tag, allowed in (("v0.1.1", True), ("v0.2.0", False), ("nightly", False), ("v0.1.1-rc.1", False)):
+                with self.subTest(tag=tag):
+                    result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                            cwd=temporary, env={**os.environ, "PAGES_RELEASE_TAG": tag},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
 
 if __name__ == "__main__":

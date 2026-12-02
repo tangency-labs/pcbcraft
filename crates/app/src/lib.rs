@@ -7,6 +7,7 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
+mod annotation_review;
 mod app_workspace;
 mod arrangements;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +26,7 @@ mod board_nudge;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
+mod board_properties;
 mod board_reference;
 mod board_rules;
 mod board_setup;
@@ -48,6 +50,8 @@ mod home;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod kicad_import_ui;
 mod library_editors;
 mod library_preview;
 mod library_workspace;
@@ -58,9 +62,12 @@ mod native_part_properties;
 mod native_sources;
 mod net_appearance;
 mod net_class_editor;
+mod net_highlight;
 mod net_inspector;
 mod net_labels;
 mod no_connect;
+mod output_setup;
+mod pad_properties;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -82,10 +89,12 @@ mod selection_filters;
 mod sheet_editing;
 mod sheet_parameters;
 mod sheet_split;
+mod sheet_text;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
 mod unsaved;
 mod window_commands;
+mod wire_cleanup;
 mod workspace_panels;
 
 use editor_view::{EditorView, ViewId, ViewInput, Workspace};
@@ -114,6 +123,7 @@ pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAr
 use project_files::SaveFormat;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
 const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
@@ -140,6 +150,7 @@ const ADD_POWER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::
 const ADD_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::A);
 const ADD_SHEET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
 const ADD_HIERARCHICAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::H);
+const ADD_TEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::T);
 const POUR_COPPER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::B);
 const REMOVE_POURS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const PLACE_VIA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X);
@@ -150,6 +161,9 @@ const MIRROR_VERTICAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE,
 /// KiCad's keys for the next and previous grid: N for finer, Shift+N for coarser.
 const FINER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::N);
 const COARSER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::N);
+const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Plus);
+const ZOOM_IN_UNSHIFTED: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Equals);
+const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Minus);
 const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::E);
 const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 /// KiCad's key for switching the display units.
@@ -244,6 +258,8 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    #[cfg(not(target_arch = "wasm32"))]
+    KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     AddLibrary(Option<String>),
@@ -267,11 +283,16 @@ enum Dialog {
     Sheet(sheet_editing::Edit),
     Hierarchy(hierarchy::Edit),
     SplitSheet(Box<sheet_split::Edit>),
+    /// A captured before/after review of rerouting the selected schematic wires.
+    WireCleanup(Box<wire_cleanup::Edit>),
     NetLabel(Box<net_labels::Edit>),
+    Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// Reviews the engine's annotation proposal and applies only that reviewed token.
+    Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
     #[cfg(not(target_arch = "wasm32"))]
     BrowseRenderBoard(render_workspace::Browse),
@@ -282,6 +303,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
+    OutputSetup(Box<output_setup::Draft>),
+    BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
@@ -294,6 +317,7 @@ enum Dialog {
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
+    LibraryPinList(Box<library_editors::pin_list::Draft>),
     LibraryPublish(library_editors::publishing::Draft),
     PartReference(Box<part_documents::picker::State>),
     NewLibrary(library_editors::publishing::NewLibrary),
@@ -331,6 +355,8 @@ pub struct PcbApp {
     automation: ui_automation::Automation,
     clipboard_request: Option<(ViewInput, bool)>,
     library_sources: native_sources::Sources,
+    #[cfg(not(target_arch = "wasm32"))]
+    library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
     #[cfg(not(target_arch = "wasm32"))]
@@ -602,6 +628,17 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
+            && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
+        {
+            let address = pad.pad.inspect();
+            (address["footprint"] == params["footprint"]
+                && address["pad"] == params["pad"]
+                && (params["board"].is_null() || address["board"] == params["board"]))
+                .then_some((self.views.active.id(), *source))
+        } else {
+            None
+        };
         let result = if let Some(state) = nudge {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params)
         } else {
@@ -616,6 +653,11 @@ impl PcbApp {
             self.restore_local_history();
         }
         self.views.sync(&self.session);
+        if self.message.is_none()
+            && let Some((view, pad)) = selected_pad
+        {
+            let _ = self.select_inspection(view, vec![pad], "replace");
+        }
     }
 
     /// Start a symbol preview at the current project revision.
@@ -781,7 +823,7 @@ impl PcbApp {
     fn command_row(&self, ui: &mut Ui, id: &str, suffix: &str, shortcut: &str, icon: MenuIcon) -> bool {
         let title = command(id).map_or(id, |c| c.title);
         let label = format!("{title}{suffix}");
-        MenuItem::new(&label).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
+        MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
     }
 
     /// Show the File commands and route them through the existing project dialogs and file jobs.
@@ -795,27 +837,32 @@ impl PcbApp {
         }
         let file_ready = !self.files.busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
-        if MenuItem::new("Open…").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
+        if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
+            self.request_kicad_import(ui.ctx());
         }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
         if IN_BROWSER {
-            if MenuItem::new("Download Project…").icon(MenuIcon::Download).enabled(can_save).show(ui) {
+            if MenuItem::new("Download Project…").named("file:download").icon(MenuIcon::Download).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
         } else {
             let save_shortcut = ui.ctx().format_shortcut(&COMMAND_S);
-            if MenuItem::new("Save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save").named("file:save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
             let save_as_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
-            if MenuItem::new("Save As…").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save As…").named("file:save_as").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
                 self.dialog = Dialog::SaveEncoding;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if MenuItem::new("Archive Project Folder…")
+                .named("file:archive_folder")
                 .icon(MenuIcon::Save)
                 .enabled(can_save && self.files.archive_source(&self.session).is_some())
                 .show(ui)
@@ -825,7 +872,7 @@ impl PcbApp {
         }
 
         menu::separator(ui);
-        if MenuItem::new("Close Project").enabled(self.can_close_document()).show(ui) {
+        if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
             self.message = self.request_close_document(ui.ctx()).err();
         }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
@@ -842,15 +889,15 @@ impl PcbApp {
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.
         menu::separator(ui);
         let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
-        if MenuItem::new("Preferences…").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
+        if MenuItem::new("Preferences…").named("file:preferences").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
             self.open_preferences();
         }
-        if MenuItem::new("Keyboard Shortcuts…").icon(MenuIcon::Keyboard).show(ui) {
+        if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
         }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
-            if MenuItem::new("Quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
+            if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
             }
         }
@@ -915,7 +962,8 @@ impl PcbApp {
     /// Run a wire menu row through the shared commands at the revision the menu opened on, so an
     /// edit made meanwhile (by an agent, say) makes it fail visibly instead of hitting the wrong
     /// leg. A successful edit clears the selection, whose wire may no longer exist. Select Wire
-    /// only widens the local selection and is ignored if its captured revision is stale.
+    /// only widens the local selection and Clean Up only opens its review; both are ignored
+    /// if their captured revision is stale.
     fn edit_wire(&mut self, action: schematic_canvas::WireAction, leg: &schematic_canvas::LegTarget) {
         use schematic_canvas::WireAction;
         let (command, at) = match action {
@@ -923,6 +971,12 @@ impl PcbApp {
                 self.run(pcbcraft_engine::HEAL_WIRES, &json!({"items":Selection::one_wire(leg.wire.clone()),"expected_revision":leg.revision}));
                 if self.message.is_none() {
                     self.select(Selection::default());
+                }
+                return;
+            }
+            WireAction::CleanUp => {
+                if leg.revision == self.session.revision() {
+                    self.begin_wire_cleanup_with_items(Selection::one_wire(leg.wire.clone()));
                 }
                 return;
             }
@@ -1011,7 +1065,7 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
-        if self.views.active.schematic.selection.len() > 1 {
+        if self.views.active.schematic.selection.len() > 1 || self.views.active.schematic.selection.single_text().is_some() {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
@@ -1373,16 +1427,21 @@ impl PcbApp {
             self.message = Some(error);
         }
         workspace::ribbon_separator(ui);
-        let navigate = [RibbonTool {
-            icon: ToolIcon::Fit,
-            label: "Fit",
-            description: if schematic { "Fit schematic" } else { "Fit board" },
-            shortcut: "",
-            enabled: has_project,
-            active: false,
-            menu_check: None,
-        }];
-        let mut navigate = navigate.to_vec();
+        // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
+        let active = &self.views.active;
+        let canvas = has_project && !active.auxiliary();
+        let selected = canvas && active.any_selected();
+        let tool =
+            |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
+        let mut navigate = vec![
+            tool(ToolIcon::Fit, "Fit", if schematic { "Fit schematic" } else { "Fit board" }, "", has_project),
+            tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected),
+        ];
+        // The zoom steps live in the group's menu, so the ribbon keeps its width in narrow windows.
+        let steps = [
+            tool(ToolIcon::ZoomIn, "Zoom in", "Zoom in", if schematic { "+" } else { "" }, canvas),
+            tool(ToolIcon::ZoomOut, "Zoom out", "Zoom out", if schematic { "-" } else { "" }, canvas),
+        ];
         if !schematic {
             navigate.push(RibbonTool {
                 icon: ToolIcon::FlipView,
@@ -1394,12 +1453,15 @@ impl PcbApp {
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             });
         }
-        match workspace::ribbon_group(ui, "Navigate", &navigate) {
+        let shown = navigate.len();
+        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &steps) {
             Some(0) => self.fit_view(self.views.active.id()),
-            Some(1) => {
+            Some(1) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
+            Some(2) if !schematic => {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
             }
+            Some(step) if step >= shown => self.views.active.camera.zoom_step(if step == shown { 1 } else { -1 }),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -1611,6 +1673,9 @@ impl PcbApp {
             ui,
             |ui| {
                 ui.label(dim(name));
+                if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
+                    ui.label(dim(probe.status()));
+                }
                 if !self.home
                     && self.views.active.workspace == Workspace::Board
                     && self.views.active.board.target.is_some()
@@ -1627,9 +1692,6 @@ impl PcbApp {
                 } else if self.views.active.workspace == Workspace::Board {
                     let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
                     ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
-                    if let Some(net) = &self.views.active.board.highlight_net {
-                        ui.label(dim(format!("Net {net} highlighted · ` over empty space clears")));
-                    }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
@@ -1674,6 +1736,7 @@ impl PcbApp {
                             dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
                         }
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
+                        Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
@@ -1744,8 +1807,7 @@ impl PcbApp {
             self.set_view_snap(id, snap);
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
-            self.cancel_copper_pour(target);
-            self.repaint_editors(ui.ctx());
+            self.cancel_copper_pour(ui.ctx(), target);
         }
         self.preferences.units = unit;
     }
@@ -1892,11 +1954,13 @@ impl PcbApp {
                             return None;
                         }
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
+                        let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
                         let click = schematic_canvas::show(
                             ui,
                             project,
                             self.session.revision(),
+                            self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
                             self.views.active.schematic.tool.clone(),
@@ -1905,6 +1969,7 @@ impl PcbApp {
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
                             &highlight,
+                            net.as_deref(),
                             &self.views.active.inspection,
                             self.views.active.filters,
                             input_enabled,
@@ -1959,6 +2024,12 @@ impl PcbApp {
             return;
         }
         match (self.views.active.schematic.tool.clone(), click) {
+            (None, Click::ProbeNet(endpoint)) => {
+                self.message = self
+                    .views
+                    .set_net_probe(source.view(), &self.session, endpoint.map(net_highlight::Source::Schematic), self.preferences.selection_follow)
+                    .err();
+            }
             (None, Click::InspectPin(pin, modifiers)) => self.inspect_pin(pin, modifiers),
             (None, Click::SelectWithInspection(items)) => {
                 let inspection = self.views.active.inspection.clone();
@@ -2004,6 +2075,13 @@ impl PcbApp {
                     Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
+            (Some(Tool::Text { .. }), Click::TextCommit(text)) => self.commit_text(source, text),
+            (Some(Tool::Text { .. }), Click::TextCancel) => self.views.active.schematic.tool = None,
+            (Some(Tool::Text { mut text, revision }), Click::TextRotate) => {
+                text.rotation = (text.rotation + 90) % 360;
+                self.views.active.schematic.tool = Some(Tool::Text { text, revision });
+            }
+            (None, Click::TextAction(text, action)) => self.text_action(source, text, action),
             (None, Click::SelectHierarchy(kind, id)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((kind, id));
@@ -2191,6 +2269,7 @@ impl PcbApp {
             ToolAction::SelectAll => self.select_all_schematic(),
             ToolAction::UnselectAll => self.select(Selection::default()),
             ToolAction::Fit => self.views.active.camera.request_fit(),
+            ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(ctx, self.views.active.id()).err(),
             ToolAction::Grid(spacing) => self.set_view_grid(self.views.active.id(), spacing),
             ToolAction::Repeat(repeat) => self.parts.set_repeat(repeat),
             ToolAction::FlipWire => {
@@ -2218,6 +2297,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|wire| wire.id()).collect(),
             net_labels: project.net_labels().iter().map(|label| label.object_id()).collect(),
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
+            texts: project.texts().iter().map(|text| text.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
@@ -2308,7 +2388,33 @@ impl PcbApp {
         if self.views.active.schematic.clipboard.active() || self.views.active.board.clipboard.active() {
             return;
         }
+        // An idle Escape dismisses the shared probe before touching local edit selection.
+        let idle = match self.views.active.workspace {
+            Workspace::Schematic => self.views.active.schematic.tool.is_none(),
+            Workspace::Board => !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending(),
+        };
+        if idle
+            && !self.home
+            && !assistant_keys
+            && !self.views.active.auxiliary()
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.net_probe_current(&self.session)
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.views.clear_net_probe();
+            self.repaint_editors(ctx);
+            return;
+        }
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        // + and - step the sheet zoom; on a board they already change the active layer, as in
+        // KiCad. = is the unshifted + key on many keyboards.
+        let sheet = self.views.active.workspace == Workspace::Schematic && !self.views.active.auxiliary();
+        if !self.home && !assistant_keys && sheet && !egui::Popup::is_any_open(ctx) {
+            let steps = i32::from(pressed(&ZOOM_IN) || pressed(&ZOOM_IN_UNSHIFTED)) - i32::from(pressed(&ZOOM_OUT));
+            if steps != 0 {
+                self.views.active.camera.zoom_step(steps);
+            }
+        }
         if self.home {
             if !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.home = false;
@@ -2360,9 +2466,9 @@ impl PcbApp {
             }
             if !self.views.active.board.editing_footprint() {
                 if pressed(&REMOVE_POURS) {
-                    self.unfill_zones();
+                    self.unfill_zones(ctx);
                 } else if pressed(&POUR_COPPER) {
-                    self.refill_zones();
+                    self.refill_zones(ctx);
                 }
             }
             if pressed(&PLACE_VIA) {
@@ -2426,11 +2532,16 @@ impl PcbApp {
             if pressed(&ADD_HIERARCHICAL_LABEL) {
                 self.begin_hierarchy(hierarchy::Kind::Label);
             }
+            if pressed(&ADD_TEXT) {
+                self.begin_text();
+                return;
+            }
             if pressed(&ADD_SHEET) {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
             }
             self.consume_inspection_edit_keys(ctx);
-            let selected_net_label = self.views.active.schematic.selection.single_net_label().is_some();
+            let selected_net_label =
+                self.views.active.schematic.selection.single_net_label().is_some() || self.views.active.schematic.selection.single_text().is_some();
             let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
             let hierarchy_hovered = self.views.active.schematic.selection.len() <= 1
                 && ctx.input(|i| [Key::E, Key::Delete, Key::Backspace, Key::R, Key::M, Key::X, Key::Y].into_iter().any(|key| i.key_pressed(key)))
@@ -2440,6 +2551,7 @@ impl PcbApp {
                         || ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pointer| {
                             hierarchy::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                                 || net_labels::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
+                                || sheet_text::hovered(&project, &self.views.active.camera, ctx, pointer, self.views.active.filters)
                         })
                 });
             // Ctrl temporarily bypasses the wire grid without disabling tool controls.
@@ -2477,7 +2589,7 @@ impl PcbApp {
             if self.views.active.schematic.tool.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
                 self.views.active.schematic.datasheet_requested = true;
             }
-            if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. }))
+            if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. } | Tool::Text { .. }))
                 && (!hierarchy_hovered
                     || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
                 && pressed(&ROTATE)
@@ -2566,6 +2678,8 @@ impl PcbApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
@@ -2625,32 +2739,38 @@ impl PcbApp {
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
+            Dialog::LibraryPinList(draft) => self.library_pin_list_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
+            Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
+            Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
+            Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
             Dialog::OpenLocation => {
                 let mut selected = None;
                 let mut cancel = false;
                 let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
                     ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::button(ui, "Project file or archive…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
                             selected = Some(false);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
                             selected = Some(true);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
                     });
                 });
                 if let Some(folder) = selected {
@@ -2665,13 +2785,13 @@ impl PcbApp {
                 let title = if IN_BROWSER { "Download Project" } else { "Save Project As" };
                 let closing = shell::dialog(ctx, "save_encoding", title, |ui| {
                     ui.vertical(|ui| {
-                        if !IN_BROWSER && pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if !IN_BROWSER && pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:save_as:folder").clicked() {
                             selected = Some(SaveFormat::Folder);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Packed project (.pc)…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Packed project (.pc)…", "file:save_as:archive").clicked() {
                             selected = Some(SaveFormat::Archive);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:save_as:cancel").clicked();
                     });
                 });
                 if let Some(encoding) = selected {
@@ -2688,10 +2808,16 @@ impl PcbApp {
                     let closing = shell::dialog(ctx, "archive_folder", "Archive Project Folder", |ui| {
                         ui.label("Save the current edits to a compressed .pc and switch to that archive.");
                         ui.label(source.display().to_string());
-                        pcbcraft_chrome::controls::checkbox(ui, &mut trash_source, "Move original folder to Trash");
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut trash_source,
+                            "Move original folder to Trash",
+                            "file:archive_folder:trash",
+                        );
                         ui.horizontal(|ui| {
-                            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
-                            archive = pcbcraft_chrome::controls::button(ui, "Choose archive location…").clicked();
+                            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:archive_folder:cancel").clicked();
+                            archive =
+                                pcbcraft_chrome::controls::named_button(ui, true, "Choose archive location…", "file:archive_folder:choose").clicked();
                         });
                     });
                     if archive {
@@ -2746,6 +2872,9 @@ impl PcbApp {
                 let mut reporting = false;
                 let closing = shell::dialog(ctx, "about_dialog", "About PCBCraft", |ui| {
                     ui.label(format!("PCBCraft {}", display_version()));
+                    if let Some(revision) = BUILD_SHA {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Commit {revision}")).monospace()).wrap().selectable(true));
+                    }
                     ui.label("Electronics design for people and AI agents working together on the same board.");
                     ui.label(dim("MIT OR Apache-2.0. Third-party notices are in ATTRIBUTION.md."));
                     workspace::ribbon_licenses(ui);
@@ -2896,7 +3025,7 @@ impl PcbApp {
                 project_files::Update::Opened => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
-                        view.camera.request_fit();
+                        view.fit_opened_project();
                     }
                     self.home = false;
                     // A report draft is discarded only by its own Close or Escape; its generated
@@ -2911,7 +3040,15 @@ impl PcbApp {
                     self.file_notice = Some(self.files.open_notice());
                 }
                 project_files::Update::Message(text) => self.file_notice = Some(text),
-                project_files::Update::Error(error) => self.message = Some(error),
+                #[cfg(not(target_arch = "wasm32"))]
+                project_files::Update::Imported(report) => self.finish_kicad_import(report),
+                project_files::Update::Error(error) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
+                        self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
+                    }
+                    self.message = Some(error);
+                }
             }
             self.repaint_editors(ctx);
         }
@@ -2956,6 +3093,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
@@ -3095,6 +3233,10 @@ impl PcbApp {
         let dialog_host = self
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
+            .or_else(|| match &self.dialog {
+                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                _ => None,
+            })
             .or_else(|| self.copper_pour_host())
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
@@ -3154,6 +3296,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("Schematic", "Place global label", key(&ADD_GLOBAL_LABEL)));
     list.push(("Schematic", "Place power/ground", key(&ADD_POWER)));
     list.push(("Schematic", "Place hierarchical label", key(&ADD_HIERARCHICAL_LABEL)));
+    list.push(("Schematic", "Place text", key(&ADD_TEXT)));
     list.push(("Schematic", "Draw wire", key(&ADD_WIRE)));
     list.push(("Schematic", "Mark pin or wire end no connect", "Q".to_owned()));
     list.push(("Schematic", "Disconnect and move symbol", "M".to_owned()));
@@ -3213,6 +3356,8 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     };
     let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
     list.push(("View", "Zoom", zoom_keys));
+    list.push(("Schematic", "Zoom in", "+".to_owned()));
+    list.push(("Schematic", "Zoom out", "-".to_owned()));
     if !pan_keys.is_empty() {
         list.push(("View", "Pan", pan_keys.join(" or ")));
     }

@@ -3,6 +3,16 @@ use crate::schematic::{Point, TextAlign};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
+#[cfg(test)]
+thread_local! {
+    static PADSTACK_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_padstack_scan_visits() -> usize {
+    PADSTACK_SCAN_VISITS.replace(0)
+}
+
 /// Stable identity of an immutable library item revision; paths and labels are only locators.
 pub(crate) type Key = (String, String, u32);
 pub(crate) const MAX_OFFSET_NM: i64 = 100_000_000;
@@ -17,6 +27,15 @@ const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 pub(crate) const MIXED_HOLES_FORMAT: &str = "pcbcraft-footprint/6";
 /// Native format for all newly authored footprints: format 6 plus an optional orientation statement.
 pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/7";
+/// Format for definitions with at least one distinct opposite-side copper land.
+pub(crate) const PADSTACK_FORMAT: &str = "pcbcraft-footprint/8";
+/// General per-layer copper lands and independent process apertures.
+pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
+/// Format for definitions with polygonal copper lands.
+pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
+/// Every native footprint format this build reads, oldest first.
+pub(crate) const FORMATS: [&str; 8] =
+    [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, CURRENT_FORMAT, PADSTACK_FORMAT, LAYER_PADSTACK_FORMAT, POLYGON_PAD_FORMAT];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "resistor-0402",
@@ -80,6 +99,12 @@ pub struct RectPad {
     /// Finished plated obround hole, anchored at the pad centre and independent of the land.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_slot")]
     pub plated_slot: Option<super::slot::PlatedSlot>,
+    /// Concentric land on the side opposite mounting, for a circular plated hole.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::padstack::present_land")]
+    pub opposite_copper: Option<super::padstack::LandGeometry>,
+    /// Optional per-layer copper and process aperture overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub pad_stack: Option<Box<super::padstack::PadStack>>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -93,13 +118,57 @@ fn zero(value: &i64) -> bool {
 }
 
 /// Shapes supported by this schema. Unsupported kinds fail instead of becoming marker geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PadShape {
     Rectangle,
     RoundedRectangle,
     Circle,
     Oval,
+    /// Convex land outline relative to the pad anchor, with an optional round boundary stroke.
+    Polygon {
+        points: Arc<[Point]>,
+        stroke_nm: i64,
+    },
+}
+
+impl PadShape {
+    /// Whether this shape requires the polygon pad format.
+    pub fn is_polygon(&self) -> bool {
+        matches!(self, Self::Polygon { .. })
+    }
+
+    /// Transform polygon vertices while leaving parameterized shapes unchanged.
+    pub fn map_polygon(&self, map: impl Fn(Point) -> Point) -> Self {
+        match self {
+            Self::Polygon { points, stroke_nm } => Self::Polygon { points: points.iter().copied().map(map).collect(), stroke_nm: *stroke_nm },
+            _ => self.clone(),
+        }
+    }
+
+    /// Reflect local polygon coordinates for an authored orientation change. The angle
+    /// update already accounts for the transformed local X axis.
+    pub(crate) fn reflected_local(&self, t: crate::library_graphics::Transform) -> Self {
+        if t.mirror_x != t.mirror_y { self.map_polygon(|p| Point { y_nm: -p.y_nm, ..p }) } else { self.clone() }
+    }
+
+    /// Build a convex outline with unique vertices and no degenerate or crossed edges.
+    pub fn valid_polygon(points: &[Point], stroke_nm: i64) -> bool {
+        if !(3..=32).contains(&points.len())
+            || !(0..=MAX_OFFSET_NM).contains(&stroke_nm)
+            || !points.iter().all(|p| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.x_nm) && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.y_nm))
+        {
+            return false;
+        }
+        let cross = |a: Point, b: Point, p: Point| {
+            i128::from(b.x_nm - a.x_nm) * i128::from(p.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(p.x_nm - a.x_nm)
+        };
+        let side = cross(points[0], points[1], points[2]).signum();
+        side != 0
+            && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).enumerate().all(|(i, (a, b))| {
+                points.iter().copied().enumerate().all(|(j, p)| j == i || j == (i + 1) % points.len() || cross(a, b, p).signum() == side)
+            })
+    }
 }
 
 /// Copper binding distinguishes a component-side surface land from a plated through-hole land.
@@ -275,7 +344,7 @@ fn text(value: &str, max: usize) -> bool {
 }
 
 /// Bound local rectangle geometry so rotation and translation cannot overflow board coordinates.
-fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
+pub(super) fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
     (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&center.x_nm)
         && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&center.y_nm)
         && (1..=MAX_OFFSET_NM).contains(&width)
@@ -284,39 +353,140 @@ fn rectangle(center: Point, width: i64, height: i64, rotation: u16) -> bool {
 }
 
 impl RectPad {
-    /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
-    fn valid(&self) -> bool {
-        rectangle(self.center, self.width_nm, self.height_nm, self.rotation)
-            && match self.shape {
-                PadShape::Rectangle => self.corner_radius_nm == 0,
-                PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
-                PadShape::Oval => self.corner_radius_nm == 0,
-                PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
+    /// Construct a numbered surface pad from footprint-local vertices. The centered anchor
+    /// does not change the drawn copper. Convexity and bounds are checked before insertion.
+    pub fn polygon(number: String, vertices: &[Point]) -> Result<Self, String> {
+        if !PadShape::valid_polygon(vertices, 0) {
+            return Err("Draw a convex pad with 3 to 32 distinct vertices.".into());
+        }
+        let extent = |axis: fn(&Point) -> i64| {
+            let min = vertices.iter().map(axis).min().unwrap_or_default();
+            let max = vertices.iter().map(axis).max().unwrap_or_default();
+            let center = (min + max) / 2;
+            (center, 2 * (max - center).max(center - min))
+        };
+        let (x_nm, width_nm) = extent(|p| p.x_nm);
+        let (y_nm, height_nm) = extent(|p| p.y_nm);
+        let center = Point { x_nm, y_nm };
+        let points = vertices.iter().map(|p| Point { x_nm: p.x_nm - x_nm, y_nm: p.y_nm - y_nm }).collect();
+        let pad = Self {
+            number,
+            center,
+            width_nm,
+            height_nm,
+            rotation: 0,
+            shape: PadShape::Polygon { points, stroke_nm: 0 },
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            opposite_copper: None,
+            pad_stack: None,
+        };
+        if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
+    }
+
+    /// Refresh the rectangular UI envelope after editing polygon coordinates or its stroke.
+    pub fn update_polygon_envelope(&mut self) {
+        if let PadShape::Polygon { points, stroke_nm } = &self.shape {
+            let span = |axis: fn(&Point) -> i64| {
+                points.iter().map(|point| axis(point).saturating_abs()).max().unwrap_or_default().saturating_mul(2).saturating_add(*stroke_nm)
+            };
+            self.width_nm = span(|point| point.x_nm);
+            self.height_nm = span(|point| point.y_nm);
+        }
+    }
+
+    /// Check the default land and all explicit layers for polygon geometry.
+    pub(crate) fn has_polygon(&self) -> bool {
+        self.shape.is_polygon()
+            || self.opposite_copper.as_ref().is_some_and(|land| land.shape.is_polygon())
+            || self.pad_stack.as_ref().is_some_and(|stack| stack.has_polygon())
+    }
+
+    /// Get the reusable shape shared by simple pads and individual padstack lands.
+    pub fn land(&self) -> super::padstack::LandGeometry {
+        super::padstack::LandGeometry {
+            width_nm: self.width_nm,
+            height_nm: self.height_nm,
+            rotation: self.rotation,
+            shape: self.shape.clone(),
+            corner_radius_nm: self.corner_radius_nm,
+        }
+    }
+
+    /// Resolve the authored local land on the mounting face, including deliberate omissions.
+    pub fn mounting_land(&self) -> Option<super::padstack::OffsetLand> {
+        use super::padstack::{CopperSelector, LayerFeature, OffsetLand};
+        match self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Mounting)) {
+            Some(entry) => match &entry.feature {
+                LayerFeature::Shape { land } => Some(land.clone()),
+                LayerFeature::Omitted => None,
+            },
+            None => Some(OffsetLand { geometry: self.land(), offset: Point { x_nm: 0, y_nm: 0 } }),
+        }
+    }
+
+    /// Carry a saved opposite-face land into the general per-layer editor model.
+    pub fn adopt_legacy_stack(&mut self) {
+        use super::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        // Keep an invalid mixed representation intact so native validation can reject it.
+        if self.pad_stack.is_none()
+            && let Some(geometry) = self.opposite_copper.take()
+        {
+            self.pad_stack = Some(Box::new(PadStack {
+                copper: vec![CopperOverride {
+                    layer: CopperSelector::Opposite,
+                    feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },
+                }],
+                ..PadStack::default()
+            }));
+        }
+    }
+
+    /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
+    pub(crate) fn valid(&self) -> bool {
+        let land = self.land();
+        if let Some(stack) = &self.pad_stack
+            && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
+        {
+            return false;
+        }
+        match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper.clone()) {
+            (CopperBinding::ComponentSide, None, None, None) => {
+                land.valid(self.center)
+                    && match &self.shape {
+                        PadShape::Polygon { points, stroke_nm } => {
+                            super::geometry::Contour::polygon(points.clone(), *stroke_nm).boundary_margin_nm(Point { x_nm: 0, y_nm: 0 }) >= 0.
+                        }
+                        _ => true,
+                    }
             }
-            && match (self.copper, self.drill_nm, self.plated_slot) {
-                (CopperBinding::ComponentSide, None, None) => true,
-                (CopperBinding::AllCopper, Some(diameter), None) => diameter > 0 && diameter < self.width_nm.min(self.height_nm),
-                (CopperBinding::AllCopper, None, Some(slot)) => self.encloses_slot(slot),
-                _ => false,
+            // Keep the authored-dimension check for uniform pads saved by older versions.
+            (CopperBinding::AllCopper, Some(diameter), None, None) => {
+                land.valid(self.center)
+                    && diameter > 0
+                    && diameter < self.width_nm.min(self.height_nm)
+                    && (!self.shape.is_polygon() || land.place(self.center, &|p| p).contour().boundary_margin_nm(self.center) > diameter as f64 / 2.)
             }
+            (CopperBinding::AllCopper, Some(diameter), None, Some(opposite)) => {
+                opposite != land && super::padstack::PlatedPadStack::new(self.center, land, Some(opposite), diameter).is_ok()
+            }
+            (CopperBinding::AllCopper, None, Some(slot), None) => land.valid(self.center) && self.encloses_slot(slot),
+            _ => false,
+        }
     }
 
     /// Copper must enclose the complete opening, not only its width. Positive but small
     /// rings are permitted here and reported by the board's annular-ring rule.
     fn encloses_slot(&self, slot: super::slot::PlatedSlot) -> bool {
-        let land =
-            super::geometry::Contour::pad(self.center, self.local_corners(), self.shape, self.corner_radius_nm, (self.width_nm, self.height_nm));
+        let land = self.land().place(self.center, &|p| p).contour();
         slot.resolve(self.center, 0, false).is_some_and(|hole| hole.annular_ring_nm(&land) > 0.)
     }
 
     /// Resolve the land's bounding corners in footprint coordinates. Use on validated pads.
     pub fn local_corners(&self) -> [Point; 4] {
-        let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
-        let (right, bottom) = (left + self.width_nm, top + self.height_nm);
-        [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| {
-            let (x_nm, y_nm) = super::rotate(x, y, self.rotation);
-            Point { x_nm: x_nm + self.center.x_nm, y_nm: y_nm + self.center.y_nm }
-        })
+        self.land().local_corners(self.center)
     }
 }
 
@@ -324,33 +494,73 @@ impl FootprintDefinition {
     /// Resolve generated reference strokes in local coordinates for editing and fabrication.
     /// Apply both the library default and the placement displacement before clipping to copper.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
-        self.reference_paths_with(text, style, offset, None)
+        self.reference_paths_with(text, style, offset, None, self.pads.iter())
     }
 
     /// Apply local print overrides at the reference anchor before footprint mirroring and rotation.
     /// Visibility affects only generated ink; component identity and the physical pads remain separate.
-    pub(crate) fn reference_paths_with(
+    pub(crate) fn reference_paths_with<'a>(
         &self,
         text: &str,
         style: super::silkscreen::Settings,
         offset: Point,
         appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
+        let (paths, style) = self.reference_layout(text, style, offset, appearance, pads.clone());
+        super::silkscreen::clipped(paths, pads, style)
+    }
+
+    /// Resolve the generated reference for the editor preview without clipping it to copper, so
+    /// the full text stays visible while it is positioned. Also report whether `style`'s pad
+    /// clearance would trim part of a stroke (#613); fabrication output keeps the clipped paths.
+    pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
+        let (paths, style) = self.reference_layout(text, style, offset, None, self.pads.iter());
+        let length = |paths: &[Vec<Point>]| -> f64 {
+            paths
+                .iter()
+                .flat_map(|path| path.windows(2))
+                .map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64))
+                .sum()
+        };
+        let full = length(&paths);
+        // Clipping only removes ink; a shortfall beyond rounding means a stroke was trimmed.
+        let trimmed = full - length(&super::silkscreen::clipped(paths.clone(), self.pads.iter(), style)) > 1.;
+        (paths, trimmed)
+    }
+
+    /// Lay out the generated reference in local coordinates before copper clipping, returning the
+    /// paths with the stroke style resolved for the reference text. Hidden text or an invalid
+    /// offset yields no paths.
+    fn reference_layout<'a>(
+        &self,
+        text: &str,
+        style: super::silkscreen::Settings,
+        offset: Point,
+        appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad>,
+    ) -> (Vec<Vec<Point>>, super::silkscreen::Settings) {
         let appearance = super::reference::Resolved::new(Some(self), text, style, appearance);
         if !appearance.visible {
-            return Vec::new();
+            return (Vec::new(), style);
         }
         let outline_stroke_nm = style.stroke_width_nm;
         let style =
             super::silkscreen::Settings { text_height_nm: appearance.size.height_nm, stroke_width_nm: appearance.size.stroke_width_nm, ..style };
         if !super::valid_reference_offset(offset) {
-            return Vec::new();
+            return (Vec::new(), style);
         }
         let default = self.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET);
         if !super::valid_reference_offset(default) {
-            return Vec::new();
+            return (Vec::new(), style);
         }
-        let top_pad = self.pads.iter().map(|p| p.center.y_nm - p.width_nm.max(p.height_nm) / 2).min().unwrap_or(0);
+        let top_pad = pads
+            .filter_map(|pad| {
+                let land = pad.mounting_land()?;
+                Some(land.center(pad.center)?.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2)
+            })
+            .min()
+            .unwrap_or(0);
         let top_line = self.silkscreen.iter().flat_map(|path| &path.points).map(|p| p.y_nm - outline_stroke_nm / 2).min().unwrap_or(top_pad);
         let lettering = if appearance.font == "pcbcraft-technical-1" { super::silkscreen::lettering } else { super::silkscreen::legacy_lettering };
         let mut paths = lettering(&appearance.text, 0, style);
@@ -366,7 +576,7 @@ impl FootprintDefinition {
             point.x_nm = x + default.x_nm + offset.x_nm;
             point.y_nm = local_y + default.y_nm + y + offset.y_nm;
         }
-        super::silkscreen::clipped(paths, &self.pads, style)
+        (paths, style)
     }
 
     /// Return the exact identity used by placements and pinned project copies.
@@ -374,17 +584,44 @@ impl FootprintDefinition {
         (self.library.clone(), self.id.clone(), self.revision)
     }
 
+    /// Check the exact library/item/revision identity independently of metadata and geometry.
+    pub(crate) fn has_valid_identity(&self) -> bool {
+        valid_id(&self.library) && valid_id(&self.id) && self.revision != 0
+    }
+
     /// Report actual slot geometry for fabrication and clipboard feature checks.
     pub(crate) fn has_plated_slots(&self) -> bool {
         self.pads.iter().any(|pad| pad.plated_slot.is_some())
     }
 
+    /// Whether any physical pad has a distinct opposite-face land.
+    pub fn has_padstacks(&self) -> bool {
+        self.pads.iter().any(|pad| {
+            #[cfg(test)]
+            PADSTACK_SCAN_VISITS.set(PADSTACK_SCAN_VISITS.get() + 1);
+            pad.opposite_copper.is_some() || pad.pad_stack.is_some()
+        })
+    }
+
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
-    /// and 7. Only the current format 7 can carry an orientation statement, which stays
-    /// optional there. Pad and hole dimensions are validated separately.
-    fn validate_format(&self) -> Result<(), String> {
+    /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
+    /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
+    /// Pad and hole dimensions are validated separately.
+    pub(crate) fn validate_format(&self) -> Result<(), String> {
+        let has_polygon = self.pads.iter().any(RectPad::has_polygon);
+        if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
+            return Err("footprint format does not match its polygon pad geometry".into());
+        }
+        if has_polygon {
+            return Ok(());
+        }
+        let has_legacy_stack = self.pads.iter().any(|pad| pad.opposite_copper.is_some());
+        let has_layer_stack = self.pads.iter().any(|pad| pad.pad_stack.is_some());
+        if (self.format == PADSTACK_FORMAT) != has_legacy_stack || (self.format == LAYER_PADSTACK_FORMAT) != has_layer_stack {
+            return Err("footprint format does not match its authored pad stack".into());
+        }
         let matches_content = match self.format.as_str() {
-            CURRENT_FORMAT => true,
+            CURRENT_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
             LEGACY_FORMAT | NPTH_FORMAT | SLOT_FORMAT | MIXED_HOLES_FORMAT if self.orientation.is_some() => {
                 return Err(format!("footprint format must be {CURRENT_FORMAT} for a definition with an orientation statement"));
             }
@@ -405,7 +642,7 @@ impl FootprintDefinition {
     pub(crate) fn validate(&self) -> Result<(), String> {
         self.validate_mode(false)
     }
-    /// A draft can temporarily have neither pads nor mechanical holes.
+    /// A draft can temporarily have no pads, mechanical holes or artwork.
     pub(crate) fn validate_draft(&self) -> Result<(), String> {
         self.validate_mode(true)
     }
@@ -428,15 +665,16 @@ impl FootprintDefinition {
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
-        if !valid_id(&self.library)
-            || !valid_id(&self.id)
-            || self.revision == 0
+        if !self.has_valid_identity()
             || !text(&self.name, 200)
             || !text(&self.license, 200)
             || !text(&self.source.kind, 64)
             || !text(&self.source.reference, 2048)
             || !text(&self.source.locator, 1024)
-            || (!draft && self.pads.is_empty() && self.non_plated_holes.is_empty())
+            || (!draft
+                && self.pads.is_empty()
+                && self.non_plated_holes.is_empty()
+                && (self.format != CURRENT_FORMAT || (self.artwork.is_empty() && self.silkscreen.is_empty())))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())

@@ -48,11 +48,11 @@ pub(crate) struct Assignment {
 
 impl Assignment {
     /// Copy a placed footprint's pinned package and pad map. Marker-only legacy placements
-    /// have neither, so they cannot supply a package assignment.
+    /// have neither, and board-only placements have no component to assign.
     pub(crate) fn from_placement(footprint: &Footprint) -> Option<Self> {
         let (Some(library), Some(mapping)) = (&footprint.library, &footprint.mapping) else { return None };
         Some(Self {
-            component: footprint.component,
+            component: footprint.schematic_owner()?,
             library: library.clone(),
             definition: footprint.definition.clone(),
             definition_revision: footprint.definition_revision,
@@ -72,6 +72,7 @@ impl Assignment {
             unconnected_pads: self.unconnected_pads.clone(),
             id,
             component: self.component,
+            board_reference: None,
             library: Some(self.library.clone()),
             definition: self.definition.clone(),
             definition_revision: self.definition_revision,
@@ -85,6 +86,7 @@ impl Assignment {
             reference_offset: None,
             reference_text: None,
             test_points: Default::default(),
+            pad_overrides: Default::default(),
         }
     }
 
@@ -478,7 +480,7 @@ impl Session {
                 let points = footprint
                     .pads
                     .iter()
-                    .flat_map(|pad| pad.copper.into_iter().flatten().chain(std::iter::once(pad.center)))
+                    .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
                     .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
                 for point in points {
                     extent[0] = extent[0].max(point.x_nm.abs());

@@ -130,6 +130,11 @@ impl Validation {
         changes: &Changes,
     ) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+        if view.project().board.has_padstacks() {
+            return Err(CommandError::Unavailable(
+                "Route replacement does not yet support layer-specific plated pads. Use ordinary track placement.".into(),
+            ));
+        }
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
@@ -493,7 +498,7 @@ impl Validation {
 fn within_source(shape: &PadContour, original: &PadContour) -> bool {
     match (shape.track_centerline(), original.track_centerline()) {
         (Some(leg), Some([a, b])) => leg.into_iter().all(|point| super::chains::on_leg(point, a, b)),
-        _ => shape.core == original.core && shape.radius == original.radius,
+        _ => shape.vertices() == original.vertices() && shape.radius == original.radius,
     }
 }
 
@@ -567,7 +572,7 @@ pub(crate) fn retained_joint(a: &Object, b: &Object, new_a: &PadContour, new_b: 
 /// A displaced via can keep contact only by moving its original centered endpoint with it.
 fn retained_land_contact(track: &Object, land: &Object, new_track: &PadContour, new_land: &PadContour) -> bool {
     let (Some(old), Some(moved)) = (track.contour.track_centerline(), new_track.track_centerline()) else { return false };
-    let stationary = land.contour.core == new_land.core && land.contour.radius == new_land.radius;
+    let stationary = land.contour.vertices() == new_land.vertices() && land.contour.radius == new_land.radius;
     (0..2).any(|i| {
         if stationary {
             old[i] == moved[i] && PadContour::capsule(old[i], old[i], track.contour.radius).touches(&land.contour)

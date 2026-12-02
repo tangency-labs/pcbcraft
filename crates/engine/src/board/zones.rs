@@ -90,31 +90,71 @@ pub struct Zone {
     pub layer: Uuid,
     pub net: Uuid,
     pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Point>>,
     pub options: Options,
 }
 
 impl Zone {
-    /// Whether `at` lies inside the authored outline or on its edge, in exact integer arithmetic.
-    /// Counts crossings of a ray towards +x; an edge point counts as inside.
+    /// Whether `at` lies in the authored zone, including the outer edge and excluding cutouts
+    /// and their edges. The test uses exact integer arithmetic.
     pub fn contains(&self, at: Point) -> bool {
-        let mut inside = false;
-        for (i, &a) in self.points.iter().enumerate() {
-            let b = self.points[(i + 1) % self.points.len()];
-            let on_edge = orient(a, b, at) == 0
-                && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm)
-                && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm);
-            if on_edge {
-                return true;
-            }
-            if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) {
-                let side = orient(a, b, at);
-                if (b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0) {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
+        outline_contains(&self.points, at) && !self.holes.iter().any(|hole| outline_contains(hole, at))
     }
+}
+
+/// Count crossings of a ray toward +x, including points on the outline itself.
+fn outline_contains(points: &[Point], at: Point) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let side = orient(a, b, at);
+        if side == 0 && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm) {
+            return true;
+        }
+        if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) && ((b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0)) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// A board-local rule area that excludes derived zone copper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PourKeepout {
+    pub name: String,
+    pub layers: Vec<Uuid>,
+    pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Point>>,
+}
+
+pub(crate) const MAX_POUR_KEEPOUTS: usize = 64;
+
+/// Validate persisted rule areas before refill or writing a board document.
+pub(crate) fn validate_pour_keepouts(project: &Project) -> Result<(), String> {
+    let keepouts = &project.board.pour_keepouts;
+    let points = |area: &PourKeepout| area.points.len() + area.holes.iter().map(Vec::len).sum::<usize>();
+    if keepouts.is_empty() {
+        return Ok(());
+    }
+    if keepouts.len() > MAX_POUR_KEEPOUTS || keepouts.iter().map(points).sum::<usize>() > MAX_TOTAL_POINTS {
+        return Err("Copper pour keepout resource limit exceeded.".into());
+    }
+    let setup = project.board.setup.as_ref().ok_or("Copper pour keepouts require a board setup.")?;
+    let copper: BTreeSet<_> = setup.copper_stack().map(|layer| layer.layer).collect();
+    for area in keepouts {
+        if area.name.trim().is_empty()
+            || area.name.len() > 512
+            || area.layers.is_empty()
+            || area.layers.iter().copied().collect::<BTreeSet<_>>().len() != area.layers.len()
+            || area.layers.iter().any(|layer| !copper.contains(layer))
+        {
+            return Err("A copper pour keepout needs a bounded name and distinct copper layers.".into());
+        }
+        material(&area.points, &area.holes)?;
+    }
+    Ok(())
 }
 
 /// Integer orientation avoids floating-point tolerance and overflow at coordinate limits.
@@ -159,15 +199,72 @@ pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Validate the authored exterior and holes and build the corresponding planar material.
+pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    use pcbcraft_geometry::{
+        planar::Regions,
+        substrate::{BoardPoint, OutlinePath, planar_outline},
+    };
+    if holes.iter().fold(points.len(), |total, ring| total.saturating_add(ring.len())) > MAX_POINTS {
+        return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
+    }
+    validate_outline(points)?;
+    let outer = Regions::polygon(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    if holes.is_empty() {
+        return Ok(outer);
+    }
+    for hole in holes {
+        validate_outline(hole)?;
+        let start = hole[0];
+        if outer.contains([start.x_nm, start.y_nm]).map_err(|e| e.to_string())? != Some(true) {
+            return Err("Zone holes must be strictly inside the exterior.".into());
+        }
+    }
+    let paths = std::iter::once(points)
+        .chain(holes.iter().map(Vec::as_slice))
+        .map(|ring| OutlinePath { points: ring.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: true })
+        .collect::<Vec<_>>();
+    let material = planar_outline(&paths).map_err(|e| format!("Invalid zone holes: {e}"))?;
+    let boundaries = material.boundaries().map_err(|e| e.to_string())?;
+    if boundaries.len() != 1 || boundaries[0].holes.len() != holes.len() {
+        return Err("Zone holes must be separate and cannot enclose one another.".into());
+    }
+    Ok(material)
+}
+
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
-    let zones = &project.board.zones;
-    if zones.len() > MAX_ZONES || zones.iter().map(|z| z.points.len()).sum::<usize>() > MAX_TOTAL_POINTS {
-        return Err("Zone resource limit exceeded.".into());
+    let mut check = ZoneValidation::default();
+    check.check_count(project)?;
+    for zone in &project.board.zones {
+        check.row(project, zone)?;
     }
-    let mut ids = BTreeSet::new();
-    for z in zones {
-        if z.id.is_nil() || !ids.insert(z.id) || project.net_registry.record(z.net).is_none() {
+    Ok(())
+}
+
+/// Retain cross-row zone resource and identity checks between native writer batches.
+#[derive(Default)]
+pub(crate) struct ZoneValidation {
+    points: usize,
+    ids: BTreeSet<Uuid>,
+}
+
+impl ZoneValidation {
+    /// Reject excessive zone counts before visiting any polygon.
+    pub(crate) fn check_count(&self, project: &Project) -> Result<(), String> {
+        if project.board.zones.len() > MAX_ZONES {
+            return Err("Zone resource limit exceeded.".into());
+        }
+        Ok(())
+    }
+
+    /// Check one zone's electrical owner, shape and cumulative point contribution.
+    pub(crate) fn row(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
+        self.points += z.points.len() + z.holes.iter().map(Vec::len).sum::<usize>();
+        if self.points > MAX_TOTAL_POINTS {
+            return Err("Zone resource limit exceeded.".into());
+        }
+        if z.id.is_nil() || !self.ids.insert(z.id) || !project.net_registry.has_canonical_record(z.net) {
             return Err("Zone has a duplicate/nil identity or unregistered net.".into());
         }
         if !project
@@ -179,9 +276,8 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
             return Err("Zone needs a copper layer on its board.".into());
         }
         z.options.validate()?;
-        validate_outline(&z.points)?;
+        if z.holes.is_empty() { validate_outline(&z.points) } else { material(&z.points, &z.holes).map(|_| ()) }
     }
-    Ok(())
 }
 impl Project {
     /// Report historical net state instead of silently redirecting a zone after a merge or split.
@@ -212,6 +308,10 @@ impl<'a> super::view::BoardView<'a> {
     /// Borrow stored outlines; no fill, copper membership or derived netlist is added.
     pub fn zones(self) -> &'a [Zone] {
         &self.project().board.zones
+    }
+    /// Borrow the board's authored exclusions for derived copper pours.
+    pub fn pour_keepouts(self) -> &'a [PourKeepout] {
+        &self.project().board.pour_keepouts
     }
     /// Inspect the board-owned current net choices without allocating identities.
     pub fn inspect_zone_nets(self) -> Result<Value, String> {
@@ -262,6 +362,12 @@ impl Session {
                     layer: serde_json::from_value(params["layer"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
                     net: net.ok_or_else(|| CommandError::InvalidParams("Choose a registered net or a current derived target.".into()))?,
                     points: serde_json::from_value(params["points"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+                    holes: params
+                        .get("holes")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|e| CommandError::InvalidParams(e.to_string()))?
+                        .unwrap_or_default(),
                     options: params
                         .get("options")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -281,6 +387,9 @@ impl Session {
                 }
                 if let Some(v) = params.get("points") {
                     zone.points = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                }
+                if let Some(v) = params.get("holes") {
+                    zone.holes = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 }
                 if let Some(v) = params.get("options") {
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;

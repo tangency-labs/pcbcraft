@@ -18,6 +18,7 @@ pub(super) struct State {
     draft: Option<Edit>,
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
+    pub(super) text_draft: Option<crate::sheet_text::Edit>,
     pub(super) wire_appearance: Option<crate::net_appearance::Inspector>,
     /// Drafts for the sheet's Parameters table, shown while nothing is selected.
     parameters: crate::sheet_parameters::Drafts,
@@ -26,7 +27,15 @@ pub(super) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { draft: None, collapsed: false, net_draft: None, wire_appearance: None, parameters: Default::default(), rect: Rect::NOTHING }
+        Self {
+            draft: None,
+            collapsed: false,
+            net_draft: None,
+            text_draft: None,
+            wire_appearance: None,
+            parameters: Default::default(),
+            rect: Rect::NOTHING,
+        }
     }
 }
 
@@ -56,6 +65,8 @@ pub(super) struct Edit {
     original: (String, String, u16),
     tab: Tab,
     error: Option<String>,
+    /// A new refusal is scrolled into view once; the form body can be taller than the dialog.
+    reveal_error: bool,
     focused: bool,
 }
 
@@ -75,6 +86,17 @@ enum LibraryAction {
 }
 
 impl Edit {
+    /// Address the selected symbol consistently across inline and expanded Properties.
+    fn scope(&self) -> String {
+        format!("properties:{}:symbol:{}", self.source.view().0, self.symbol)
+    }
+
+    /// Keep the draft open with the refusal and bring it into view on the next frame.
+    fn refuse(&mut self, error: String) {
+        self.error = Some(error);
+        self.reveal_error = true;
+    }
+
     /// Keep pending changes distinguishable from a view-only inspection.
     fn changed(&self) -> bool {
         (&self.reference, &self.value, self.rotation) != (&self.original.0, &self.original.1, self.original.2)
@@ -111,24 +133,27 @@ impl Edit {
 
     /// Record intent for a future annotator without disabling deliberate reference edits.
     fn designator_lock(&mut self, ui: &mut Ui) {
-        pcbcraft_chrome::controls::checkbox(ui, &mut self.designator_locked, "Lock designator")
+        let handle = format!("{}:designator_locked", self.scope());
+        pcbcraft_chrome::controls::named_checkbox(ui, &mut self.designator_locked, "Lock designator", handle)
             .on_hover_text("Record a lock for future automatic annotation. Manual reference edits remain available.");
     }
 
     /// Both forms edit the same placement draft. Enter in a coordinate field requests Apply.
-    fn position_fields(ui: &mut Ui, x: &mut String, y: &mut String) -> bool {
-        let x = chrome::text(ui, "X", x);
-        let y = chrome::text(ui, "Y", y);
+    fn position_fields(&mut self, ui: &mut Ui) -> bool {
+        let scope = self.scope();
+        let x = chrome::named_text(ui, "X", &mut self.x, format!("{scope}:x"));
+        let y = chrome::named_text(ui, "Y", &mut self.y, format!("{scope}:y"));
         (x.lost_focus() || y.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
     /// The compact and expanded forms share reference/value/orientation and coordinate drafts.
     fn fields(&mut self, ui: &mut Ui) -> bool {
-        chrome::text(ui, "Reference", &mut self.reference);
+        let scope = self.scope();
+        chrome::named_text(ui, "Reference", &mut self.reference, format!("{scope}:reference"));
         self.designator_lock(ui);
-        chrome::text(ui, "Value", &mut self.value);
-        chrome::rotation(ui, &mut self.rotation);
-        Self::position_fields(ui, &mut self.x, &mut self.y)
+        chrome::named_text(ui, "Value", &mut self.value, format!("{scope}:value"));
+        chrome::named_rotation(ui, &mut self.rotation, &format!("{scope}:rotation"));
+        self.position_fields(ui)
     }
 }
 
@@ -168,6 +193,7 @@ impl PcbApp {
             tab: Tab::General,
             appearance_field: "reference".into(),
             error: None,
+            reveal_error: false,
             focused: false,
         })
     }
@@ -179,7 +205,8 @@ impl PcbApp {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
-        let nets_selected = crate::net_appearance::has_net_selection(&self.views.active.schematic.selection);
+        let nets_selected =
+            crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {
             self.views.active.schematic.properties.wire_appearance = None;
         }
@@ -190,6 +217,14 @@ impl PcbApp {
             }
         } else {
             self.views.active.schematic.properties.net_draft = None;
+        }
+        if self.views.active.schematic.selection.single_text().is_some() {
+            self.views.active.schematic.properties.draft = None;
+            if let Some(rect) = self.text_inspector(ui, canvas, area) {
+                return rect;
+            }
+        } else {
+            self.views.active.schematic.properties.text_draft = None;
         }
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
         let Some(current) = self.read_property_edit() else {
@@ -211,6 +246,7 @@ impl PcbApp {
             };
             let project = self.session.snapshot();
             let revision = self.session.revision();
+            let view = self.views.active.id();
             let properties = &mut self.views.active.schematic.properties;
             let bulk = properties.wire_appearance.as_ref().is_some_and(crate::net_appearance::Inspector::is_bulk);
             let mut parameter_change = None;
@@ -227,7 +263,7 @@ impl PcbApp {
                     if let (Some(sheet), Some(project)) = (sheet, project.as_deref())
                         && enabled
                     {
-                        parameter_change = crate::sheet_parameters::show(ui, project, sheet, revision, &mut properties.parameters);
+                        parameter_change = crate::sheet_parameters::show(ui, project, sheet, revision, &mut properties.parameters, view);
                         return;
                     }
                     if let [label] = inspection_labels.as_slice() {
@@ -318,10 +354,12 @@ impl PcbApp {
                     return;
                 }
                 apply |= edit.fields(ui);
+                let scope = edit.scope();
                 chrome::field(ui, "Footprint", |ui| {
-                    choose = pcbcraft_chrome::controls::bounded_button(ui, "choose_footprint", &footprint, ui.available_width(), can_choose)
-                        .on_hover_text("Choose footprint")
-                        .clicked();
+                    let response = pcbcraft_chrome::controls::bounded_button(ui, "choose_footprint", &footprint, ui.available_width(), can_choose)
+                        .on_hover_text("Choose footprint");
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:footprint"));
+                    choose = response.clicked();
                 });
                 if native_part
                     && let Some(part) = self
@@ -343,19 +381,26 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 }
                 if edit.changed() {
-                    apply |= pcbcraft_chrome::controls::button(ui, "Apply changes").clicked();
-                    if pcbcraft_chrome::controls::button(ui, "Reset changes").clicked() {
+                    apply |= pcbcraft_chrome::controls::named_button(ui, true, "Apply changes", format!("{scope}:apply")).clicked();
+                    if pcbcraft_chrome::controls::named_button(ui, true, "Reset changes", format!("{scope}:reset")).clicked() {
                         edit = current.clone();
                     }
                 }
                 ui.separator();
                 ui.label(shell::dim(format!("Unit {} · {} pins", edit.unit, edit.definition.unit(&edit.unit).map_or(0, |unit| unit.pins().len()))));
                 for unit in &edit.available_units {
-                    if pcbcraft_chrome::controls::enabled_button(ui, !edit.changed(), format!("Place unit {unit}")).clicked() {
+                    if pcbcraft_chrome::controls::named_button(
+                        ui,
+                        !edit.changed(),
+                        format!("Place unit {unit}"),
+                        format!("{scope}:place_unit:{unit}"),
+                    )
+                    .clicked()
+                    {
                         place_unit = Some(unit.clone());
                     }
                 }
-                more = pcbcraft_chrome::controls::button(ui, "More properties ↗").clicked();
+                more = pcbcraft_chrome::controls::named_button(ui, true, "More properties ↗", format!("{scope}:more")).clicked();
             },
         );
         if collapse {
@@ -441,16 +486,32 @@ impl PcbApp {
         let title = format!("{} · Symbol properties", edit.original.0);
         let footprint = self.package_label(&edit.component);
         let project = self.views.active.snapshot(&self.session);
+        let scope = edit.scope();
         let action = pcbcraft_chrome::catalog::property_form(ctx, "edit_fields", &title, 760.0, "OK", |ui| {
             ui.label(shell::dim(&edit.definition.name));
-            chrome::tabs(ui, &mut edit.tab, &[(Tab::General, "General"), (Tab::Terminals, "Pin functions"), (Tab::Library, "Library")]);
+            chrome::named_tabs(
+                ui,
+                &mut edit.tab,
+                &[(Tab::General, "general", "General"), (Tab::Terminals, "terminals", "Pin functions"), (Tab::Library, "library", "Library")],
+                &format!("{scope}:tab"),
+            );
             ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
             match edit.tab {
                 Tab::General => {
                     chrome::group(ui, "Part fields", |ui| {
                         apply |= edit.metadata_fields(ui);
-                        choose = chrome::field_action(ui, "Footprint", &footprint, can_choose).clicked();
-                        pcbcraft_chrome::controls::collapsing(ui, "text_appearance", "Text appearance", false, None, |ui| edit.field_appearance(ui));
+                        let response = chrome::field_action(ui, "Footprint", &footprint, can_choose);
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:footprint"));
+                        choose = response.clicked();
+                        pcbcraft_chrome::controls::named_collapsing(
+                            ui,
+                            "text_appearance",
+                            "Text appearance",
+                            false,
+                            None,
+                            format!("{scope}:appearance"),
+                            |ui| edit.field_appearance(ui),
+                        );
                     });
                     ui.add_space(pcbcraft_chrome::Tokens::get().space_12);
                     let mut position_apply = false;
@@ -460,8 +521,8 @@ impl PcbApp {
                                 chrome::field(ui, "Unit", |ui| {
                                     ui.label(edit.unit.as_str());
                                 });
-                                chrome::rotation(ui, &mut edit.rotation);
-                                position_apply = Edit::position_fields(ui, &mut edit.x, &mut edit.y);
+                                chrome::named_rotation(ui, &mut edit.rotation, &format!("{scope}:rotation"));
+                                position_apply = edit.position_fields(ui);
                             });
                         } else {
                             chrome::group(ui, "Attributes", |ui| edit.attributes(ui));
@@ -493,11 +554,15 @@ impl PcbApp {
                     });
                     chrome::group(ui, "Library actions", |ui| {
                         let pending = "Apply or cancel pending property changes before opening library actions.";
-                        if pcbcraft_chrome::controls::enabled_button(ui, can_choose, "Edit symbol copy…").on_disabled_hover_text(pending).clicked()
+                        if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol copy…", format!("{scope}:edit_copy"))
+                            .on_disabled_hover_text(pending)
+                            .clicked()
                         {
                             library_action = Some(LibraryAction::EditCopy);
                         }
-                        if pcbcraft_chrome::controls::enabled_button(ui, can_choose, "Manage libraries…").on_disabled_hover_text(pending).clicked()
+                        if pcbcraft_chrome::controls::named_button(ui, can_choose, "Manage libraries…", format!("{scope}:manage_libraries"))
+                            .on_disabled_hover_text(pending)
+                            .clicked()
                         {
                             library_action = Some(LibraryAction::Sources);
                         }
@@ -508,13 +573,16 @@ impl PcbApp {
                 }
             }
             if let Some(error) = &edit.error {
-                ui.label(shell::error(error));
+                let refusal = ui.label(shell::error(error));
+                if std::mem::take(&mut edit.reveal_error) {
+                    refusal.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
         apply |= action.primary;
         if let Some((terminal, function)) = pin_function {
             if !self.views.active.accepts(edit.source, &self.session) {
-                edit.error = Some("View or project changed; reopen symbol properties to continue.".into());
+                edit.refuse("View or project changed; reopen symbol properties to continue.".into());
                 self.dialog = Dialog::EditFields(Box::new(edit));
                 return;
             }
@@ -525,7 +593,7 @@ impl PcbApp {
                 }),
             );
             if let Some(error) = self.message.take() {
-                edit.error = Some(error);
+                edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
             } else if let Some(mut refreshed) = self.read_property_edit() {
                 refreshed.tab = Tab::Terminals;
@@ -537,21 +605,21 @@ impl PcbApp {
                 return;
             }
             if let Err(error) = self.apply_property_edit(&edit) {
-                edit.error = Some(error);
+                edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
             }
         } else if choose {
             self.begin_footprint_assignment(Some(edit.component));
         } else if let Some(library_action) = library_action {
             if !self.views.active.accepts(edit.source, &self.session) || edit.changed() {
-                edit.error = Some("View or project changed; reopen symbol properties to continue.".into());
+                edit.refuse("View or project changed; reopen symbol properties to continue.".into());
                 self.dialog = Dialog::EditFields(Box::new(edit));
             } else {
                 match library_action {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
-                            edit.error = Some(error);
+                            edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }
                     }
@@ -596,6 +664,7 @@ fn terminal_functions(
     let pins = edit.definition.unit(&edit.unit).map_or(&[][..], |unit| unit.pins());
     let definition = part.part.as_ref();
     let show_supply = definition.is_some() && pins.iter().any(|pin| pin.electrical_type == PowerIn);
+    let scope = edit.scope();
     let mut selected = None;
     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
         egui::Grid::new("property_terminals").num_columns(if show_supply { 5 } else { 3 }).show(ui, |ui| {
@@ -618,7 +687,14 @@ fn terminal_functions(
                     options.extend(pin.alternates.iter().map(|alternate| (alternate.name.as_str(), alternate.name.clone())));
                     let prior = current.clone();
                     ui.add_enabled_ui(enabled, |ui| {
-                        let response = chrome::choice(ui, "", egui::IdSalt::new(("pin_function", &pin.number)), &mut current, &options);
+                        let response = chrome::named_choice(
+                            ui,
+                            "",
+                            egui::IdSalt::new(("pin_function", &pin.number)),
+                            &mut current,
+                            &options,
+                            &format!("{scope}:terminal:{}:function", pin.number),
+                        );
                         response.widget_info(|| {
                             let mut info =
                                 egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), format!("Pin function for terminal {}", pin.number));

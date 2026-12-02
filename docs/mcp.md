@@ -171,7 +171,7 @@ wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
-`file.abandon` can release a stalled open without waiting for the file job.
+`file.abandon` can release a stalled open or KiCad import without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
 clients can identify the state holding input. Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
@@ -233,8 +233,9 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 
 | Commands | Matching control |
 |---|---|
-| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
+| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D render. Takes the view ID and a board UUID from the open project. |
@@ -256,7 +257,19 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
-| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens may still be running before abandoning is refused |
+| `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
+| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
+
+Use `view.highlight_net` with a view ID, its `history_root_revision`, the
+current `expected_revision`, and a `target` from the addressed document.
+A schematic target is `{"kind":"wire","wire":"wire-5"}` or
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
+`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+to clear the probe. `inspect_editor.views[].highlighted_net` reports the
+source view, display name, and counterpart state for panes showing the net.
+The command uses the same probe handler and **Follow selection** preference as
+the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
@@ -297,6 +310,24 @@ Undo step. Send `targets`, `expected_revision` and a `changes` object with an
 optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
 keep their values on each net. Class lists update assignments to existing rule
 definitions. An invalid or repeated electrical target rejects the entire edit.
+
+## Track current capacity
+
+`pcb.analyze_track_capacity` checks every routed track of one addressed net
+against a requested current and an allowed temperature rise with the published
+IPC-2221 relationship. The request takes a scoped net target, persistent or
+derived as the net-class chooser accepts, a current in exact amperes and a
+temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
+copper thickness with basis, outer or inner class, typed capacity and status —
+plus command-local findings for exceeded segments, with request provenance on
+the inputs, named method sources, and totals and omitted counts when the
+shared segment-and-finding listing budget truncates a very large net. Vias, pads and zone copper are
+named as not checked, unknown copper thickness stays unknown, and branch
+currents are not resolved, so every segment is checked against the full
+requested current. The command is read-only, works headless and live, and
+keeps its report with `inspect: false`. See
+[Track current capacity](pcb/track-capacity.md) for the method, sources and
+net resolution.
 
 ## MCP reference
 

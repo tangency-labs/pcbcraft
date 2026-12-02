@@ -79,6 +79,11 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
         vias: state.tracks.selected.intersection(&vias).copied().collect(),
     }
 }
+/// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
+/// state in place, so it is cheap enough to ask on every frame.
+pub(super) fn any_selected(state: &BoardState) -> bool {
+    !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
+}
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
@@ -285,7 +290,14 @@ impl PcbApp {
                     let mut choices = vec![("".to_owned(), "Choose layer…".to_owned())];
                     choices.extend(destination_layers.iter().filter(|l| l.purpose == layer.purpose).map(|l| (l.id.to_string(), l.name.clone())));
                     let choices: Vec<_> = choices.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
-                    properties::mapping_choice(ui, &layer.name, ui.scope_id().with(layer.id), draft.layers.entry(layer.id).or_default(), &choices);
+                    properties::mapping_choice(
+                        ui,
+                        &layer.name,
+                        ui.scope_id().with(layer.id),
+                        draft.layers.entry(layer.id).or_default(),
+                        &choices,
+                        &format!("board_paste:layer:{}", layer.id),
+                    );
                 }
             }
             pcbcraft_chrome::controls::checkbox(ui, &mut draft.original, "Paste at original board position");
@@ -391,6 +403,7 @@ impl PcbApp {
             &mut state,
             None,
             &Default::default(),
+            None,
             view.filters,
             &self.board_appearance,
             true,

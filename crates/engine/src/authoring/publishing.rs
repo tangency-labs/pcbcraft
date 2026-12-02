@@ -51,6 +51,7 @@ pub struct Address {
 pub struct Prepared {
     captured: Arc<Item>,
     published: Arc<Item>,
+    base: Option<u32>,
     manifest: String,
     latest: u32,
     documents: Documents,
@@ -59,8 +60,11 @@ pub struct Prepared {
 }
 impl Prepared {
     /// Exact source definition before publication, for explicitly reviewed dependent-part updates.
+    /// An edited draft already carries its next content revision, so the published revision it was
+    /// opened from names what dependent parts reference; drafts without a recorded base keep their own.
     pub fn previous(&self) -> crate::library::parts::Reference {
-        crate::library::parts::Reference { library: self.captured.library.clone(), id: self.captured.id.clone(), revision: self.captured.revision }
+        let revision = self.base.unwrap_or(self.captured.revision);
+        crate::library::parts::Reference { library: self.captured.library.clone(), id: self.captured.id.clone(), revision }
     }
 
     /// Documents contain only one portable native record, never an editor file or absolute path.
@@ -83,6 +87,20 @@ impl Prepared {
     pub fn inspect(&self) -> Value {
         json!({"address":{"library":self.published.library,"id":self.published.id,"revision":self.published.revision},
             "documents":self.documents,"saved":false,"copy":self.copy})
+    }
+    /// Choose the record's file name against the destination's current contents: reuse the stem
+    /// of an earlier revision of this item, or add a suffix when another item uses the name
+    /// stem (#618). Contents, identity and validation are unchanged.
+    pub fn in_library(mut self, destination: &library::sources::NativeSource) -> Result<Self, String> {
+        let path = library::file_names::path(
+            Some(destination),
+            Publication::kind(&self),
+            &self.published.id,
+            &self.published.name,
+            self.published.revision,
+        )?;
+        self.documents = self.documents.into_values().map(|text| (path.clone(), text)).collect();
+        Ok(self)
     }
 }
 
@@ -110,8 +128,12 @@ pub fn reserved_destination(library: &str) -> bool {
     library == "user" || library.starts_with("project-") || matches!(library, "basic-components" | "starter" | "power")
 }
 
-/// Validate a captured draft and allocate an unused later revision without mutating the session.
-/// An older base requires explicit consent; preparation neither merges changes nor writes files.
+/// Validate a captured draft and allocate the next published revision without mutating the
+/// session. Published revisions have their own counter: the first publication is `r1` however
+/// many draft edits preceded it, and later ones follow the highest published revision (#618).
+/// The file is named from the item's name; [`Prepared::in_library`] settles it against the
+/// destination. An older base requires explicit consent; preparation neither merges changes nor
+/// writes files.
 pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, allow_older: bool) -> Result<Prepared, String> {
     item.encode()?;
     let library = destination(manifest)?;
@@ -126,13 +148,7 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
     }
     let mut published = (*item).clone();
     published.library = library;
-    // Reserve a following content revision too, so successful adoption cannot exhaust the editor.
-    let authored = if item.revision < item.allocation.revision {
-        item.allocation.revision.checked_add(1).ok_or("Library revision limit reached.")?
-    } else {
-        item.revision
-    };
-    published.revision = authored.max(latest.checked_add(1).ok_or("Library revision limit reached.")?);
+    published.revision = latest.checked_add(1).ok_or("Library revision limit reached.")?;
     if published.revision >= u32::MAX - 1 {
         return Err("Library revision limit reached.".into());
     }
@@ -143,8 +159,8 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
         // Standalone symbols obtain library identity and attribution from their manifest.
         native.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
     }
-    let directory = if item.kind == Kind::Symbol { "symbols" } else { "footprints" };
-    let path = format!("{directory}/{}-r{}.json", published.id, published.revision);
+    let kind = if item.kind == Kind::Symbol { library::sources::Kind::Symbol } else { library::sources::Kind::Footprint };
+    let path = library::file_names::path(None, kind, &published.id, &published.name, published.revision)?;
     let mut text = serde_json::to_string_pretty(&native).map_err(|e| e.to_string())?;
     text.push('\n');
     let documents = Documents::from([(path, text)]);
@@ -159,7 +175,7 @@ pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, 
     } else {
         None
     };
-    Ok(Prepared { captured: item, published: Arc::new(published), manifest: manifest.into(), latest, documents, copy: false, symbol })
+    Ok(Prepared { captured: item, published: Arc::new(published), base, manifest: manifest.into(), latest, documents, copy: false, symbol })
 }
 
 /// Prepare Save As from the current draft under a fresh item identity. Its editor is rebound

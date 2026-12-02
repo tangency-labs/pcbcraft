@@ -125,7 +125,7 @@ impl PinAppearance {
             let label = |at, text: &str, height_nm, align| make(Geometry::Text { at, text: text.into(), height_nm, rotation, align });
             if self.show_number {
                 let gap = self.number_height_nm / 2 + 350_000;
-                let point = if vertical { Point { x_nm: middle.x_nm + gap, ..middle } } else { Point { y_nm: middle.y_nm - gap, ..middle } };
+                let point = if vertical { Point { x_nm: middle.x_nm - gap, ..middle } } else { Point { y_nm: middle.y_nm - gap, ..middle } };
                 result.push(label(point, number, self.number_height_nm, TextAlign::Middle));
             }
             if self.show_name
@@ -133,7 +133,7 @@ impl PinAppearance {
             {
                 let (point, align) = if offset == 0 {
                     let gap = self.name_height_nm / 2 + 350_000;
-                    let point = if vertical { Point { x_nm: middle.x_nm - gap, ..middle } } else { Point { y_nm: middle.y_nm + gap, ..middle } };
+                    let point = if vertical { Point { x_nm: middle.x_nm + gap, ..middle } } else { Point { y_nm: middle.y_nm + gap, ..middle } };
                     (point, TextAlign::Middle)
                 } else {
                     let align = match self.orientation {

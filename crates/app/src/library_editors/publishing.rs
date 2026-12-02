@@ -311,6 +311,7 @@ impl PcbApp {
         let changed = doc.is_some_and(|doc| doc.session.publication_dirty());
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
         let title = format!("Publish {}", item.as_ref().map(|item| item.name.as_str()).unwrap_or("library item"));
+        let scope = format!("library_publish:{}", draft.document);
         let mut create = false;
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
@@ -335,6 +336,7 @@ impl PcbApp {
                     &mut draft.source,
                     &choices,
                     "New library…",
+                    &format!("{scope}:destination"),
                 );
                 if before != draft.source {
                     draft.allow_older = false;
@@ -348,12 +350,13 @@ impl PcbApp {
                         });
                     } else {
                         let mut mode = if draft.copy { "copy" } else { "revision" }.to_owned();
-                        properties::choice(
+                        properties::named_choice(
                             ui,
                             "Save as",
                             egui::Id::unique("publication_mode"),
                             &mut mode,
                             &[("revision", "New revision".into()), ("copy", "New item".into())],
+                            &format!("{scope}:mode"),
                         )
                         .on_hover_text("New item creates an independent copy. New revision continues the existing item.");
                         if draft.copy != (mode == "copy") {
@@ -368,12 +371,12 @@ impl PcbApp {
                         .map(|base| format!("This draft is based on revision {base} and may omit changes from revision {latest}."))
                         .unwrap_or_else(|| "This draft does not record its starting revision and may omit newer changes.".into());
                     ui.label(warning);
-                    if controls::checkbox(ui, &mut draft.allow_older, "Publish without merging").changed() {
+                    if controls::named_checkbox(ui, &mut draft.allow_older, "Publish without merging", format!("{scope}:allow_older")).changed() {
                         ctx.request_repaint();
                     }
                     ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
                 }
-                controls::collapsing(ui, ("publication_details", draft.document), "Details", false, None, |ui| {
+                controls::named_collapsing(ui, ("publication_details", draft.document), "Details", false, None, format!("{scope}:details"), |ui| {
                     if let Some(item) = &item {
                         for (label, value) in [
                             ("Type", if item.kind == Kind::Symbol { "Symbol".into() } else { "Footprint".into() }),
@@ -434,11 +437,11 @@ impl PcbApp {
             valid.is_ok(),
             |ui| {
                 let previous_name = draft.name.clone();
-                if properties::text(ui, "Name", &mut draft.name).changed() && draft.id == collection_id(&previous_name) {
+                if properties::named_text(ui, "Name", &mut draft.name, "new_library:name").changed() && draft.id == collection_id(&previous_name) {
                     draft.id = collection_id(&draft.name);
                 }
-                properties::text(ui, "Library ID", &mut draft.id);
-                properties::text(ui, "License", &mut draft.license);
+                properties::named_text(ui, "Library ID", &mut draft.id, "new_library:id");
+                properties::named_text(ui, "License", &mut draft.license, "new_library:license");
                 if let Some(error) = &draft.error {
                     ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
                 }
@@ -551,6 +554,8 @@ impl PcbApp {
                 } else {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
                 };
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?)?;
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
@@ -613,7 +618,9 @@ impl PcbApp {
     }
 
     /// Adopt only durably confirmed snapshots. Refresh failures are separate and never cause a
-    /// second publication; newer edits and project history remain untouched.
+    /// second publication; newer edits and project history remain untouched. Every completion
+    /// except a cancellation, including a stopped publisher, marks its notice as written, so the
+    /// same frame's `adopt_opened_library` clears an open error the shell is still showing.
     pub(crate) fn poll_library_publication(&mut self, ctx: &Context) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -644,14 +651,19 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
+                    self.library_editors.notice_written = true;
                     self.library_editors.notice =
                         Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
                     return;
                 }
             };
             self.library_editors.publisher.pending = None;
+            // Like a save or export result, the publication outcome replaces a shown open error
+            // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
+            self.library_editors.notice_written = true;
             self.library_editors.notice = Some(match result {
                 Ok(Completion::Cancelled(return_to)) => {
+                    self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
                     if let Some(draft) = return_to {
                         self.resume_library_publish(draft);
@@ -676,21 +688,20 @@ impl PcbApp {
                     }
                     self.confirm_part_publication(request.document, &request.prepared);
                     self.library_editors.publisher.recovery = None;
-                    let saved = match &request.prepared {
-                        Capture::Part(prepared) => format!("Published {} · r{}", prepared.record().name(), prepared.reference().revision),
-                        Capture::Drawing(_) => format!(
-                            "Published {}/{} r{}",
-                            request.prepared.reference().library,
-                            request.prepared.reference().id,
-                            request.prepared.reference().revision
-                        ),
-                    };
+                    // Confirm with the display name rather than the item ID and revision (#618).
+                    let saved = format!(
+                        "Saved {} to the library",
+                        match &request.prepared {
+                            Capture::Part(prepared) => prepared.record().name(),
+                            Capture::Drawing(prepared) => prepared.item().name.as_str(),
+                        }
+                    );
                     match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
                         Ok(()) => {
                             if let Capture::Drawing(prepared) = &request.prepared {
                                 self.queue_part_dependency_updates(prepared);
                             }
-                            saved
+                            format!("{saved}.")
                         }
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
                     }

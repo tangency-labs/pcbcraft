@@ -6,7 +6,7 @@
 
 use super::{Board, Footprint};
 use crate::library::parts::Value;
-use crate::{MAX_OBJECT_ID, MAX_SYMBOLS, Project, schematic::PinNumber};
+use crate::{MAX_SYMBOLS, Project, schematic::PinNumber};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
@@ -23,7 +23,9 @@ std::thread_local! {
 
 /// Explicitly adopt current supported logical inputs before retaining physical removals.
 pub const INITIALIZE_BASELINE: &str = "pcb.initialize_update_baseline";
+mod codec;
 mod commands;
+pub(crate) use codec::BaselineEncoding;
 pub(crate) use commands::CachedPlan;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
 
@@ -236,6 +238,12 @@ fn primary_quantity_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result
     Value::deserialize(deserializer).map(Some)
 }
 
+/// Board updates retain groups with multiple physical terminals or a singleton which
+/// has an authored net name or multiple mapped lands.
+pub(crate) fn includes_schematic_net(terminal_count: usize, named: bool, multiple_lands: impl FnOnce() -> bool) -> bool {
+    terminal_count >= 2 || (terminal_count == 1 && (named || multiple_lands()))
+}
+
 /// The accepted origin of a board net, distinct from its name or current schematic match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,10 +360,14 @@ impl Baseline {
             let mut terminals: Vec<_> = terminals.iter().filter_map(|pin| terminal_keys.get(pin).cloned()).collect();
             terminals.sort();
             terminals.dedup();
-            let multiple_lands = terminals.iter().any(|terminal| {
-                desired.get(&terminal.component).and_then(|package| package.mapping.get(&terminal.terminal)).is_some_and(|pads| pads.pads().len() > 1)
-            });
-            if terminals.len() >= 2 || (!terminals.is_empty() && (!graph.net_names(index).is_empty() || multiple_lands)) {
+            if includes_schematic_net(terminals.len(), !graph.net_names(index).is_empty(), || {
+                terminals.first().is_some_and(|terminal| {
+                    desired
+                        .get(&terminal.component)
+                        .and_then(|package| package.mapping.get(&terminal.terminal))
+                        .is_some_and(|pads| pads.pads().len() > 1)
+                })
+            }) {
                 let names = graph.net_names(index).to_vec();
                 let origin = (terminals.len() == 1 && names.is_empty()).then_some(NetOrigin::Schematic);
                 nets.push(NetState { terminals, names, display_name: Some(graph.net_name(index)), origin });
@@ -440,130 +452,17 @@ impl Baseline {
 
     /// Serialize only a validated bounded baseline; a failed encode returns no partial bytes.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        use std::io::Write;
-        self.validate()?;
         let mut bytes = BaselineWriter { bytes: Vec::new() };
-        write!(
-            &mut bytes,
-            "{{\n  \"format\": \"{}\",\n  \"project\": \"{}\",\n  \"board\": \"{}\",\n  \"source\": ",
-            self.format, self.project, self.board
-        )
-        .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut bytes, &self.source).map_err(|error| error.to_string())?;
-        bytes.write_all(b",\n  \"components\": {\n").map_err(|error| error.to_string())?;
-        for (index, (id, component)) in self.components.iter().enumerate() {
-            if index != 0 {
-                bytes.write_all(b"    ,\n").map_err(|error| error.to_string())?;
-            }
-            write!(&mut bytes, "    \"{id}\":").map_err(|error| error.to_string())?;
-            serde_json::to_writer(&mut bytes, component).map_err(|error| error.to_string())?;
-            bytes.write_all(b"\n").map_err(|error| error.to_string())?;
-        }
-        bytes.write_all(b"  },\n  \"nets\": [\n").map_err(|error| error.to_string())?;
-        for (index, net) in self.nets.iter().enumerate() {
-            if index != 0 {
-                bytes.write_all(b"    ,\n").map_err(|error| error.to_string())?;
-            }
-            bytes.write_all(b"    ").map_err(|error| error.to_string())?;
-            serde_json::to_writer(&mut bytes, net).map_err(|error| error.to_string())?;
-            bytes.write_all(b"\n").map_err(|error| error.to_string())?;
-        }
-        bytes.write_all(b"  ]\n}").map_err(|error| error.to_string())?;
+        let mut encoding = BaselineEncoding::default();
+        while !encoding.step(self, &mut bytes, false)? {}
         Ok(bytes.bytes)
     }
 
     /// Require bounded, canonical records and exact membership without resolving
     /// historical component IDs against the current schematic.
     pub fn validate(&self) -> Result<(), String> {
-        self.source.validate()?;
-        if !matches!(self.format.as_str(), FORMAT | MULTIPAD_FORMAT | QUANTITY_FORMAT | DISPLAY_FORMAT | NET_ORIGIN_FORMAT)
-            || (self.format == FORMAT && self.components.values().any(|component| component.package.as_ref().is_some_and(Package::extended)))
-            || self.project.is_nil()
-            || self.board.is_nil()
-            || self.components.len() > MAX_SYMBOLS
-        {
-            return Err("unsupported or invalid board baseline header".into());
-        }
-        for (&id, component) in &self.components {
-            if !(1..=MAX_OBJECT_ID).contains(&id)
-                || component.revision == 0
-                || !super::definition::valid_id(&component.library)
-                || !super::definition::valid_id(&component.definition)
-                || component.terminals.len() > crate::library::MAX_TERMINALS
-                || !strictly_sorted(&component.terminals)
-                || component.terminals.iter().any(|terminal| PinNumber::new(terminal).is_none())
-            {
-                return Err("invalid historical component identity or terminal set".into());
-            }
-            crate::schematic::check_reference(&component.reference)?;
-            crate::schematic::check_value(&component.value)?;
-            if let Some(quantity) = &component.primary_quantity {
-                if !matches!(self.format.as_str(), QUANTITY_FORMAT | DISPLAY_FORMAT | NET_ORIGIN_FORMAT) {
-                    return Err("historical primary quantities require board baseline format 3".into());
-                }
-                quantity.validate()?;
-                let Value::Quantity { value, unit } = quantity else {
-                    return Err("historical primary value must be a typed quantity".into());
-                };
-                if component.value != format!("{value} {unit}") {
-                    return Err("historical primary quantity disagrees with stored value text".into());
-                }
-            }
-            if let Some(package) = &component.package {
-                package.validate(&component.terminals)?;
-            }
-        }
-        if self.nets.len() > MAX_SYMBOLS * 64 || !self.nets.windows(2).all(|pair| pair[0].terminals < pair[1].terminals) {
-            return Err("board baseline nets exceed bounds or are not canonical".into());
-        }
-        let stores_origin = self.format == NET_ORIGIN_FORMAT;
-        let stores_display = matches!(self.format.as_str(), DISPLAY_FORMAT | NET_ORIGIN_FORMAT);
-        if stores_origin && !self.nets.iter().any(NetState::needs_origin) {
-            return Err("board baseline format 5 requires an unnamed singleton net".into());
-        }
-        let mut seen = BTreeSet::new();
-        for net in &self.nets {
-            if net.origin.is_some() != (stores_origin && net.needs_origin()) {
-                return Err("invalid accepted net origin or baseline version".into());
-            }
-            if net.display_name.is_some() != stores_display
-                || net.display_name.as_ref().is_some_and(|name| name.is_empty() || name.len() > 65_536 || name.chars().any(char::is_control))
-            {
-                return Err("invalid accepted net display name or baseline version".into());
-            }
-            if net.terminals.is_empty()
-                || (net.terminals.len() < 2
-                    && net.names.is_empty()
-                    && !net.terminals.iter().any(|terminal| {
-                        self.components
-                            .get(&terminal.component)
-                            .and_then(|component| component.package.as_ref())
-                            .and_then(|package| package.mapping.get(&terminal.terminal))
-                            .is_some_and(|pads| pads.pads().len() > 1)
-                    }))
-                || net.terminals.len() > MAX_SYMBOLS * crate::library::MAX_TERMINALS
-                || !strictly_sorted(&net.terminals)
-                || net.names.len() > crate::net_labels::MAX_LABELS * crate::sheets::MAX_SHEETS
-            {
-                return Err("invalid accepted net membership".into());
-            }
-            let mut names = BTreeSet::new();
-            for name in &net.names {
-                if name.is_empty() || name.trim() != name || name.chars().count() > 200 || name.chars().any(char::is_control) || !names.insert(name) {
-                    return Err("invalid accepted net name".into());
-                }
-            }
-            for terminal in &net.terminals {
-                if !seen.insert(terminal)
-                    || !self
-                        .components
-                        .get(&terminal.component)
-                        .is_some_and(|component| component.terminals.binary_search(&terminal.terminal).is_ok())
-                {
-                    return Err("accepted net has a duplicate or unknown component terminal".into());
-                }
-            }
-        }
+        let mut validation = codec::BaselineValidation::default();
+        while !validation.step(self)? {}
         Ok(())
     }
 
@@ -710,7 +609,7 @@ impl crate::Session {
         }
         let source = capture_source(project)?;
         let mut choices = Baseline::current_choices(project);
-        for footprint in project.board.footprints().iter().filter(|footprint| !project.component_is_board_eligible(footprint.component)) {
+        for footprint in project.board.footprints().iter().filter(|footprint| footprint.pending_removal(project)) {
             // Adoption describes actual physical state, not an excluded component's
             // independently retained desired package choice.
             choices.insert(footprint.component, Package::from_footprint(footprint));
@@ -856,7 +755,9 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
         return Err("board update no longer matches the current schematic".into());
     }
     if project.board.footprints().iter().any(|footprint| {
-        accepted.components.get(&footprint.component).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        footprint.schematic_owner().is_some_and(|owner| {
+            accepted.components.get(&owner).and_then(|component| component.package.as_ref()) != Some(&Package::from_footprint(footprint))
+        })
     }) {
         return Err("existing footprint differs from its accepted source package".into());
     }
@@ -872,13 +773,16 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
-    board.footprints.retain(|footprint| proposed.components.contains_key(&footprint.component));
-    board.by_component = board.footprints.iter().enumerate().map(|(index, footprint)| (footprint.component, index)).collect();
+    board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
+    board.reindex_footprints();
     for footprint in &mut board.footprints {
-        let package =
-            proposed.components.get(&footprint.component).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
+        let Some(owner) = footprint.schematic_owner() else { continue };
+        let package = proposed.components.get(&owner).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;
         // A different physical definition must be marked again; matching pad labels are not proof of equal probe access.
         if footprint.library != package.library || footprint.definition != package.definition || footprint.definition_revision != package.revision {
+            if !footprint.pad_overrides.is_empty() {
+                return Err(format!("Reset board-local pad overrides on footprint {} before applying a different package.", footprint.id));
+            }
             footprint.test_points.clear();
         }
         footprint.library = package.library.clone();

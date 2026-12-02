@@ -362,6 +362,18 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
     paint_stroke(painter, rect, camera, points, Stroke::new(ink_width, ink_color));
 }
 
+/// Count the wire ends on each junction. One end is a free point, two read as one continuous
+/// route and three or more are drawn as a junction dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+    let mut ends = std::collections::BTreeMap::new();
+    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
+        if let WireEndpoint::Junction(id) = endpoint {
+            *ends.entry(id).or_default() += 1;
+        }
+    }
+    ends
+}
+
 /// Paint resolved paths, including a disposable symbol move, and free-point markers. As in
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
@@ -382,6 +394,7 @@ pub(super) fn paint(
     moved: Option<(SymbolPlacement, Point)>,
     selected: &std::collections::BTreeSet<String>,
     highlighted: &std::collections::BTreeSet<String>,
+    net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
@@ -404,7 +417,7 @@ pub(super) fn paint(
         };
         let override_ = appearances.get(&wire.id());
         let is_selected = selected.contains(&wire.id());
-        let is_highlighted = highlighted.contains(&wire.id());
+        let is_highlighted = highlighted.contains(&wire.id()) || net.is_some_and(|net| net.contains(&wire.endpoints()[0]));
         let color = if is_selected {
             tokens.accent
         } else if is_highlighted {
@@ -427,12 +440,7 @@ pub(super) fn paint(
             paint_stroked_route(painter, rect, camera, route, color, width);
         }
     }
-    let mut ends = std::collections::BTreeMap::<u64, usize>::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
-        }
-    }
+    let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
         if !rect.contains(pos) {
@@ -440,7 +448,9 @@ pub(super) fn paint(
         }
         match ends.get(&id).copied().unwrap_or_default() {
             2 => {}
-            0 | 1 if !project.net_labels().iter().any(|label| label.at == point) => paint_dangling(painter, pos, tokens.schematic_wire),
+            0 | 1 if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point) => {
+                paint_dangling(painter, pos, tokens.schematic_wire)
+            }
             0 | 1 => {}
             _ => {
                 painter.circle_filled(pos, theme::SCHEMATIC_JUNCTION_RADIUS, tokens.schematic_wire);
@@ -625,7 +635,7 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
     match hovered {
         Some(super::WireAction::Delete) => paint_route(painter, rect, camera, target.route.clone(), tokens.error),
         Some(super::WireAction::SelectWire) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
-        Some(super::WireAction::Heal) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
+        Some(super::WireAction::Heal | super::WireAction::CleanUp) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
         Some(super::WireAction::DeleteSegment) => paint_route(painter, rect, camera, leg, tokens.error),
         Some(super::WireAction::Slice) => {
             if let Some(point) = target.split {
@@ -729,7 +739,7 @@ pub(super) fn preview(
 /// coincident contact, because it deliberately joins those identities; unrelated ties remain ambiguous.
 fn endpoints(project: &Project, camera: &Camera, rect: Rect) -> Vec<(WireEndpoint, Pos2)> {
     let mut named = std::collections::BTreeMap::new();
-    for label in project.net_labels() {
+    for label in project.net_labels().iter().filter(|label| label.style.contact()) {
         named.entry((label.at.x_nm, label.at.y_nm)).or_insert(WireEndpoint::NetLabel(label.id));
     }
     for (end, _, at) in project.power_terminals() {

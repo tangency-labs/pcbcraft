@@ -24,6 +24,23 @@ fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> St
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
+/// The native SMD pad anchor must be on the finished land, including its authored stroke.
+#[test]
+fn native_smd_polygon_contains_its_anchor() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = POLYGON_PAD_FORMAT.into();
+    let points = [Point { x_nm: 100, y_nm: -200 }, Point { x_nm: 300, y_nm: -200 }, Point { x_nm: 100, y_nm: 200 }];
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+    definition.pads[0].corner_radius_nm = 0;
+    let raw = serde_json::to_vec(&definition).unwrap();
+    assert!(read_saved(&raw).is_err());
+    assert!(definition.validate().is_err());
+
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 202 };
+    let raw = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&raw).unwrap(), definition);
+}
+
 /// Isolate footprint codec boundaries from the editor and project integration.
 #[test]
 fn circular_npth_native_codec_is_lazy_and_closed() {
@@ -725,4 +742,31 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
         assert_eq!(island.region.contains([edge - 10_000, hole.center.y_nm]).unwrap(), Some(false));
         assert_eq!(island.region.contains([edge + 10_000, hole.center.y_nm]).unwrap(), Some(true));
     }
+}
+
+/// The editor preview keeps the whole generated reference and reports when the default pad
+/// clearance would trim it: not at the default offset, but at +0.1 mm Y from the report (#613).
+#[test]
+fn reference_preview_reports_when_the_pad_clearance_trims_it() {
+    use crate::authoring::{Item, Kind};
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.reference_font = Some("pcbcraft-technical-1".into());
+    let preview = |item: &Item| item.footprint().unwrap().reference_preview("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    let ink = |paths: &[Vec<Point>]| -> f64 {
+        paths
+            .iter()
+            .flat_map(|path| path.windows(2))
+            .map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64))
+            .sum()
+    };
+    let (paths, trimmed) = preview(&item);
+    assert!(!paths.is_empty());
+    assert!(!trimmed, "the default offset clears the pads");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: 100_000 });
+    let (paths, trimmed) = preview(&item);
+    assert!(trimmed, "+0.1 mm Y moves the reference into the clearance");
+    let printed = item.footprint().unwrap().reference_paths("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    assert!(ink(&paths) > ink(&printed) + 1., "the preview keeps the strokes fabrication clips");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
+    assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }

@@ -230,6 +230,7 @@ pub(super) struct BoardState {
     /// Only an idle secondary press may open a context menu on release; tool cancellation cannot.
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
+    pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -237,8 +238,6 @@ pub(super) struct BoardState {
     pub(super) flip_requested: bool,
     /// `: highlight the net under the pointer, or clear the highlight over empty space.
     pub(super) net_highlight_requested: bool,
-    /// The net whose pads and copper are drawn highlighted in this view.
-    pub(super) highlight_net: Option<String>,
     /// Reuse derived copper connectivity while the addressed board and revision stay unchanged.
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
@@ -278,8 +277,14 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_ids } = board.copper_presentation(include_ids)?;
-        let connectivity = Arc::new(crate::board_appearance::Connectivity { copper, nets: names, net_ids, names_pending: board.net_names_pending() });
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let connectivity = Arc::new(crate::board_appearance::Connectivity {
+            copper,
+            nets: names,
+            net_memberships,
+            net_ids,
+            names_pending: board.net_names_pending(),
+        });
         self.copper_connectivity_cache =
             source.map(|source| CopperConnectivityCache { source, target: board.target, connectivity: connectivity.clone(), include_ids, fill });
         Ok(connectivity)
@@ -418,6 +423,16 @@ impl EditorView {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
     }
 
+    /// Whether this view has anything Zoom to selection can frame: selected board objects in a
+    /// board view, otherwise selected sheet objects or a selected sheet symbol or label.
+    pub(super) fn any_selected(&self) -> bool {
+        if self.workspace == Workspace::Board {
+            crate::board_clipboard::any_selected(&self.board)
+        } else {
+            !self.schematic.selection.is_empty() || self.schematic.selected_hierarchy.is_some()
+        }
+    }
+
     /// Return a project target only; definition panes and unavailable placeholders grant no project authority.
     pub(super) fn target(&self) -> Option<DocumentTarget> {
         if self.auxiliary() { None } else { self.binding.map(|binding| binding.target) }
@@ -469,13 +484,47 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
-    /// Explicitly retarget a view after the host validates the document's existence.
+    /// Frame an opened project's current document and defer the parked document's fit.
+    pub(super) fn fit_opened_project(&mut self) {
+        match self.workspace {
+            Workspace::Schematic => {
+                self.camera.request_initial_fit();
+                if self.board.target.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
+            Workspace::Board => {
+                self.camera.request_initial_fit();
+                if self.sheet.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
+        }
+    }
+
+    /// Retarget a view and fit an existing drawing once its canvas is available.
+    /// Blank sheets start at editing scale so the first placed part is legible.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
             DocumentTarget::Sheet(sheet) => {
+                let was_showing_sheet = self.target() == Some(target);
                 self.switch(Workspace::Schematic, session);
                 self.sheet = Some(sheet);
                 self.sync(session);
+                // The PCB workspace can restore this binding before sync runs.
+                if !was_showing_sheet
+                    && self.target() == Some(target)
+                    && self.sheet_snapshot.as_ref().is_some_and(|drawing| {
+                        !drawing.symbols().is_empty()
+                            || !drawing.wires().is_empty()
+                            || !drawing.net_labels().is_empty()
+                            || !drawing.hierarchical_labels().is_empty()
+                            || !drawing.sheet_symbols().is_empty()
+                            || !drawing.texts().is_empty()
+                    })
+                {
+                    self.camera.request_initial_fit();
+                }
             }
             DocumentTarget::Board(board) => {
                 self.switch(Workspace::Board, session);
@@ -767,6 +816,25 @@ impl EditorView {
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })
     }
 
+    /// Capture a board appearance target and revision, including a read-only 3D view.
+    pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(render) = &self.render {
+            let target = render.target()?;
+            session.project()?.board_view(target)?;
+            let source = ViewInput {
+                view: self.id,
+                target: Some(DocumentTarget::Board(target)),
+                definition: None,
+                input_epoch: self.input_epoch,
+                revision: session.revision(),
+            };
+            return Some((source, target));
+        }
+        let DocumentTarget::Board(target) = self.target()? else { return None };
+        Some((self.input(session)?, target))
+    }
+
     /// Permit layout controls for definition and unavailable views without granting project edit
     /// authority. Definition tokens include runtime document identity and the view's input epoch.
     pub(super) fn control_input(&self, session: &Session) -> Option<ViewInput> {
@@ -810,6 +878,7 @@ impl EditorView {
         self.board.move_requested = false;
         self.board.rotate_requested = 0;
         self.board.flip_requested = false;
+        self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.rotate_requested = false;
@@ -909,16 +978,6 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
-        // A highlighted net that no pad carries any more (after an edit, undo or rename) clears,
-        // so the status bar never names a net that nothing on the board shows.
-        if let Some(net) = &self.board.highlight_net
-            && !root
-                .as_ref()
-                .and_then(|p| board_target.and_then(|target| p.board_view(target)))
-                .is_some_and(|board| board.footprints().any(|footprint| footprint.pads.iter().any(|pad| pad.net.as_deref() == Some(net.as_str()))))
-        {
-            self.board.highlight_net = None;
-        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {

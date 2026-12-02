@@ -342,6 +342,8 @@ pub struct Label {
     pub size_nm: i64,
     /// Text alignment, which also selects the side of a hierarchical label.
     pub justify: Justify,
+    /// Whether the top of the text sits at the connection line.
+    pub justify_top: bool,
 }
 
 /// What a label's name reaches.
@@ -798,6 +800,7 @@ impl State {
             shape: node.child("shape").and_then(|s| s.text(0)).map(str::to_owned),
             size_nm: text_size(node),
             justify: justify(node),
+            justify_top: node.child("effects").and_then(|e| e.child("justify")).is_some_and(|j| j.flag("top")),
         });
         Ok(())
     }

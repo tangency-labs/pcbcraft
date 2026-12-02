@@ -405,7 +405,7 @@ fn zone_count_and_codec_references_are_bounded() {
 }
 
 /// Containment is exact: interior and edge points count, outside points and the notch of a
-/// concave outline do not.
+/// concave outline do not. Cutouts and their edges are outside the zone.
 #[test]
 fn zone_outlines_contain_interior_and_edge_points_only() {
     let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
@@ -414,10 +414,13 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
         layer: Uuid::nil(),
         net: Uuid::nil(),
         points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
+        holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
         options: Options::default(),
     };
     for (at, inside) in [(p(2, 2), true), (p(5, 0), true), (p(10, 10), true), (p(5, 8), false), (p(11, 5), false), (p(-1, 0), false), (p(8, 6), true)]
     {
         assert_eq!(zone.contains(at), inside, "{at:?}");
     }
+    assert!(!zone.contains(p(4, 2)), "cutout interior");
+    assert!(!zone.contains(p(3, 2)), "cutout edge");
 }

@@ -1,9 +1,10 @@
 //! Immutable board copper queries. Candidate enumeration is conservative and independent of
 //! contact/separation predicates; the exhaustive path is a reference for later spatial indexes.
 use super::{
+    arc::geometry::ArcGeometry,
     geometry::Contour,
     pair_index::{PairStep, PairWalk},
-    track::{Land, islands, lands, with_pad_contacts},
+    track::{Copper, Land, Via, islands, lands, with_pad_contacts},
     view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -86,6 +87,52 @@ impl Authority {
             && self.revision == session.revision()
             && session.snapshot().is_some_and(|current| Arc::ptr_eq(&self.snapshot, &current))
             && self.snapshot.board_view(self.target).is_some()
+    }
+}
+
+/// Identity of one prepared query without retaining its snapshot: the same snapshot, session,
+/// opening, revision, prepared objects and rule capture. Snapshot-local object indices taken
+/// from that query are meaningful only for another query that matches this binding.
+#[derive(Clone, Debug)]
+pub(crate) struct QueryBinding {
+    snapshot: Weak<Project>,
+    fill_authority: Weak<()>,
+    session: Weak<()>,
+    geometry: Weak<BoardGeometry>,
+    target: BoardTarget,
+    opening: u64,
+    revision: u64,
+    clearance_nm: i64,
+    rules: super::rules::Effective,
+}
+
+/// Why a query does not match a [`QueryBinding`], checked in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingMismatch {
+    Target,
+    Revision,
+    Rules,
+    Snapshot,
+}
+
+impl QueryBinding {
+    /// Compare by pointer identity; a held weak reference keeps each address from being reused.
+    pub(crate) fn check(&self, query: &ClearanceQuery) -> Result<(), BindingMismatch> {
+        let authority = &query.authority;
+        if self.target != authority.target {
+            return Err(BindingMismatch::Target);
+        }
+        if self.revision != authority.revision || self.opening != authority.opening {
+            return Err(BindingMismatch::Revision);
+        }
+        if self.clearance_nm != authority.clearance_nm || self.rules != authority.rules {
+            return Err(BindingMismatch::Rules);
+        }
+        let same = Weak::ptr_eq(&self.snapshot, &Arc::downgrade(&authority.snapshot))
+            && Weak::ptr_eq(&self.fill_authority, &Arc::downgrade(&authority.fill_authority))
+            && Weak::ptr_eq(&self.session, &Arc::downgrade(&authority.session))
+            && Weak::ptr_eq(&self.geometry, &Arc::downgrade(&query.geometry));
+        if same { Ok(()) } else { Err(BindingMismatch::Snapshot) }
     }
 }
 
@@ -179,19 +226,21 @@ impl Session {
         if teardrop_projection {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
         } else {
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
+            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
             cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
         });
-        let geometry = geometry.unwrap_or_else(|| {
-            let geometry = Arc::new(BoardGeometry::new(view));
+        let geometry = if let Some(geometry) = geometry {
+            geometry
+        } else {
+            let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
                 *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
             }
             geometry
-        });
+        };
         ClearanceQuery::from_geometry(
             &super::work::Source {
                 fill_authority: snapshot.fill_authority(),
@@ -249,7 +298,10 @@ impl ClearanceQuery {
             revision: self.authority.revision,
             effective: self.authority.rules.clone(),
         };
-        Self::from_geometry(&source, Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), index: OnceLock::new() }))
+        Self::from_geometry(
+            &source,
+            Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), fill_unknown_nodes: Vec::new(), index: OnceLock::new() }),
+        )
     }
 
     /// Share immutable inputs with a topology continuation without retaining the
@@ -267,6 +319,21 @@ impl ClearanceQuery {
     /// Captured source, opening, board, revision and effective rule.
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+    /// Identity of this prepared query, for results that carry its snapshot-local indices.
+    pub(crate) fn binding(&self) -> QueryBinding {
+        let authority = &self.authority;
+        QueryBinding {
+            snapshot: Arc::downgrade(&authority.snapshot),
+            fill_authority: Arc::downgrade(&authority.fill_authority),
+            session: Arc::downgrade(&authority.session),
+            geometry: Arc::downgrade(&self.geometry),
+            target: authority.target,
+            opening: authority.opening,
+            revision: authority.revision,
+            clearance_nm: authority.clearance_nm,
+            rules: authority.rules.clone(),
+        }
     }
     /// Stable pad/track/via order within this snapshot. Indices expire with this authority.
     pub fn objects(&self) -> &[Object] {
@@ -429,8 +496,9 @@ impl ClearanceQuery {
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
-                let decision =
-                    decision(None, index, gap, &connected, &item.intended_nets, false, self.membership_clearance(&connected, &item.intended_nets));
+                let required = self.membership_clearance(&connected, &item.intended_nets);
+                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
+                let decision = decision(None, index, gap, &connected, &item.intended_nets, false, required);
                 if item.mechanical { decision.mechanical_clearance() } else { decision }
             })
             .collect();
@@ -443,6 +511,7 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    fill_unknown_nodes: Vec<bool>,
     index: OnceLock<Arc<index::Index>>,
 }
 
@@ -474,6 +543,33 @@ impl BoardGeometry {
         Self::from_islands(view, lands, copper, members)
     }
 
+    /// Prepare arcs once and retain the existing projection for boards containing straight copper.
+    pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        if view.arc_tracks().is_empty() {
+            return Ok(Self::new(view));
+        }
+        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Return shared clearance contours plus their original routed islands for fill to merge.
+    /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
+    pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let lands = lands(view);
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
+        let (copper, members) =
+            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
+        let merged = with_pad_contacts(&lands, &copper, members.clone());
+        let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        Ok((geometry, copper, members))
+    }
+
+    /// Keep single-net inheritance conservative in fill on arc boards when a group has a stale via.
+    /// Pad intent and competing net-class requirements still remain visible.
+    pub(super) fn fill_intended_nets(&self, node: usize) -> &[usize] {
+        if self.fill_unknown_nodes.get(node) == Some(&true) { &[] } else { &self.items[node].intended_nets }
+    }
+
     /// Complete contour/membership projection from already evaluated legacy copper islands.
     pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
         let merged = with_pad_contacts(&lands, &copper, members.clone());
@@ -488,16 +584,43 @@ impl BoardGeometry {
         members: Vec<Vec<usize>>,
         merged: Vec<Vec<usize>>,
     ) -> Self {
+        Self::project_contacts(view, lands, copper, members, merged, Vec::new())
+    }
+
+    /// Keep the contact builder's pad, track, via and arc node order in the prepared objects.
+    pub(super) fn project_contacts(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
+        Self::project_contact_refs(view, lands, &copper, &members, merged, arcs)
+    }
+
+    /// Project source contacts without transferring the routed roots needed by zone fill.
+    fn project_contact_refs(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: &Copper,
+        members: &[Vec<usize>],
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
         let project = view.project();
         let intent = project.board_intent_memberships();
-        let intrinsic = super::via_nets::node_membership(project, &lands, view.tracks().len(), view.vias(), &intent);
+        let tracks = view.tracks();
+        let vias = view.vias();
+        let via_start = lands.len() + tracks.len();
+        let arc_start = via_start + vias.len();
+        let arc_tracks = &view.arc_tracks()[..arcs.len()];
+        let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks };
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, copper_items, &intent);
         let names: Vec<Option<String>> = members
             .iter()
             .map(|nodes| {
-                let unresolved = nodes
-                    .iter()
-                    .filter_map(|n| n.checked_sub(lands.len() + view.tracks().len()).and_then(|i| view.vias().get(i)))
-                    .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
+                let unresolved = has_unresolved_via(project, nodes, vias, via_start);
                 let nets: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
                 if unresolved || nets.len() != 1 {
                     return None;
@@ -506,11 +629,19 @@ impl BoardGeometry {
             })
             .collect();
         let members = merged;
-        let mut node_nets = vec![Vec::new(); lands.len() + view.tracks().len() + view.vias().len()];
+        let mut node_nets = vec![Vec::new(); intrinsic.len()];
+        let mut fill_unknown_nodes = Vec::new();
         for nodes in &members {
             let nets: Vec<_> = nodes.iter().filter_map(|node| intrinsic.get(*node).copied().flatten()).collect::<BTreeSet<_>>().into_iter().collect();
+            let fill_unknown = !arcs.is_empty() && nets.len() == 1 && has_unresolved_via(project, nodes, vias, via_start);
+            if fill_unknown && fill_unknown_nodes.is_empty() {
+                fill_unknown_nodes.resize(intrinsic.len(), false);
+            }
             for &node in nodes {
                 node_nets[node] = nets.clone();
+                if fill_unknown && (node >= lands.len() || intrinsic[node].is_none()) {
+                    fill_unknown_nodes[node] = true;
+                }
             }
         }
         let mut items = Vec::new();
@@ -558,6 +689,20 @@ impl BoardGeometry {
                 mechanical: false,
             });
         }
+        for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
+            let island = copper.arcs[&arc.id];
+            items.push(Object {
+                name: arc.id.to_string(),
+                kind: ObjectKind::Track,
+                contour: Contour::from_arc(geometry),
+                layers: vec![arc.layer],
+                island,
+                intended_nets: node_nets[arc_start + index].clone(),
+                net: names[island].clone(),
+                at: geometry.midpoint(),
+                mechanical: false,
+            });
+        }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
         if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty()) {
@@ -578,7 +723,7 @@ impl BoardGeometry {
                 }
             }
         }
-        Self { items, lands, members, index: OnceLock::new() }
+        Self { items, lands, members, fill_unknown_nodes, index: OnceLock::new() }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.
@@ -670,10 +815,19 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let decision = decision(Some(i), j, a.contour.gap(&b.contour), &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
+            let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
+            let decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }
         })
     }
+}
+
+/// Only the via index range can carry a stale authored via assignment.
+fn has_unresolved_via(project: &Project, nodes: &[usize], vias: &[Via], via_start: usize) -> bool {
+    nodes
+        .iter()
+        .filter_map(|node| node.checked_sub(via_start).and_then(|index| vias.get(index)))
+        .any(|via| via.net_assignment.is_some_and(|address| project.via_net_state(address) != "active"))
 }
 
 impl Decision {

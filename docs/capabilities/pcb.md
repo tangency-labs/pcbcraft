@@ -74,6 +74,11 @@
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
+  against a requested current and allowed temperature rise with the published IPC-2221
+  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live; see
+  [Track current capacity](../pcb/track-capacity.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -218,17 +223,17 @@ project or add history. See [setup review](../pcb/board-materials.md#review-a-se
 The detailed review is available to native command clients and live/headless MCP;
 the Board setup form does not yet present it.
 
-DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md) share
-supported pad/track/via contours, contact and clearance predicates. Queries retain
-board, snapshot, revision and effective-clearance authority, with conservative
-candidates and an exhaustive reference. Circular clearance and DRC contours remain separate
-work. [Exact circular copper records](../pcb/circular-copper-records.md) support shared
-revision-checked replacement, dry-run diffs, native save/reopen and exact
-arc contact geometry for copper connectivity, ratsnest, via inspection and
-engine short detection; clearance queries, DRC, copper preparation,
-PCB rendering/editing, transforms, clipboard and fabrication still explicitly
-refuse boards containing arcs rather than returning incomplete straight-only
-results.
+DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
+share contact and clearance predicates for pads, straight and circular tracks,
+and vias. Queries retain board, snapshot, revision and rule authority, with
+conservative candidates and an exhaustive reference.
+[Exact circular copper records](../pcb/circular-copper-records.md) support
+revision-checked replacement, dry-run diffs, native save and reopen. Their
+geometry contributes to connectivity, ratsnest, via inspection, clearance and
+DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
+route planning, PCB editing, transforms and clipboard still refuse boards
+containing arcs, as do default fabrication exports and recipes that select
+copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Geometry consumers refuse boards with these

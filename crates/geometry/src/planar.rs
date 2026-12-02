@@ -12,13 +12,19 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
+mod arrangement;
 mod bounds;
+mod bulge;
 mod kernel;
+mod overlay;
+mod stroke;
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
+// Match the six SolidCore dependencies in the workspace Cargo.toml.
+const WORKER_KERNEL_PIN: &str = "f8c2d0d9db0c64e53e885526fed3247143da1c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.
@@ -97,10 +103,28 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Convert the substrate's validated, nested outline into planar material.
+    pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
+        let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
+            let points = points.into_iter().map(|point| point_mm(point.0)).collect::<Result<Vec<_>>>()?;
+            oriented_loop(&Loop2::polygon(&points), positive)?.ok_or_else(|| invalid("board outline has zero area"))
+        };
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                Ok(Region2 {
+                    outer: contour(region.outer, true)?,
+                    holes: region.holes.into_iter().map(|points| contour(points, false)).collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        checked_assembled(regions)
+    }
+
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(1_u32, "73bdb6cdd39efc3899fb54e7217289a630a89efe", &self.regions)).map_err(|e| invalid(&e.to_string()))
+        serde_json::to_vec(&(1_u32, WORKER_KERNEL_PIN, &self.regions)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Validate ephemeral worker transport before admitting it to the geometry cache. The
@@ -110,7 +134,7 @@ impl Regions {
             return Err(invalid("planar worker payload is too large"));
         }
         let (version, pin, regions): (u32, String, Vec<Region2>) = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if version != 1 || pin != "73bdb6cdd39efc3899fb54e7217289a630a89efe" {
+        if version != 1 || pin != WORKER_KERNEL_PIN {
             return Err(invalid("incompatible planar worker payload"));
         }
         guard("planar worker transport", || checked_assembled(regions))
@@ -129,6 +153,20 @@ impl Regions {
                 points.pop();
             }
             if points.len() >= 3 {
+                // Offset the same integer profile in a common local frame so kernel
+                // construction is independent of where a pad lies on the board.
+                let [x, y] = points[0];
+                if radius_nm != 0. && (x != 0 || y != 0) {
+                    for &point in &points {
+                        point_mm(point)?;
+                    }
+                    let local: Vec<_> = points.iter().map(|&[px, py]| [px - x, py - y]).collect();
+                    if let Ok(profile) = Self::polygon(&local).and_then(|profile| profile.offset_distance(radius_nm))
+                        && let Some(placed) = profile.place_profile([x, y])
+                    {
+                        return Ok(placed);
+                    }
+                }
                 return Self::polygon(&points)?.offset_distance(radius_nm);
             }
             if radius_nm == 0. {
@@ -277,6 +315,36 @@ impl Regions {
             }
         }
         checked(regions).ok()
+    }
+
+    /// Reflect about the X axis when moving between PCB and Y-up display coordinates.
+    /// Reversing the reflected loops retains the material and hole winding.
+    pub fn reflect_y(&self) -> Result<Self> {
+        use solidcore_record::Seg2;
+
+        let reflect = |p: Vec2| Vec2::new(p.x, -p.y);
+        let map = |lp: &Loop2| {
+            let reflected = Loop2 {
+                segs: lp
+                    .segs
+                    .iter()
+                    .map(|&segment| match segment {
+                        Seg2::Line { a, b } => Seg2::Line { a: reflect(a), b: reflect(b) },
+                        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: reflect(center), radius, start: -start, sweep: -sweep },
+                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: reflect(p0), p1: reflect(p1), p2: reflect(p2), p3: reflect(p3) },
+                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: reflect(a), apex: reflect(apex), b: reflect(b), w },
+                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(reflect) },
+                    })
+                    .collect(),
+            };
+            solidcore_convert::record_loop2(&solidcore_convert::loop2(&reflected).reversed())
+        };
+        // Reflection preserves continuity and nesting, so only coordinates need rechecking.
+        let regions =
+            self.regions.iter().map(|region| Region2 { outer: map(&region.outer), holes: region.holes.iter().map(map).collect() }).collect();
+        let mut reflected = checked_coordinates(regions)?;
+        reflected.assembled = self.assembled;
+        Ok(reflected)
     }
 
     /// Reuse immutable loop envelopes during repeated point queries and candidate pruning.
@@ -475,17 +543,38 @@ impl Regions {
     /// Clip two immutable operands, preserving curved boundaries. Kernel profile/resource
     /// refusals or failed operations return an error, never a partial set of material.
     pub fn boolean(&self, other: &Self, operation: Operation) -> Result<Self> {
-        guard("planar Boolean", || kernel::boolean(self, other, operation))
+        guard("planar Boolean", || {
+            kernel::check_operand_health(self)?;
+            kernel::check_operand_health(other)?;
+            overlay::boolean(self, other, operation)
+        })
+    }
+
+    /// Subtract the union of cutters using one analytic boundary arrangement when its
+    /// intersections and loop ownership can be certified. Uncertain cases return None.
+    pub fn difference_many(&self, cuts: &[Self]) -> Option<Self> {
+        kernel::check_operand_health(self).ok()?;
+        for cut in cuts {
+            kernel::check_operand_health(cut).ok()?;
+        }
+        overlay::assembled(arrangement::difference_many(self, cuts)?).ok()
     }
 
     /// Unite a batch in balanced kernel rounds, converting each source region once. Holes
     /// remain attached to their own material; empty inputs produce empty material.
     pub fn union_all(inputs: &[Self]) -> Result<Self> {
         guard("planar union batch", || {
+            for input in inputs {
+                kernel::check_operand_health(input)?;
+            }
             let regions = inputs.iter().flat_map(|input| input.regions.iter().cloned()).collect();
             let input = checked(regions)?;
-            let mut kernel = kernel::context();
-            kernel::union(&mut kernel, &input.regions)
+            if inputs.len() > 2
+                && let Some(value) = arrangement::union(inputs)
+            {
+                return overlay::assembled(value);
+            }
+            overlay::union(&input.regions).or_else(|_| kernel::union(&mut kernel::context(), &input.regions))
         })
     }
 
@@ -532,6 +621,9 @@ impl Regions {
                     false,
                 )
                 .map_err(kernel_error)?;
+                if self.region_count() == 1 {
+                    return kernel::finish(&kernel, body);
+                }
                 regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
             }
             let expanded = checked(regions)?;

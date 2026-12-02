@@ -64,6 +64,120 @@ pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm:
     Ok(mesh)
 }
 
+/// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
+pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
+    crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
+}
+
+/// Assemble and validate outline centerlines, returning each exterior and cutout as a
+/// closed contour without a repeated endpoint. Contours must be closed and must not touch.
+pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
+    let regions = outline_regions(closed_loops(paths)?)?;
+    Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+}
+
+/// Triangulate one simple polygon for display. Returned indices address the original points.
+pub fn polygon_triangles(points: &[BoardPoint]) -> Result<Vec<[u32; 3]>> {
+    if !(3..=MAX_OUTLINE_POINTS).contains(&points.len()) || points.iter().any(|&p| !bounded(p)) {
+        return Err(invalid("polygon points are outside the display limits"));
+    }
+    preview::polygon_triangles(points).filter(|faces| !faces.is_empty()).ok_or_else(|| invalid("unable to triangulate simple polygon"))
+}
+
+/// Remove exactly retraced edges from a filled path and partition the resulting
+/// material into simple polygons. The boolean reports when quantization left a short
+/// crossing or reversal that could be repaired by collapsing edges up to 2 nm long.
+pub fn split_linked_polygon(points: &[BoardPoint]) -> Option<(Vec<Vec<BoardPoint>>, bool)> {
+    let mut loops = unlink_contours(points)?;
+    let (regions, repaired) = match outline_regions(loops.clone()) {
+        Ok(regions) => (regions, false),
+        Err(_) => {
+            for ring in &mut loops {
+                collapse_quantized_edges(ring, 2);
+            }
+            (outline_regions(loops).ok()?, true)
+        }
+    };
+    let mut polygons = Vec::new();
+    for region in regions {
+        if region.holes.is_empty() {
+            polygons.push(region.outer);
+        } else {
+            polygons.extend(preview::split_region(&region)?);
+        }
+    }
+    (!polygons.is_empty()).then_some((polygons, repaired))
+}
+
+/// Maximum short edge collapsed before comparing cached fill with a native pour.
+pub const CACHED_FILL_SHORT_EDGE_NM: i64 = 10;
+
+/// Construct reference copper by removing literal retraced edges. Normalize tiny edges
+/// before using the planar Boolean kernel, which can refuse these valid contours.
+pub fn cached_polygon_region(points: Vec<BoardPoint>) -> Result<(crate::planar::Regions, bool)> {
+    let paths =
+        unlink_contours(&points).unwrap_or_else(|| vec![points]).into_iter().map(|points| OutlinePath { points, closed: true }).collect::<Vec<_>>();
+    let mut loops = closed_loops(&paths)?;
+    let mut changed = false;
+    for ring in &mut loops {
+        let len = ring.len();
+        collapse_quantized_edges(ring, CACHED_FILL_SHORT_EDGE_NM);
+        changed |= len != ring.len();
+    }
+    let region = crate::planar::Regions::from_outline(outline_regions(loops)?)?;
+    Ok((region, changed))
+}
+
+/// Remove the traversals of each bridge when the remaining edges form ordinary closed loops.
+fn unlink_contours(points: &[BoardPoint]) -> Option<Vec<Vec<BoardPoint>>> {
+    if !(3..=MAX_OUTLINE_POINTS).contains(&points.len()) || points.iter().any(|&p| !bounded(p)) {
+        return None;
+    }
+    let mut edges = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut linked = false;
+    for (a, b) in segments(points) {
+        if a == b || !seen.insert((a, b)) {
+            return None;
+        }
+        if edges.remove(&(b, a)) {
+            linked = true;
+        } else {
+            edges.insert((a, b));
+        }
+    }
+    if !linked {
+        return None;
+    }
+    let mut next = BTreeMap::new();
+    for (a, b) in edges {
+        if next.insert(a, b).is_some() {
+            return None;
+        }
+    }
+    let mut loops = Vec::new();
+    while let Some((start, mut end)) = next.pop_first() {
+        let mut polygon = vec![start];
+        while end != start {
+            polygon.push(end);
+            end = next.remove(&end)?;
+        }
+        loops.push(polygon);
+    }
+    Some(loops)
+}
+
+/// Prefer the first retained endpoint of a short edge when rebuilding a quantized contour.
+fn collapse_quantized_edges(ring: &mut Vec<BoardPoint>, limit_nm: i64) {
+    let close = |BoardPoint([ax, ay]), BoardPoint([bx, by])| {
+        ax.abs_diff(bx) <= limit_nm as u64 && ay.abs_diff(by) <= limit_nm as u64 && (ax - bx).pow(2) + (ay - by).pow(2) <= limit_nm.pow(2)
+    };
+    ring.dedup_by(|next, previous| close(*next, *previous));
+    if ring.len() > 1 && close(ring[0], ring[ring.len() - 1]) {
+        ring.pop();
+    }
+}
+
 /// Share contour nesting and drill validation between display and solid construction.
 fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<(Vec<Region>, BTreeSet<RoundDrill>)> {
     if !(1..=MAX_LENGTH_NM).contains(&thickness_nm) {

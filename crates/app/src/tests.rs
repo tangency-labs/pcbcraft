@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod annotation_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.
@@ -43,6 +44,8 @@ mod hierarchy;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
+mod kicad_import;
+#[cfg(not(target_arch = "wasm32"))]
 mod manufacturing;
 mod mirror;
 mod multiple_sheets;
@@ -61,9 +64,11 @@ mod selection_filters;
 mod selection_move;
 mod sheet_parameters;
 mod sheet_split;
+mod sheet_text;
 mod split_editors;
 mod symbol_overlap;
 mod tool_modes;
+mod wire_cleanup;
 mod zoom;
 
 /// Compare restored authored state while preserving the allocation metadata retained by Undo.
@@ -260,6 +265,7 @@ fn the_empty_workspace_reports_no_project() {
 #[test]
 fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     let mut harness = startup_harness();
+    harness.get_by_label(&format!("v{}", display_version()));
     new_project_tile(&harness);
     harness.get_by_label("Open Project");
     assert!(harness.state().session().project().is_none());
@@ -884,6 +890,10 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     assert!(matches!(harness.state().dialog, Dialog::None));
     assert_eq!(harness.state().preferences().scale_percent, 125);
     choose(&mut harness, "Help", "About PCBCraft");
+    harness.get_by_label(&format!("PCBCraft {}", display_version()));
+    if let Some(revision) = BUILD_SHA {
+        harness.get_by_label(&format!("Commit {revision}"));
+    }
     harness.get_by_label("Close").click();
     harness.run();
     assert!(harness.query_by_label("Close").is_none());

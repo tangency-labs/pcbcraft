@@ -5,7 +5,7 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files: Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
@@ -33,13 +33,46 @@ and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
+Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
+to generate the same selection as Output Setup. The configuration addresses a
+physical board, supplies the filename stem, lists the Gerber layer UUIDs,
+chooses whether to include drill files, and may add Gerber X3 assembly layers.
+If supplied, the outer `board` must
+match that address. Use `units: "mm"` and omit `assembly_profile` for bare-board
+fabrication. An optional `origin` overrides the board's placement origin for
+this run. The command refuses unknown or unsupported layer IDs. Selecting
+Board Outline requires a closed loop, and selecting copper uses the board's
+current zone fill. Only requested files are returned, with an empty drill chart
+or a null outline when those outputs were left out.
+
+With `assembly_layers: true`, the package also carries one Gerber X3 component
+layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
+`<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
+manifest. They are written from the same board snapshot, origin and coordinate
+frame as the Gerber X2 and Excellon files, so every file shares one
+`.SameCoordinates` identity. Each layer flashes a main outline and the pins of
+every placed part with a schematic owner, draws the pinned footprint's closed
+body and courtyard contours, and omits parts marked do not populate; a side
+without such parts has no file. The switch is additive: the recipe still selects
+at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
+is refused as before. If an assembly layer cannot be generated, for example when
+two placements share a reference or a placed, populated component has no
+footprint definition, the whole configured package is refused and no file is
+returned. The package is also read back through the Manufacturing reader before
+it is returned, so one that reader cannot open, such as a package beyond its
+review budget, is refused the same way. Manufacturing lists the layers as
+**Top assembly** and
+**Bottom assembly** and draws them with the bare-board files.
+
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
-It lists only the generated files, not itself. Clients that used
+It lists the generated files. An explicit configuration also sets
+`selected_outputs: true`, so Manufacturing checks the included files without
+requiring all files in the default set. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
-support byte checks, not source identity, configuration or check freshness. See
+support byte checks. Source identity and design-check freshness are unavailable. See
 [desktop/browser publication limits](../editor-guide.md).
 
 ## Review a fabrication ZIP

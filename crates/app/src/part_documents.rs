@@ -351,11 +351,17 @@ impl PcbApp {
             })
             .map(|part| part.name.clone())
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
-            if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
-                self.message = self.new_part_document(ui.ctx(), Some(address.clone())).map(|_| ()).err();
-            }
+        // The pane paints nothing behind this row, so it brings the panel surface itself;
+        // otherwise the window's clear colour shows through as a black band.
+        let t = pcbcraft_chrome::Tokens::get();
+        egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
+                if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
+                    self.message = self.new_part_document(ui.ctx(), Some(address.clone())).map(|_| ()).err();
+                }
+            });
         });
         self.part_update_actions(ui);
     }

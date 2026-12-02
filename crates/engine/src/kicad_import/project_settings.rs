@@ -1,0 +1,71 @@
+//! Import the project-file settings whose meanings match native board rules.
+
+use super::Imported;
+use crate::{CommandError, Session, board::rules};
+use serde_json::{Value, json};
+
+/// Apply supported project defaults to a converted board and report unconverted settings.
+/// An out-of-range setting leaves the imported geometry available with its native defaults.
+pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
+    let design_rules = &settings["board"]["design_settings"]["rules"];
+    let net_settings = &settings["net_settings"];
+    let default_class = net_settings["classes"].as_array().and_then(|classes| classes.iter().find(|entry| entry["name"] == "Default"));
+    if net_settings["classes"].as_array().is_some_and(|classes| classes.iter().any(|entry| entry["name"] != "Default"))
+        || ["netclass_assignments", "netclass_patterns"].iter().any(|key| {
+            net_settings[*key].as_array().is_some_and(|items| !items.is_empty())
+                || net_settings[*key].as_object().is_some_and(|items| !items.is_empty())
+        })
+    {
+        imported.report.note("KiCad named net classes and assignments left out");
+    }
+    if settings["text_variables"].as_object().is_some_and(|variables| !variables.is_empty()) {
+        imported.report.note("KiCad project text variables left out");
+    }
+    let Some(target) = imported.project.board_target() else {
+        if !design_rules.is_null() || default_class.is_some() {
+            imported.report.note("KiCad board defaults left out because the project has no imported board");
+        }
+        return Ok(());
+    };
+    if design_rules.is_null() && default_class.is_none() {
+        return Ok(());
+    }
+    let mm = |object: &Value, field| -> Option<i64> {
+        let value = object[field].as_f64()? * 1_000_000.;
+        (0. ..=crate::schematic::MAX_CENTER_NM as f64).contains(&value).then(|| value.round() as i64)
+    };
+    let defaults = rules::Values::default();
+    let floor = |field, fallback| mm(design_rules, field).unwrap_or(fallback);
+    let preference = |field, fallback| default_class.and_then(|class| mm(class, field)).unwrap_or(fallback);
+    let min_via_diameter_nm = floor("min_via_diameter", defaults.min_via_diameter_nm).max(defaults.min_via_diameter_nm);
+    let min_via_drill_nm = floor("min_through_hole_diameter", defaults.min_via_drill_nm).max(defaults.min_via_drill_nm);
+    let min_annular_ring_nm = floor("min_via_annular_width", defaults.min_annular_ring_nm);
+    let min_track_width_nm = floor("min_track_width", defaults.min_track_width_nm);
+    let preferred_via_drill_nm = preference("via_drill", defaults.preferred_via_drill_nm).max(min_via_drill_nm);
+    let values = rules::Values {
+        clearance_nm: mm(design_rules, "min_clearance").unwrap_or(0).max(preference("clearance", defaults.clearance_nm)),
+        edge_clearance_nm: floor("min_copper_edge_clearance", defaults.edge_clearance_nm),
+        min_track_width_nm,
+        min_annular_ring_nm,
+        min_via_diameter_nm,
+        min_via_drill_nm,
+        preferred_track_width_nm: preference("track_width", defaults.preferred_track_width_nm).max(min_track_width_nm),
+        preferred_via_drill_nm,
+        preferred_via_diameter_nm: preference("via_diameter", defaults.preferred_via_diameter_nm)
+            .max(min_via_diameter_nm)
+            .max(preferred_via_drill_nm + (2 * min_annular_ring_nm).max(1)),
+        ..defaults
+    };
+    let mut scratch = Session::default();
+    scratch.open_snapshot(imported.project.clone());
+    let params = json!({"expected_revision":scratch.revision(),"board":target.board,"rules":values});
+    match scratch.apply(rules::SET_RULES, &params) {
+        Ok(_) => {
+            imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+        }
+        Err(CommandError::InvalidParams(reason)) => imported.report.note(&format!("KiCad board defaults left out: {reason}")),
+        Err(error) => return Err(error),
+    }
+    imported.report.note("other KiCad project rules and settings left out");
+    Ok(())
+}

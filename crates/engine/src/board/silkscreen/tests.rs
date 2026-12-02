@@ -101,3 +101,82 @@ fn technical_reference_retains_the_q_tail_above_sot23() {
         dx.abs() > 150_000 && dy.abs() > 100_000 && dx.signum() == dy.signum()
     }));
 }
+
+/// The offset mounting land replaces the shared envelope used to clip ink.
+#[test]
+fn pad_stack_clips_silkscreen_at_the_offset_mounting_land() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack};
+    let style = Settings::default();
+    let mut pad = super::super::definition::basic_components("resistor-0402").unwrap().pads[0].clone();
+    pad.center = Point { x_nm: 0, y_nm: 0 };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 2_000_000, rotation: 0, ..pad.land() },
+                    offset: Point { x_nm: 1_200_000, y_nm: 0 },
+                },
+            },
+        }],
+        ..PadStack::default()
+    }));
+    let line = vec![vec![Point { x_nm: -3_000_000, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }]];
+    assert_eq!(
+        clipped(line, &[pad], style),
+        vec![
+            vec![Point { x_nm: -3_000_000, y_nm: 0 }, Point { x_nm: -125_000, y_nm: 0 }],
+            vec![Point { x_nm: 2_525_000, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }],
+        ]
+    );
+}
+
+/// Square pad at `center` for clipping tests; only its bounds matter here.
+fn test_pad(center: Point, size_nm: i64) -> super::super::definition::RectPad {
+    use super::super::definition::{CopperBinding, PadShape, RectPad};
+    RectPad {
+        number: "1".into(),
+        center,
+        width_nm: size_nm,
+        height_nm: size_nm,
+        rotation: 0,
+        shape: PadShape::Rectangle,
+        copper: CopperBinding::ComponentSide,
+        corner_radius_nm: 0,
+        drill_nm: None,
+        plated_slot: None,
+        opposite_copper: None,
+        pad_stack: None,
+    }
+}
+
+/// Lettering away from every pad keeps each stroke as one polyline with its original vertices,
+/// so curved letters such as R are not drawn as separately capped segments (#613).
+#[test]
+fn unclipped_lettering_keeps_its_polylines() {
+    let style = Settings::default();
+    let paths = lettering("REF", 0, style);
+    let far = test_pad(Point { x_nm: 0, y_nm: 50_000_000 }, 1_000_000);
+    assert_eq!(clipped(paths.clone(), &[far], style), paths);
+    assert_eq!(clipped(paths.clone(), &[], style), paths);
+}
+
+/// A clearance box splits a path only where it cuts it; the visible parts on either side keep
+/// their joins, and a path entirely inside the box disappears.
+#[test]
+fn clipping_splits_only_where_a_pad_cuts_the_path() {
+    let style = Settings { text_height_nm: 1_000_000, stroke_width_nm: 100_000, pad_clearance_nm: 0 };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    // Box spans x/y in [-550_000, 550_000] (pad half-size 500_000 plus half the stroke).
+    let pad = test_pad(p(0, 0), 1_000_000);
+    let path = vec![p(-3_000_000, 2_000_000), p(-3_000_000, 0), p(3_000_000, 0), p(3_000_000, 2_000_000)];
+    assert_eq!(
+        clipped(vec![path], std::slice::from_ref(&pad), style),
+        vec![vec![p(-3_000_000, 2_000_000), p(-3_000_000, 0), p(-550_000, 0)], vec![p(550_000, 0), p(3_000_000, 0), p(3_000_000, 2_000_000)]]
+    );
+    let inside = vec![p(-100_000, 0), p(100_000, 0), p(100_000, 100_000)];
+    assert!(clipped(vec![inside], std::slice::from_ref(&pad), style).is_empty());
+    // Repeated vertices neither break a run nor survive as zero-length pieces.
+    let repeated = vec![p(1_000_000, 1_000_000), p(1_000_000, 1_000_000), p(2_000_000, 1_000_000), p(2_000_000, 2_000_000)];
+    assert_eq!(clipped(vec![repeated], &[pad], style), vec![vec![p(1_000_000, 1_000_000), p(2_000_000, 1_000_000), p(2_000_000, 2_000_000)]]);
+}
