@@ -128,6 +128,13 @@ impl BoardSelection {
         if selection.footprints.iter().any(|id| crate::schematic::wiring::parse_id(id, "footprint-").is_none()) {
             return None;
         }
+        if value
+            .get("arcs")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str().and_then(super::arc::parse_canonical_id).is_none()))
+        {
+            return None;
+        }
         Some(selection)
     }
 }

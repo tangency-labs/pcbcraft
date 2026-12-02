@@ -53,7 +53,7 @@ validation, not a manufacturing tolerance or a claim that a route is safe.
 `pcb.transform_arc_tracks` transforms selected circular arcs on a board using
 exact integer nanometre arithmetic without trigonometric rounding or endpoint
 snapping. Supply `board`, `expected_revision`, `arcs` (non-empty array of
-unique arc UUIDs), and optional `anchor` (defaults to `(0, 0)`), `mirror`
+unique non-nil arc UUIDs in lowercase hyphenated form), and optional `anchor` (defaults to `(0, 0)`), `mirror`
 (`"horizontal"` flips X left-to-right about the anchor; `"vertical"`
 flips Y top-to-bottom about it), `rotation` (`0`, `90`, `180`
 or `270` degrees counterclockwise about `anchor`), `dx_nm`/`dy_nm` translation,
@@ -62,12 +62,12 @@ quarter-turn rotate about `anchor`, then translate. Every step preserves the
 exact squared integer radius (0 nm drift); a single mirror flips `direction`
 (`clockwise` ↔ `counterclockwise`), while quarter-turn rotation preserves it.
 Four 90° rotations or two identical mirrors return the exact original arc.
-`dry_run: true` validates and returns the `before` and `after` lists without
-changing revision or undo history; apply validates coordinates and copper
-shorts in one undo step.
+`dry_run: true` runs the same validation and native board size check as apply
+and returns the `before` and `after` lists without changing revision or undo
+history; apply publishes the validated change in one undo step.
 
 `pcb.move_items`, `pcb.copy`, `pcb.cut` and `pcb.delete_items` select arcs via
-`items.arcs`. Move translates the selection without rotating it. It refuses
+`items.arcs` (unique non-nil arc UUIDs in lowercase hyphenated form). Move translates the selection without rotating it. It refuses
 footprint selections when the board contains arcs, because moving a footprint
 cannot carry an attached arc endpoint. It also refuses `preserve_contacts: true`
 on arc boards: that mode only checks contacts between pads, straight tracks and

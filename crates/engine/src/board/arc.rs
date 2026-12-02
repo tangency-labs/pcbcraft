@@ -332,12 +332,19 @@ impl Session {
         let dry_run = params["dry_run"].as_bool().unwrap_or(false);
         let diff =
             json!({"board":target.board,"before":before,"after":arcs,"changed":changed,"dry_run":dry_run,"geometry_supported":arcs.is_empty()});
-        if changed && !dry_run {
-            let next = crate::clipboard::validate_candidate(next)?;
-            self.change(next)?;
+        if changed {
+            let (next, highest) = self.prepare_change(crate::clipboard::validate_candidate(next)?)?;
+            if !dry_run {
+                self.publish_prepared_change(next, highest);
+            }
         }
         Ok(json!({"revision":self.revision(),"arc_tracks":diff}))
     }
+}
+
+/// Parse one lowercase hyphenated non-nil arc UUID so runtime checks match the published schema.
+pub(crate) fn parse_canonical_id(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text).ok().filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
 }
 
 /// Catalog vocabulary for full-list record replacement; an empty list removes all arcs.

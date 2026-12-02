@@ -165,20 +165,66 @@ fn combined_transform_applies_mirror_then_rotation_then_translation() {
 #[test]
 fn transform_rejects_duplicate_parsed_uuid_without_editing() {
     let (mut s, arc) = fixture();
-    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+    let mut second = arc.clone();
+    second.id = Uuid::from_u128(0xa11d);
+    second.center = Point { x_nm: 30_000_000, y_nm: 30_000_000 };
+    second.start = Point { x_nm: 31_000_000, y_nm: 30_000_000 };
+    second.end = Point { x_nm: 30_000_000, y_nm: 31_000_000 };
+    s.apply(SET_ARCS, &params(&s, &[arc.clone(), second.clone()])).unwrap();
     let board = view(&s).target.board;
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
     let lower = arc.id.to_string();
+    let second_lower = second.id.to_string();
     let upper = lower.to_ascii_uppercase();
     assert_ne!(lower, upper);
-    for dry_run in [false, true] {
-        let command = json!({"board": board, "expected_revision": revision, "arcs": [lower, upper],
-            "dx_nm": 1_000_000, "dry_run": dry_run});
-        assert_invalid_params(s.execute(TRANSFORM_ARCS, &command).unwrap_err(), "unique non-nil arc UUIDs");
-        assert_eq!(s.revision(), revision);
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let snapshot = s.snapshot().unwrap();
+    let history = (s.undo.len(), s.redo.len());
+    let invalid_ids = [
+        json!([lower, lower]),
+        json!([lower, upper]),
+        json!([upper]),
+        json!([Uuid::nil()]),
+        json!([lower.replace('-', "")]),
+        json!([format!("{{{lower}}}")]),
+        json!([format!("{lower}\n")]),
+    ];
+    for ids in invalid_ids.iter().chain(std::iter::once(&json!([]))) {
+        for dry_run in [false, true] {
+            let command = json!({"board": board, "expected_revision": revision, "arcs": ids,
+                "dx_nm": 1_000_000, "dry_run": dry_run});
+            assert_invalid_params(s.execute(TRANSFORM_ARCS, &command).unwrap_err(), "unique non-nil arc UUIDs");
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
     }
+    for ids in &invalid_ids {
+        for (command, body) in [
+            (COPY, json!({"board": board, "expected_revision": revision, "items": {"arcs": ids}})),
+            (CUT, json!({"board": board, "expected_revision": revision, "items": {"arcs": ids}})),
+            (DELETE, json!({"board": board, "expected_revision": revision, "items": {"arcs": ids}})),
+            (MOVE_ITEMS, json!({"board": board, "expected_revision": revision, "items": {"arcs": ids}, "dx_nm": 1_000_000, "dy_nm": 0})),
+        ] {
+            assert_invalid_params(s.execute(command, &body).unwrap_err(), "board object ID lists");
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    // Valid distinct canonical lowercase hyphenated UUIDs are accepted across both paths.
+    let valid = json!([lower, second_lower]);
+    let copied = s.execute(COPY, &json!({"board": board, "expected_revision": revision, "items": {"arcs": valid}})).unwrap();
+    assert_eq!(BoardFragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap().arc_count(), 2);
+    let preview = s
+        .execute(TRANSFORM_ARCS, &json!({"board": board, "expected_revision": revision, "arcs": valid, "dx_nm": 1_000_000, "dry_run": true}))
+        .unwrap();
+    assert_eq!(preview["arc_tracks"]["changed"], true);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    s.execute(MOVE_ITEMS, &json!({"board": board, "expected_revision": revision, "items": {"arcs": valid}, "dx_nm": 1_000_000, "dy_nm": 0})).unwrap();
+    assert_eq!(s.revision(), revision + 1);
 }
 
 /// Board clipboard copy, cut, delete and rotated paste preserve exact arc geometry under
