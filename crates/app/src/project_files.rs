@@ -41,6 +41,12 @@ mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+/// Check the cancellation flag immediately before starting a native import dialog.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
+}
+
 /// Check a stored header before retaining raw bytes during a save.
 fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
     #[derive(serde::Deserialize)]
@@ -116,6 +122,13 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
     web::set_unsaved(unsaved);
 }
 
+/// Native import either selects sources interactively or receives explicit paths from live MCP.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum KiCadInput {
+    Picker,
+    Paths { schematic: std::path::PathBuf, board: Option<std::path::PathBuf> },
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
@@ -129,12 +142,18 @@ pub(super) struct ProjectFiles {
     completed: u64,
     /// Workers of abandoned opens that may still be running.
     stalled: abandon::Stalled,
+    #[cfg(not(target_arch = "wasm32"))]
+    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     stand_in: Option<StandIn>,
     /// In tests, the next open fails before a worker starts, without taking a job.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) open_setup_fault: Option<String>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) kicad_import_source: Option<std::path::PathBuf>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -226,6 +245,8 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported(pcbcraft_engine::kicad_import::Imported),
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +257,8 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    #[cfg(not(target_arch = "wasm32"))]
+    Imported(pcbcraft_engine::kicad_import::Report),
     Message(String),
     Error(String),
 }
@@ -383,6 +406,9 @@ impl ProjectFiles {
 
     /// Start opening a file. The completed result is ignored if the editor changes in the meantime.
     pub(super) fn open(&mut self, revision: u64, ctx: &egui::Context, folder: bool) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -413,11 +439,78 @@ impl ProjectFiles {
         Ok(())
     }
 
+    /// Pick and convert a KiCad hierarchy on a worker. The result can be adopted only at the
+    /// captured revision, and the caller can abandon the job without writing any file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_kicad(&mut self, input: KiCadInput, revision: u64, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let ctx = ctx.clone();
+        let destination = match &input {
+            KiCadInput::Picker => None,
+            KiCadInput::Paths { schematic, .. } => Some(schematic.display().to_string()),
+        };
+        #[cfg(test)]
+        let picked = (self.kicad_import_source.take(), self.kicad_import_schematic.take());
+        std::thread::Builder::new()
+            .name("pcbcraft-import-kicad".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    use pcbcraft_storage::kicad;
+                    let (path, board, root) = match input {
+                        KiCadInput::Paths { schematic, board } => (schematic, board, None),
+                        KiCadInput::Picker => {
+                            #[cfg(not(test))]
+                            let pick = native::pick_kicad_source;
+                            #[cfg(test)]
+                            let pick = || picked.0;
+                            let path = pick_if_import_active(&cancelled, pick);
+                            let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
+                                return Ok(Outcome::Cancelled);
+                            };
+                            let root = if kicad::is_project_file(&path)
+                                && !path.with_extension("kicad_sch").try_exists().map_err(|error| format!("{}: {error}", path.display()))?
+                            {
+                                #[cfg(not(test))]
+                                let pick = || native::pick_kicad_schematic(&path);
+                                #[cfg(test)]
+                                let pick = || picked.1;
+                                let root = pick_if_import_active(&cancelled, pick);
+                                let Some(root) = root else {
+                                    return Ok(Outcome::Cancelled);
+                                };
+                                Some(root)
+                            } else {
+                                None
+                            };
+                            (path, None, root)
+                        }
+                    };
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
+                        .map(Outcome::Imported)
+                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                })();
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
+        self.import_cancel = Some(cancel);
+        self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
+        Ok(())
+    }
+
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(encoding, Some(SaveFormat::ArchiveFolder { .. })) && self.busy() {
+        if self.busy() {
             return Err("A project file operation is already running".to_owned());
         }
         let snapshot = session.snapshot().ok_or("no project open")?;
@@ -548,6 +641,10 @@ impl ProjectFiles {
             Err(TryRecvError::Disconnected) => Err("file operation ended unexpectedly".to_owned()),
         };
         let Job { operation, destination, .. } = self.job.take()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if operation == "import_kicad" {
+            self.import_cancel = None;
+        }
         let mut finished = Finished { operation, status: "succeeded", path: destination, error: None };
         let update = match result {
             Ok(Outcome::Cancelled) => {
@@ -567,6 +664,16 @@ impl ProjectFiles {
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Imported(imported)) if session.revision() == revision => {
+                session.open_snapshot(imported.project);
+                self.release_project();
+                Some(Update::Imported(imported.report))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Imported(_)) => {
+                Some(Update::Error("The current project changed during import. Import the schematic again to open it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Saved(mut saved, original)) => {
@@ -625,5 +732,19 @@ mod name_tests {
         assert_eq!(download_file_name("Dual LED demo"), "Dual LED demo.pc");
         assert_eq!(download_file_name("Power: 5V/3V3"), "Power- 5V-3V3.pc");
         assert_eq!(download_file_name(" .. "), "project.pc");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod picker_tests {
+    /// Cancellation between the two decisions prevents the companion dialog from opening.
+    #[test]
+    fn abandoned_import_skips_the_followup_picker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = AtomicBool::new(false);
+        let project = std::path::PathBuf::from("Example.kicad_pro");
+        assert_eq!(super::pick_if_import_active(&cancelled, || Some(project.clone())), Some(project));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(super::pick_if_import_active(&cancelled, || panic!("canceled import opened a picker")), None);
     }
 }
