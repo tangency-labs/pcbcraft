@@ -169,6 +169,7 @@ impl EditorViews {
                         Some(layout) => Some(Layout::from_state(layout, &ids)?),
                         None => None,
                     },
+                    keep_copied_cameras_on_reopen: false,
                     rects: Vec::new(),
                     workspace_cards: Vec::new(),
                     render_window_cards: None,
@@ -305,6 +306,7 @@ impl EditorViews {
     }
 
     /// Open another view in its own native host without moving or focusing existing views.
+    /// The new host shows that view alone; [`Self::open_window_like`] copies a whole layout.
     pub(super) fn open_window(&mut self, source: ViewId) -> Option<HostId> {
         self.owner(source)?;
         let host = HostId(self.next_host);
@@ -314,6 +316,59 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost::new(id));
         self.suspend();
         Some(host)
+    }
+
+    /// Open a native host laid out like the window holding `source`: the same visible and cached
+    /// documents, divider positions, parked panes and remembered collapsed split. The copy of a
+    /// visible `source` takes focus; addressing a cached document focuses the copy of the source
+    /// window's focused pane. Every pane is a fresh view forked as [`Self::open_window`] forks
+    /// one, with its own document, workspace and cameras. The first reopen of a copied
+    /// collapsed split retains those cameras. Later navigation in either window leaves the
+    /// other unchanged. The source window keeps every view and its focus; the startup
+    /// spare is a seeding slot, not a parked pane, and is not copied. An unknown view, a layout
+    /// reference that cannot be copied or an exhausted view or host ID changes nothing. Returns
+    /// the new host with each copy paired with its source view in stable screen order.
+    pub(super) fn open_window_like(&mut self, source: ViewId) -> Option<(HostId, Vec<(ViewId, ViewId)>)> {
+        let owner = self.owner(source)?;
+        let host = self.hosts.get(&owner)?;
+        // Members in stable screen order, so each copy takes its source's index in the saved tree.
+        let mut ids = host.layout.views();
+        for id in host.parked.iter().copied().filter(|id| Some(*id) != self.spare).chain(host.collapsed.iter().flat_map(Layout::views)) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let indices: BTreeMap<ViewId, usize> = ids.iter().copied().enumerate().map(|(index, id)| (id, index)).collect();
+        let layout = host.layout.saved_state(&indices)?;
+        let collapsed = match host.collapsed.as_ref() {
+            None => None,
+            Some(tree) => Some(tree.saved_state(&indices)?),
+        };
+        let parked = host.parked.iter().filter_map(|id| indices.get(id).copied()).collect::<Vec<_>>();
+        let focused = if host.layout.visible_views().contains(&source) { source } else { host.focused };
+        let focused = *indices.get(&focused)?;
+        let new = HostId(self.next_host);
+        let next_host = self.next_host.checked_add(1)?;
+        self.next_view.checked_add(ids.len() as u64)?;
+        let copies = ids.iter().map(|id| self.duplicate(*id, false)).collect::<Option<Vec<_>>>()?;
+        let first = *copies.first()?;
+        let parked = parked.iter().map(|index| copies.get(*index).copied()).collect::<Option<Vec<_>>>()?;
+        // Build the whole host before touching the counters or the host map.
+        let host = ViewHost {
+            layout: Layout::from_state(&layout, &copies)?,
+            focused: *copies.get(focused)?,
+            parked,
+            collapsed: match collapsed.as_ref() {
+                None => None,
+                Some(tree) => Some(Layout::from_state(tree, &copies)?),
+            },
+            keep_copied_cameras_on_reopen: collapsed.is_some(),
+            ..ViewHost::new(first)
+        };
+        self.next_host = next_host;
+        self.hosts.insert(new, host);
+        self.suspend();
+        Some((new, copies.into_iter().zip(ids).collect()))
     }
 
     /// Remove a placement and collapse only its branch. The caller retains or removes the view.
@@ -1205,19 +1260,26 @@ impl EditorViews {
         }
     }
 
-    /// Toggle a split within this host only. Collapsing parks its other views; reopening seeds
-    /// the restored panes from the active camera, retaining their separate edit selections and grid snapping.
+    /// Toggle a split within this host only. Collapsing parks the other views. Reopening
+    /// normally seeds them from the active camera, while the first reopen of a copied split
+    /// uses its already copied cameras. Edit selections and grid snapping stay pane-local.
     fn set_split(&mut self, split: bool) {
         if split == self.is_split() {
             return;
         }
         let source = self.active.id();
         if split {
-            let collapsed = self.hosts.get_mut(&self.host).and_then(|host| host.collapsed.take());
+            let (collapsed, keep_copied_cameras) = self
+                .hosts
+                .get_mut(&self.host)
+                .map(|host| (host.collapsed.take(), std::mem::take(&mut host.keep_copied_cameras_on_reopen)))
+                .unwrap_or_default();
             if let Some(layout) = collapsed.filter(|layout| matches!(layout, Layout::Split { .. })) {
-                for id in layout.views().into_iter().filter(|id| *id != source) {
-                    let camera = self.active.camera.fork_navigation();
-                    self.seed_navigation(id, camera, self.active.workspace);
+                if !keep_copied_cameras {
+                    for id in layout.views().into_iter().filter(|id| *id != source) {
+                        let camera = self.active.camera.fork_navigation();
+                        self.seed_navigation(id, camera, self.active.workspace);
+                    }
                 }
                 if let Some(host) = self.hosts.get_mut(&self.host) {
                     host.layout = layout;
@@ -1256,6 +1318,7 @@ impl EditorViews {
             let remembered = host.collapsed.take().unwrap_or(layout);
             host.parked = remembered.views().into_iter().filter(|id| !retained.contains(id)).collect();
             host.collapsed = Some(remembered);
+            host.keep_copied_cameras_on_reopen = false;
         }
         if let Some(host) = self.hosts.get_mut(&self.host) {
             host.focused = source;
@@ -1616,7 +1679,8 @@ impl PcbApp {
                 ui.set_clip_rect(rect);
                 let active = self.views.active.id() == id;
                 if headers {
-                    let (clicked, action) = editor::pane_header(ui, &path, active, !crate::IN_BROWSER, self.views.host != self.views.main);
+                    let scope = format!("pane:{}", id.0);
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, self.views.host != self.views.main);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }
@@ -1736,6 +1800,7 @@ impl PcbApp {
                                     ui,
                                     &project,
                                     self.session.revision(),
+                                    view.id(),
                                     &mut view.camera,
                                     &mut view.schematic.overlap_cache,
                                     None,
@@ -1829,6 +1894,7 @@ impl PcbApp {
             ui,
             browser_area,
             &self.session,
+            source.view(),
             self.views.active.target()?,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,

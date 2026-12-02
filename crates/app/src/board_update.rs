@@ -205,6 +205,10 @@ impl PcbApp {
             _ => ("Update PCB", can_apply),
         };
         let has_report = matches!(edit.phase, Phase::Review | Phase::Applied) && context;
+        let report_scope = edit.plan.map_or_else(
+            || "board_update:report".to_owned(),
+            |plan| format!("board_update:report:{:016x}", egui::Id::unique(("board_update_report", plan)).value()),
+        );
         let response = form::form(ctx, primary, enabled, has_report, |ui| {
             if !context {
                 ui.label("The project or source pane changed. Close this review and open Update PCB again.");
@@ -228,7 +232,9 @@ impl PcbApp {
                                     && !choices.contains_key(&id)
                                 {
                                     let label = format!("Assign footprint to {}", component.reference());
-                                    if pcbcraft_chrome::controls::button(ui, label).clicked() {
+                                    if pcbcraft_chrome::controls::named_button(ui, true, label, format!("board_update:component:{id}:assign"))
+                                        .clicked()
+                                    {
                                         action = Action::Assign(id);
                                     }
                                 }
@@ -238,7 +244,7 @@ impl PcbApp {
                     Phase::Review => {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
-                            draw_report(ui, &edit.report, &mut edit.filters, &mut action, preview.changes.is_noop(), true);
+                            draw_report(ui, &edit.report, &mut edit.filters, &mut action, preview.changes.is_noop(), true, &report_scope);
                             if preview.changes.is_noop()
                                 && let Some(project) = project.as_ref()
                             {
@@ -251,7 +257,7 @@ impl PcbApp {
                     Phase::Applied => {
                         ui.add_enabled_ui(false, |ui| form::options(ui, &mut edit.place_new_footprints));
                         ui.label("PCB updated.");
-                        draw_report(ui, &edit.report, &mut edit.filters, &mut action, true, source_current);
+                        draw_report(ui, &edit.report, &mut edit.filters, &mut action, true, source_current, &report_scope);
                         if source_current {
                             if let Some(project) = project.as_ref() {
                                 draw_unplaced(ui, project, &mut action);
@@ -262,7 +268,7 @@ impl PcbApp {
                     }
                 }
                 if (!source_current || (edit.phase == Phase::Review && !current_plan))
-                    && pcbcraft_chrome::controls::button(ui, "Review again").clicked()
+                    && pcbcraft_chrome::controls::named_button(ui, true, "Review again", "board_update:review_again").clicked()
                 {
                     action = Action::Review;
                 }
@@ -550,9 +556,17 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
 }
 
 /// Keep navigation, explicit assignment and clipboard export separate from plan authority.
-fn draw_report(ui: &mut egui::Ui, rows: &[ReportRow], filters: &mut form::Filters, action: &mut Action, trailing_actions: bool, current: bool) {
+fn draw_report(
+    ui: &mut egui::Ui,
+    rows: &[ReportRow],
+    filters: &mut form::Filters,
+    action: &mut Action,
+    trailing_actions: bool,
+    current: bool,
+    scope: &str,
+) {
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
-    let selected = form::report(ui, &messages, filters, trailing_actions, current);
+    let selected = form::report(ui, &messages, filters, trailing_actions, current, scope);
     if let Some(component) = selected.row.and_then(|index| rows.get(index)).and_then(|row| row.assignment) {
         *action = Action::Assign(component);
     } else if let Some(index) = selected.probe {
@@ -591,7 +605,7 @@ fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action) {
         return;
     }
     ui.label(if unplaced.len() == 1 { "1 footprint ready to place".into() } else { format!("{} footprints ready to place", unplaced.len()) });
-    if pcbcraft_chrome::controls::button(ui, "Place footprints").clicked() {
+    if pcbcraft_chrome::controls::named_button(ui, true, "Place footprints", "board_update:place_footprints").clicked() {
         *action = Action::PlaceAll;
     }
 }

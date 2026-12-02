@@ -255,13 +255,13 @@ pub enum ItemAction {
 
 /// Read-only tables use the kit's selectable rows, clipping, cell widths and accessibility.
 pub fn table(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], select: impl FnMut(ItemAction)) {
-    table_with_reveal(ui, headers, rows, false, select);
+    table_with_reveal(ui, headers, rows, false, &[], select);
 }
 
 /// Reuse the selectable table while revealing a keyboard-selected row within its scroll area.
 /// The empty-state note fits within the header, which can still scroll in a narrow pane.
-/// Callers bound the supplied result set and retain data identities and selection policy.
-pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, mut select: impl FnMut(ItemAction)) {
+/// Callers bound the result set, optionally supply names in row order, and own selection policy.
+pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, handles: &[String], mut select: impl FnMut(ItemAction)) {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = Tokens::get().space_6;
     let columns: Vec<_> = headers
@@ -278,7 +278,9 @@ pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], rev
             }
             for (index, entry) in rows.iter().enumerate() {
                 let mut fold = false;
-                let response = table.row_visible(ui, &entry.key, entry.selected, entry.selected && reveal, |row| {
+                let handle = handles.get(index);
+                let key = handle.map_or(entry.key.as_str(), String::as_str);
+                let response = table.row_visible(ui, key, entry.selected, entry.selected && reveal, |row| {
                     for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
                             if column == 0 {
@@ -306,6 +308,12 @@ pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], rev
                         });
                     }
                 });
+                if let Some(handle) = handle {
+                    crate::automation::publish(ui, &response, handle);
+                    if ui.is_rect_visible(response.rect) {
+                        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), entry.selected, &entry.key));
+                    }
+                }
                 if entry.selected && reveal {
                     table.reveal_row(response.rect);
                 }

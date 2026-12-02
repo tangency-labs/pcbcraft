@@ -55,6 +55,31 @@ impl Presentation {
             error: None,
         }
     }
+    /// Start a copied pane from this pane's retained navigation and panel choices, as
+    /// [`Self::fresh`] does from the bound pane. Pending zoom, Fit and centering are cancelled on
+    /// this pane's camera, as on the bound pane, while its displayed transform, selection and
+    /// unapplied fields stay as they are.
+    fn copied(&mut self) -> Self {
+        Self {
+            selected: None,
+            selection: Default::default(),
+            prototype: self.prototype.clone(),
+            drawing_purpose: self.drawing_purpose,
+            drawing_stroke_nm: self.drawing_stroke_nm,
+            drawing_fill: self.drawing_fill,
+            array_requested: false,
+            courtyard_requested: false,
+            details_requested: false,
+            show_courtyard: self.show_courtyard,
+            selected_vertex: None,
+            draft: None,
+            camera: self.camera.fork_navigation(),
+            collapsed: self.collapsed,
+            tool: canvas::Tool::Select,
+            ribbon_tab: self.ribbon_tab,
+            error: None,
+        }
+    }
     /// Only presentation exchanges render slots; the definition's session/history never moves.
     fn swap(&mut self, doc: &mut Document) {
         std::mem::swap(&mut self.selected, &mut doc.selected);
@@ -268,6 +293,26 @@ impl PcbApp {
         self.library_editors.documents.get_mut(&id)?.bind_view(view, simultaneous);
         Some(id)
     }
+
+    /// Start each copied definition pane from its own source pane, so a window opened like
+    /// another does not put every definition pane on whichever pane is bound when it first
+    /// renders. A copy of the bound pane takes the bound camera, as any new view of the document
+    /// does; a copy of another pane takes that pane's retained navigation and panel choices, and
+    /// that pane's pending zoom, Fit or centering is cancelled as it is on the bound pane.
+    /// Selection and unapplied fields are not copied, and no source pane's presentation moves.
+    pub(crate) fn seed_copied_library_views(&mut self, copies: &[(ViewId, ViewId)]) {
+        for (copy, source) in copies {
+            let Some(definition) = self.views.view(*source).and_then(|view| view.definition) else { continue };
+            let Some(doc) = self.library_editors.documents.get_mut(&definition) else { continue };
+            let presentation = match doc.bound_view {
+                Some(bound) if bound == *source => Some(Presentation::fresh(doc)),
+                _ => doc.presentations.get_mut(source).map(Presentation::copied),
+            };
+            if let Some(presentation) = presentation {
+                doc.presentations.insert(*copy, presentation);
+            }
+        }
+    }
     /// Commit a dialog edit to its originating pane and retire status messages on a revision change.
     pub(super) fn apply_library_pane_edit(&mut self, view: ViewId, document: u64, revision: u64, action: Action) -> Result<(), String> {
         if self.bind_library_view(view) != Some(document) {
@@ -342,12 +387,14 @@ impl PcbApp {
         let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.part_drawing_actions(ui, id);
         ui.spacing_mut().item_spacing.y = spacing;
+        let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
-        let expanded = ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, panel)).inner;
+        let expanded =
+            ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
         // A canvas or property edit that succeeded in this pane is the user's next action, so it
         // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
         let edited = doc.session.revision() != revision;

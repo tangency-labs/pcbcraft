@@ -41,8 +41,9 @@ The preview returns `wire_cleanup`:
 
 - `before` and `after`: `bends`, `crossings` and `length_nm` totals of the selected
   wires. A crossing is a place where a selected wire crosses another wire without
-  connecting to it. Wires that cross on a label or power terminal anchor are connected
-  there and are not counted.
+  connecting to it. Wires that cross on a local or global label or power terminal
+  anchor are connected there and are not counted; wires crossing on a bus label
+  anchor remain a crossing because a bus label makes no electrical contact.
 - `wires`: each wire that would be redrawn, with its `id` and its `before` and
   `after` routes as point lists. Wires that keep their drawing are not listed.
 
@@ -63,12 +64,15 @@ detours through one grid channel, up to eight grid steps beyond the box around i
 current route.
 
 A candidate is refused when it enters the box of a symbol and its pin leads, a
-sheet symbol or a named-net label, runs along the outline of a symbol body or sheet
-symbol, passes over another pin or label anchor, touches another wire's end or
-corner, or runs along another wire. A label's hidden name is not an obstacle. A label or power terminal
-connects every wire leg through its anchor, so a candidate must also run through
-exactly the anchors the wire already runs through. A box that already holds
-one of the wire's own ends is ignored for that wire.
+sheet symbol or a named-net label (including a bus label's stub and name), runs
+along the outline of a symbol body or sheet symbol, passes over another pin or
+single-net label anchor, touches another wire's end or corner, or runs along
+another wire. A label's hidden name is not an obstacle; a global label still keeps
+its flag and a bus label still keeps its stub. A local or global label or power
+terminal connects every wire leg through its anchor, so a candidate must also run
+through exactly the anchors the wire already runs through; a bus label makes no
+electrical contact, so its anchor neither holds a wire nor joins a crossing. A box
+that already holds one of the wire's own ends is ignored for that wire.
 
 Among the remaining candidates the lowest cost wins, where one crossing counts as
 30 grid steps of length and one bend as 10. A detour around a crossing is therefore

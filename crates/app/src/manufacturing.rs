@@ -36,7 +36,8 @@ impl State {
         self.camera.request_fit();
     }
 
-    /// Replace the package atomically after validation and seed the top-side overlay.
+    /// Replace the package atomically after validation and seed the top-side overlay, with any
+    /// top assembly layer over it.
     fn install(&mut self, opened: Arc<Opened>) {
         self.visible = opened
             .package
@@ -45,7 +46,12 @@ impl State {
             .map(|layer| {
                 matches!(
                     layer.role,
-                    LayerRole::TopCopper | LayerRole::TopSilkscreen | LayerRole::Profile | LayerRole::PlatedDrill | LayerRole::NonPlatedDrill
+                    LayerRole::TopCopper
+                        | LayerRole::TopSilkscreen
+                        | LayerRole::TopAssembly
+                        | LayerRole::Profile
+                        | LayerRole::PlatedDrill
+                        | LayerRole::NonPlatedDrill
                 )
             })
             .collect();
@@ -231,7 +237,8 @@ impl PcbApp {
             match action {
                 0 => self.split_editors(ui.ctx(), !self.views.is_split()),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One Manufacturing view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
         match package_action {

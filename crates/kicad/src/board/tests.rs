@@ -13,8 +13,8 @@ fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
             (drill oval 0.6 1.4) (layers "*.Cu" "*.Mask") (uuid "second") (net "GND"))
           (pad "" smd roundrect (at 0 2) (size 0.5 0.4) (layers "B.Cu" "B.Paste" "B.Mask") (roundrect_rratio 0.25))
           (pad "" np_thru_hole circle (at 0 3) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))
-        (segment (start 0 0) (end 1 1)))"#;
-    let parsed = read_board_footprints(text).unwrap();
+        (segment (start 0 0) (end 1 1) (width 0.25) (layer "F.Cu") (net 0)))"#;
+    let parsed = read_board(text).unwrap();
     assert_eq!(parsed.version, 20260206);
     let [footprint] = parsed.footprints.as_slice() else { panic!("expected one footprint") };
     assert_eq!(footprint.reference, "J1");
@@ -40,7 +40,7 @@ fn reads_legacy_reference_and_code_with_name() {
       (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (tstamp "old-id")
         (fp_text reference "TP1")
         (pad "01" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 7 "7"))))"#;
-    let board = read_board_footprints(text).unwrap();
+    let board = read_board(text).unwrap();
     let footprint = &board.footprints[0];
     assert_eq!(footprint.reference, "TP1");
     assert_eq!(footprint.uuid.as_deref(), Some("old-id"));
@@ -58,10 +58,10 @@ fn refuses_missing_malformed_or_repeated_geometry_with_source_address() {
         ("(pad \"1\" smd circle (at 0 0) (size 1 1) (layers (unknown)))", "layers"),
     ] {
         let text = format!(r#"(kicad_pcb (version 1) (footprint "Own:Pin" (property "Reference" "J1") (layer "F.Cu") (at 0 0) {pad}))"#);
-        let error = read_board_footprints(&text).unwrap_err().to_string();
+        let error = read_board(&text).unwrap_err().to_string();
         assert!(error.contains("footprint J1, pad \"1\"") && error.contains(expected), "{error}");
     }
-    assert_eq!(read_board_footprints("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
+    assert_eq!(read_board("(kicad_sch (version 1))"), Err(Error::WrongFormat("a KiCad board")));
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn retains_unlinked_footprints_even_with_placement_flags() {
         (footprint locked (layer "F.Cu") (at 3 4) (property "Reference" "H2"))
         (footprint "" (layer "B.Cu") (at 5 6) (property "Reference" "H3"))
         (footprint "locked" (layer "B.Cu") (at 7 8) (property "Reference" "H4")))"#;
-    let board = read_board_footprints(source).unwrap();
+    let board = read_board(source).unwrap();
     assert_eq!(board.footprints.iter().map(|fp| fp.library_id.as_deref()).collect::<Vec<_>>(), [None, None, None, Some("locked")]);
     assert_eq!(board.footprints[0].reference, "H1");
     assert_eq!(board.footprints[0].at.position, Point { x_nm: 1_000_000, y_nm: 2_000_000 });
@@ -88,7 +88,7 @@ fn reports_footprint_and_pad_manufacturing_omissions_and_graphical_properties() 
         (footprint "Own:Marker" (layer "F.Cu") (at 3 4)
           (property "Reference" "TP2")
           (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.1))))"#;
-    let board = read_board_footprints(source).unwrap();
+    let board = read_board(source).unwrap();
     assert_eq!(board.footprints[0].reference, "TP1");
     assert_eq!(
         board.notes.iter().collect::<Vec<_>>(),
@@ -115,7 +115,7 @@ fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
               (fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer "F.Fab"))
               (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") {setting})))"#
         );
-        let board = read_board_footprints(&source).unwrap();
+        let board = read_board(&source).unwrap();
         assert_eq!(board.footprints[0].artwork.len(), 1);
         assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
         assert_eq!(
@@ -132,7 +132,7 @@ fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
         (footprint "Original:Pad" (layer "F.Cu") (at 10 10) (property "Reference" "J1")
           (pad "1" thru_hole circle (at 0 0) (size 1.5 1.5) (drill 0.85) (layers "*.Cu" "*.Mask")
             (padstack (mode custom) (layer "B.Cu" (shape rect) (size 2.5 2.5))))))"#;
-    let board = read_board_footprints(source).unwrap();
+    let board = read_board(source).unwrap();
     let pad = &board.footprints[0].pads[0];
     assert_eq!(pad.shape, "circle");
     assert_eq!(pad.size_nm, [1_500_000; 2]);
@@ -145,7 +145,7 @@ fn retains_opposite_face_padstack_and_rejects_an_unknown_override() {
         })
     );
     let unknown = source.replace("(shape rect)", "(shape rect) (offset 0.1 0)");
-    assert!(read_board_footprints(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
+    assert!(read_board(&unknown).unwrap_err().to_string().contains("footprint J1, pad \"1\""));
 }
 
 #[test]
@@ -153,7 +153,81 @@ fn reports_castellation_while_retaining_pad_geometry() {
     let source = r#"(kicad_pcb (version 20260206)
         (footprint "Own:Module" (layer "F.Cu") (at 1 2) (property "Reference" "U1")
           (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (property pad_prop_castellated))))"#;
-    let board = read_board_footprints(source).unwrap();
+    let board = read_board(source).unwrap();
     assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
     assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("castellated pad designation left out", 1)]);
+}
+
+/// Retain both numeric and inline source net identities alongside copper geometry.
+#[test]
+fn reads_legacy_and_inline_route_nets() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 7 "matched")
+        (segment locked (start 1 2) (end 3 4) (width 0.2) (layer "F.Cu") (net 7) (tstamp E3D4C5B6))
+        (arc (start 3 4) (mid 4 3) (end 5 4) (width 0.2) (layer "F.Cu") (net "7"))
+        (via (at 5 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) (locked no) (net 7 "matched")))"#;
+    let board = read_board(source).unwrap();
+    assert_eq!(board.routes.len(), 3);
+    assert_eq!(board.routes[0].uuid.as_deref(), Some("E3D4C5B6"));
+    assert!(board.routes[0].locked);
+    assert_eq!(board.routes[0].net, Some(PadNet::Code(7)));
+    assert_eq!(board.routes[1].net, Some(PadNet::Name("7".into())));
+    assert!(matches!(board.routes[1].geometry, RouteGeometry::Arc { mid: Point { x_nm: 4_000_000, y_nm: 3_000_000 }, .. }));
+    assert!(!board.routes[2].locked);
+    assert_eq!(board.routes[2].net, Some(PadNet::CodeAndName { code: 7, name: "matched".into() }));
+    assert!(matches!(board.routes[2].geometry, RouteGeometry::Via { diameter_nm: 600_000, drill_nm: 300_000, .. }));
+}
+
+/// Incomplete or unsupported routing must retain its source address in the diagnostic.
+#[test]
+fn refuses_invalid_routing_at_its_record() {
+    for field in ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"] {
+        let board = format!(
+            r#"(kicad_pcb (version 20260206)
+            (via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) ({field})))"#
+        );
+        let error = read_board(&board).unwrap_err().to_string();
+        assert!(error.contains("routing record 1") && error.contains("post-machining"), "{error}");
+    }
+    for (record, cause) in [
+        (r#"(segment (start 1 2) (end 3 4) (width 0.2) (width 0.3) (layer "F.Cu"))"#, "width"),
+        (r#"(arc (start 1 2) (end 3 4) (width 0.2) (layer "F.Cu"))"#, "mid"),
+        (r#"(via blind (at 3 4) (layers "F.Cu" "In1.Cu") (size 0.6) (drill 0.3))"#, "blind"),
+        (r#"(via (at 3 4) (layers "F.Cu" "B.Cu") (size 0.6) (drill 0.3) (remove_unused_layers))"#, "per-layer"),
+    ] {
+        let error = read_board(&format!("(kicad_pcb (version 20260206) {record})")).unwrap_err().to_string();
+        assert!(error.contains("routing record 1") && error.contains(cause), "{error}");
+    }
+}
+
+#[test]
+fn omitted_silkscreen_styles_do_not_consume_supported_polygon_capacity() {
+    let polygon = r#"(gr_poly (pts (xy 0 0) (xy 1 0) (xy 0 1))
+        (stroke (width 0.1) (type solid)) (fill yes) (layer "F.SilkS"))"#;
+    let full = polygon.repeat(512);
+    let dashed = polygon.replace("type solid", "type dash");
+    let board = read_board(&format!("(kicad_pcb (version 20260206) {full}{dashed})")).unwrap();
+    assert_eq!(board.silk_polygons.len(), 512);
+    assert!(board.notes.iter().any(|(note, count)| note.contains("unsupported source geometry or style") && count == 1));
+    assert!(matches!(read_board(&format!("(kicad_pcb (version 20260206) {full}{polygon})")), Err(Error::TooLarge(_))));
+}
+
+/// Select board-level outline records and reject unsupported shapes even on otherwise valid boards.
+#[test]
+fn parses_edge_cuts_by_layer() {
+    let board = r#"(kicad_pcb (version 20260206)
+      (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts"))
+      (gr_arc (start 10 0) (mid 11 1) (end 10 2) (layer "Edge.Cuts"))
+      (gr_poly (pts (xy 0 0) (xy 3 2) (xy 1 5)) (layer "Edge.Cuts"))
+      (gr_circle (center 2 2) (end 3 2) (layer "Edge.Cuts"))
+      (gr_rect (start 2 2) (end 3 4) (layer "Edge.Cuts"))
+      (gr_text "Legend" (at 3 4) (layer "F.SilkS")))"#;
+    let parsed = read_board(board).unwrap();
+    assert!(matches!(parsed.edges[..], [Edge::Line(..), Edge::Arc(..), Edge::Polygon(..), Edge::Circle(..), Edge::Rectangle(..)]));
+    let wrong_shape = board.replace("F.SilkS", "Edge.Cuts");
+    assert!(read_board(&wrong_shape).unwrap_err().to_string().contains("unsupported outline geometry"));
+    let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
+      (layer "F.Cu") (at 2 2) (property "Reference" "J1")
+      (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
+    assert!(read_board(footprint).unwrap_err().to_string().contains("footprint J1: footprint-local Edge.Cuts"));
 }

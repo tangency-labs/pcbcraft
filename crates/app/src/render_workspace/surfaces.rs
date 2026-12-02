@@ -100,6 +100,16 @@ pub(super) fn visit(
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
+                if drawing.filled {
+                    use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};
+                    let path =
+                        OutlinePath { points: drawing.points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect(), closed: true };
+                    let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)?;
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;
+                    if drawing.stroke_nm.is_none() {
+                        continue;
+                    }
+                }
                 for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill)?;
                     visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)?;

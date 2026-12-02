@@ -112,6 +112,45 @@ fn a_route_keeps_the_named_anchors_it_runs_through() {
     assert_eq!(s.project().unwrap().connectivity().nets, nets);
 }
 
+/// A bus label makes no electrical contact, so a wire jog under one can straighten whenever
+/// the shorter route clears the drawn bus stub and name.
+#[test]
+fn bus_label_over_wire_jog_lets_wire_straighten_when_clear() {
+    let mut s = session();
+    let jogged = draw(&mut s, p(0, 30), &[p(4, 30), p(4, 32), p(6, 32), p(6, 30)], p(10, 30));
+    run(&mut s, net_labels::ADD, json!({"name":"D[0..7]","style":"bus","x_nm":p(5, 32).x_nm,"y_nm":p(5, 32).y_nm}));
+    let nets = s.project().unwrap().connectivity().nets.clone();
+
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&jogged])}));
+    assert_eq!(route(&s, &jogged), [p(0, 30), p(10, 30)]);
+    assert_eq!(s.project().unwrap().connectivity().nets, nets);
+}
+
+/// Cleanup routes wires around a bus label's drawn stub and name (including its stub when the
+/// name is hidden), while two wires crossing at a bus label's anchor still count as a crossing.
+#[test]
+fn routes_leave_bus_labels_and_count_crossings_at_their_anchor() {
+    let mut s = session();
+    run(&mut s, net_labels::ADD, json!({"name":"D[0..7]","style":"bus","x_nm":p(5, 20).x_nm,"y_nm":p(5, 20).y_nm}));
+    let through_stub = draw(&mut s, p(0, 20), &[], p(12, 20));
+    run(&mut s, net_labels::ADD, json!({"name":"A[0..3]","style":"bus","x_nm":p(30, 20).x_nm,"y_nm":p(30, 20).y_nm}));
+    let through_name = draw(&mut s, p(33, 17), &[], p(33, 23));
+    let hidden = crate::schematic::fields::Layout { visible: false, ..Default::default() };
+    run(&mut s, net_labels::ADD, json!({"name":"B[0..1]","style":"bus","x_nm":p(5, 40).x_nm,"y_nm":p(5, 40).y_nm,"text":hidden}));
+    let through_hidden = draw(&mut s, p(0, 40), &[], p(10, 40));
+
+    run(&mut s, CLEAN_UP, json!({"items":wires(&[&through_stub, &through_name, &through_hidden])}));
+    assert_eq!(route(&s, &through_stub), [p(0, 20), p(0, 21), p(12, 21), p(12, 20)]);
+    assert_eq!(route(&s, &through_name), [p(33, 17), p(35, 17), p(35, 23), p(33, 23)]);
+    assert_eq!(route(&s, &through_hidden), [p(0, 40), p(0, 39), p(10, 39), p(10, 40)]);
+
+    let flat = draw(&mut s, p(0, 60), &[], p(10, 60));
+    draw(&mut s, p(5, 56), &[], p(5, 64));
+    run(&mut s, net_labels::ADD, json!({"name":"C[0..3]","style":"bus","x_nm":p(5, 60).x_nm,"y_nm":p(5, 60).y_nm}));
+    let preview = s.execute(PREVIEW, &json!({"items":wires(&[&flat])})).unwrap();
+    assert_eq!(preview["wire_cleanup"]["before"]["crossings"], 1);
+}
+
 /// Refusals change nothing: a selection with anything but wires, an empty one, an unknown
 /// wire and a stale revision.
 #[test]
@@ -137,8 +176,8 @@ fn invalid_cleanups_change_nothing() {
     assert_eq!(s.revision(), revision);
 }
 
-/// Label boxes follow the canvas glyphs: a global flag extends along its rotation and a
-/// local name always reads horizontally one grid from its anchor.
+/// Label boxes follow the canvas glyphs: a global flag and a bus stub extend along their
+/// rotation, while local and bus names read horizontally one grid from their anchor.
 #[test]
 fn label_boxes_follow_style_and_rotation() {
     let label = |style, rotation| Label { id: 1, name: "ABCDE".into(), style, at: p(10, 10), rotation, text: None };
@@ -149,6 +188,15 @@ fn label_boxes_follow_style_and_rotation() {
     assert!(turned.blocks(p(8, 8), p(12, 8)) && !turned.blocks(p(8, 12), p(12, 12)));
     let name = label_box(&label(Style::Local, 180)).unwrap();
     assert!(name.blocks(p(8, 10), p(8, 12)) && !name.blocks(p(11, 10), p(11, 12)) && !name.blocks(p(0, 10), p(20, 10)));
+    let bus = label_box(&label(Style::Bus, 0)).unwrap();
+    assert!(bus.blocks(p(11, 8), p(11, 12)) && bus.blocks(p(8, 10), p(14, 10)) && bus.blocks(p(8, 9), p(14, 9)));
+    assert!(!bus.blocks(p(8, 8), p(14, 8)) && !bus.blocks(p(8, 11), p(14, 11)) && !bus.blocks(p(10, 8), p(10, 12)));
+    let bus_90 = label_box(&label(Style::Bus, 90)).unwrap();
+    assert!(bus_90.blocks(p(8, 9), p(12, 9)) && !bus_90.blocks(p(8, 11), p(12, 11)));
+    let bus_180 = label_box(&label(Style::Bus, 180)).unwrap();
+    assert!(bus_180.blocks(p(8, 8), p(8, 12)) && !bus_180.blocks(p(11, 8), p(11, 12)) && !bus_180.blocks(p(6, 9), p(12, 9)));
+    let bus_270 = label_box(&label(Style::Bus, 270)).unwrap();
+    assert!(bus_270.blocks(p(8, 11), p(12, 11)) && !bus_270.blocks(p(8, 9), p(12, 9)));
 }
 
 /// A global flag is drawn at its default size whatever the name's height, so a smaller name
@@ -197,8 +245,8 @@ fn a_crossing_on_a_named_anchor_is_a_connection() {
     assert_eq!(preview["wire_cleanup"]["after"]["crossings"], 0);
 }
 
-/// A hidden name is not drawn, so it blocks nothing: a local label has no box and a global
-/// one keeps only its flag.
+/// A hidden name is not drawn, so it blocks nothing: a local label has no box, a bus label
+/// keeps only its stub and a global one keeps only its flag.
 #[test]
 fn a_hidden_name_is_no_obstacle() {
     let label = |style| Label {
@@ -211,6 +259,9 @@ fn a_hidden_name_is_no_obstacle() {
     };
     assert_eq!(label_box(&label(Style::Local)), None);
     assert_eq!(label_box(&label(Style::Global)), label_box(&Label { text: None, ..label(Style::Global) }));
+    let bus_stub = label_box(&label(Style::Bus)).unwrap();
+    assert!(bus_stub.blocks(p(11, 8), p(11, 12)) && bus_stub.blocks(p(8, 10), p(14, 10)));
+    assert!(!bus_stub.blocks(p(8, 9), p(14, 9)) && !bus_stub.blocks(p(13, 8), p(13, 12)));
 }
 
 /// A wire through a sheet symbol is rerouted clear of its outline: the nearest channel lies

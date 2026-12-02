@@ -33,6 +33,7 @@ required-features = ["performance-harness"]
 [dependencies]
 pcbcraft-chrome = { workspace = true }
 pcbcraft-engine = { workspace = true }
+pcbcraft-geometry = { path = "../geometry" }
 eframe = { workspace = true }
 egui = { workspace = true }
 log = { workspace = true }
@@ -43,7 +44,6 @@ sha2 = { version = "=0.10.9", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pcbcraft-board-solid = { path = "../board-solid" }
-pcbcraft-geometry = { path = "../geometry" }
 solidcraft-geom = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-render = { workspace = true }

@@ -1992,3 +1992,58 @@ board specimen and the existing original divider schematic.
 The board-only placement conversion uses the published [footprint attributes](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/)
 to identify footprints kept outside the schematic. The mounting hole, fiducial
 and logo used in the regression are original PCBcraft fixtures.
+
+The routed copper reader uses the published [KiCad board track syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#tracks-section).
+The converter was checked against an original routed divider and the project
+owner’s private KiCad 10 board. The private board is used for local verification
+only.
+
+Board Outline conversion uses the published [KiCad graphical item syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-items).
+Its outline and cutout fixture is original. The project owner's private board
+was used locally to verify a rounded outline.
+
+Physical stackup conversion follows the published [KiCad stackup layer format](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#stack-up-layer-settings).
+The stack fixture was independently authored. The project owner's private
+four-layer board was used for local verification only.
+
+The board silkscreen converter uses the published [graphical polygon format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-polygon).
+The regression geometry is original. The private project board was used locally
+to verify filled artwork on both faces.
+
+## Altium ASCII schematic test excerpt
+
+The 5-line `Advanced Schematic ascii` test excerpt in
+`crates/altium-ascii/src/framing/tests.rs` (cited in
+`docs/formats/altium-ascii-reader.md`) is taken verbatim from 1-based lines 1–5
+of [`samples/Altium Designer/Sample Schematic Sheet.SchDoc`](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc)
+in `github-linguist/linguist` at commit
+`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`
+([PR #4538](https://github.com/github-linguist/linguist/pull/4538), authored by
+Jeremy Blum `@sciguy14` in Altium Designer 19, [MIT License](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/LICENSE)).
+Only lines 1–5 (the header and the first four records, 997 bytes with CR LF line
+endings) are included; nothing else from that file was copied or imported.
+
+```text
+Copyright (c) 2017 GitHub, Inc.
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+```

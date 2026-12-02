@@ -21,7 +21,9 @@ use crate::schematic::{ElectricalType, PinDefinition, Point, Shape, SymbolDefini
 
 #[cfg(test)]
 mod bundled_tests;
+pub mod check;
 pub(crate) mod compatibility;
+pub mod file_names;
 pub mod filter;
 pub mod parts;
 pub mod sources;

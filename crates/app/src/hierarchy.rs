@@ -254,6 +254,32 @@ fn paint_bounded_text(painter: &Painter, at: Pos2, text: &str, font: FontId, col
     }
 }
 
+/// The extent of a selected sheet symbol or hierarchical label with its text: the symbol's box
+/// and title, or the label's marker and name. Text is hidden below a zoom threshold, so it is
+/// measured where it is drawn and scaled back; the extent therefore grows with the zoom and a
+/// view framed on it holds the text it shows. Nothing when the object is no longer on this sheet.
+pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, kind: Kind, id: u64) -> Rect {
+    let step = camera.unit_step();
+    let shown = step.max(theme::SCHEMATIC_MIN_GRID_SPACING);
+    let scaled = |bounds: Rect, about: Pos2, by: f32| Rect::from_min_max(about + (bounds.min - about) * by, about + (bounds.max - about) * by);
+    let color = egui::Color32::PLACEHOLDER;
+    match kind {
+        Kind::Sheet => project.sheet_symbols().iter().find(|block| block.id == id).map(|block| {
+            let outline = block_rect(project, block, camera, rect);
+            let corner = outline.left_top();
+            let title = title_layout(painter, scaled(outline, corner, shown / step), project.child_name(block), shown, color).0;
+            outline.union(scaled(title, corner, step / shown))
+        }),
+        Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
+            let pos = camera.screen(label.at, rect);
+            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), shown, color);
+            let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
+            scaled(drawn, pos, step / shown)
+        }),
+    }
+    .unwrap_or(Rect::NOTHING)
+}
+
 /// Derive the same screen rectangle for outlines, selection, title hit tests and handles.
 fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
     let size = project.sheet_symbol_size(block);
@@ -384,6 +410,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
 pub(super) fn input(
     ui: &mut Ui,
     response: &Response,
+    view: crate::editor_view::ViewId,
     project: &Project,
     camera: &Camera,
     rect: Rect,
@@ -468,34 +495,35 @@ pub(super) fn input(
     if (enabled || response.context_menu_opened())
         && let Some((kind, id, _)) = ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))
         && kind.allowed(filters)
-        && let Some(menu) = pcbcraft_chrome::menu::context(response, |ui| {
-            let rows = if kind == Kind::Sheet {
-                vec![
-                    ("Enter Sheet", "", Action::Enter),
-                    ("Rename Sheet…", "E", Action::Edit),
-                    ("Move", "M", Action::Move),
-                    ("Remove Sheet Symbol", "Del", Action::Delete),
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
+                let rows = if kind == Kind::Sheet {
+                    vec![
+                        ("Enter Sheet", "", Action::Enter),
+                        ("Rename Sheet…", "E", Action::Edit),
+                        ("Move", "M", Action::Move),
+                        ("Remove Sheet Symbol", "Del", Action::Delete),
+                    ]
+                } else {
+                    vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                };
+                if let Some(action) = rows
+                    .into_iter()
+                    .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
+                {
+                    return Some(action);
+                }
+                pcbcraft_chrome::menu::separator(ui);
+                [
+                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
+                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
+                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
                 ]
-            } else {
-                vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
-            };
-            if let Some(action) = rows
                 .into_iter()
-                .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
-            {
-                return Some(action);
-            }
-            pcbcraft_chrome::menu::separator(ui);
-            [
-                ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
-                ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
-                ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
-            ]
-            .into_iter()
-            .find_map(|(label, key, action)| {
-                MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                .find_map(|(label, key, action)| {
+                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                })
             })
-        })
     {
         return Some(menu.inner);
     }
@@ -666,27 +694,36 @@ impl PcbApp {
     /// Stale forms close without edits; validation errors remain editable. New child creation
     /// and placement commit through one engine command and therefore one project undo step.
     pub(super) fn hierarchy_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
+        use pcbcraft_chrome::{automation, controls};
+
         let Some(project) = self.session.snapshot() else {
             return;
         };
+        let object = edit.id.map_or_else(|| "new".into(), |id| edit.kind.object_id(id));
+        let kind = if edit.kind == Kind::Sheet { "sheet" } else { "label" };
+        let scope = format!("hierarchy:{}:{}:{kind}:{object}", edit.source.view().0, edit.sheet.id());
         let mut submit = false;
         let mut cancel = false;
         let closing =
             shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
                 if edit.kind == Kind::Sheet {
-                    pcbcraft_chrome::controls::Choice::from_label("Child sheet")
+                    let response = controls::Choice::from_label("Child sheet")
                         .selected_text(edit.child.and_then(|t| project.sheets().find(|s| s.target == t).map(|s| s.name)).unwrap_or("New sheet"))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut edit.child, None, "New sheet");
+                            let response = ui.selectable_value(&mut edit.child, None, "New sheet");
+                            automation::publish(ui, &response, format!("{scope}:child:new"));
                             for sheet in project.sheets().filter(|s| s.target != edit.sheet && project.parent_sheet(s.target).is_none()) {
                                 // Cycles are also checked by the engine when the form is submitted.
-                                ui.selectable_value(&mut edit.child, Some(sheet.target), sheet.name);
+                                let response = ui.selectable_value(&mut edit.child, Some(sheet.target), sheet.name);
+                                automation::publish(ui, &response, format!("{scope}:child:{}", sheet.target.id()));
                             }
                         });
+                    automation::publish(ui, &response.response, format!("{scope}:child"));
                 }
                 if edit.child.is_none() {
                     let label = ui.label("Name");
                     let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+                    automation::publish(ui, &field, format!("{scope}:name"));
                     if !edit.focused {
                         field.request_focus();
                         edit.focused = true;
@@ -694,18 +731,20 @@ impl PcbApp {
                     submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 }
                 if edit.kind == Kind::Label {
-                    pcbcraft_chrome::controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
+                    let response = controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
                         for direction in Direction::ALL {
-                            ui.selectable_value(&mut edit.direction, direction, direction_name(direction));
+                            let response = ui.selectable_value(&mut edit.direction, direction, direction_name(direction));
+                            automation::publish(ui, &response, format!("{scope}:direction:{}", direction.as_str()));
                         }
                     });
+                    automation::publish(ui, &response.response, format!("{scope}:direction"));
                 }
                 if let Some(error) = &edit.error {
                     ui.label(shell::error(error));
                 }
                 ui.horizontal(|ui| {
-                    submit |= pcbcraft_chrome::controls::button(ui, "OK").clicked();
-                    cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                    submit |= controls::named_button(ui, true, "OK", format!("{scope}:ok")).clicked();
+                    cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
                 });
             });
         if submit {

@@ -57,9 +57,11 @@ Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
 `assignment_mode` and registry `net_state`.
 
-While any arc exists, board rendering/picking and PCB editing still explain
-that circular copper is unsupported. Clearance queries, route-rule contact
-queries, route planning, copper preparation, group transforms, clipboard
+PCB Layout draws circular tracks with bounded screen-space sampling and supports
+pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
+intents, PCB Layout shows an unsupported-geometry notice in place of the canvas.
+Canvas picking and editing remain unavailable while any arc exists. Clearance queries, route-rule contact queries,
+route planning, copper preparation, group transforms, clipboard
 capture/paste and fabrication refuse instead of omitting arcs or treating their
 endpoints as a straight segment. Session DRC refuses; the direct board-view
 DRC report contains an `unsupported_geometry` finding and no partial checks.
@@ -73,9 +75,9 @@ alongside locks, profiles, setup and via intent. Clearing the last arc
 omits the array and keeps the board header. The diagnostic single-document
 writer refuses arcs.
 
-Clearance queries, full DRC, hit testing, snapping, bounded render
-approximations, transforms, clipboard and native Gerber arcs remain follow-up
-work. There is no flattening or polyline conversion in this contract.
+Clearance queries, full DRC, hit testing, snapping, transforms, clipboard and
+native Gerber arcs remain follow-up work. The screen approximation never changes
+the saved geometry or drives connectivity.
 
 ## External updates
 

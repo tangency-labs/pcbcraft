@@ -253,7 +253,7 @@ impl PcbApp {
             pcbcraft_chrome::workspace::panels::card_width(canvas, false),
             |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    changed = pcbcraft_chrome::selection_filters::controls(ui, &mut rows);
+                    changed = pcbcraft_chrome::selection_filters::controls(ui, id.0, &mut rows);
                 });
             },
         );

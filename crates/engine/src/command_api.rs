@@ -247,7 +247,7 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `uniqueItems`: dropped or set false is compatible, otherwise breaking.
 /// - `pattern`, `format`, `const`, `multipleOf`: dropped is compatible; added or changed is
 ///   breaking.
-/// - `items`, `additionalProperties`: a schema or `true`/`false`; loosened (from `false`, or to
+/// - `items`, `additionalProperties`, `propertyNames`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
 /// - `oneOf`: any change is breaking, because a value that matched one alternative may then
@@ -452,7 +452,7 @@ fn keyword(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after
         restriction if RESTRICTIONS.contains(&restriction) => walk.push(after.is_some(), path, change),
         "default" => walk.push(true, path, change),
         "examples" => walk.push(false, path, change),
-        "items" | "additionalProperties" => match (before, after) {
+        "items" | "additionalProperties" | "propertyNames" => match (before, after) {
             (Some(old @ Value::Object(_)), Some(new @ Value::Object(_))) => schema(walk, path, old, new),
             _ => {
                 let loosened = before == Some(&Value::Bool(false)) || (accepts_all(after) && !before.is_some_and(has_default));

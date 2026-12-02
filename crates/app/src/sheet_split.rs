@@ -137,10 +137,12 @@ impl PcbApp {
     /// engine refusals stay on screen and the name stays editable.
     pub(super) fn split_sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         self.refresh_split_preview(&mut edit);
+        let scope = format!("sheet_split:{}:{}", edit.source.view().0, edit.sheet.id());
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "split_sheet_dialog", "Move to New Sheet", |ui| {
             let label = ui.label("Name");
             let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+            pcbcraft_chrome::automation::publish(ui, &field, format!("{scope}:name"));
             if !edit.focused {
                 field.request_focus();
                 edit.focused = true;
@@ -199,8 +201,8 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit |= ui.add_enabled_ui(edit.can_move(), |ui| pcbcraft_chrome::controls::button(ui, "Move to Sheet")).inner.clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                submit |= pcbcraft_chrome::controls::named_button(ui, edit.can_move(), "Move to Sheet", format!("{scope}:ok")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
             });
         });
         // A changed name previews again on the next frame.

@@ -61,6 +61,8 @@ const PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/24";
 const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
+/// Optional project-owned lifecycle assessments; only the current project format carries them.
+const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
 const RECIPE_LOCK_PROJECT_FORMAT: &str = "pcbcraft-project/57";
@@ -120,6 +122,8 @@ pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
 /// Board-only placements use a local reference instead of a schematic owner.
 pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
+/// Closed silkscreen paths can carry an authored fill.
+pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -426,7 +430,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if path == ENTRY_POINT || path == "board.json" || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH) || layout::is_board_path(path) || layout::is_instances_path(path) {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
@@ -477,6 +481,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// The older recipe envelopes stay readable and require recipes: project/47 follows project/36
 /// without requiring profiles, project/57 follows project/51, and project/60 follows project/56
 /// with optional designator locks.
+/// Only the current project header accepts optional lifecycle assessments in
+/// `library/lifecycle.json`; older headers refuse that document.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -486,6 +492,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let lifecycle = match documents.get(LIFECYCLE_PATH) {
+        Some(bytes) if current_format => {
+            crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
+        }
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
@@ -737,6 +750,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if !lifecycle.is_empty() {
+        used.insert(LIFECYCLE_PATH.to_owned());
+    }
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -1004,6 +1020,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -1103,7 +1120,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_board_only = board.format == BOARD_ONLY_FORMAT;
+    let supports_filled = board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
+    if supports_filled != has_filled {
+        return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
+    }
+    let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
         return Err("board.json: board-only footprints require board format 61".into());
     }
@@ -1424,10 +1446,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT,
+            FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT
+            | GROUP_BOARD_FORMAT,
             Some(value),
         ) => Some(decode_setup(&value, false)?),
-        (BOARD_ONLY_FORMAT | PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT,
+            None,
+        ) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1616,6 +1652,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -1884,7 +1921,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = BOARD_ONLY_FORMAT;
+    const NEWEST: &'static str = FILLED_DRAWING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2274,6 +2311,9 @@ impl DocumentsEncoder {
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
+                    if !p.lifecycle.is_empty() {
+                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                    }
                     write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3556,7 +3596,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if self.has_board_only {
+        if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+            FILLED_DRAWING_BOARD_FORMAT
+        } else if self.has_board_only {
             BOARD_ONLY_FORMAT
         } else if board.pad_override_format || self.has_pad_overrides {
             PAD_OVERRIDE_BOARD_FORMAT
@@ -3756,14 +3798,6 @@ fn saved_document(bytes: &mut Vec<u8>, definition: &crate::schematic::SymbolDefi
     Ok(())
 }
 
-/// Write the bounded sheet header and return its first incremental record phase. Flat
-/// sheets retain version 1 and bypass hierarchy lists; named anchors add a bounded phase
-/// before those lists in version 3. Explicit field appearance uses version 4, net-name
-/// appearance version 5, mirrored placements version 6, and live generated contact-leg
-/// provenance version 7; wire-end intent uses version 8. Paper uses version 9, a superset of 8
-/// whose generated-leg and wire-end arrays are optional. Every sheet with paper is version 9;
-/// only a sheet decoded from an older version and not yet adopted keeps its earlier version.
-/// Versions 4 through 9 retain all three hierarchy/named arrays, including when empty.
 /// Write a nonempty parameter list as a top-level field, one parameter per line so a changed
 /// value changes one line. An empty list writes nothing.
 fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Parameters) -> Result<(), String> {
@@ -3780,6 +3814,7 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
 }
 
 /// Begin a sheet in the selected format, retaining any authored paper and its parameters.
+/// Bus labels use the existing `net_labels` array.
 fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, format: &str) -> Result<(), String> {
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {

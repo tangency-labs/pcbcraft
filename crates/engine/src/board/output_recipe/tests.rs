@@ -150,8 +150,37 @@ fn recipe_reader_refuses_wrong_header_and_invalid_records() {
 
 /// The same content in the field order of the struct, as a derived positional sequence.
 fn positional(content: &Value) -> Value {
-    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "origin", "assembly_profile"];
+    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "assembly_layers", "origin", "assembly_profile"];
     Value::Array(fields.iter().map(|field| content[field].clone()).collect())
+}
+
+/// The assembly-layer switch is optional, boolean and additive: recipes that leave it off keep
+/// their bytes and the published schema, and it never stands in for a Gerber layer or drill.
+#[test]
+fn assembly_layers_are_an_optional_additive_switch() {
+    let (mut session, mut content) = fixture();
+    content.as_object_mut().unwrap().remove("assembly_profile");
+    set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert!(serde_json::to_value(stored).unwrap().get("assembly_layers").is_none(), "off is not written");
+    assert_eq!(schema()["oneOf"][1]["properties"]["assembly_layers"], json!({"type":"boolean"}));
+    assert!(schema()["oneOf"][1]["required"].as_array().unwrap().iter().all(|field| field != "assembly_layers"));
+    content["assembly_layers"] = json!(true);
+    let accepted = set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert_eq!(serde_json::to_value(stored).unwrap()["assembly_layers"], json!(true));
+    let snapshot = session.snapshot().unwrap();
+    for (gerber_layers, drill, value) in
+        [(json!([]), json!(false), json!(true)), (json!([]), json!(false), json!("yes")), (content["gerber_layers"].clone(), json!(true), json!(1))]
+    {
+        let mut invalid = content.clone();
+        invalid["gerber_layers"] = gerber_layers;
+        invalid["drill"] = drill;
+        invalid["assembly_layers"] = value;
+        assert!(set(&mut session, ID, &invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(session.revision(), accepted);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
 /// Intrinsic and ownership refusals leave both the snapshot and the revision untouched.

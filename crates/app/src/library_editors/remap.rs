@@ -365,6 +365,7 @@ impl PcbApp {
     /// Current nets are paged for painting only: the captured report retains every affected instance.
     /// Editing a correspondence withdraws its review, so Apply can never use an unseen replacement.
     pub(crate) fn library_pin_remap_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
+        let scope = format!("pin_remap:{}", draft.document);
         let mut preview = false;
         let mut apply = false;
         let mut cancel = false;
@@ -374,7 +375,8 @@ impl PcbApp {
             for row in &mut draft.rows {
                 ui.push_id((&row.pin.unit, row.pin.object), |ui| {
                     ui.label(format!("{} · {} · {}", row.pin.unit, row.before, row.name));
-                    changed |= properties::text(ui, &format!("Pin {}", row.before), &mut row.pin.number).changed();
+                    let handle = format!("{scope}:pin:{}", json!([row.pin.unit, row.pin.object]));
+                    changed |= properties::named_text(ui, &format!("Pin {}", row.before), &mut row.pin.number, handle).changed();
                 });
             }
             if !changed && let Some(review) = self.library_editors.pin_remap.as_ref().filter(|review| review.owns(&draft)) {
@@ -392,11 +394,11 @@ impl PcbApp {
                 let pages = instances.len().div_ceil(20).max(1);
                 draft.page = draft.page.min(pages - 1);
                 ui.horizontal(|ui| {
-                    if pcbcraft_chrome::controls::enabled_button(ui, draft.page > 0, "Previous instances").clicked() {
+                    if pcbcraft_chrome::controls::named_button(ui, draft.page > 0, "Previous instances", format!("{scope}:previous")).clicked() {
                         draft.page -= 1;
                     }
                     ui.label(format!("Page {} of {} · {} instances", draft.page + 1, pages, instances.len()));
-                    if pcbcraft_chrome::controls::enabled_button(ui, draft.page + 1 < pages, "Next instances").clicked() {
+                    if pcbcraft_chrome::controls::named_button(ui, draft.page + 1 < pages, "Next instances", format!("{scope}:next")).clicked() {
                         draft.page += 1;
                     }
                 });
@@ -406,9 +408,10 @@ impl PcbApp {
                 ui.label(shell::error(error));
             }
             ui.horizontal(|ui| {
-                preview = pcbcraft_chrome::controls::button(ui, "Preview current nets").clicked();
-                apply = pcbcraft_chrome::controls::enabled_button(ui, draft.token.is_some() && !changed, "Apply remap").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                preview = pcbcraft_chrome::controls::named_button(ui, true, "Preview current nets", format!("{scope}:preview")).clicked();
+                apply =
+                    pcbcraft_chrome::controls::named_button(ui, draft.token.is_some() && !changed, "Apply remap", format!("{scope}:apply")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
             });
         });
         if changed {

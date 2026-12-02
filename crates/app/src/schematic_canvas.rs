@@ -322,6 +322,7 @@ pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
     revision: u64,
+    view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
     overlap_cache: &mut OverlapCache,
     tool: Option<Tool>,
@@ -587,7 +588,7 @@ pub(crate) fn show(
 
     if tool_menu::supports(tool.as_ref())
         && (input_enabled || response.context_menu_opened())
-        && let Some(popup) = menu::context(&response, |ui| {
+        && let Some(popup) = menu::named_context(&response, format!("canvas_menu:{}:schematic_tool", view_id.0), |ui| {
             let anchor = egui::Popup::position_of_id(ui.ctx(), egui::Popup::default_response_id(&response));
             (anchor, tool_menu::active(ui, tool.as_ref(), repeat))
         })
@@ -662,15 +663,18 @@ pub(crate) fn show(
     }
 
     if let Some(click) =
-        crate::net_labels::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+        crate::net_labels::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
     {
         return click;
     }
-    if let Some(click) = crate::sheet_text::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
+    if let Some(click) =
+        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
     {
         return click;
     }
-    if let Some(click) = crate::hierarchy::input(ui, &response, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters) {
+    if let Some(click) =
+        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters)
+    {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
@@ -940,7 +944,12 @@ pub(crate) fn show(
             drag.pickup = true;
             Some(drag)
         });
-        let picked = menu::context(&response, |ui| {
+        let scope = match (&target, &leg) {
+            (Some(symbol), _) if !group => format!("canvas_menu:{}:schematic:symbol:{symbol}", view_id.0),
+            (_, Some(leg)) => format!("canvas_menu:{}:schematic:wire:{}:{}", view_id.0, leg.wire, leg.leg),
+            _ => format!("canvas_menu:{}:schematic", view_id.0),
+        };
+        let picked = menu::named_context(&response, scope.clone(), |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 if (!marked || !group)
                     && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
@@ -962,6 +971,7 @@ pub(crate) fn show(
                             .show_rows(ui, height, choices.len(), |ui, range| {
                                 choices[range].iter().find_map(|(id, label)| {
                                     MenuItem::new(label)
+                                        .named(&format!("{scope}:select_symbol:{id}"))
                                         .choice(selected.single_symbol() == Some(id.as_str()))
                                         .show(ui)
                                         .then(|| Click::Select(Some(id.clone())))
@@ -979,7 +989,11 @@ pub(crate) fn show(
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
-            if let Some(action) = tool_menu::split(ui, !selected.symbols.is_empty() || !selected.net_labels.is_empty()) {
+            if let Some(action) = tool_menu::split(
+                ui,
+                !selected.symbols.is_empty() || !selected.net_labels.is_empty(),
+                !selected.is_empty() || selected_hierarchy.is_some(),
+            ) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
@@ -1567,8 +1581,9 @@ fn body(definition: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored
 }
 
 /// Draw the symbol's library strokes around its center, with one grid step of `step` points,
-/// turned with the symbol. `background` is the colour of the surface under the symbol, which
-/// background-filled library graphics take: see [`surface_at`].
+/// turned with the symbol. Background-filled library graphics take the shared symbol-body
+/// colour. `background` is the colour of the surface under the symbol (see [`surface_at`]);
+/// lettering anchored on one of the symbol's Solid fills is drawn in it, so it stays readable.
 /// Part instance fields are drawn separately so their layout never changes the body or pins.
 #[allow(clippy::too_many_arguments)]
 fn paint_symbol(
@@ -1590,27 +1605,54 @@ fn paint_symbol(
     let is_background =
         |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
     // Body fills sit behind the symbol's ink even when the source lists them later.
-    let fill = background.lerp_to_gamma(Tokens::get().text, 0.18);
-    for shape in graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape))) {
+    let fill = Tokens::get().symbol_body;
+    let ordered = || graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape)));
+    let fills = pcbcraft_engine::library_graphics::LetteringFills::new(ordered().filter_map(|shape| match shape {
+        Shape::Graphic(graphic) => Some(graphic),
+        _ => None,
+    }));
+    let paint_lettering = |shape: &Shape| {
+        let project = |point: Point| xy(&point);
         match shape {
             Shape::Graphic(graphic) => {
-                if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }) {
-                    if step < theme::SCHEMATIC_MIN_GRID_SPACING {
-                        continue;
-                    }
+                let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = &graphic.geometry else { return false };
+                if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
                     let text = crate::definition_graphics::symbol_text(graphic, turns, mirrored);
-                    crate::definition_graphics::paint(
-                        painter,
-                        &text,
-                        |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
-                        step / GRID,
-                        color,
-                        fill,
-                    );
-                } else {
-                    crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill);
+                    crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
+                        crate::definition_graphics::paint(
+                            painter,
+                            &text,
+                            |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
+                            step / GRID,
+                            ink,
+                            fill,
+                        );
+                    });
                 }
+                true
             }
+            Shape::Text(at, text, align) => {
+                if let Some(font) = drawing_text_font(step) {
+                    crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
+                        pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font.clone(), ink);
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    for shape in ordered() {
+        let lettering = matches!(shape, Shape::Text(..))
+            || matches!(shape, Shape::Graphic(graphic) if matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. }));
+        if lettering {
+            if !fills.has_solid() {
+                paint_lettering(shape);
+            }
+            continue;
+        }
+        match shape {
+            Shape::Graphic(graphic) => crate::definition_graphics::paint(painter, graphic, |p| xy(&p), step / GRID, color, fill),
             Shape::Line(from, to) => {
                 painter.line_segment([xy(from), xy(to)], stroke);
             }
@@ -1623,11 +1665,12 @@ fn paint_symbol(
             Shape::Circle(at, radius) => {
                 painter.circle_stroke(xy(at), *radius as f32 / GRID * step, stroke);
             }
-            Shape::Text(at, text, align) => {
-                if let Some(font) = drawing_text_font(step) {
-                    pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font, color);
-                }
-            }
+            Shape::Text(..) => {}
+        }
+    }
+    if fills.has_solid() {
+        for shape in &graphics {
+            paint_lettering(shape);
         }
     }
 }

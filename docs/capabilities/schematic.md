@@ -32,7 +32,8 @@
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
 - Local/global net labels with automatic orientation away from snapped pins and upright default
-  global text, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
+  global text, sheet-local [bus labels](../schematic/net-labels.md#buses) such as `D[0..7]` that
+  group the member nets D0–D7, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,

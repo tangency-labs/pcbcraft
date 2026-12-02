@@ -400,6 +400,130 @@
         "type": "object"
       }
     },
+    "library.check": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "documents": {
+            "additionalProperties": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "if": {
+              "minProperties": 1
+            },
+            "maxProperties": 8192,
+            "propertyNames": {
+              "anyOf": [
+                {
+                  "const": "library.json"
+                },
+                {
+                  "not": {
+                    "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+                  },
+                  "pattern": "^(symbols|footprints|categories|parts|manufacturer-parts|models|lifecycle-assertions)/[^./\\\\][^/\\\\]{0,122}\\.json$"
+                }
+              ]
+            },
+            "then": {
+              "required": [
+                "library.json"
+              ]
+            },
+            "type": "object"
+          },
+          "item": {
+            "type": "object"
+          },
+          "record": {
+            "type": "object"
+          },
+          "severity": {
+            "additionalProperties": false,
+            "maxProperties": 64,
+            "properties": {
+              "package.pad.not_in_footprint": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.pad.unaccounted": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "package.terminal.unmapped": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              },
+              "pad.number.repeated": {
+                "enum": [
+                  "error",
+                  "warning"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "stage": {
+            "enum": [
+              "edit",
+              "publish",
+              "place"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "documents"
+        ],
+        "type": "object"
+      }
+    },
+    "library.lifecycle_assertion": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "assertion": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "assertion_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "library",
+          "assertion",
+          "assertion_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.list_sources": {
       "params": {
         "additionalProperties": false,
@@ -2842,6 +2966,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "filled": {
+            "type": "boolean"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
@@ -2867,7 +2994,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
+            "maxItems": 2048,
             "minItems": 2,
             "type": "array"
           },
@@ -5218,6 +5345,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -9503,6 +9633,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "filled": {
+            "type": "boolean"
+          },
           "points": {
             "items": {
               "additionalProperties": false,
@@ -9524,7 +9657,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 256,
+            "maxItems": 2048,
             "minItems": 2,
             "type": "array"
           },
@@ -9769,6 +9902,9 @@
                   }
                 ],
                 "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
                   "assembly_profile": {
                     "additionalProperties": false,
                     "properties": {
@@ -10815,6 +10951,119 @@
         "type": "object"
       }
     },
+    "project.adopt_lifecycle": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "assertion": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "assertion_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "policy": {
+            "additionalProperties": false,
+            "properties": {
+              "scheme": {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "library": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "revision": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "library",
+                  "id",
+                  "revision"
+                ],
+                "type": "object"
+              },
+              "states": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "disposition": {
+                      "enum": [
+                        "draft",
+                        "released",
+                        "deprecated",
+                        "obsolete"
+                      ]
+                    },
+                    "id": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "label": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "disposition"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "scheme",
+              "states"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "library",
+          "assertion",
+          "assertion_revision",
+          "expected_revision",
+          "digest"
+        ],
+        "type": "object"
+      }
+    },
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
@@ -10857,6 +11106,14 @@
         "required": [
           "text"
         ],
+        "type": "object"
+      }
+    },
+    "project.inspect_lifecycle": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       }
     },
@@ -11718,6 +11975,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -12314,6 +12574,25 @@
         "required": [
           "items",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_bus_members": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^net-label-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
         ],
         "type": "object"
       }
@@ -12991,6 +13270,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -13014,7 +13296,8 @@
           "style": {
             "enum": [
               "local",
-              "global"
+              "global",
+              "bus"
             ],
             "type": "string"
           },
@@ -13987,6 +14270,9 @@
             "default": true,
             "type": "boolean"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -14018,7 +14304,8 @@
           "style": {
             "enum": [
               "local",
-              "global"
+              "global",
+              "bus"
             ],
             "type": "string"
           },
@@ -17694,6 +17981,22 @@
         "required": [
           "view",
           "zoom_percent"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.zoom_to_selection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
         ],
         "type": "object"
       },

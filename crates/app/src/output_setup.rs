@@ -48,6 +48,12 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    /// Keep output controls tied to the board and the currently selected recipe.
+    fn scope(&self) -> String {
+        let recipe = self.recipe.map_or_else(|| "new".to_owned(), |recipe| recipe.to_string());
+        format!("output_setup:{}:{}:{recipe}", self.view.0, self.board.board)
+    }
+
     /// Load the selected recipe or the board's default selection into independent form fields.
     fn load(&mut self, recipe: Option<Uuid>) {
         self.recipe = recipe;
@@ -108,37 +114,42 @@ fn output_stem(name: &str) -> Result<String, String> {
 /// Draw the fields using the existing Craft form and selection controls.
 fn form(ui: &mut Ui, draft: &mut Draft) {
     let mut picked = draft.recipe;
-    let options: Vec<_> =
-        std::iter::once((None, "New recipe")).chain(draft.recipes.iter().map(|entry| (Some(entry.id), entry.content.name.as_str()))).collect();
-    if settings::choice(ui, "Recipe", &mut picked, &options) {
+    let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
+    let options: Vec<_> = std::iter::once((None, "new", "New recipe"))
+        .chain(draft.recipes.iter().zip(&recipe_keys).map(|(entry, key)| (Some(entry.id), key.as_str(), entry.content.name.as_str())))
+        .collect();
+    let picker = format!("output_setup:{}:{}:recipe", draft.view.0, draft.board.board);
+    if settings::named_choice(ui, "Recipe", &mut picked, &options, &picker) {
         draft.load(picked);
     }
-    let mut changed = properties::text(ui, "Recipe name", &mut draft.content.name).changed();
+    let scope = draft.scope();
+    let mut changed = properties::named_text(ui, "Recipe name", &mut draft.content.name, format!("{scope}:name")).changed();
     ui.separator();
     ui.label(egui::RichText::new("Package").strong());
-    changed |= properties::text(ui, "Output name", &mut draft.output_name).changed();
+    changed |= properties::named_text(ui, "Output name", &mut draft.output_name, format!("{scope}:output_name")).changed();
     if let Ok(stem) = output_stem(&draft.output_name) {
         properties::field(ui, "ZIP filename", |ui| ui.add(egui::Label::new(shell::dim(archive_name(&stem))).wrap()));
     }
-    changed |= settings::choice(
+    changed |= settings::named_choice(
         ui,
         "Origin",
         &mut draft.origin,
         &[
-            (Origin::Board, "Board placement origin"),
-            (Origin::Zero, "Board zero"),
-            (Origin::LowerLeft, "Outline lower left"),
-            (Origin::Point, "Fixed point"),
+            (Origin::Board, "board", "Board placement origin"),
+            (Origin::Zero, "zero", "Board zero"),
+            (Origin::LowerLeft, "lower_left", "Outline lower left"),
+            (Origin::Point, "point", "Fixed point"),
         ],
+        &format!("{scope}:origin"),
     );
     if draft.origin == Origin::Point {
-        changed |= properties::text(ui, "Origin X (mm)", &mut draft.x).changed();
-        changed |= properties::text(ui, "Origin Y (mm, down)", &mut draft.y).changed();
+        changed |= properties::named_text(ui, "Origin X (mm)", &mut draft.x, format!("{scope}:origin:x")).changed();
+        changed |= properties::named_text(ui, "Origin Y (mm, down)", &mut draft.y, format!("{scope}:origin:y")).changed();
     }
     if draft.content.units == Units::In {
         ui.horizontal_wrapped(|ui| {
             ui.label("This recipe uses inches.");
-            if controls::button(ui, "Use millimeters").clicked() {
+            if controls::named_button(ui, true, "Use millimeters", format!("{scope}:millimeters")).clicked() {
                 draft.content.units = Units::Mm;
                 draft.feedback = None;
             }
@@ -147,7 +158,7 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
     if draft.content.assembly_profile.is_some() {
         ui.horizontal_wrapped(|ui| {
             ui.label("This recipe uses an assembly profile.");
-            if controls::button(ui, "Clear assembly profile").clicked() {
+            if controls::named_button(ui, true, "Clear assembly profile", format!("{scope}:clear_assembly")).clicked() {
                 draft.content.assembly_profile = None;
                 draft.feedback = None;
             }
@@ -155,36 +166,44 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
     }
 
     ui.separator();
-    changed |= layer_choices(ui, &draft.layers, &mut draft.content.gerber_layers);
+    changed |= layer_choices(ui, &draft.layers, &mut draft.content.gerber_layers, &scope);
     draft.content.gerber_layers.retain(|id| {
         if draft.layers.iter().any(|layer| layer.id == *id) {
             return true;
         }
         let mut selected = true;
-        changed |= controls::checkbox(ui, &mut selected, format!("Unavailable layer ({id})")).changed();
+        changed |= controls::named_checkbox(ui, &mut selected, &format!("Unavailable layer ({id})"), format!("{scope}:layer:{id}")).changed();
         selected
     });
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        changed |= controls::checkbox(ui, &mut draft.content.drill, "Excellon drill files").changed();
+        changed |= controls::named_checkbox(ui, &mut draft.content.drill, "Excellon drill files", format!("{scope}:drill")).changed();
         ui.label(shell::dim("Plated and any non-plated holes"));
     });
-    ui.label(shell::dim("Gerber X2 and Excellon · millimeters"));
+    ui.horizontal_wrapped(|ui| {
+        changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
+        ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
+    });
+    ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
     if changed {
         draft.feedback = None;
     }
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
-fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>) -> bool {
+fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>, scope: &str) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Gerber layers").strong());
-        if controls::small_button(ui, "Select all").clicked() {
+        let all = controls::small_button(ui, "Select all");
+        pcbcraft_chrome::automation::publish(ui, &all, format!("{scope}:layers:all"));
+        if all.clicked() {
             *selected = layers.iter().map(|layer| layer.id).collect();
             changed = true;
         }
-        if controls::small_button(ui, "Clear layers").clicked() {
+        let clear = controls::small_button(ui, "Clear layers");
+        pcbcraft_chrome::automation::publish(ui, &clear, format!("{scope}:layers:clear"));
+        if clear.clicked() {
             selected.clear();
             changed = true;
         }
@@ -194,7 +213,7 @@ fn layer_choices(ui: &mut Ui, layers: &[Layer], selected: &mut Vec<Uuid>) -> boo
         for layer in layers.iter().filter(|layer| matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Outline) == board) {
             let mut enabled = selected.contains(&layer.id);
             let label = crate::board_panels::layer_name(layer, layers);
-            if ui.push_id(layer.id, |ui| controls::checkbox(ui, &mut enabled, label)).inner.changed() {
+            if ui.push_id(layer.id, |ui| controls::named_checkbox(ui, &mut enabled, label, format!("{scope}:layer:{}", layer.id))).inner.changed() {
                 if enabled {
                     selected.push(layer.id);
                 } else {
@@ -278,6 +297,7 @@ impl PcbApp {
             file_stem: output_recipe::default_file_stem(self.files.project_file_name(&self.session).unwrap_or(&project.name)),
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
+            assembly_layers: false,
             origin: None,
             assembly_profile: None,
         };
@@ -339,6 +359,7 @@ impl PcbApp {
                     valid && supported && !self.fabrication_exports.busy(),
                     "Save recipe",
                     valid && self.session.scope() == pcbcraft_engine::SessionScope::Edit,
+                    &draft.scope(),
                 );
             },
         );
