@@ -326,8 +326,8 @@ impl Directory {
     }
 }
 
-/// Compare live handles rather than paths or timestamps. Holding the published file open keeps
-/// its identifier from being recycled while a delayed backup still refers to it.
+/// Compare open regular files. The caller's hard link keeps the original identity from being
+/// recycled between publication and this comparison, without holding an open archive handle.
 #[cfg(unix)]
 pub(super) fn same_open_file(first: &File, second: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;

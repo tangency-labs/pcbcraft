@@ -1654,8 +1654,11 @@ save. Save As does not replace or record the source. The writer can also copy th
 previous `.pc` archive to `<name>.pc.bak` beside it. It creates a new backup only
 at an unused path and rotates it only when its private record matches the
 current backup bytes. The writer checks that the archive is still the file that
-Save published, not a later save with identical bytes. If it cannot establish
-that identity, it skips the backup. It leaves unrelated or modified siblings alone.
+Save published, not a later save with identical bytes. A queued backup keeps a
+temporary `.pcbcraft-backup-*` hard link, not an open archive handle. If the
+filesystem does not support hard links, only the sibling backup is skipped.
+The link is removed when the job finishes or is dropped; abrupt process exit
+can leave one behind. Unrelated or modified backups are left alone.
 Neither the history store nor the backup is needed to finish saving. Pending
 history can be skipped if the app closes, the queue is full, the store is busy,
 or the disk cannot accept another entry.

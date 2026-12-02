@@ -103,6 +103,8 @@ fn delayed_job_preserves_backup_when_archive_bytes_recur() {
     };
     session.apply("project.rename", &json!({"name":"B"})).unwrap();
     let (second, late) = replace(session.snapshot().unwrap(), first);
+    let witness = late.saved.published_archive.as_ref().unwrap().to_path_buf();
+    assert!(witness.is_file());
     let b = second.0.clone();
     let b_bytes = fs::read(&path).unwrap();
     session.apply("project.rename", &json!({"name":"C"})).unwrap();
@@ -115,8 +117,33 @@ fn delayed_job_preserves_backup_when_archive_bytes_recur() {
     back_to_b.record(store()).unwrap();
     assert_eq!(fs::read(&backup).unwrap(), c_bytes);
     late.record(store()).unwrap();
+    assert!(!witness.exists());
     assert_eq!(fs::read(&backup).unwrap(), c_bytes);
     assert_eq!(fs::read(path).unwrap(), b_bytes);
+}
+
+/// The stand-in must release the same publication witness as the normal delivery path.
+#[test]
+fn stand_in_archive_replacement_releases_publication_witness() {
+    use crate::project_files::{ProjectFiles, Update};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("design.pc");
+    let ctx = egui::Context::default();
+    let mut files = ProjectFiles::default();
+    files.use_stand_in();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"First"})).unwrap();
+    for (name, format) in [("First", Some(SaveFormat::Archive)), ("Second", None), ("Third", None)] {
+        if format.is_none() {
+            session.apply("project.rename", &json!({"name":name})).unwrap();
+        }
+        files.save(&session, format, &ctx).unwrap();
+        files.finish_stand_in(path.clone());
+        assert!(matches!(files.poll(&mut session, &ctx), Some(Update::Message(_))));
+        assert_eq!(storage::open(&path).unwrap().name, name);
+        assert!(fs::read_dir(dir.path()).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".pcbcraft-backup-")));
+    }
 }
 
 /// Three native saves can restore the first byte-for-byte in either format. A fourth save

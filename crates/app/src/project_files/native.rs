@@ -29,8 +29,8 @@ pub(super) struct Target {
     added_manifest: bool,
     deflated: bool,
     archive_cleanup: Option<Result<PathBuf, String>>,
-    // Only carried from a replacement to its history job; never retained by the editor.
-    published_archive: Option<Arc<File>>,
+    // A temporary second name, not an open handle to the user's archive.
+    published_archive: Option<Arc<tempfile::TempPath>>,
 }
 
 impl Target {
@@ -414,7 +414,7 @@ fn publish(
     expected: Option<&[u8]>,
     bytes: &[u8],
     checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
-) -> Result<Option<File>, String> {
+) -> Result<Option<tempfile::TempPath>, String> {
     let verify = || {
         if existing(path)?.as_deref() != expected {
             let message = if expected.is_some() {
@@ -450,14 +450,25 @@ fn publish(
     verify()?;
     #[cfg(test)]
     checkpoint("verified")?;
-    let published = if expected.is_some() {
-        staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?
+    // Pin the staged file's identity without keeping it open after publication. A failed
+    // link (for example on FAT) skips only the sibling backup, never the project save.
+    let witness = if expected.is_some() {
+        tempfile::Builder::new()
+            .prefix(".pcbcraft-backup-")
+            .make_in(parent, |name| fs::hard_link(staged.path(), name))
+            .ok()
+            .map(tempfile::NamedTempFile::into_temp_path)
     } else {
-        staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?
+        None
     };
+    if expected.is_some() {
+        staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?;
+    } else {
+        staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?;
+    }
     #[cfg(test)]
     checkpoint("published")?;
-    Ok(Some(published))
+    Ok(witness)
 }
 
 pub(super) mod history;

@@ -299,9 +299,9 @@ enum Data {
 impl Store {
     /// Update the conventional backup without taking the source project's save lock. Lock the
     /// backup destination as for a normal archive Save, and require a private ownership record and
-    /// matching bytes before rotating. The open file from atomic publication identifies the save
-    /// even if a later replacement has identical bytes. First publication never replaces an existing file.
-    pub fn archive_backup(&self, path: &Path, published: &File, previous: &[u8], saved: &[u8]) -> Result<(), String> {
+    /// matching bytes before rotating. A temporary hard link identifies the publication even if a
+    /// later save repeats its bytes. No open archive handle is passed between workers.
+    pub fn archive_backup(&self, path: &Path, published: &Path, previous: &[u8], saved: &[u8]) -> Result<(), String> {
         let filename = path.file_name().ok_or("Archive has no name.")?;
         let parent = path.parent().ok_or("Archive has no parent folder.")?;
         let mut backup_name = filename.to_os_string();
@@ -316,7 +316,9 @@ impl Store {
         let next_hash = digest(previous);
         let staged = stage(parent, previous)?;
         let current = regular(path).map_err(error)?;
-        if !super::bound::same_open_file(published, &current).map_err(error)? || read_bytes(current).map_err(error)? != saved {
+        if !super::bound::same_open_file(&regular(published).map_err(error)?, &current).map_err(error)?
+            || read_bytes(current).map_err(error)? != saved
+        {
             return Ok(());
         }
         fs::create_dir_all(&owners).map_err(error)?;
