@@ -600,7 +600,8 @@ impl PcbApp {
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
-        let name = self.canvas_name(id, "3D canvas");
+        let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
+        let mut bar_rect = Rect::NOTHING;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -780,8 +781,8 @@ impl PcbApp {
             }
             // The bar sits clear of the cards and the compass; the view has no selection to frame.
             let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &[browser, layers_panel, filters_panel, navigator]), false);
-            let salt = ui.scope_id().with(("canvas_navigation", id));
-            if let Some(command) = canvas_navigation::show(ui, salt, &format!("canvas_navigation:{}", id.0), &bar, &name, false, false) {
+            bar_rect = bar.rect;
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
                 state.fit |= navigate_bar(&mut state.camera, command);
                 ui.ctx().request_repaint();
             }
@@ -857,6 +858,7 @@ impl PcbApp {
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
         }
+        self.note_navigation_bar(bar_rect);
     }
 }
 

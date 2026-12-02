@@ -31,8 +31,8 @@ impl State {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
     }
 
-    /// The canvas zoom, for tests of its navigation.
-    #[cfg(test)]
+    /// The canvas zoom, for the native-only tests of its navigation.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn zoom(&self) -> f32 {
         self.camera.zoom()
     }

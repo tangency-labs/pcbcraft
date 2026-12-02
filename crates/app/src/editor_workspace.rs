@@ -172,6 +172,7 @@ impl EditorViews {
                     keep_copied_cameras_on_reopen: false,
                     rects: Vec::new(),
                     workspace_cards: Vec::new(),
+                    navigation_bars: Vec::new(),
                     render_window_cards: None,
                 },
             );
@@ -1464,6 +1465,22 @@ impl PcbApp {
         ctx.request_repaint();
     }
 
+    /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
+    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
+    /// one enabled, so the bars check it here as the project canvases do.
+    pub(super) fn navigation_blocked(&self) -> bool {
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+    }
+
+    /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.
+    pub(super) fn note_navigation_bar(&mut self, bar: Rect) {
+        if let Some(host) = self.views.hosts.get_mut(&self.views.host)
+            && bar.is_positive()
+        {
+            host.navigation_bars.push(bar);
+        }
+    }
+
     /// The name a pane's navigation bar gives its canvas: `surface`, numbered by the pane while
     /// the window is split or another pane has focus, so each bar's buttons stay distinct.
     pub(super) fn canvas_name(&self, id: ViewId, surface: &str) -> String {
@@ -1533,7 +1550,7 @@ impl PcbApp {
             && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
         {
             let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let workspace_card = foreground && host.workspace_cards.iter().any(|rect| rect.contains(pointer));
+            let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
             if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
                 return;
             }
@@ -1659,6 +1676,7 @@ impl PcbApp {
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             previous_render_cards = host.render_window_cards.take();
             host.workspace_cards.clear();
+            host.navigation_bars.clear();
             if project_focus {
                 host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
@@ -1846,22 +1864,7 @@ impl PcbApp {
                 {
                     let sheet = view.workspace == Workspace::Schematic;
                     let name = self.canvas_name(id, if sheet { "Schematic canvas" } else { "PCB canvas" });
-                    let id_salt = ui.scope_id().with(("canvas_navigation", id));
-                    // A dialog drawn only in another window leaves this one enabled, so the bar is
-                    // blocked here as the canvas's own pan and zoom are.
-                    let mut host = ui.new_child(egui::UiBuilder::new());
-                    if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal() {
-                        host.disable();
-                    }
-                    if let Some(command) = pcbcraft_chrome::canvas_navigation::show(
-                        &host,
-                        id_salt,
-                        &format!("canvas_navigation:{}", id.0),
-                        bar,
-                        &name,
-                        view.any_selected(),
-                        sheet,
-                    ) {
+                    if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
                 }
@@ -1966,6 +1969,25 @@ impl PcbApp {
         }
         pick.map(|pick| (source, pick))
     }
+}
+
+/// Draw pane `id`'s navigation bar named after `canvas`, inert while `blocked`, and return the
+/// command clicked. Its controls are published as `canvas_navigation:{id}:{slot}`.
+pub(crate) fn pane_navigation(
+    ui: &mut Ui,
+    blocked: bool,
+    id: ViewId,
+    bar: &pcbcraft_chrome::canvas_navigation::BarLayout,
+    canvas: &str,
+    selection: bool,
+    sheet: bool,
+) -> Option<pcbcraft_chrome::canvas_navigation::Command> {
+    let mut host = ui.new_child(egui::UiBuilder::new());
+    if blocked {
+        host.disable();
+    }
+    let salt = ui.scope_id().with(("canvas_navigation", id));
+    pcbcraft_chrome::canvas_navigation::show(&host, salt, &format!("canvas_navigation:{}", id.0), bar, canvas, selection, sheet)
 }
 
 #[cfg(test)]

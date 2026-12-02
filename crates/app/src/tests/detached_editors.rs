@@ -2583,7 +2583,8 @@ fn the_detached_navigation_bar_zooms_only_its_own_view() {
 }
 
 /// A dialog drawn only in a detached window leaves the main window enabled, but its navigation
-/// bar is blocked like its canvas: the button reads as disabled and a click does not zoom.
+/// bars are blocked like its canvas, a sibling workspace pane's too: the buttons read as
+/// disabled and a click does not zoom.
 #[test]
 fn a_detached_dialog_blocks_the_main_navigation_bar() {
     let (mut h, peer) = multi_window();
@@ -2592,10 +2593,15 @@ fn a_detached_dialog_blocks_the_main_navigation_bar() {
         pcbcraft_engine::PLACE_FOOTPRINT,
         &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":revision}),
     );
+    let root = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Footprint Editor beside current view");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, root);
+    h.run();
     click(&mut h, "Choose workspace");
     click(&mut h, "Open PCB Layout in new window");
     let child = h.state().views.hosts[&HostId(1)].focused;
-    let root = h.state().views.active.id();
     // Board Properties is drawn only in the window of the view it was opened from.
     let canvas = child_rect(&peer, "PCB canvas");
     let origin = h.state().views.view(child).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, canvas);
@@ -2617,7 +2623,9 @@ fn a_detached_dialog_blocks_the_main_navigation_bar() {
     assert!(h.query_by_label("Footprint Properties").is_none(), "the dialog is in the detached window");
     child_rect(&peer, "Footprint Properties");
     let zoom = h.state().views.view(root).unwrap().camera.zoom();
-    let button = h.get_by_label_contains("Zoom in (");
+    // The sibling footprint editor's bar is blocked too.
+    assert!(h.get_by_label_contains("Zoom in (Library canvas").accesskit_node().is_disabled());
+    let button = h.get_by_label_contains("Zoom in (Schematic canvas");
     assert!(button.accesskit_node().is_disabled());
     let at = button.rect().center();
     h.hover_at(at);

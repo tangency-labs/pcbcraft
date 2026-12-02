@@ -729,11 +729,9 @@ fn picker_opens_definition_beside_project_without_changing_project_authority() {
     h.get_by_label("Library canvas");
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 }
-/// Two views share one definition/history while selection, camera, panels and fields stay
-/// independently addressed. Stale definition revisions remain invalid after a sibling edits.
-#[cfg(not(target_arch = "wasm32"))]
 /// The drawing canvas has the navigation bar without Zoom to selection: it steps the zoom about
 /// the canvas and Fit returns to the framed drawing, leaving the drawing's history alone.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_definition_canvas_navigation_bar_steps_and_fits() {
     let mut app = PcbApp::default();
@@ -754,6 +752,33 @@ fn the_definition_canvas_navigation_bar_steps_and_fits() {
     assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
 }
 
+/// In a split, the inactive pane's bar zooms that pane without taking focus, so a gesture in
+/// the focused pane is not cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_inactive_definition_pane_bar_keeps_focus() {
+    let mut h = crate::tests::harness();
+    h.state_mut().run("project.new", &json!({"name":"Library split"}));
+    h.run();
+    choose_workspace(&mut h, "Footprint Editor");
+    crate::tests::click(&mut h, "View");
+    h.get_by_label("Split library workspace").scroll_to_me();
+    h.run();
+    crate::tests::click(&mut h, "Split library workspace");
+    let panes = h.state().views.hosts[&h.state().views.main].layout.visible_views();
+    let active = h.state().views.active.id();
+    let other = *panes.iter().find(|id| **id != active).unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().inspect_library_view(other).unwrap()["zoom_percent"].as_f64().unwrap();
+    let before = zoom(&h);
+    let at = h.get_by_label(&format!("Zoom in (Library canvas {})", other.0 + 1)).rect().center();
+    crate::tests::same_frame_click(&mut h, at);
+    assert_eq!(h.state().views.active.id(), active);
+    assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
+/// Two views share one definition/history while selection, camera, panels and fields stay
+/// independently addressed. Stale definition revisions remain invalid after a sibling edits.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn split_definition_views_share_history_with_independent_presentation() {
     let mut h = crate::tests::harness();

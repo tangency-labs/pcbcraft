@@ -388,7 +388,7 @@ impl PcbApp {
         self.part_drawing_actions(ui, id);
         ui.spacing_mut().item_spacing.y = spacing;
         let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
-        let name = self.canvas_name(view, "Library canvas");
+        let (name, blocked) = (self.canvas_name(view, "Library canvas"), self.navigation_blocked());
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
@@ -397,14 +397,12 @@ impl PcbApp {
         let expanded =
             ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
-        if let Some(bar) = doc.navigation_bar.take() {
-            let salt = ui.scope_id().with(("canvas_navigation", view));
-            if let Some(command) =
-                pcbcraft_chrome::canvas_navigation::show(ui, salt, &format!("canvas_navigation:{}", view.0), &bar, &name, false, false)
-            {
-                doc.camera.navigate_bar(command);
-                ui.ctx().request_repaint();
-            }
+        let bar = doc.navigation_bar.take();
+        if let Some(bar) = &bar
+            && let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, view, bar, &name, false, false)
+        {
+            doc.camera.navigate_bar(command);
+            ui.ctx().request_repaint();
         }
         // A canvas or property edit that succeeded in this pane is the user's next action, so it
         // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
@@ -423,6 +421,9 @@ impl PcbApp {
         if expanded {
             self.dialog = Dialog::LibraryProperties(id, view);
             ui.ctx().send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), egui::ViewportCommand::Focus);
+        }
+        if let Some(bar) = bar {
+            self.note_navigation_bar(bar.rect);
         }
     }
     /// A closed definition removes only its runtime bindings. Hidden draft state remains with
