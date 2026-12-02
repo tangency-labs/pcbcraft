@@ -234,7 +234,27 @@ fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &Class
         .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
         .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
     match view.net_counterparts().schematic_to_board(index) {
-        NetCounterpart::Matched(membership) => Ok((membership, persistent)),
+        NetCounterpart::Matched(membership) => {
+            // A derived anchor on a registered net resolves to that net's registry
+            // identity, matching the class-assignment path, so both address forms
+            // analyze the same copper: zone matching included.
+            let persistent = persistent.or_else(|| {
+                project
+                    .net_registry
+                    .records
+                    .iter()
+                    .find(|record| {
+                        matches!(record.state, State::Active {})
+                            && project
+                                .anchor_endpoint(&record.primary)
+                                .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+                                .map(|other| matches!(view.net_counterparts().schematic_to_board(other), NetCounterpart::Matched(resolved) if resolved == membership))
+                                .unwrap_or(false)
+                    })
+                    .map(|record| record.id)
+            });
+            Ok((membership, persistent))
+        }
         NetCounterpart::PendingUpdate => Err(CommandError::Unavailable("A board update is pending; review it before analyzing power.".into())),
         NetCounterpart::Unavailable => persistent
             .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
@@ -478,6 +498,9 @@ impl Session {
             .ok_or_else(|| CommandError::InvalidParams(format!("Choose 1 to {MAX_LOADS} load pads with currents.")))?;
         let mut loads = Vec::with_capacity(load_values.len());
         for value in load_values {
+            if value.as_object().is_none_or(|row| row.len() != 2) {
+                return Err(CommandError::InvalidParams("Each load needs exactly a target and a current.".into()));
+            }
             let name = pad_name(value, "target")?;
             let current = quantity_value(value, "current", Quantity::Current)?;
             if current < 0. {
@@ -492,6 +515,11 @@ impl Session {
         // share one report frame so every outcome stays inspectable.
         let source_node = graph.pads.get(&source).copied();
         let load_nodes: Option<Vec<usize>> = loads.iter().map(|(pad, _)| graph.pads.get(pad).copied()).collect();
+        // Off-net pads are refused before any status: an unknown analysis of pads
+        // that are not on the net would be a confusing success.
+        let (Some(source_node), Some(load_nodes)) = (source_node, load_nodes) else {
+            return Err(CommandError::NotFound("A source or load pad is not on the addressed net.".into()));
+        };
         // Model refusals outrank missing facts: a refused analysis is unsupported
         // whatever else is unknown, and every reason in the fired bucket is named.
         let unsolved = if !graph.refusals.is_empty() {
@@ -503,7 +531,7 @@ impl Session {
         };
         let (status, reason, drop_rows, edge_rows, findings) = if let Some((status, reasons)) = unsolved {
             (status, Some(reasons), Vec::new(), Vec::new(), Vec::new())
-        } else if let (Some(source_node), Some(load_nodes)) = (source_node, load_nodes) {
+        } else {
             let solve_loads: Vec<voltage_drop::Load> =
                 load_nodes.iter().zip(&loads).map(|(node, (_, current))| voltage_drop::Load { node: *node, current_a: *current }).collect();
             let pessimistic: Vec<voltage_drop::ResistiveEdge> = graph
@@ -548,6 +576,9 @@ impl Session {
                         .zip(&pessimistic.edge_currents_a)
                         .zip(&optimistic.edge_currents_a)
                         .map(|((edge, high), low)| {
+                            // Each edge's own voltage contribution under the matching
+                            // plating bound, so the biggest drop segment is directly
+                            // readable without re-deriving resistances.
                             json!({
                                 "object": edge.object,
                                 "kind": match edge.kind {
@@ -558,6 +589,10 @@ impl Session {
                                 "current_a": {
                                     "pessimistic": {"value": format!("{high}"), "unit": "A"},
                                     "optimistic": {"value": format!("{low}"), "unit": "A"}
+                                },
+                                "drop_v": {
+                                    "pessimistic": {"value": format!("{}", high * edge.pessimistic_ohm), "unit": "V"},
+                                    "optimistic": {"value": format!("{}", low * edge.optimistic_ohm), "unit": "V"}
                                 }
                             })
                         })
@@ -579,8 +614,6 @@ impl Session {
                     Vec::new(),
                 ),
             }
-        } else {
-            return Err(CommandError::NotFound("A source or load pad is not on the addressed net.".into()));
         };
 
         // Edge rows and findings share one listing budget, findings first, with totals

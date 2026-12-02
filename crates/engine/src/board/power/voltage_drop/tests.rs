@@ -85,20 +85,21 @@ fn half_turn_arc_length() {
     }
 }
 
-/// A quarter and a three-quarter turn are distinguished by direction, never by chord.
+/// A quarter and a three-quarter turn are distinguished by direction, never by chord,
+/// with each direction pinned to its own length.
 #[test]
 fn quarter_and_three_quarter_turns() {
     use super::super::super::arc::Direction;
     let radius = 1_000_000_i64;
-    let lengths: Vec<_> = [Direction::Clockwise, Direction::Counterclockwise]
-        .iter()
-        .map(|&direction| arc_length_nm(&arc((0, 0), (radius, 0), (0, radius), direction)).unwrap())
-        .collect();
     let quarter = std::f64::consts::FRAC_PI_2 * radius as f64;
     let three_quarter = 3.0 * quarter;
-    for expected in [quarter, three_quarter] {
-        assert!(lengths.iter().any(|&length| close(length, expected)), "lengths were {lengths:?}");
-    }
+    // From (0,0) through (radius,0) to (0,radius): the clockwise route sweeps one
+    // quarter of the circle and the counterclockwise route three quarters, in the
+    // board's y-down coordinates.
+    let clockwise = arc_length_nm(&arc((0, 0), (radius, 0), (0, radius), Direction::Clockwise)).unwrap();
+    let counterclockwise = arc_length_nm(&arc((0, 0), (radius, 0), (0, radius), Direction::Counterclockwise)).unwrap();
+    assert!(close(clockwise, quarter), "clockwise was {clockwise}");
+    assert!(close(counterclockwise, three_quarter), "counterclockwise was {counterclockwise}");
 }
 
 /// A ladder accumulates shared-trunk current and per-path drops exactly.

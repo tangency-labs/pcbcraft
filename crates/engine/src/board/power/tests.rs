@@ -562,10 +562,14 @@ mod command {
             assert!((high - expected).abs() < 1e-9);
             let edges = report["edges"].as_array().unwrap();
             assert_eq!(edges.len(), 3);
+            let mut contributed = 0.;
             for edge in edges {
                 assert_eq!(edge["kind"], "track");
                 assert_eq!(edge["current_a"]["optimistic"]["value"], "0.5");
+                // Each edge's own drop contribution sums to the load's drop.
+                contributed += edge["drop_v"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap();
             }
+            assert!((contributed - drop).abs() < 1e-9, "edges contributed {contributed}, load drop was {drop}");
             assert_eq!(report["edge_total"], 3);
             assert_eq!(report["edges_omitted"], 0);
         }
@@ -657,13 +661,17 @@ mod command {
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
             let (_, a, b) = outer_centers(&session);
-            let low = a.y_nm - 3_500_000;
+            // The second route jogs sideways before dropping, so none of its
+            // segments overlaps the first route's copper: the refusal comes from
+            // the genuine alternative path, not from a duplicated edge.
+            let low = a.y_nm - 4_000_000;
             session
                 .apply(
                     ADD_TRACKS,
                     &json!({"board":board,"layer":layer,"points":[
-                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":low},
-                        {"x_nm":b.x_nm,"y_nm":low},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm + 1_000_000,"y_nm":a.y_nm},
+                        {"x_nm":a.x_nm + 1_000_000,"y_nm":low},{"x_nm":b.x_nm + 1_000_000,"y_nm":low},
+                        {"x_nm":b.x_nm + 1_000_000,"y_nm":b.y_nm},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
                         "width_nm":200_000,"expected_revision":session.revision()}),
                 )
                 .unwrap();
@@ -716,10 +724,8 @@ mod command {
             assert!(report["reasons"][0].as_str().unwrap().contains("crosses a filled zone"));
         }
 
-        /// A zone-fed path is one equipotential node: the drop is exactly zero and
-        /// the fill's contacts carry the connectivity.
-        #[test]
-        fn zone_path_reports_zero_drop() {
+        /// A zone-fed net with its board outline, poured zone and pads resolved.
+        fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
@@ -747,11 +753,90 @@ mod command {
                 )
                 .unwrap();
             session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
+            (session, source, load, target)
+        }
+
+        /// A zone-fed path is one equipotential node: the drop is exactly zero and
+        /// the fill's contacts carry the connectivity.
+        #[test]
+        fn zone_path_reports_zero_drop() {
+            let (mut session, source, load, target) = zone_fed_net();
             let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
             let report = &reply["voltage_drop"];
             assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
             let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
             assert_eq!(drop, 0.);
+        }
+
+        /// Both address forms of one registered net analyze the same copper: a
+        /// derived anchor resolves to the registry identity, so the zone-fed path
+        /// reports the same zero drop as the persistent address.
+        #[test]
+        fn derived_target_matches_persistent_analysis() {
+            let (mut session, source, load, target) = zone_fed_net();
+            let derived = {
+                let project = session.project().unwrap();
+                let registry = project.inspect_net_registry().unwrap();
+                let net = registry["nets"].as_array().unwrap().iter().find(|net| net["id"] == target["net"]).unwrap();
+                json!({"kind":"derived","anchor":net["anchor"]})
+            };
+            let reply = drop_query(&mut session, &derived, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert_eq!(drop, 0.);
+        }
+
+        /// Two branches meeting a wide trunk from opposite sides at the same
+        /// position stay connected: the trunk's own copper joins the two contacts
+        /// across their zero-length interval.
+        #[test]
+        fn opposite_side_taps_across_a_wide_trunk_stay_connected() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, middle, b) = (pads[0].2, pads[1].2, pads[2].2);
+            // A 0.5 mm trunk from the left pad to the right pad through y = 0.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":0},
+                        {"x_nm":b.x_nm,"y_nm":0},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // The middle pad's branch ends inside the trunk from above; a
+            // via-assigned branch ends inside it from below at the same position.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                    {"x_nm":middle.x_nm,"y_nm":middle.y_nm},{"x_nm":middle.x_nm,"y_nm":100_000}],
+                    "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let below = crate::schematic::Point { x_nm: middle.x_nm, y_nm: -1_500_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":below,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                    below,{"x_nm":middle.x_nm,"y_nm":-100_000}],
+                    "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: i64, width: i64| rho * (nm as f64) * 1e-9 / (width as f64 * 1e-9 * 0.000035);
+            let expected = 0.5 * (ohms(a.y_nm, 500_000) + ohms(middle.x_nm - a.x_nm, 500_000) + ohms(middle.y_nm - 100_000, 200_000));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
         }
 
         /// The default preset leaves thickness unspecified, and the report says so

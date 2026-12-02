@@ -72,11 +72,17 @@ pub(crate) enum Barrel {
 /// cannot carry the ceiling as a wall, so they report [`Barrel::Unsupported`] instead of
 /// a bound computed for a barrel that cannot exist. The model ignores the annular rings
 /// as parallel copper, which raises both bounds; the method block names that.
+/// Whether a drill can carry the published plating range without plugging;
+/// drills at or below twice the plating ceiling cannot.
+pub(crate) fn via_drill_is_feasible(drill_nm: i64) -> bool {
+    drill_nm > 2 * VIA_PLATING_RANGE_NM.1
+}
+
 pub(crate) fn via_barrel_bounds_ohm(drill_nm: i64, height_nm: i64, rise_k: f64) -> Barrel {
-    let (thin, thick) = VIA_PLATING_RANGE_NM;
-    if drill_nm <= 2 * thick {
+    if !via_drill_is_feasible(drill_nm) {
         return Barrel::Unsupported;
     }
+    let (thin, thick) = VIA_PLATING_RANGE_NM;
     let barrel = |plating_nm: i64| {
         let metres = 1e-9;
         let drill = drill_nm as f64 * metres;

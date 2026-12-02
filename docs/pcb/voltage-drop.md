@@ -43,9 +43,10 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   fan-outs that overlap — share current in a way a tree cannot split, and the
   net reports `unsupported` with that reason.
 - **Zone copper** joins as an ideal equipotential node through the fill's
-  contact lists; fill the zones before analyzing. A track crossing a zone
-  without an endpoint inside it is `unsupported`, because the zone parallels
-  only part of the track.
+  contact lists; fill the zones before analyzing — authored zones without a
+  current fill are named as a reason rather than reported as unreachable pads.
+  A track crossing a zone without an endpoint inside it is `unsupported`,
+  because the zone parallels only part of the track.
 - **Mid-span contacts** are approximated at the overlap centroid; the error is
   bounded by the overlap length times resistance per length and is named in the
   method block. A contact midway along an arc cannot place its split and is
@@ -67,7 +68,7 @@ allowed temperature rise, and an optional `max_drop` limit in volts.
   "command": "pcb.analyze_voltage_drop",
   "inspect": false,
   "params": {
-    "target": { "kind": "persistent", "project": "…", "scope": "…", "net": "…" },
+    "target": { "kind": "persistent", "project": "…", "scope": { "kind": "board", "id": "…" }, "net": "…" },
     "source": { "footprint": "footprint-5", "pad": "2" },
     "loads": [
       { "target": { "footprint": "footprint-7", "pad": "2" },
@@ -82,8 +83,9 @@ allowed temperature rise, and an optional `max_drop` limit in volts.
 The reply is a versioned report: the resolved net, the request inputs with
 their provenance, a method block naming formulas, constants, sources and the
 assumption boundaries above, per-load drops between the plating bounds,
-per-segment currents for both bounds, and findings when the **optimistic**
-bound exceeds the drop limit. Segment rows and findings share one listing
+per-segment currents and voltage contributions for both bounds — so the
+biggest drop segment is directly readable — and findings when the
+**optimistic** bound exceeds the drop limit. Segment rows and findings share one listing
 budget with totals and omitted counts, matching the capacity report's
 truncation contract. The command is read-only: it changes no revision, history
 or saved bytes, and is available to agents through MCP with the same contract

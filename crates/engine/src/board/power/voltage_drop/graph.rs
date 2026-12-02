@@ -167,6 +167,12 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                 zone_joins.push((zone, island, record.contacts.clone()));
             }
         }
+    } else if let Some(net) = persistent_net {
+        // Authored zones whose copper is not filled cannot join anything: name the
+        // refill instead of reporting the net's pads as unreachable.
+        if view.zones().iter().any(|zone| zone.net == net) {
+            builder.reason("the net's zones are not filled; refill zones to include their copper");
+        }
     }
     let mut member_items: Vec<usize> = Vec::new();
     for (index, item) in geometry.items.iter().enumerate() {
@@ -339,6 +345,10 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                 let dy = b.2 - a.2;
                 let length_nm = ((i128::from(dx).pow(2) + i128::from(dy).pow(2)) as f64).sqrt();
                 if length_nm == 0. {
+                    // Two contacts can meet a wide trunk from opposite sides at the same
+                    // position: the interval between them has no length, but the trunk's
+                    // own copper joins them. Join the nodes so the trunk stays one path.
+                    builder.join(a.3, b.3);
                     continue;
                 }
                 let resistance = super::track_resistance_ohm(length_nm as i64, track.width_nm, thickness_nm, rise_k);
@@ -359,7 +369,19 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
     }
 
-    // Via barrel edges between consecutive contacted layers.
+    // Via barrel edges between consecutive contacted layers. The contacted layer
+    // nodes are collected in one pass over the key map; the drill's feasibility
+    // is checked before the stackup distance so an infeasible drill is never
+    // hidden behind an unspecified distance.
+    let via_layers: BTreeMap<Uuid, Vec<(usize, Uuid)>> = {
+        let mut by_via: BTreeMap<Uuid, Vec<(usize, Uuid)>> = BTreeMap::new();
+        for (key, node) in &builder.nodes {
+            if let NodeKey::ViaLayer { via, layer } = key {
+                by_via.entry(*via).or_default().push((*node, *layer));
+            }
+        }
+        by_via
+    };
     for &index in &member_items {
         let item = &geometry.items[index];
         if item.kind != ObjectKind::Via {
@@ -367,17 +389,15 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         }
         let via = identity(&item.name)?;
         let Some(record) = vias.get(&via) else { continue };
-        let mut contacted: Vec<(usize, Uuid)> = builder
-            .nodes
-            .iter()
-            .filter_map(|(key, node)| match key {
-                NodeKey::ViaLayer { via: key_via, layer } if *key_via == via => Some((*node, *layer)),
-                _ => None,
-            })
-            .collect();
+        if !super::via_drill_is_feasible(record.drill_nm) {
+            builder.refusal("a via drill is too small for the published plating range");
+            continue;
+        }
+        let Some(contacted) = via_layers.get(&via) else { continue };
         if contacted.len() < 2 {
             continue;
         }
+        let mut contacted = contacted.clone();
         contacted.sort_by_key(|(_, layer)| copper_position.get(layer).copied().unwrap_or(usize::MAX));
         for pair in contacted.windows(2) {
             let ((node_a, layer_a), (node_b, layer_b)) = (&pair[0], &pair[1]);
@@ -385,16 +405,14 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                 builder.reason("a via barrel's layer distance is unspecified in the stackup");
                 continue;
             };
-            match super::via_barrel_bounds_ohm(record.drill_nm, height_nm, rise_k) {
-                super::Barrel::Range { pessimistic_ohm, optimistic_ohm } => {
-                    let (from, to) = (builder.root(*node_a), builder.root(*node_b));
-                    if from != to {
-                        edges.push(GraphEdge { from, to, pessimistic_ohm, optimistic_ohm, object: via, kind: EdgeKind::ViaBarrel });
-                    }
-                }
-                super::Barrel::Unsupported => {
-                    builder.refusal("a via drill is too small for the published plating range");
-                }
+            // The drill was checked above, so the barrel is feasible by construction.
+            let super::Barrel::Range { pessimistic_ohm, optimistic_ohm } = super::via_barrel_bounds_ohm(record.drill_nm, height_nm, rise_k) else {
+                builder.refusal("a via drill is too small for the published plating range");
+                continue;
+            };
+            let (from, to) = (builder.root(*node_a), builder.root(*node_b));
+            if from != to {
+                edges.push(GraphEdge { from, to, pessimistic_ohm, optimistic_ohm, object: via, kind: EdgeKind::ViaBarrel });
             }
         }
     }
