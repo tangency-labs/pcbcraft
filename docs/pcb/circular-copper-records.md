@@ -64,8 +64,10 @@ Canvas picking and editing remain unavailable while any arc exists. Shared
 spacing on common copper layers, track width, electrical shorts and spacing
 to straight Board Outline edges. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries,
-route planning, copper preparation, group transforms, clipboard capture and
-paste, and fabrication still refuse arc boards. Board inspection exposes the
+route planning, copper preparation, group transforms, and clipboard capture
+and paste still refuse arc boards. Default fabrication exports and recipes
+that select copper layers also refuse arc boards. Recipes that omit copper
+layers can export the other supported outputs. Board inspection exposes the
 exact `arcs` list and `geometry_supported: false` for these editing and output
 operations. Logical schematic inspection remains independent of physical geometry.
 

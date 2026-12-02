@@ -226,8 +226,9 @@ conservative candidates and an exhaustive reference.
 revision-checked replacement, dry-run diffs, native save and reopen. Their
 geometry contributes to connectivity, ratsnest, via inspection, clearance and
 DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
-route planning, PCB editing, transforms, clipboard and fabrication still
-refuse boards containing arcs.
+route planning, PCB editing, transforms and clipboard still refuse boards
+containing arcs, as do default fabrication exports and recipes that select
+copper layers.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Geometry consumers refuse boards with these

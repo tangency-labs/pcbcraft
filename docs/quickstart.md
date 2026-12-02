@@ -647,7 +647,8 @@ Save the project separately to write those changes to disk. Boards containing
 arcs support viewing and navigation in PCB Layout when they have no saved teardrop
 intents. A board containing both displays an unsupported-geometry notice.
 The shared clearance query and DRC check arcs on their copper layers. Canvas
-editing, clipboard and fabrication remain unavailable on arc boards. See
+editing, clipboard, default fabrication exports and recipes that select copper
+layers remain unavailable on arc boards. See
 [circular copper records](pcb/circular-copper-records.md) for the command and
 supported operations. Undo or remove the records to resume ordinary PCB editing.
 
