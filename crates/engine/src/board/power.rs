@@ -233,28 +233,26 @@ fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &Class
         .anchor_endpoint(&anchor)
         .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
         .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
+    // A derived anchor on a registered net resolves to that net's registry identity,
+    // matching the class-assignment path, so both address forms analyze the same
+    // copper under every counterpart branch: zone matching and the via-intent
+    // fallback included.
+    let persistent = persistent.or_else(|| {
+        project
+            .net_registry
+            .records
+            .iter()
+            .find(|record| {
+                matches!(record.state, State::Active {})
+                    && project
+                        .anchor_endpoint(&record.primary)
+                        .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+                        .is_some_and(|other| other == index)
+            })
+            .map(|record| record.id)
+    });
     match view.net_counterparts().schematic_to_board(index) {
-        NetCounterpart::Matched(membership) => {
-            // A derived anchor on a registered net resolves to that net's registry
-            // identity, matching the class-assignment path, so both address forms
-            // analyze the same copper: zone matching included.
-            let persistent = persistent.or_else(|| {
-                project
-                    .net_registry
-                    .records
-                    .iter()
-                    .find(|record| {
-                        matches!(record.state, State::Active {})
-                            && project
-                                .anchor_endpoint(&record.primary)
-                                .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
-                                .map(|other| matches!(view.net_counterparts().schematic_to_board(other), NetCounterpart::Matched(resolved) if resolved == membership))
-                                .unwrap_or(false)
-                    })
-                    .map(|record| record.id)
-            });
-            Ok((membership, persistent))
-        }
+        NetCounterpart::Matched(membership) => Ok((membership, persistent)),
         NetCounterpart::PendingUpdate => Err(CommandError::Unavailable("A board update is pending; review it before analyzing power.".into())),
         NetCounterpart::Unavailable => persistent
             .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
@@ -633,7 +631,10 @@ impl Session {
                 "net": {"target": params["target"], "name": name},
                 "source": params["source"],
                 "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
-                "max_drop": params.get("max_drop"),
+                "max_drop": match params.get("max_drop") {
+                    Some(limit) => json!({"value": limit["value"], "unit": "V", "provenance": "request"}),
+                    None => Value::Null,
+                },
                 "status": status,
                 "reasons": reason.unwrap_or_default(),
                 "method": {
