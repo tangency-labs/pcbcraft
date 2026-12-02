@@ -3671,7 +3671,7 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, arc, teardrop, track, footprint and via plus the delimiters. Each test-point mark on a
+    /// zone, pour keepout, arc, teardrop, track, footprint and via plus the delimiters. Each test-point mark on a
     /// footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
@@ -3679,6 +3679,7 @@ impl BoardRows {
         1usize
             .saturating_add(graphics)
             .saturating_add(list(board.zones.len()))
+            .saturating_add(list(board.pour_keepouts.len()))
             .saturating_add(list(board.arcs.len()))
             .saturating_add(list(board.teardrops.len()))
             .saturating_add(list(board.tracks.len()))
@@ -4301,7 +4302,8 @@ mod tests {
 
         let holed_docs = encode_documents(holed.clone()).unwrap();
         let holed_board_json = &holed_docs[&project_board_path(&holed_docs[ENTRY_POINT]).unwrap().unwrap()];
-        assert!(holed_board_json.contains(ZONE_HOLES_BOARD_FORMAT));
+        let header: serde_json::Value = serde_json::from_slice(holed_board_json).unwrap();
+        assert_eq!(header["format"], super::ZONE_HOLES_BOARD_FORMAT);
         let mut holed_step = BoardSizeCheck::new(true);
         let _ = take_zone_edges_stepped();
         let mut holed_edges = 0usize;
@@ -4319,6 +4321,24 @@ mod tests {
         }
         assert_eq!(holed_edges, square.len() + hole_a.len() + hole_b.len());
         assert_eq!(holed_step.byte_count(), holed_board_json.len());
+
+        // A keepout alongside the holed zone promotes the board header and adds a row.
+        let mut with_keepout = (*holed).clone();
+        Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(crate::board::zones::PourKeepout {
+            name: "No pour".into(),
+            layers: vec![copper_layer],
+            points: square.to_vec(),
+            holes: Vec::new(),
+        });
+        let with_keepout = Arc::new(with_keepout);
+        assert_eq!(super::BoardRows::steps_lower_bound(&with_keepout.board), super::BoardRows::steps_lower_bound(&holed.board) + 2);
+        let docs = encode_documents(with_keepout.clone()).unwrap();
+        let saved = &docs[&project_board_path(&docs[ENTRY_POINT]).unwrap().unwrap()];
+        let header: serde_json::Value = serde_json::from_slice(saved).unwrap();
+        assert_eq!(header["format"], super::POUR_KEEPOUT_BOARD_FORMAT);
+        let mut check = BoardSizeCheck::new(true);
+        while !check.step(&with_keepout, 1).unwrap() {}
+        assert_eq!(check.byte_count(), saved.len());
 
         let mut holed_cancel = BoardSizeCheck::new(true);
         for _ in 0..(holed_zone_units - 1) {
