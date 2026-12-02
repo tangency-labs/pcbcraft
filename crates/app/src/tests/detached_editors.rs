@@ -2564,3 +2564,74 @@ fn the_issue_report_opens_in_the_initiating_detached_window() {
     assert_eq!(draft.description, "Detached window report");
     h.get_by_label("Continue on GitHub");
 }
+
+/// The navigation bar in a detached window steps the zoom of the view it sits on, through the
+/// child's own input, and leaves the primary window's view where it was.
+#[test]
+fn the_detached_navigation_bar_zooms_only_its_own_view() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let root = h.state().views.active.id();
+    assert_ne!(child, root);
+    let zoom = |h: &Harness<'_, PcbApp>, id: ViewId| h.state().views.view(id).unwrap().camera.zoom();
+    let (before, primary) = (zoom(&h, child), zoom(&h, root));
+    // The child window has one pane, so its bar names the canvas as the canvas itself does.
+    child_click_at(&mut h, &peer, child_rect(&peer, "Zoom in (Schematic canvas)").center());
+    assert!((zoom(&h, child) - before * 1.25).abs() < 1e-4 * before, "{before} -> {}", zoom(&h, child));
+    assert_eq!(zoom(&h, root), primary);
+}
+
+/// A dialog drawn only in a detached window leaves the main window enabled, but its navigation
+/// bars are blocked like its canvas, a sibling workspace pane's too: the buttons read as
+/// disabled and a click does not zoom.
+#[test]
+fn a_detached_dialog_blocks_the_main_navigation_bar() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let root = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Footprint Editor beside current view");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, root);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Board Properties is drawn only in the window of the view it was opened from.
+    let canvas = child_rect(&peer, "PCB canvas");
+    let origin = h.state().views.view(child).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, canvas);
+    focus(&mut h, &peer, true);
+    peer.borrow_mut().events.push(Event::PointerMoved(origin));
+    h.run();
+    h.run_steps(24);
+    // A double-click opens it; the harness's quarter-second frames are too slow for one.
+    let start = h.ctx.input(|input| input.time);
+    for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+        peer.borrow_mut().events.push(Event::PointerButton { pos: origin, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.input_mut().time = None;
+    h.run();
+    focus(&mut h, &peer, false);
+    assert!(matches!(h.state().dialog, Dialog::BoardProperties(_)));
+    assert!(h.query_by_label("Footprint Properties").is_none(), "the dialog is in the detached window");
+    child_rect(&peer, "Footprint Properties");
+    let zoom = h.state().views.view(root).unwrap().camera.zoom();
+    // The sibling footprint editor's bar is blocked too.
+    assert!(h.get_by_label_contains("Zoom in (Library canvas").accesskit_node().is_disabled());
+    let button = h.get_by_label_contains("Zoom in (Schematic canvas");
+    assert!(button.accesskit_node().is_disabled());
+    let at = button.rect().center();
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run();
+    assert_eq!(h.state().views.view(root).unwrap().camera.zoom(), zoom);
+}

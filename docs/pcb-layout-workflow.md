@@ -151,7 +151,8 @@ PCB Layout to watch outline and hole changes as you edit or undo. The left
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
 along a board axis or return to the isometric view. **Fit** frames the board in
-the current orientation.
+the current orientation, above the navigation bar at the bottom of the view,
+whose **Zoom out**, **Zoom in** and **Fit** buttons act on this view only.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
