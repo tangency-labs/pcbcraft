@@ -38,7 +38,10 @@ project. Build both binaries in the same profile; for a release build, add
 To compare two saved revisions without opening the editor, run
 `./target/debug/pcbcraft-cli compare before.pc after.pc`. Both inputs must be
 revisions of the same board. The [JSON reports and limits](pcb/board-object-diff.md)
-explain what is compared; neither input is changed.
+explain what is compared; neither input is changed. On desktop, use
+**File → Compare Boards…** and enter the two packed `.pc` paths to see the
+[object changes on a canvas](pcb/board-object-diff.md#see-the-changes-in-the-desktop-app)
+without replacing your current project.
 
 If your existing project uses the previous `project.pc` folder or `.pc.zip`
 package layout, open it normally. Its first Save upgrades it automatically;

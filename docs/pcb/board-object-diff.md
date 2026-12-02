@@ -1,5 +1,25 @@
 # Compare two saved board revisions
 
+## See the changes in the desktop app
+
+Choose **File → Compare Boards…**, enter the before and after packed project
+paths (`.pc` archives), and select **Compare saved boards**. Both saves must
+have the same board identity. Use regular files, not links or split project
+folders or their entry points. On Windows, use a drive-letter path rather than
+a UNC path. This opens a read-only comparison, not either project for editing;
+your current project, unsaved changes and undo history stay as they are.
+
+The canvas draws the after revision's outline for context. Green shows added
+objects, pink shows removed ones, and yellow shows changed ones. If a changed
+object moved or changed shape, its previous geometry is shown in muted amber.
+Toggle categories to see overlapping marks. Use **Zoom in**, **Zoom out** and
+**Fit comparison**; drag the canvas when zoomed in. The legend gives complete
+counts even when only the first 256 changes are drawn, ordered by object ID.
+The overlay covers the authored objects listed below, not electrical deltas,
+footprints, rules or library changes. It is not available in the browser.
+
+## Get a machine-readable report
+
 ```sh
 pcbcraft-cli compare before.pc after.pc
 ```

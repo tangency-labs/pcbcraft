@@ -17,6 +17,8 @@ mod autosave;
 mod board_appearance;
 mod board_canvas;
 mod board_clipboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_compare;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
@@ -319,6 +321,8 @@ enum Dialog {
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
     OpenLocation,
+    #[cfg(not(target_arch = "wasm32"))]
+    CompareBoards,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
     Report(Box<issue_report::Draft>),
@@ -375,6 +379,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     files: project_files::ProjectFiles,
+    #[cfg(not(target_arch = "wasm32"))]
+    board_compare: board_compare::State,
     file_notice: Option<String>,
     preferences: Preferences,
     board_appearance: board_appearance::Appearance,
@@ -834,6 +840,10 @@ impl PcbApp {
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Compare Boards…").named("file:compare_boards").icon(MenuIcon::Search).enabled(file_ready).show(ui) {
+            self.dialog = Dialog::CompareBoards;
         }
 
         menu::separator(ui);
@@ -2752,6 +2762,12 @@ impl PcbApp {
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CompareBoards => {
+                if !self.board_compare.show(ctx) {
+                    self.dialog = Dialog::CompareBoards;
+                }
+            }
             Dialog::OpenLocation => {
                 let mut selected = None;
                 let mut cancel = false;

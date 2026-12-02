@@ -212,8 +212,10 @@ length and physical connection changes for nets matched by persistent identity,
 and explains what could not be matched. Both reports can be serialized to JSON,
 and `pcbcraft-cli compare` and `pcbcraft-cli mcp --compare` compare two packed
 `.pc` archives without modifying either input. Comparison refuses split project
-folders and boards with circular arc tracks or via teardrops. There is no rule
-comparison or visual overlay yet.
+folders and boards with circular arc tracks or via teardrops. On desktop,
+**File → Compare Boards…** shows a [read-only object overlay](../pcb/board-object-diff.md#see-the-changes-in-the-desktop-app)
+with separate colors for added, removed and changed geometry. The overlay does
+not show electrical deltas or rules and does not export an image.
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`
