@@ -380,13 +380,15 @@ that shows no mark and states no `zero`; see
 A polygon land stores 3–32 distinct, strictly convex vertices in nanometres
 relative to the pad anchor before rotation. Its optional visual expansion is
 the authored `stroke_nm` diameter, with zero for a sharp boundary. The filled
-land and the round boundary stroke together define the manufactured aperture.
+land and the round boundary stroke together define the Gerber aperture, flashed
+at the pad anchor.
 The same contour is used for clearance, routing contact, and zone refill.
 
 In the Footprint Editor, choose **Polygon pad**, click the vertices, and press
 Enter or click the first vertex to close. The editor assigns the next free pad
-number. Open **More properties** to enter precise vertex coordinates and a
-boundary stroke.
+number. If the outline is invalid, press Backspace to remove the last vertex
+and continue drawing. Open **More properties** to enter precise vertex
+coordinates and a boundary stroke.
 
 ## Per-layer pad stacks
 

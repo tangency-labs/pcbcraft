@@ -43,6 +43,9 @@
       "maxItems": 1024,
       "items": {
         "$ref": "#/$defs/pad_with_stack"
+      },
+      "contains": {
+        "$ref": "#/$defs/pad_with_polygon"
       }
     },
     "non_plated_holes": {
@@ -83,20 +86,6 @@
       }
     }
   },
-  "anyOf": [
-    {
-      "required": [
-        "non_plated_holes"
-      ]
-    },
-    {
-      "properties": {
-        "pads": {
-          "minItems": 1
-        }
-      }
-    }
-  ],
   "dependentRequired": {
     "reference_offset": [
       "reference"
@@ -436,6 +425,120 @@
         }
       },
       "additionalProperties": false
+    },
+    "pad_with_polygon": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/polygon_land"
+        },
+        {
+          "required": [
+            "opposite_copper"
+          ],
+          "properties": {
+            "opposite_copper": {
+              "$ref": "#/$defs/polygon_land"
+            }
+          }
+        },
+        {
+          "required": [
+            "pad_stack"
+          ],
+          "properties": {
+            "pad_stack": {
+              "anyOf": [
+                {
+                  "required": [
+                    "copper"
+                  ],
+                  "properties": {
+                    "copper": {
+                      "contains": {
+                        "required": [
+                          "feature"
+                        ],
+                        "properties": {
+                          "feature": {
+                            "$ref": "#/$defs/polygon_feature"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "mounting_mask"
+                  ],
+                  "properties": {
+                    "mounting_mask": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "opposite_mask"
+                  ],
+                  "properties": {
+                    "opposite_mask": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "mounting_paste"
+                  ],
+                  "properties": {
+                    "mounting_paste": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "opposite_paste"
+                  ],
+                  "properties": {
+                    "opposite_paste": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "polygon_land": {
+      "required": [
+        "shape"
+      ],
+      "properties": {
+        "shape": {
+          "$ref": "#/$defs/polygon_shape"
+        }
+      }
+    },
+    "polygon_feature": {
+      "required": [
+        "land"
+      ],
+      "properties": {
+        "land": {
+          "required": [
+            "geometry"
+          ],
+          "properties": {
+            "geometry": {
+              "$ref": "#/$defs/polygon_land"
+            }
+          }
+        }
+      }
     }
   }
 }

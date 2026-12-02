@@ -272,13 +272,7 @@ fn land_fields(ui: &mut Ui, id: Id, land: &mut OffsetLand, unit: Unit, offset: b
             "Shape",
             id.with("shape"),
             &mut selected,
-            &[
-                ("rect", "Rectangle".into()),
-                ("rounded", "Rounded rectangle".into()),
-                ("circle", "Circle".into()),
-                ("oval", "Obround".into()),
-                ("polygon", "Polygon".into()),
-            ],
+            &[("rect", "Rectangle".into()), ("rounded", "Rounded rectangle".into()), ("circle", "Circle".into()), ("oval", "Obround".into())],
             shape_handle.as_deref(),
         );
         if selected != shape {

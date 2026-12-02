@@ -1108,14 +1108,18 @@ impl Document {
                             points.push(at);
                         }
                         if closed || response.double_clicked() {
-                            let result = self.finish_polyline(kind, points.clone(), closed, revision);
-                            if result.is_err() {
-                                self.tool = Tool::Polyline { kind, points, revision };
+                            match self.finish_polyline(kind, points.clone(), closed, revision) {
+                                Ok(()) => {
+                                    self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
+                                    Ok(())
+                                }
+                                Err(error) if kind == Place::PolygonPad && revision == self.session.revision() => {
+                                    self.tool = Tool::Polyline { kind, points, revision };
+                                    self.error = Some(error);
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
                             }
-                            if result.is_ok() {
-                                self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
-                            }
-                            result
                         } else {
                             self.tool = Tool::Polyline { kind, points, revision };
                             Ok(())
@@ -1221,6 +1225,13 @@ impl Document {
                     egui::Key::V if modifiers.command => self.paste(ui.ctx()),
                     egui::Key::D if modifiers.command => self.duplicate(),
                     egui::Key::Delete if selecting => self.delete(),
+                    egui::Key::Backspace
+                        if modifiers.is_none()
+                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
+                    {
+                        points.pop();
+                        self.error = None;
+                    }
                     egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
                     _ => {}
                 }

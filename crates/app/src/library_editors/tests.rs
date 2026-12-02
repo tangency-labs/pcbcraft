@@ -342,19 +342,23 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { kind: canvas::Place::PolygonPad, .. }));
     let area = h.get_by_label("Library canvas").rect();
     let corners = [(-600_000, -600_000), (600_000, -600_000), (600_000, 600_000), (-600_000, 600_000)];
-    for (index, (x_nm, y_nm)) in corners.into_iter().chain([corners[0]]).enumerate() {
+    let click_at = |h: &mut Harness<'_, PcbApp>, (x_nm, y_nm)| {
         let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
-        crate::tests::same_frame_click(&mut h, position);
-        let doc = &h.state().library_editors.documents[&id];
-        if index < 4 {
-            assert!(
-                matches!(&doc.tool, canvas::Tool::Polyline { points, .. } if points.len() == index + 1),
-                "{index} {position:?} {:?} {:?}",
-                doc.tool,
-                doc.error
-            );
-        }
+        crate::tests::same_frame_click(h, position);
+    };
+    for corner in &corners[..3] {
+        click_at(&mut h, *corner);
     }
+    click_at(&mut h, (300_000, 0));
+    click_at(&mut h, corners[0]);
+    let doc = &h.state().library_editors.documents[&id];
+    assert!(matches!(&doc.tool, canvas::Tool::Polyline { points, .. } if points.len() == 4), "{:?}", doc.tool);
+    assert_eq!(doc.session.revision(), 0);
+    assert!(doc.error.is_some());
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    click_at(&mut h, corners[3]);
+    click_at(&mut h, corners[0]);
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.revision(), 1, "{:?}", doc.error);
     let item = doc.session.snapshot();

@@ -1,6 +1,6 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
 use crate::Tokens;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
 
@@ -321,6 +321,33 @@ fn rounded_polygon(points: &[Pos2], radius: f32) -> Vec<Pos2> {
     outline
 }
 
+/// Shrink an anchor-centered label rectangle until all its corners fit the convex copper core.
+fn polygon_label_scale(points: &[Pos2], center: Pos2, axis: Vec2, width: f32, height: f32) -> f32 {
+    let along = axis.normalized() * (width * 0.5);
+    let across = axis.rot90().normalized() * (height * 0.5);
+    let centroid = points.iter().fold(Vec2::ZERO, |sum, p| sum + (*p - center)) / points.len() as f32;
+    points.iter().zip(points.iter().cycle().skip(1)).fold(1_f32, |scale, (&a, &b)| {
+        let normal = (b - a).rot90();
+        let reach = normal.dot(along).abs() + normal.dot(across).abs();
+        if reach == 0. {
+            return scale;
+        }
+        let inward = normal.dot(centroid + (center - a)).signum();
+        let distance = inward * normal.dot(center - a);
+        scale.min((distance / reach).max(0.))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn polygon_pad_label_is_limited_by_copper_at_the_anchor() {
+    let points = [egui::pos2(-2., -2.), egui::pos2(98., -2.), egui::pos2(-2., 98.)];
+    for points in [points, [points[2], points[1], points[0]]] {
+        let scale = polygon_label_scale(&points, Pos2::ZERO, Vec2::X, 200., 200.);
+        assert!((scale - 0.02).abs() < 1e-6);
+    }
+}
+
 /// Size and orient pad labels within the land. Snapshot-local net labels appear only when both
 /// lines fit; zooming out removes text before it obscures copper or protrudes into a gap.
 /// Solid lands use their copper for contrast. Plated openings use a fine halo to keep the
@@ -345,7 +372,12 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
             width -= inset;
             height -= inset;
         }
-        PadContour::Rectangle | PadContour::Polygon { .. } => {}
+        PadContour::Polygon { ref points, .. } => {
+            let scale = polygon_label_scale(points, pad.center, axis, width, height);
+            width *= scale;
+            height *= scale;
+        }
+        PadContour::Rectangle => {}
     }
     if width < 12. || height < 12. {
         return;
@@ -375,6 +407,9 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
     let canvas = Tokens::get().board_canvas;
     let label_ink = copper_label_ink(if opening { canvas } else { copper });
     let galley = crate::canvas_text::layout(p, text, FontId::monospace(size), label_ink, egui::Align::Center);
+    if matches!(pad.contour, PadContour::Polygon { .. }) && (galley.rect.width() > width - 2. || galley.rect.height() > height - 2.) {
+        return;
+    }
     let pos = pad.center - galley.rect.center().to_vec2();
     let text = egui::epaint::TextShape::new(pos, galley, label_ink).with_angle_and_anchor(angle, Align2::CENTER_CENTER);
     p.add(if opening { outlined_copper_label(text, canvas) } else { egui::Shape::Text(text) });

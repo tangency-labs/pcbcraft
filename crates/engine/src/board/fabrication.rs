@@ -168,7 +168,7 @@ pub fn archive_name(project: &str) -> String {
 }
 
 /// Shape and geometry of an aperture, independent of its use.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Aperture {
     Circle(i64),
     Rectangle(i64, i64),
@@ -179,6 +179,10 @@ enum Aperture {
         diameter: i64,
         core: RoundedCore,
         fill: RoundedFill,
+    },
+    Polygon {
+        vertices: Box<[MacroPoint]>,
+        stroke_nm: i64,
     },
 }
 
@@ -373,12 +377,16 @@ impl Gerber {
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
         match &pad.shape {
             PadShape::Polygon { points, stroke_nm } => {
-                self.region(points, function);
-                if *stroke_nm > 0 {
-                    let mut outline = points.to_vec();
-                    outline.push(points[0]);
-                    self.stroke(&outline, *stroke_nm, Some(function));
+                let relative: Vec<_> = points.iter().map(|p| Point { x_nm: p.x_nm - pad.center.x_nm, y_nm: pad.center.y_nm - p.y_nm }).collect();
+                if !PadShape::valid_polygon(&relative, *stroke_nm) {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its projected outline is not strictly convex.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
                 }
+                let vertices = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
+                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm }, function);
             }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
@@ -431,8 +439,10 @@ impl Gerber {
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
         for ((aperture, aperture_function), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
-            if let Aperture::Rounded { diameter, core, fill } = *aperture {
-                write_rounded_macro(&mut text, *code, diameter, core, fill);
+            match aperture {
+                Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
+                Aperture::Polygon { vertices, stroke_nm } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm),
+                _ => {}
             }
             if let Some(function) = aperture_function {
                 function.set(&mut text);
@@ -451,6 +461,9 @@ impl Gerber {
                 Aperture::Rounded { .. } => {
                     let _ = writeln!(text, "%ADD{code}RoundRect{code}*%");
                 }
+                Aperture::Polygon { .. } => {
+                    let _ = writeln!(text, "%ADD{code}PolyPad{code}*%");
+                }
             }
             if aperture_function.is_some() {
                 text.push_str(DELETE_APERTURE_FUNCTION);
@@ -460,6 +473,25 @@ impl Gerber {
         text.push_str("M02*\n");
         text
     }
+}
+
+/// Define the filled core and the optional round stroke as one flashable macro.
+fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64) {
+    let _ = writeln!(text, "%AMPolyPad{code}*");
+    let _ = write!(text, "4,1,{}", vertices.len());
+    let pair = |(x, y)| format!("{},{}", mm(x, 6), mm(y, 6));
+    for &point in vertices.iter().chain(&vertices[..1]) {
+        let _ = write!(text, ",{}", pair(point));
+    }
+    text.push_str(",0*\n");
+    if stroke_nm > 0 {
+        let diameter = mm(stroke_nm, 6);
+        for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+            let _ = writeln!(text, "20,1,{diameter},{},{},0*", pair(a), pair(b));
+            let _ = writeln!(text, "1,1,{diameter},{},0*", pair(a));
+        }
+    }
+    text.push_str("%\n");
 }
 
 /// Add a strip along each edge and a circle at each vertex, and fill the inner polygon unless

@@ -570,8 +570,10 @@ mod tests {
         let outputs = view.fabrication_outputs().unwrap();
         for suffix in ["-Top.gbr", "-Mask_Top.gbr", "-Paste_Top.gbr"] {
             let gerber = &outputs.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
-            assert!(gerber.contains("G36*"));
-            assert!(gerber.contains("C,0.090000"), "{suffix}");
+            assert!(gerber.contains("%AMPolyPad"), "{suffix}");
+            assert!(gerber.contains("20,1,0.090000,") && gerber.contains("1,1,0.090000,"), "{suffix}");
+            let anchor = format!("X{}Y{}D03*", pad.center.x_nm, -pad.center.y_nm);
+            assert!(gerber.contains(&anchor), "{suffix}");
         }
     }
 
