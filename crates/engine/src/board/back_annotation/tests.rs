@@ -132,11 +132,13 @@ fn board_reference_rename_preserves_arcs_and_teardrops() {
         assert_eq!(session.apply(PREVIEW_REFERENCE_RENAME, &params).unwrap(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 
+        let before_preparations = crate::pin_functions::FULL_PREPARATIONS.get();
         let renamed_revision = session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
         assert_eq!(renamed_revision, revision + 1);
+        assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_preparations);
         let after = session.snapshot().unwrap();
         assert_eq!(after.components[&component].reference(), "R50");
-        assert!(before.board == after.board);
+        assert!(Arc::ptr_eq(&before.board, &after.board));
         assert!(matches!(session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":renamed_revision})),
             Err(CommandError::Unavailable(detail)) if detail == blocked));
         assert_eq!(session.revision(), renamed_revision);
@@ -360,7 +362,7 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     board_only.unconnected_pads = vec!["1".into(), "2".into()];
     let board_only_id = format!("footprint-{}", board_only.id);
     Arc::make_mut(&mut project.board).append_saved(board_only).unwrap();
-    let bytes = encode_documents(&project).unwrap();
+    let bytes = encode_documents(Arc::new(project)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 
     let before = session.snapshot().unwrap();
@@ -374,4 +376,39 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     assert_eq!(session.available("edit.undo"), undo);
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
+}
+
+/// Applying a board reference rename updates presentation caches and invalidates any cached
+/// forward review without re-entering whole-project copper validation or net reconciliation.
+#[test]
+fn apply_reference_rename_skips_full_preparation_and_keeps_board_shared() {
+    let (mut session, board, footprint, _) = fixture();
+    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&original).unwrap());
+    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
+    assert!(session.cached_board_update().is_some());
+
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before_preparations = crate::pin_functions::FULL_PREPARATIONS.get();
+    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
+    assert_eq!(session.apply(APPLY_REFERENCE_RENAME, &params).unwrap(), revision + 1);
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_preparations);
+    assert!(session.cached_board_update().is_none());
+
+    let after = session.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&before.board, &after.board));
+    assert!(!Arc::ptr_eq(&before.named_graph, &after.named_graph));
+    assert!(!Arc::ptr_eq(&before.sheets[0].connectivity, &after.sheets[0].connectivity));
+    assert_eq!(after.reference(&after.symbols()[0]), "R50");
+    assert_eq!(after.board_view(after.board_target().unwrap()).unwrap().footprint(&footprint).unwrap().reference, "R50");
+
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(!session.available("edit.undo"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
+    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
 }

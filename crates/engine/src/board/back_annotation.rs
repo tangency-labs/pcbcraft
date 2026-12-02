@@ -66,7 +66,14 @@ impl Session {
         let mut part = part.clone();
         reference.clone_into(&mut part.reference);
         Arc::make_mut(&mut next.components).insert(part.ordinal, part);
-        self.change(next)
+        // Reference edits keep physical copper and net topology identical; only derived
+        // schematic presentation caches depend on part designators.
+        next.named_graph = Arc::default();
+        for sheet in Arc::make_mut(&mut next.sheets) {
+            sheet.connectivity = Arc::default();
+        }
+        self.publish_prepared_change(next, self.revision);
+        Ok(())
     }
 }
 

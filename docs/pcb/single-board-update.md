@@ -258,9 +258,12 @@ history intact. Both commands are available through live and headless MCP; with
 `inspect: false` the preview still returns the row and Apply returns the revision.
 
 The rename persists with the normal project save. It changes neither placement,
-custom printed text nor accepted connectivity. An otherwise synchronized board
-has no pending changes on the next forward preview. Bulk renumbering, swaps and
-value/field/package/population proposals are outside this workflow.
+custom printed text nor accepted connectivity. Where forward update preview is
+supported, an otherwise synchronized board has no pending changes on the next
+forward preview; boards with circular copper arcs or teardrops still refuse
+forward update preview while keeping reference renames available. Bulk
+renumbering, swaps and value/field/package/population proposals are outside this
+workflow.
 
 ## Following slices
 
