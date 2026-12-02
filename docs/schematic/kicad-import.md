@@ -97,11 +97,17 @@ layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
 connection style and unconditional removal of disconnected islands where
 specified. The report names skipped zone records, including unsupported
-keepouts, invalid outline cutouts, hatched fills, through-hole-only thermal connections
+keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
 and isolated-island area thresholds.
 
 Enclosed outline holes stay attached to their zone and remain free of that
 zone's copper after reopen and refill.
+
+Copper-pour keepouts preserve their polygons and copper layers, and refill
+leaves those areas clear. When the same rule area also restricts tracks,
+vias, pads, or footprints, the import report names the additional
+restrictions it could not preserve. Inspect imported rule areas through the
+board's `pour_keepouts` field in `project.inspect`.
 
 The import carries authored intent. Cached KiCad fill, minimum fill thickness
 and outline smoothing are reported when omitted. When every imported zone layer

@@ -444,6 +444,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) zones: Vec<zones::Zone>,
+    pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,
     pub(crate) pad_override_format: bool,
     pub(crate) baseline: Option<Arc<update::Baseline>>,

@@ -206,7 +206,16 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     outline::import(&mut project, &source.edges, &mut imported.report)?;
     silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
-    zones::import(&mut project, &source.zones, &source.net_names, &copper, &source_nets, source.zone_record_count, &mut imported.report)?;
+    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+    zones::import(
+        &mut project,
+        &source.zones,
+        &source.net_names,
+        &copper,
+        &source_nets,
+        source.zone_record_count - complete_keepouts,
+        &mut imported.report,
+    )?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
@@ -914,6 +923,48 @@ mod tests {
         let refused = import_fixture(&invalid);
         assert!(refused.report.notes().any(|(note, _)| note.contains("Split clearance") && note.contains("strictly inside")));
         assert!(refused.project.boards().next().unwrap().zones().is_empty());
+    }
+
+    /// Check priorities, both kinds of holes, thermals and the pour keepout on reopened copper.
+    #[test]
+    fn imported_pour_keepout_matches_qualified_ki_cad_fixture() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/zone-keepout.kicad_pcb"));
+        let imported = import(super::super::import(SCHEMATIC, "Pour keepout").unwrap(), source).unwrap();
+        let notes = imported.report.notes().collect::<Vec<_>>();
+        assert!(notes.iter().any(|(note, _)| note.contains("native refill matches") && note.contains("routed copper connectivity")), "{notes:?}");
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        assert_eq!(view.zones().len(), 2);
+        let [keepout] = view.pour_keepouts() else { panic!("expected a preserved copper pour keepout") };
+        assert!(keepout.name.contains("Clear beside route"));
+        assert_eq!(keepout.layers.len(), 1);
+        let thermal = view.zones().iter().find(|zone| zone.options.priority == 1).unwrap();
+        assert_eq!(thermal.holes.len(), 1);
+        assert_eq!(thermal.options.connection, board::zones::Connection::Thermal);
+        assert_eq!(thermal.options.spoke_width_nm, 400_000);
+
+        let fill = board::fill::compute(view).unwrap();
+        let [high, low] = fill.zones.as_slice() else { panic!("expected two filled zones") };
+        assert_ne!(high.net, low.net);
+        assert_eq!(low.id, thermal.id);
+        assert!(!high.islands.is_empty());
+        assert!(low.islands.iter().any(|island| !island.contacts.is_empty()));
+        let covered = |point| low.islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true));
+        assert!(covered([15_000_000, 10_000_000]));
+        assert!(covered([9_450_000, 10_000_000]), "west thermal spoke");
+        assert!(!covered([9_600_000, 10_400_000]), "thermal gap between spokes");
+        for point in [[13_000_000, 9_000_000], [18_000_000, 10_000_000], [20_000_000, 5_000_000], [10_000_000, 6_000_000]] {
+            assert!(!covered(point), "{point:?} must remain outside the lower-priority zone copper");
+        }
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
+
+        let extra_rule = source.replace("(tracks allowed)", "(tracks not_allowed)");
+        assert_ne!(source, extra_rule);
+        let partial = import(super::super::import(SCHEMATIC, "Partial rule area").unwrap(), &extra_rule).unwrap();
+        assert_eq!(partial.project.boards().next().unwrap().pour_keepouts().len(), 1);
+        assert!(partial.report.notes().any(|(note, _)| note.contains("Clear beside route") && note.contains("restrictions left out (tracks)")));
+        assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
     }
 
     /// Refill an imported thermal zone after reopening its board with an enclosed cutout.
