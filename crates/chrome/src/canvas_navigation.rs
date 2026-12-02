@@ -60,7 +60,8 @@ pub fn layout(content: Rect) -> BarLayout {
 /// `id` must differ per pane, and each button, More and each More row is published as the live
 /// automation target `{scope}:{slot}` (`{scope}:more` for More). Zoom to selection is disabled
 /// without a `selection`, and a `sheet` shows the + and − shortcuts. A disabled button, on the
-/// bar or in More, is drawn faded, takes no hover or click and is reported as disabled.
+/// bar or in More, is drawn faded, takes no hover or click and is reported as disabled. A
+/// disabled `ui` disables the whole bar and closes an open More.
 pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selection: bool, sheet: bool) -> Option<Command> {
     if !bar.rect.is_positive() {
         return None;
@@ -78,7 +79,12 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
             // The layer must cover the bar so the canvas below gives up the pointer there.
             ui.expand_to_include_rect(bar.rect);
             // More's popup, under the id the toolkit button and `Popup::menu` derive for it.
-            let open = egui::Popup::is_id_open(ui.ctx(), ui.make_persistent_id(("nav_slot", "more")).with("popup"));
+            let popup = ui.make_persistent_id(("nav_slot", "more")).with("popup");
+            // More's popup is a layer of its own that would stay usable while its bar is blocked.
+            if !ui.is_enabled() {
+                egui::Popup::close_id(ui.ctx(), popup);
+            }
+            let open = egui::Popup::is_id_open(ui.ctx(), popup);
             ui.set_opacity(solidcraft_ui_kit::navigation_opacity(prefs.idle, open || ui.rect_contains_pointer(bar.rect)));
             solidcraft_ui_kit::navigation_surface(ui, bar.rect, prefs.size, false);
             let mut clicked = None;
@@ -127,6 +133,15 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                             let (command, label, _) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
                             let response = ui.add_enabled_ui(enabled(slot), |ui| NavigationMenuRow::new(slot.id, label, slot.icon).show(ui)).inner;
+                            // The row paints hover but not keyboard focus, so arrow keys outline it here.
+                            if response.has_focus() {
+                                ui.painter().rect_stroke(
+                                    response.rect,
+                                    solidcraft_ui_kit::NAV_MENU_RADIUS,
+                                    egui::Stroke::new(solidcraft_ui_kit::NAV_FOCUS_WIDTH, solidcraft_theme::Tokens::get().form_primary),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                             crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
                             if response.clicked() {
@@ -172,13 +187,27 @@ mod tests {
         assert!(!layout(Rect::from_min_size(Pos2::ZERO, vec2(40., 600.))).rect.is_positive());
     }
 
-    /// Run one frame of the bar, returning its command and the accessible nodes it published.
-    fn frame(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>) -> (Option<Command>, Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>) {
+    type Nodes = Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>;
+
+    /// Run one frame of the bar in an `enabled` or disabled host: its command, the accessible
+    /// nodes it published and the shapes it painted.
+    fn run(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>, enabled: bool) -> (Option<Command>, Nodes, Vec<egui::epaint::ClippedShape>) {
         let mut command = None;
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.))), events, ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| command = show(ui, egui::Id::unique("bar"), "nav", bar, "Canvas", false, true));
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.))), events, focused: true, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            if !enabled {
+                ui.disable();
+            }
+            command = show(ui, egui::Id::unique("bar"), "nav", bar, "Canvas", false, true);
+        });
         output.textures_delta.clear();
-        (command, output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default())
+        (command, output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default(), output.shapes)
+    }
+
+    /// Run one frame of the bar, returning its command and the accessible nodes it published.
+    fn frame(ctx: &egui::Context, bar: &BarLayout, events: Vec<Event>) -> (Option<Command>, Nodes) {
+        let (command, nodes, _) = run(ctx, bar, events, true);
+        (command, nodes)
     }
 
     /// Hover `at` for a frame, then press and release there; the command of the second frame.
@@ -228,5 +257,30 @@ mod tests {
         };
         assert_eq!(frame(&ctx, &bar, vec![Event::AccessKitActionRequest(request)]).0, Some(Command::ZoomIn));
         assert!(rect(&frame(&ctx, &bar, Vec::new()).1, "Zoom in (Canvas)").is_none(), "More closed");
+        // A dialog elsewhere disables the bar; an open More closes rather than staying usable.
+        open(&ctx);
+        assert!(rect(&run(&ctx, &bar, Vec::new(), false).1, "Fit (Canvas)").is_none(), "More closed while blocked");
+        assert!(rect(&frame(&ctx, &bar, Vec::new()).1, "Fit (Canvas)").is_none(), "More stays closed");
+    }
+
+    /// Tabbing into More outlines the focused row, which the toolkit row does not paint itself.
+    /// The popup fades in, so the outline is found by its width rather than its colour.
+    #[test]
+    fn keyboard_focus_in_more_is_outlined() {
+        crate::ribbon_icons::install();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)));
+        frame(&ctx, &bar, Vec::new());
+        click(&ctx, &bar, bar.more.center());
+        let (row, _) = rect(&frame(&ctx, &bar, Vec::new()).1, "Fit (Canvas)").expect("More lists Fit");
+        let tab = Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let outlined = (0..8).any(|_| {
+            run(&ctx, &bar, vec![tab.clone()], true).2.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(shape)
+                    if shape.stroke.width == solidcraft_ui_kit::NAV_FOCUS_WIDTH && (shape.rect.min - row.min).length() < 1. && (shape.rect.max - row.max).length() < 1.)
+            })
+        });
+        assert!(outlined, "no focus outline on a More row");
     }
 }

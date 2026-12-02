@@ -1842,8 +1842,14 @@ impl PcbApp {
                     let surface = if sheet { "Schematic canvas" } else { "PCB canvas" };
                     let name = if self.views.is_split() || !active { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() };
                     let id_salt = ui.scope_id().with(("canvas_navigation", id));
+                    // A dialog drawn only in another window leaves this one enabled, so the bar is
+                    // blocked here as the canvas's own pan and zoom are.
+                    let mut host = ui.new_child(egui::UiBuilder::new());
+                    if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal() {
+                        host.disable();
+                    }
                     if let Some(command) = pcbcraft_chrome::canvas_navigation::show(
-                        ui,
+                        &host,
                         id_salt,
                         &format!("canvas_navigation:{}", id.0),
                         bar,
