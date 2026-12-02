@@ -56,6 +56,7 @@ jobs:
       - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
+          PCBCRAFT_BUILD_SHA: ${{ github.sha }}
           PCBCRAFT_NIGHTLY_REVISION: ${{ steps.nightly.outputs.revision }}
       - name: Install nFPM for Linux packages
         if: matrix.platform == 'linux-x86_64'
