@@ -4,6 +4,9 @@
 //! presets, paginating or closing this dialog never mutates footprint geometry, document revision
 //! or undo history.
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 use super::*;
 use pcbcraft_chrome::{
     Tokens, automation, controls,
@@ -44,6 +47,7 @@ struct CacheKey {
 
 /// One matched land row parsed from the shared command's JSON reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct LandRow {
     number: String,
     center_x_nm: i64,
@@ -55,6 +59,7 @@ struct LandRow {
 
 /// Parsed summary and per-land report returned by `library.check_land_pattern_deviation`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct ReportView {
     standard_edition: String,
     table: String,
@@ -62,8 +67,8 @@ struct ReportView {
     inner_nm: i64,
     land_width_nm: i64,
     lands: Vec<LandRow>,
-    missing: Vec<String>,
-    extra: Vec<String>,
+    missing: PadList,
+    extra: PadList,
     largest_deviation_nm: Option<u64>,
     tolerance_nm: Option<i64>,
     within_tolerance: Option<bool>,
@@ -93,8 +98,8 @@ impl ReportView {
         let strings = |value: &Value| -> Vec<String> {
             value.as_array().map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect()).unwrap_or_default()
         };
-        let missing = strings(&report["missing"]);
-        let extra = strings(&report["extra"]);
+        let missing = PadList::new(&strings(&report["missing"]));
+        let extra = PadList::new(&strings(&report["extra"]));
         let largest_deviation_nm = reply.get("largest_deviation_nm").and_then(Value::as_u64);
         let tolerance_nm = reply.get("tolerance_nm").and_then(Value::as_i64);
         let within_tolerance = reply.get("within_tolerance").and_then(Value::as_bool);
@@ -139,6 +144,8 @@ pub(crate) struct Draft {
     page: usize,
     cache: Option<(CacheKey, ReportResult)>,
     pending: Option<(CacheKey, Receiver<ReportResult>)>,
+    #[cfg(target_arch = "wasm32")]
+    browser_job: Option<browser::Running>,
     initial: bool,
 }
 
@@ -146,7 +153,8 @@ impl Draft {
     /// Open a read-only land pattern deviation checker for `doc`, pre-filling an example
     /// package preset matching whether the footprint has more than two pads.
     pub(super) fn new(document: u64, doc: &Document) -> Self {
-        let pad_count = doc.session.snapshot().objects.values().filter(|p| matches!(p, pcbcraft_engine::authoring::Primitive::Pad { .. })).count();
+        let pad_count =
+            doc.session.snapshot().objects.values().filter(|p| matches!(p, pcbcraft_engine::authoring::Primitive::Pad { .. })).take(3).count();
         let mut draft = Self {
             document,
             family: String::new(),
@@ -168,6 +176,8 @@ impl Draft {
             page: 0,
             cache: None,
             pending: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_job: None,
             initial: true,
         };
         if pad_count > 2 {
@@ -322,6 +332,10 @@ impl Draft {
                 self.cache = Some((key.clone(), result));
             }
             self.pending = None;
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.browser_job = None;
+            }
         }
         if !std::mem::take(&mut self.initial) && !requested {
             return;
@@ -337,6 +351,7 @@ impl Draft {
         let snapshot = doc.session.snapshot();
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let run = move || {
             let result =
                 check_authoring_item(&snapshot, &params["input"], params.get("tolerance_nm")).and_then(|reply| ReportView::from_reply(&reply));
@@ -349,7 +364,13 @@ impl Draft {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        run();
+        match browser::start(&snapshot, &params, sender, ctx) {
+            Ok(job) => self.browser_job = Some(job),
+            Err(message) => {
+                self.cache = Some((key, Err(message)));
+                return;
+            }
+        }
         self.pending = Some((key, receiver));
     }
 
@@ -380,14 +401,26 @@ fn format_mag_mm(nm: u64) -> String {
     format!("{:.4}", nm as f64 / 1_000_000.0)
 }
 
-/// Format a bounded list of unmatched pad numbers, returning `(inline_summary, full_tooltip)`.
-fn format_pad_list(pads: &[String]) -> (String, String) {
-    let full = pads.join(", ");
-    if pads.len() <= MAX_INLINE_UNMATCHED {
-        return (full.clone(), full);
+/// Prepare summaries and hover text only once, while building the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+struct PadList {
+    count: usize,
+    inline: String,
+    full: String,
+}
+
+impl PadList {
+    fn new(pads: &[String]) -> Self {
+        let count = pads.len();
+        let full = pads.join(", ");
+        let inline = if count <= MAX_INLINE_UNMATCHED {
+            full.clone()
+        } else {
+            format!("{} · +{} more", pads[..MAX_INLINE_UNMATCHED].join(", "), count - MAX_INLINE_UNMATCHED)
+        };
+        Self { count, inline, full }
     }
-    let shown = pads[..MAX_INLINE_UNMATCHED].join(", ");
-    (format!("{shown} · +{} more", pads.len() - MAX_INLINE_UNMATCHED), full)
 }
 
 /// Labelled single-line text field with a generous label column and stable live MCP handle.
@@ -641,8 +674,8 @@ impl PcbApp {
                     ui.label(format!(
                         "{} matched · {} missing · {} extra · Max Δ {}",
                         report.lands.len(),
-                        report.missing.len(),
-                        report.extra.len(),
+                        report.missing.count,
+                        report.extra.count,
                         max_summary,
                     ));
 
@@ -659,13 +692,15 @@ impl PcbApp {
                         }
                     }
 
-                    if !report.missing.is_empty() {
-                        let (inline, full) = format_pad_list(&report.missing);
-                        ui.label(shell::error(format!("Missing pads ({}): {inline}", report.missing.len()))).on_hover_text(full);
+                    if report.missing.count != 0 {
+                        ui.label(shell::error(format!("Missing pads ({}): {}", report.missing.count, report.missing.inline))).on_hover_ui(|ui| {
+                            ui.label(&report.missing.full);
+                        });
                     }
-                    if !report.extra.is_empty() {
-                        let (inline, full) = format_pad_list(&report.extra);
-                        ui.label(shell::dim(format!("Extra pads ({}): {inline}", report.extra.len()))).on_hover_text(full);
+                    if report.extra.count != 0 {
+                        ui.label(shell::dim(format!("Extra pads ({}): {}", report.extra.count, report.extra.inline))).on_hover_ui(|ui| {
+                            ui.label(&report.extra.full);
+                        });
                     }
 
                     if !report.lands.is_empty() {
@@ -788,7 +823,7 @@ mod tests {
         assert_eq!(report.lands[0].width_nm, -171_135);
         assert_eq!(report.lands[0].height_nm, 70_871);
         assert_eq!(report.largest_deviation_nm, Some(171_135));
-        assert!(report.missing.is_empty() && report.extra.is_empty());
+        assert_eq!((report.missing.count, report.extra.count), (0, 0));
 
         let mut params = draft.build_command_params().unwrap();
         params["item"] = serde_json::to_value(before.1.as_ref()).unwrap();
@@ -839,7 +874,8 @@ mod tests {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.table, "3-2");
             assert_eq!(report.lands.len(), 2);
-            assert_eq!(report.missing.len(), 6);
+            assert_eq!(report.missing.count, 6);
+            assert_eq!(report.missing.full, "3, 4, 5, 6, 7, 8");
         }
 
         assert_history_unchanged(&h, doc_id, &before);

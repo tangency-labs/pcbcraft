@@ -82,6 +82,7 @@ pub struct LandPatternDeviationCheck {
 pub enum DeviationError {
     DuplicatePad { number: String },
     ThroughHolePad { number: String },
+    NoMountingCopper { number: String },
     UnsupportedRotation { number: String, rotation: u16 },
     DeltaOutOfRange { number: String, dimension: &'static str },
 }
@@ -91,6 +92,7 @@ impl fmt::Display for DeviationError {
         match self {
             Self::DuplicatePad { number } => write!(f, "pad {number} appears more than once in the footprint"),
             Self::ThroughHolePad { number } => write!(f, "pad {number} is a through-hole land; computed lands are surface-mount"),
+            Self::NoMountingCopper { number } => write!(f, "pad {number} has no mounting copper to compare"),
             Self::UnsupportedRotation { number, rotation } => write!(f, "pad {number} is rotated {rotation}°; only multiples of 90° can be compared"),
             Self::DeltaOutOfRange { number, dimension } => {
                 write!(f, "pad {number} {dimension} deviation is outside the signed 64-bit nanometer range")
@@ -107,7 +109,7 @@ impl std::error::Error for DeviationError {}
 ///
 /// Comparison runs in the footprint's drawn coordinate frame against IPC-7351 zero
 /// orientation (`orientation.zero` is not read). Errors name a matched pad that cannot
-/// be compared: a through-hole land, an unsupported rotation, or a delta outside the
+/// be compared: a through-hole pad, omitted mounting copper, an unsupported rotation, or a delta outside the
 /// signed 64-bit nanometer range. A pad number used twice in the footprint is also refused.
 pub fn deviation(definition: &FootprintDefinition, pattern: &LandPattern) -> Result<DeviationReport, DeviationError> {
     let mut pads = BTreeMap::new();
@@ -132,18 +134,25 @@ fn compare(pad: &RectPad, land: &Land) -> Result<LandDeviation, DeviationError> 
     if pad.copper != CopperBinding::ComponentSide {
         return Err(DeviationError::ThroughHolePad { number: pad.number.clone() });
     }
-    let (width_nm, height_nm) = match pad.rotation {
-        0 | 180 => (pad.width_nm, pad.height_nm),
-        90 | 270 => (pad.height_nm, pad.width_nm),
+    let mounting = pad.mounting_land().ok_or_else(|| DeviationError::NoMountingCopper { number: pad.number.clone() })?;
+    let geometry = mounting.geometry;
+    let (width_nm, height_nm) = match geometry.rotation {
+        0 | 180 => (geometry.width_nm, geometry.height_nm),
+        90 | 270 => (geometry.height_nm, geometry.width_nm),
         rotation => return Err(DeviationError::UnsupportedRotation { number: pad.number.clone(), rotation }),
     };
     let delta = |existing: i64, computed, dimension| {
         existing.checked_sub(computed).ok_or_else(|| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension })
     };
+    // Use a wide intermediate so even a typed (unvalidated) pad cannot wrap its offset.
+    let center_delta = |anchor: i64, offset: i64, computed: i64, dimension| {
+        i64::try_from(i128::from(anchor) + i128::from(offset) - i128::from(computed))
+            .map_err(|_| DeviationError::DeltaOutOfRange { number: pad.number.clone(), dimension })
+    };
     Ok(LandDeviation {
         number: pad.number.clone(),
-        center_x_nm: delta(pad.center.x_nm, land.center.x_nm, "centre X")?,
-        center_y_nm: delta(pad.center.y_nm, land.center.y_nm, "centre Y")?,
+        center_x_nm: center_delta(pad.center.x_nm, mounting.offset.x_nm, land.center.x_nm, "centre X")?,
+        center_y_nm: center_delta(pad.center.y_nm, mounting.offset.y_nm, land.center.y_nm, "centre Y")?,
         width_nm: delta(width_nm, land.width_nm, "extent X")?,
         height_nm: delta(height_nm, land.height_nm, "extent Y")?,
     })

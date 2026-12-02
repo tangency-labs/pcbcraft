@@ -161,10 +161,13 @@ existing minus the computed centre X and Y and bounding-box extents along
 local X and Y. Comparison runs in the footprint's drawn coordinate frame
 against IPC-7351 zero orientation (`orientation.zero` is not read), so a
 footprint drawn rotated 90° reports large centre deltas and swapped extents.
-It does not compare pad shape or corner radius. Matched surface pads at 0° or
-180° keep their width and height; at 90° or 270° the extent comparison swaps
-them. A matched through-hole pad or a matched pad at any other angle is
-refused. Computed lands without a matching pad and pads without a matching
+The compared land is the copper on the mounting face: a padstack override
+supplies its own offset from the pin anchor, dimensions and rotation. Mask and
+paste openings do not count. A matched pad with deliberately omitted mounting
+copper is refused rather than reported as an exact match. Shape and corner
+radius are not compared. Lands at 0° or 180° keep their width and height;
+at 90° or 270° the extent comparison swaps them. A matched through-hole pad
+or a matched land at any other angle is refused. Computed lands without a matching pad and pads without a matching
 land are listed separately. Duplicate footprint pad numbers are refused,
 whether or not they match a computed land. A signed centre or extent
 difference outside the 64-bit nanometer range is refused instead of wrapping.
@@ -181,7 +184,10 @@ headless MCP with `inspect: false`. In the Footprint Editor, **Library → Check
 land pattern…**, the Library ribbon **Land pattern** action, and the Footprint
 Properties **Land pattern** section open the read-only dialog. It checks the
 current editor snapshot on open using the command’s item handler; saving is
-not required. Changing inputs or editing the footprint hides the old result.
+not required. The desktop uses a background thread; the browser sends the
+snapshot to an isolated worker. If that worker cannot start, the dialog shows
+an error instead of running the check on the UI thread. Changing inputs or
+editing the footprint hides the old result.
 Select **Run check** to compare again. The maximum deviation and pass/fail
 limit are shown in exact nanometers.
 

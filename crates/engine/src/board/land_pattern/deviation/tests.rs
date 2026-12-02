@@ -338,6 +338,56 @@ fn shared_command_refuses_invalid_sources_and_inputs() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// Only mounting copper counts: a matching pin anchor, mask, or default land is not enough.
+#[test]
+fn command_compares_effective_mounting_copper_without_editing() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+    let input = chip_0603();
+    let pattern = calculate(&input)?;
+    let mut definition = matching_footprint(&pattern);
+    let geometry = definition.pads[0].land();
+    let exact = OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
+    let shifted = OffsetLand { offset: Point { x_nm: 100_000, y_nm: -50_000 }, ..exact };
+    let turned = OffsetLand {
+        geometry: crate::board::padstack::LandGeometry {
+            rotation: 90,
+            width_nm: geometry.height_nm + 123,
+            height_nm: geometry.width_nm - 456,
+            ..geometry
+        },
+        ..exact
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({}))?;
+    let snapshot = session.snapshot().unwrap();
+    let before = (session.inspect(), session.revision());
+    for (feature, deltas) in [
+        (LayerFeature::Shape { land: shifted }, Some([100_000, -50_000, 0, 0])),
+        (LayerFeature::Shape { land: turned }, Some([0, 0, -456, 123])),
+        (LayerFeature::Omitted, None),
+    ] {
+        definition.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }],
+            mounting_mask: Some(LayerFeature::Shape { land: exact }),
+            ..PadStack::default()
+        }));
+        let item = Item::from_footprint(&definition)?;
+        let result = session.execute(sources::CHECK_LAND_PATTERN_DEVIATION, &json!({ "item": item, "input": input, "tolerance_nm": 0 }));
+        if let Some([x, y, w, h]) = deltas {
+            let reply = result?;
+            assert_eq!(reply["report"]["lands"][0], json!(expected("1", x, y, w, h)));
+            assert_eq!(reply["largest_deviation_nm"], json!(expected("1", x, y, w, h).largest_nm()));
+            assert_eq!(reply["within_tolerance"], false);
+            assert_eq!(reply["saved"], false);
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains("pad 1 has no mounting copper")));
+        }
+        assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &snapshot));
+        assert_eq!((session.inspect(), session.revision()), before);
+    }
+    Ok(())
+}
+
 /// Running the command with an open project never mutates revision, inspection or undo history.
 #[test]
 fn shared_command_preserves_open_project_and_history() -> Result<(), Box<dyn std::error::Error>> {
