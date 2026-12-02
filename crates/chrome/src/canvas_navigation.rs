@@ -52,11 +52,21 @@ fn describe(id: &str, sheet: bool) -> (Command, &'static str, Option<&'static st
 /// Where the bar sits at the bottom centre of `content`, the canvas area clear of floating
 /// cards, and which buttons fold into More. A canvas without a selection to frame passes
 /// `zoom_to_selection: false` and gets no Zoom to selection button. `rect` is `Rect::NOTHING`
-/// when not even More fits.
+/// when not even More fits. The bar is moved onto whole points, since a split or a card can
+/// leave `content` with a fractional edge.
 pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
     // The toolkit keeps one catalogue per process; PCBcraft installs only this one.
     navigation_bar::install_catalogue(&CATALOGUE);
-    nav_bar_layout::measure(content, &NavigationBar::default(), |slot| zoom_to_selection || slot.id != "zoom_selection", |_| 0.0)
+    let mut bar = nav_bar_layout::measure(content, &NavigationBar::default(), |slot| zoom_to_selection || slot.id != "zoom_selection", |_| 0.0);
+    if bar.rect.is_positive() {
+        let shift = bar.rect.min.round() - bar.rect.min;
+        bar.rect = bar.rect.translate(shift);
+        bar.more = bar.more.translate(shift);
+        for (_, rect) in &mut bar.slots {
+            *rect = rect.translate(shift);
+        }
+    }
+    bar
 }
 
 /// Draw `bar` on its own layer above the canvas named `canvas` and return the command clicked.
@@ -195,6 +205,16 @@ mod tests {
         assert_eq!(plain.slots.iter().map(|(slot, _)| slot.id).collect::<Vec<_>>(), ["zoom_out", "zoom_in", "fit"]);
         let folded = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), false);
         assert_eq!(folded.overflow.iter().map(|slot| slot.id).collect::<Vec<_>>(), ["zoom_in", "fit"]);
+        // A pane with a fractional edge or odd width still gets a bar on whole points, so its
+        // edges stay sharp.
+        for bar in [
+            layout(Rect::from_min_size(pos2(10.3, 0.7), vec2(501.4, 300.)), true),
+            layout(Rect::from_min_size(pos2(0.6, 0.), vec2(130., 600.)), true),
+        ] {
+            for rect in std::iter::once(bar.rect).chain(bar.slots.iter().map(|(_, rect)| *rect)).chain(bar.more.is_positive().then_some(bar.more)) {
+                assert_eq!(rect, rect.round(), "{rect:?}");
+            }
+        }
     }
 
     type Nodes = Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>;
