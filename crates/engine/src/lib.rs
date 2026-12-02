@@ -222,6 +222,7 @@ enum ParamKind {
     ZoneHoles,
     ZoneIds,
     DrawingPoints,
+    BoardDrawingText,
     DrawingId,
     TrackPath,
     PreviousRoute,
@@ -411,7 +412,22 @@ impl ParamKind {
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
-            Self::DrawingPoints => board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS),
+            Self::DrawingPoints => {
+                let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
+                schema["minItems"] = json!(1);
+                schema
+            }
+            Self::BoardDrawingText => {
+                json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
+                    "content":{"type":"string","minLength":1,"maxLength":128},
+                    "height_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "width_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "rotation_mdeg":{"type":"integer","minimum":0,"maximum":359999},
+                    "horizontal":{"enum":["start","middle","end"]},
+                    "vertical":{"enum":["top","middle","bottom"]},
+                    "mirrored":{"type":"boolean"}
+                }})
+            }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -742,7 +758,7 @@ impl ParamKind {
             Self::LibraryQuantity => Err("must name a supported physical quantity"),
             Self::DrawingPoints
                 if value.as_array().is_some_and(|v| {
-                    (2..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                    (1..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
                 }) =>
             {
                 Ok(())
@@ -933,7 +949,10 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
-            Self::DrawingPoints => Err("must contain 2–2048 bounded vertices"),
+            Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::BoardDrawingText => {
+                serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
+            }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
@@ -2495,6 +2514,12 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {
@@ -2514,6 +2539,12 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {

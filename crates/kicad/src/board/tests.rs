@@ -231,3 +231,16 @@ fn parses_edge_cuts_by_layer() {
       (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
     assert!(read_board(footprint).unwrap_err().to_string().contains("footprint J1: footprint-local Edge.Cuts"));
 }
+
+#[test]
+fn reports_markup_in_silkscreen_text_and_imports_plain_labels() {
+    let source = r#"(kicad_pcb (version 20221018)
+        (gr_text "~{RESET}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
+        (gr_text "x^{2}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
+        (gr_text "R_{1}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
+        (gr_text "RESET" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1)))))"#;
+    let board = read_board(source).unwrap();
+    let [label] = board.silk_text.as_slice() else { panic!("expected one plain label") };
+    assert_eq!(label.content, "RESET");
+    assert!(board.notes.iter().any(|(note, count)| count == 3 && note.contains("overbar, superscript, and subscript")));
+}
