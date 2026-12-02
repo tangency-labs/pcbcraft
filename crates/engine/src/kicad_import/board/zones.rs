@@ -58,6 +58,7 @@ pub(super) fn import(
             continue;
         }
         let points = record.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
+        let holes = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
         let defaults = Options::default();
         let options = Options {
             priority: record.priority,
@@ -72,11 +73,12 @@ pub(super) fn import(
             remove_unconnected_islands: record.remove_unconnected_islands,
             ..defaults
         };
-        if let Err(why) = zones::validate_outline(&points).and_then(|()| options.validate()) {
+        let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
+        if let Err(why) = outline.and_then(|()| options.validate()) {
             omit(report, record, &why);
             continue;
         }
-        let record_vertices = points.len() * mapped.len();
+        let record_vertices = (points.len() + holes.iter().map(Vec::len).sum::<usize>()) * mapped.len();
         if count + mapped.len() > zones::MAX_ZONES || vertices + record_vertices > zones::MAX_TOTAL_POINTS {
             omit(report, record, "native board zone capacity reached");
             continue;
@@ -102,7 +104,7 @@ pub(super) fn import(
         }
         count += mapped.len();
         vertices += record_vertices;
-        pending.push((record, anchor, first_id, mapped, points, options));
+        pending.push((record, anchor, first_id, mapped, points, holes, options));
     }
     if pending.is_empty() {
         return Ok(());
@@ -112,7 +114,7 @@ pub(super) fn import(
     let layer_names: BTreeMap<_, _> = layers.iter().map(|(&name, &id)| (id, name)).collect();
     let mut references = BTreeMap::new();
     let mut imported_records = 0;
-    for (record, anchor, first, layers, points, options) in pending {
+    for (record, anchor, first, layers, points, holes, options) in pending {
         let Some(&net) = promoted.get(&anchor) else {
             omit(report, record, "the schematic net cannot be persisted");
             continue;
@@ -121,7 +123,7 @@ pub(super) fn import(
         for (index, layer) in layers.into_iter().enumerate() {
             let id = if index == 0 { first } else { crate::fresh_id()? };
             references.insert(id, (record, layer_names[&layer]));
-            imported.push(Zone { id, layer, net, points: points.clone(), options: options.clone() });
+            imported.push(Zone { id, layer, net, points: points.clone(), holes: holes.clone(), options: options.clone() });
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));

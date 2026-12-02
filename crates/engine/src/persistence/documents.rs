@@ -124,6 +124,7 @@ pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
 pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
+pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1120,9 +1121,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_filled = board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let supports_zone_holes = board.format == ZONE_HOLES_BOARD_FORMAT;
+    let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
-    if supports_filled != has_filled {
+    if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
         return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
     }
     let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
@@ -1446,7 +1448,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            FILLED_DRAWING_BOARD_FORMAT
+            ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
             | CURRENT_BOARD_FORMAT
@@ -1456,7 +1459,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            FILLED_DRAWING_BOARD_FORMAT
+            ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
             | PAD_OVERRIDE_BOARD_FORMAT
             | CURRENT_BOARD_FORMAT
@@ -1788,7 +1792,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             class.authored_intent.validate_split_baselines(None, &project_data.net_registry.records)?;
         }
     }
-    let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
+    let mut zones = board
+        .zones
+        .unwrap_or_default()
+        .iter()
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .collect::<Result<Vec<_>, _>>()?;
+    if supports_zone_holes && zones.iter().all(|zone| zone.holes.is_empty()) {
+        return Err("board.json: board format 63 requires an authored zone hole".into());
+    }
     zones.sort_by_key(|zone| zone.id);
     Arc::make_mut(&mut project_data.board).zones = zones;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
@@ -1799,9 +1811,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Result<crate::board::zones::Zone, String> {
+fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
+        #[serde(default, deserialize_with = "present")]
+        holes: Option<Vec<serde_json::Value>>,
         options: Policy,
     }
     #[derive(Deserialize)]
@@ -1810,6 +1824,9 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Re
         remove_unconnected_islands: Option<bool>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
+    if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
+        return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
+    }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
@@ -1921,7 +1938,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = FILLED_DRAWING_BOARD_FORMAT;
+    const NEWEST: &'static str = ZONE_HOLES_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3596,7 +3613,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+        if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+            ZONE_HOLES_BOARD_FORMAT
+        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
             FILLED_DRAWING_BOARD_FORMAT
         } else if self.has_board_only {
             BOARD_ONLY_FORMAT
@@ -4225,6 +4244,121 @@ mod tests {
         let expected = validate_zones(&too_few).unwrap_err();
         assert_eq!(expected, "A zone needs 3–256 distinct bounded vertices; closure is implicit.");
         assert_eq!(drain_budget_one_error(&too_few), expected);
+
+        // Authored zone holes (board format 63): exterior and hole rings step in 32-edge batches,
+        // topology runs in its own unit, cancellation before topology writes zero bytes, counted
+        // bytes match Save, and every hole-related error matches `validate_zones`.
+        let hole_a: Vec<Point> = (0..64)
+            .map(|index| {
+                let angle = 2.0 * std::f64::consts::PI * (index as f64) / 64.0;
+                Point { x_nm: 3_000_000 + (1_000_000.0 * angle.cos()).round() as i64, y_nm: 5_000_000 + (1_000_000.0 * angle.sin()).round() as i64 }
+            })
+            .collect();
+        let hole_b = vec![
+            Point { x_nm: 6_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 8_000_000 },
+            Point { x_nm: 6_000_000, y_nm: 8_000_000 },
+        ];
+        let mut holed = (*project).clone();
+        let mut holed_zone = template.clone();
+        holed_zone.id = Uuid::from_u128(0x72_0001);
+        holed_zone.points = square.to_vec();
+        holed_zone.holes = vec![hole_a.clone(), hole_b.clone()];
+        Arc::make_mut(&mut holed.board).zones = vec![holed_zone];
+        let holed = Arc::new(holed);
+        let holed_zone_units = 1 + 64usize.div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT) + 1 + 1;
+        assert_eq!(ZoneValidationSteps::total(&holed), holed_zone_units);
+
+        let holed_docs = encode_documents(holed.clone()).unwrap();
+        let holed_board_json = &holed_docs[&project_board_path(&holed_docs[ENTRY_POINT]).unwrap().unwrap()];
+        assert!(holed_board_json.contains(ZONE_HOLES_BOARD_FORMAT));
+        let mut holed_step = BoardSizeCheck::new(true);
+        let _ = take_zone_edges_stepped();
+        let mut holed_edges = 0usize;
+        let mut holed_steps = 0usize;
+        let mut holed_prev_total = holed_step.progress(&holed).1;
+        while !holed_step.step(&holed, 1).unwrap() {
+            let edges = take_zone_edges_stepped();
+            assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT);
+            holed_edges += edges;
+            holed_steps += 1;
+            let (done, cur_total) = holed_step.progress(&holed);
+            assert_eq!(done, holed_steps);
+            assert!(cur_total >= holed_prev_total);
+            holed_prev_total = cur_total;
+        }
+        assert_eq!(holed_edges, square.len() + hole_a.len() + hole_b.len());
+        assert_eq!(holed_step.byte_count(), holed_board_json.len());
+
+        let mut holed_cancel = BoardSizeCheck::new(true);
+        for _ in 0..(holed_zone_units - 1) {
+            assert!(!holed_cancel.step(&holed, 1).unwrap());
+        }
+        assert_eq!(holed_cancel.byte_count(), 0);
+        drop(holed_cancel);
+
+        // Hole vertices pushing board-wide vertex count past MAX_TOTAL_POINTS (114 * 72 = 8,208 >
+        // 8,192 while exterior vertices alone are only 456).
+        let mut hole_over_total = (*holed).clone();
+        let holed_template = hole_over_total.board.zones[0].clone();
+        Arc::make_mut(&mut hole_over_total.board).zones = (0..114)
+            .map(|index| {
+                let mut zone = holed_template.clone();
+                zone.id = Uuid::from_u128(0x73_0000 + index as u128);
+                zone
+            })
+            .collect();
+        let expected = validate_zones(&hole_over_total).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&hole_over_total), expected);
+
+        // Exterior + hole vertices exceeding MAX_POINTS (258 > 256).
+        let mut hole_over_zone = (*holed).clone();
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].points = regular_polygon(254, 0);
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].holes = vec![vec![
+            Point { x_nm: -1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+            Point { x_nm: -1_000_000, y_nm: 1_000_000 },
+        ]];
+        let expected = validate_zones(&hole_over_zone).unwrap_err();
+        assert_eq!(expected, "A zone's exterior and holes may contain up to 256 vertices in total.");
+        assert_eq!(drain_budget_one_error(&hole_over_zone), expected);
+
+        // Hole outside exterior.
+        let mut hole_outside = (*holed).clone();
+        Arc::make_mut(&mut hole_outside.board).zones[0].holes = vec![vec![
+            Point { x_nm: 12_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 4_000_000 },
+            Point { x_nm: 12_000_000, y_nm: 4_000_000 },
+        ]];
+        let expected = validate_zones(&hole_outside).unwrap_err();
+        assert_eq!(expected, "Zone holes must be strictly inside the exterior.");
+        assert_eq!(drain_budget_one_error(&hole_outside), expected);
+
+        // Nested holes.
+        let mut hole_nested = (*holed).clone();
+        Arc::make_mut(&mut hole_nested.board).zones[0].holes = vec![
+            hole_b.clone(),
+            vec![
+                Point { x_nm: 6_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 7_000_000 },
+                Point { x_nm: 6_500_000, y_nm: 7_000_000 },
+            ],
+        ];
+        let expected = validate_zones(&hole_nested).unwrap_err();
+        assert_eq!(expected, "Zone holes must be separate and cannot enclose one another.");
+        assert_eq!(drain_budget_one_error(&hole_nested), expected);
+
+        // Self-intersecting hole detected in a later edge batch (edge_cursor >= 32).
+        let mut hole_self_intersect = (*holed).clone();
+        Arc::make_mut(&mut hole_self_intersect.board).zones[0].holes[0].swap(40, 41);
+        let expected = validate_zones(&hole_self_intersect).unwrap_err();
+        assert_eq!(expected, "Zone outlines cannot intersect or touch themselves.");
+        assert_eq!(drain_budget_one_error(&hole_self_intersect), expected);
     }
 
     /// Several named layer groups are size-checked one group record per unit: `step(1)` yields

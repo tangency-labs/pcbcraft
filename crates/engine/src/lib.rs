@@ -219,6 +219,7 @@ enum ParamKind {
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
+    ZoneHoles,
     ZoneIds,
     DrawingPoints,
     DrawingId,
@@ -402,6 +403,7 @@ impl ParamKind {
                 schema["minItems"] = json!(3);
                 schema
             }
+            Self::ZoneHoles => json!({"type":"array","maxItems":board::zones::MAX_POINTS / 3,"items":Self::ZonePoints.schema()}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
@@ -807,6 +809,11 @@ impl ParamKind {
                     board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
                 })
             }
+            Self::ZoneHoles => value
+                .as_array()
+                .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
+                .ok_or("must contain bounded zone hole polygons")
+                .and_then(|holes| holes.iter().try_for_each(|ring| Self::ZonePoints.validate(ring))),
             Self::ZoneIds => value
                 .as_array()
                 .filter(|ids| {
@@ -2431,6 +2438,7 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
             Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Complete zone settings; omitted uses defaults", kind: ParamKind::ZoneOptions },
@@ -2446,6 +2454,7 @@ const CATALOG: &[Command] = &[
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
             Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Replace all zone settings; omitted retains settings", kind: ParamKind::ZoneOptions },

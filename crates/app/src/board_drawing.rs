@@ -566,7 +566,18 @@ pub(super) fn paint(
         });
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
         if state.zone {
-            pcbcraft_chrome::board::zone_hatch(painter, &screen, color);
+            let holes: Vec<Vec<_>> = view
+                .zones()
+                .iter()
+                .find(|zone| zone.id == drawing.id)
+                .into_iter()
+                .flat_map(|zone| &zone.holes)
+                .map(|ring| ring.iter().map(|p| camera.screen(*p, rect)).collect())
+                .collect();
+            pcbcraft_chrome::board::zone_hatch_with_holes(painter, &screen, &holes, color);
+            for ring in holes {
+                pcbcraft_chrome::board::drawing(painter, ring, true, None, selected, false, color);
+            }
         }
         let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
         let mut filled = false;

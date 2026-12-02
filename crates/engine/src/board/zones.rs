@@ -104,6 +104,8 @@ pub struct Zone {
     pub layer: Uuid,
     pub net: Uuid,
     pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Point>>,
     pub options: Options,
 }
 
@@ -161,6 +163,50 @@ pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Total authored vertices across a zone's exterior outline and any enclosed holes.
+fn zone_point_count(zone: &Zone) -> usize {
+    zone.holes.iter().fold(zone.points.len(), |total, ring| total.saturating_add(ring.len()))
+}
+/// Verify that pre-validated hole rings lie strictly inside the pre-validated exterior, stay
+/// disjoint, and do not enclose one another, returning the corresponding planar material.
+fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    use pcbcraft_geometry::{
+        planar::Regions,
+        substrate::{BoardPoint, OutlinePath, planar_outline},
+    };
+    let outer = Regions::polygon(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    if holes.is_empty() {
+        return Ok(outer);
+    }
+    for hole in holes {
+        let start = hole[0];
+        if outer.contains([start.x_nm, start.y_nm]).map_err(|e| e.to_string())? != Some(true) {
+            return Err("Zone holes must be strictly inside the exterior.".into());
+        }
+    }
+    let paths = std::iter::once(points)
+        .chain(holes.iter().map(Vec::as_slice))
+        .map(|ring| OutlinePath { points: ring.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: true })
+        .collect::<Vec<_>>();
+    let material = planar_outline(&paths).map_err(|e| format!("Invalid zone holes: {e}"))?;
+    let boundaries = material.boundaries().map_err(|e| e.to_string())?;
+    if boundaries.len() != 1 || boundaries[0].holes.len() != holes.len() {
+        return Err("Zone holes must be separate and cannot enclose one another.".into());
+    }
+    Ok(material)
+}
+/// Validate the authored exterior and holes and build the corresponding planar material.
+pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    if holes.iter().fold(points.len(), |total, ring| total.saturating_add(ring.len())) > MAX_POINTS {
+        return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
+    }
+    validate_outline(points)?;
+    for hole in holes {
+        validate_outline(hole)?;
+    }
+    validate_holes_topology(points, holes)
+}
+
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
     let mut check = ZoneValidation::default();
@@ -190,13 +236,13 @@ impl ZoneValidation {
     /// Check one zone's electrical owner, shape and cumulative point contribution.
     pub(crate) fn row(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
         self.owner(project, z)?;
-        validate_outline(&z.points)
+        if z.holes.is_empty() { validate_outline(&z.points) } else { material(&z.points, &z.holes).map(|_| ()) }
     }
 
     /// Check one zone's cumulative point contribution, identity, net, copper layer and options,
-    /// leaving its outline to [`validate_outline`] or the batched [`ZoneValidationSteps`].
+    /// leaving its outline and holes to [`validate_outline`], [`material`] or [`ZoneValidationSteps`].
     fn owner(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
-        self.points += z.points.len();
+        self.points = self.points.saturating_add(zone_point_count(z));
         if self.points > MAX_TOTAL_POINTS {
             return Err("Zone resource limit exceeded.".into());
         }
@@ -215,20 +261,31 @@ impl ZoneValidation {
     }
 }
 
-/// Work units required to validate one zone: at least one unit, plus one per
+/// Work units required to validate one polygon ring: at least one unit, plus one per
 /// [`ZONE_VALIDATION_EDGES_PER_UNIT`] outline edges.
+fn ring_validation_units(points: &[Point]) -> usize {
+    points.len().div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT).max(1)
+}
+/// Work units required to validate one zone: batched exterior edges, plus batched hole edges
+/// and one hole-topology check when holes are present.
 fn zone_validation_units(zone: &Zone) -> usize {
-    zone.points.len().div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT).max(1)
+    let exterior = ring_validation_units(&zone.points);
+    if zone.holes.is_empty() {
+        return exterior;
+    }
+    zone.holes.iter().fold(exterior, |acc, hole| acc.saturating_add(ring_validation_units(hole))).saturating_add(1)
 }
 /// Resumable validator for a board's authored copper zones.
 ///
 /// Enforces the board-wide zone and total-vertex limits once at startup, then applies the
-/// [`ZoneValidation`] row checks to each zone and validates its outline in bounded batches of at
-/// most [`ZONE_VALIDATION_EDGES_PER_UNIT`] polygon edges per work unit. Dropping the validator
+/// [`ZoneValidation`] row checks to each zone and validates its exterior and hole outlines in
+/// bounded batches of at most [`ZONE_VALIDATION_EDGES_PER_UNIT`] polygon edges per work unit,
+/// followed by hole containment and planar topology when holes are present. Dropping the validator
 /// mid-run cancels cleanly with no side effects.
 pub(crate) struct ZoneValidationSteps {
     checked_limits: bool,
     zone_cursor: usize,
+    ring_cursor: usize,
     edge_cursor: usize,
     area: i128,
     rows: ZoneValidation,
@@ -236,7 +293,7 @@ pub(crate) struct ZoneValidationSteps {
 impl ZoneValidationSteps {
     /// Start before checking board-wide limits and the first zone.
     pub(crate) fn new() -> Self {
-        Self { checked_limits: false, zone_cursor: 0, edge_cursor: 0, area: 0, rows: ZoneValidation::default() }
+        Self { checked_limits: false, zone_cursor: 0, ring_cursor: 0, edge_cursor: 0, area: 0, rows: ZoneValidation::default() }
     }
     /// Work units required to validate every zone on the board (zero when no zones exist).
     pub(crate) fn total(project: &Project) -> usize {
@@ -254,7 +311,7 @@ impl ZoneValidationSteps {
                 return Ok(false);
             }
             self.rows.check_count(project)?;
-            if zones.iter().fold(0usize, |acc, z| acc.saturating_add(z.points.len())) > MAX_TOTAL_POINTS {
+            if zones.iter().fold(0usize, |acc, z| acc.saturating_add(zone_point_count(z))) > MAX_TOTAL_POINTS {
                 return Err("Zone resource limit exceeded.".into());
             }
             self.checked_limits = true;
@@ -264,22 +321,57 @@ impl ZoneValidationSteps {
                 return Ok(false);
             }
             let z = &zones[self.zone_cursor];
-            if self.edge_cursor == 0 {
-                self.rows.owner(project, z)?;
-                validate_outline_vertices(&z.points)?;
-                self.area = 0;
-            }
-            let end = self.edge_cursor.saturating_add(ZONE_VALIDATION_EDGES_PER_UNIT).min(z.points.len());
-            #[cfg(test)]
-            ZONE_EDGES_STEPPED.with(|count| count.set(count.get() + end.saturating_sub(self.edge_cursor)));
-            validate_outline_edges(&z.points, self.edge_cursor, end, &mut self.area)?;
-            *budget -= 1;
-            self.edge_cursor = end;
-            if self.edge_cursor == z.points.len() {
-                if self.area == 0 {
-                    return Err("A zone must enclose a nonzero area.".into());
+            if self.ring_cursor == 0 {
+                if self.edge_cursor == 0 {
+                    self.rows.owner(project, z)?;
+                    if !z.holes.is_empty() && zone_point_count(z) > MAX_POINTS {
+                        return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
+                    }
+                    validate_outline_vertices(&z.points)?;
+                    self.area = 0;
                 }
+                let end = self.edge_cursor.saturating_add(ZONE_VALIDATION_EDGES_PER_UNIT).min(z.points.len());
+                #[cfg(test)]
+                ZONE_EDGES_STEPPED.with(|count| count.set(count.get() + end.saturating_sub(self.edge_cursor)));
+                validate_outline_edges(&z.points, self.edge_cursor, end, &mut self.area)?;
+                *budget -= 1;
+                self.edge_cursor = end;
+                if self.edge_cursor == z.points.len() {
+                    if self.area == 0 {
+                        return Err("A zone must enclose a nonzero area.".into());
+                    }
+                    self.edge_cursor = 0;
+                    self.area = 0;
+                    if z.holes.is_empty() {
+                        self.zone_cursor += 1;
+                    } else {
+                        self.ring_cursor = 1;
+                    }
+                }
+            } else if let Some(hole) = z.holes.get(self.ring_cursor - 1) {
+                if self.edge_cursor == 0 {
+                    validate_outline_vertices(hole)?;
+                    self.area = 0;
+                }
+                let end = self.edge_cursor.saturating_add(ZONE_VALIDATION_EDGES_PER_UNIT).min(hole.len());
+                #[cfg(test)]
+                ZONE_EDGES_STEPPED.with(|count| count.set(count.get() + end.saturating_sub(self.edge_cursor)));
+                validate_outline_edges(hole, self.edge_cursor, end, &mut self.area)?;
+                *budget -= 1;
+                self.edge_cursor = end;
+                if self.edge_cursor == hole.len() {
+                    if self.area == 0 {
+                        return Err("A zone must enclose a nonzero area.".into());
+                    }
+                    self.ring_cursor += 1;
+                    self.edge_cursor = 0;
+                    self.area = 0;
+                }
+            } else {
+                validate_holes_topology(&z.points, &z.holes)?;
+                *budget -= 1;
                 self.zone_cursor += 1;
+                self.ring_cursor = 0;
                 self.edge_cursor = 0;
                 self.area = 0;
             }
@@ -366,6 +458,12 @@ impl Session {
                     layer: serde_json::from_value(params["layer"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
                     net: net.ok_or_else(|| CommandError::InvalidParams("Choose a registered net or a current derived target.".into()))?,
                     points: serde_json::from_value(params["points"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+                    holes: params
+                        .get("holes")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|e| CommandError::InvalidParams(e.to_string()))?
+                        .unwrap_or_default(),
                     options: params
                         .get("options")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -385,6 +483,9 @@ impl Session {
                 }
                 if let Some(v) = params.get("points") {
                     zone.points = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                }
+                if let Some(v) = params.get("holes") {
+                    zone.holes = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 }
                 if let Some(v) = params.get("options") {
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;

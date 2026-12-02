@@ -215,20 +215,21 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Build material inside all supported closed Board Outline paths. Missing closure is an
-/// unavailable fill; an authored zone outline is not used as a substitute board boundary.
+/// Resolve the same closed components and nested cutouts used by DRC and fabrication.
 fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    let layers: BTreeSet<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Outline).map(|l| l.id).collect();
-    let mut paths = Vec::new();
-    for path in view.drawings().into_iter().filter(|d| d.closed && layers.contains(&d.layer)) {
-        let polygon = Regions::polygon(&path.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-        paths.push(polygon);
-    }
-    let result = Regions::union_all(&paths).map_err(|e| e.to_string())?;
-    if result.is_empty() {
+    let (stock, _) = view.outline_edges().closed_material()?;
+    if stock.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok(result)
+    Ok(stock)
+}
+
+/// Keep the simple-polygon fast path for zones with no internal cutouts.
+fn zone_material(zone: &Zone) -> Result<Regions, String> {
+    if zone.holes.is_empty() {
+        return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
+    }
+    super::zones::material(&zone.points, &zone.holes)
 }
 
 /// Generate one zone against an immutable board and already completed higher-priority fills.
@@ -244,7 +245,7 @@ fn zone_fill(
 ) -> Result<ZoneFill, String> {
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
-    let outline = Regions::polygon(&zone.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+    let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
@@ -283,7 +284,7 @@ fn zone_fill(
     }
     for other in peers {
         check_cancel(canceled)?;
-        let polygon = Regions::polygon(&other.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
         cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
     }
