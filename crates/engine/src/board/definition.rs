@@ -444,7 +444,7 @@ impl RectPad {
         }
     }
 
-    /// Require a supported land and exactly one enclosed hole on each plated through-hole pad.
+    /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
         if let Some(stack) = &self.pad_stack
@@ -453,7 +453,15 @@ impl RectPad {
             return false;
         }
         match (self.copper, self.drill_nm, self.plated_slot, self.opposite_copper.clone()) {
-            (CopperBinding::ComponentSide, None, None, None) => land.valid(self.center),
+            (CopperBinding::ComponentSide, None, None, None) => {
+                land.valid(self.center)
+                    && match &self.shape {
+                        PadShape::Polygon { points, stroke_nm } => {
+                            super::geometry::Contour::polygon(points.clone(), *stroke_nm).boundary_margin_nm(Point { x_nm: 0, y_nm: 0 }) >= 0.
+                        }
+                        _ => true,
+                    }
+            }
             // Keep the authored-dimension check for uniform pads saved by older versions.
             (CopperBinding::AllCopper, Some(diameter), None, None) => {
                 land.valid(self.center)

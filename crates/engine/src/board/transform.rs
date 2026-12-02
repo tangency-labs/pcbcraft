@@ -129,7 +129,10 @@ fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool)
             let max = Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 };
             [min, max, min, max]
         });
-        std::iter::once(pad.center).chain(extrema)
+        // Offsets of layer overrides are deliberate. The pad origin may lie outside their copper.
+        let polygon =
+            pad.shape.is_polygon() || pad.copper_overrides().iter().any(|(_, land)| land.as_ref().is_some_and(|land| land.shape.is_polygon()));
+        (!polygon).then_some(pad.center).into_iter().chain(extrema)
     });
     bounds_with_pad_points(footprint, points)
 }

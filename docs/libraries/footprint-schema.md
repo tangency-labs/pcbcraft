@@ -381,8 +381,11 @@ A polygon land stores 3–32 distinct, strictly convex vertices in nanometres
 relative to the pad anchor before rotation. Its optional visual expansion is
 the authored `stroke_nm` diameter, with zero for a sharp boundary. The filled
 land and the round boundary stroke together define the Gerber aperture, flashed
-at the pad anchor.
+at the pad anchor. The default surface-mount land must contain that anchor.
 The same contour is used for clearance, routing contact, and zone refill.
+Gerber export can omit a narrow core outline when the stroke covers the core.
+If the outline is too narrow for Gerber and the stroke cannot cover it, export
+reports the pad location.
 
 In the Footprint Editor, choose **Polygon pad**, click the vertices, and press
 Enter or click the first vertex to close. The editor assigns the next free pad

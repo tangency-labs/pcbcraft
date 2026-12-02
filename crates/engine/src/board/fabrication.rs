@@ -183,6 +183,7 @@ enum Aperture {
     Polygon {
         vertices: Box<[MacroPoint]>,
         stroke_nm: i64,
+        fill: RoundedFill,
     },
 }
 
@@ -385,8 +386,19 @@ impl Gerber {
                         mm(pad.center.y_nm, 6)
                     ));
                 }
-                let vertices = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
-                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm }, function);
+                let vertices: Box<_> = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
+                let fill = if polygon_outline_is_robust(&vertices) {
+                    RoundedFill::Outline
+                } else if strips_cover_core(&vertices, *stroke_nm) {
+                    RoundedFill::StripsOnly
+                } else {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its outline is too narrow for Gerber and its stroke cannot cover the core.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                };
+                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm, fill }, function);
             }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
@@ -441,7 +453,7 @@ impl Gerber {
             // Define a macro template first, so the function attribute directly precedes its AD.
             match aperture {
                 Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
-                Aperture::Polygon { vertices, stroke_nm } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm),
+                Aperture::Polygon { vertices, stroke_nm, fill } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm, *fill),
                 _ => {}
             }
             if let Some(function) = aperture_function {
@@ -475,15 +487,29 @@ impl Gerber {
     }
 }
 
-/// Define the filled core and the optional round stroke as one flashable macro.
-fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64) {
+/// Check that each vertex stays clear of every nonincident edge under Gerber §4.14.2.
+fn polygon_outline_is_robust(vertices: &[MacroPoint]) -> bool {
+    vertices.iter().enumerate().all(|(i, &vertex)| {
+        vertices
+            .iter()
+            .copied()
+            .zip(vertices.iter().copied().cycle().skip(1))
+            .enumerate()
+            .all(|(j, (a, b))| i == j || i == (j + 1) % vertices.len() || perturbed_edges_separate(vertex, vertex, a, b))
+    })
+}
+
+/// Flash the proven fill and the optional round stroke as one macro.
+fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64, fill: RoundedFill) {
     let _ = writeln!(text, "%AMPolyPad{code}*");
-    let _ = write!(text, "4,1,{}", vertices.len());
     let pair = |(x, y)| format!("{},{}", mm(x, 6), mm(y, 6));
-    for &point in vertices.iter().chain(&vertices[..1]) {
-        let _ = write!(text, ",{}", pair(point));
+    if fill == RoundedFill::Outline {
+        let _ = write!(text, "4,1,{}", vertices.len());
+        for &point in vertices.iter().chain(&vertices[..1]) {
+            let _ = write!(text, ",{}", pair(point));
+        }
+        text.push_str(",0*\n");
     }
-    text.push_str(",0*\n");
     if stroke_nm > 0 {
         let diameter = mm(stroke_nm, 6);
         for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
@@ -565,13 +591,12 @@ fn perturbed_edges_separate(a: MacroPoint, b: MacroPoint, c: MacroPoint, d: Macr
 /// They do when every vertex stays strictly within the reduced diameter of some edge's line even
 /// after opposite edges move apart by the full perturbation box projection: each interior point is
 /// then still within half a reduced diameter of its nearest edge, with no gap between opposite strips.
-fn strips_cover_core(points: &[MacroPoint; 4], diameter: i64) -> bool {
+fn strips_cover_core(points: &[MacroPoint], diameter: i64) -> bool {
     let Some(effective_diameter) = diameter.checked_sub(SIZE_TOLERANCE_NM) else {
         return false;
     };
     effective_diameter > OUTLINE_CLEARANCE_NM
-        && (0..4).any(|i| {
-            let (a, b) = (points[i], points[(i + 1) % 4]);
+        && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).any(|(a, b)| {
             let (dx, dy) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
             let margin = i128::from(OUTLINE_CLEARANCE_NM) * (dx.abs() + dy.abs());
             let limit = i128::from(effective_diameter).pow(2) * (dx * dx + dy * dy);

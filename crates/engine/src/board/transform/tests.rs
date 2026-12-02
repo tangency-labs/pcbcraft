@@ -332,6 +332,18 @@ fn selection_alignment_uses_polygon_copper_extent() {
     assert_eq!(polygon[0], center.x_nm - 1_050_000);
     let other = [center.x_nm + 500_000, polygon[1], center.x_nm + 1_000_000, polygon[3]];
     assert_eq!(super::alignment(AlignMode::Left, &[polygon, other], None).unwrap(), vec![(0, 0), (-1_550_000, 0)]);
+
+    // An explicit layer polygon can be offset from the physical pad origin.
+    let pad = &mut footprint.pads[0];
+    let mut land = pad.default_copper_land().unwrap();
+    land.shape = land.shape.map_polygon(|p| Point { x_nm: p.x_nm + 2_000_000, ..p });
+    pad.shape = PadShape::Rectangle;
+    pad.copper = None;
+    let mut stack = crate::board::view::ResolvedPadStack::default();
+    stack.copper.push((uuid::Uuid::nil(), Some(land)));
+    pad.stack = Some(Box::new(stack));
+    assert_eq!(super::bounds(&footprint)[0], center.x_nm + 950_000);
+    assert_eq!(super::contour_bounds(&footprint)[0], center.x_nm + 950_000);
 }
 
 /// An offset odd-diameter opening extends the alignment edge, not just the displayed outline.
