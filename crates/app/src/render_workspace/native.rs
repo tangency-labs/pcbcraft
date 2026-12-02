@@ -597,6 +597,7 @@ impl PcbApp {
     }
 
     /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
+    /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;

@@ -82,7 +82,9 @@ separate window, without moving focus there; on a narrow canvas the buttons that
 do not fit are under **More**, where hovering a row shows its shortcut. **Fit**
 and **Zoom to selection** frame the drawing above the bar. The symbol and
 footprint editors, the Manufacturing canvas and the 3D view have the same bar
-without **Zoom to selection**; the Parts Library previews have none. These
+without **Zoom to selection**; the Parts Library previews have none. Panes that
+show the same symbol or footprint share one view of it, so their bars, like the
+wheel, move both. These
 actions change the view only:
 the project, its unsaved marker and Undo stay as they are.
 
