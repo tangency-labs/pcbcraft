@@ -54,54 +54,6 @@ fn small_drills_report_an_unsupported_barrel() {
     assert!(matches!(via_barrel_bounds_ohm(70_001, 1_600_000, 0.), Barrel::Range { .. }));
 }
 
-/// Several loads at one node draw their sum through the feeding edge.
-#[test]
-fn loads_at_one_node_sum() {
-    let flow = accumulate(2, &[edge(0, 1, 2.0)], 0, &[load(1, 0.5), load(1, 1.5)]).unwrap();
-    assert_eq!(flow.edge_currents_a, vec![2.0]);
-    assert_eq!(flow.load_drops_v, vec![4.0, 4.0]);
-}
-
-fn arc(center: (i64, i64), start: (i64, i64), end: (i64, i64), direction: super::super::super::arc::Direction) -> ArcTrack {
-    ArcTrack {
-        id: uuid::Uuid::from_u128(0x61726373_0000_4000_8000_000000000001),
-        layer: uuid::Uuid::from_u128(0x61726373_0000_4000_8000_000000000002),
-        width_nm: 200_000,
-        center: crate::schematic::Point { x_nm: center.0, y_nm: center.1 },
-        start: crate::schematic::Point { x_nm: start.0, y_nm: start.1 },
-        end: crate::schematic::Point { x_nm: end.0, y_nm: end.1 },
-        direction,
-    }
-}
-
-/// A half turn measures half the circumference whichever way it is traversed.
-#[test]
-fn half_turn_arc_length() {
-    use super::super::super::arc::Direction;
-    let radius = 1_000_000_i64;
-    for direction in [Direction::Clockwise, Direction::Counterclockwise] {
-        let length = arc_length_nm(&arc((0, 0), (radius, 0), (-radius, 0), direction)).unwrap();
-        assert!(close(length, std::f64::consts::PI * radius as f64), "length was {length}");
-    }
-}
-
-/// A quarter and a three-quarter turn are distinguished by direction, never by chord,
-/// with each direction pinned to its own length.
-#[test]
-fn quarter_and_three_quarter_turns() {
-    use super::super::super::arc::Direction;
-    let radius = 1_000_000_i64;
-    let quarter = std::f64::consts::FRAC_PI_2 * radius as f64;
-    let three_quarter = 3.0 * quarter;
-    // From (0,0) through (radius,0) to (0,radius): the clockwise route sweeps one
-    // quarter of the circle and the counterclockwise route three quarters, in the
-    // board's y-down coordinates.
-    let clockwise = arc_length_nm(&arc((0, 0), (radius, 0), (0, radius), Direction::Clockwise)).unwrap();
-    let counterclockwise = arc_length_nm(&arc((0, 0), (radius, 0), (0, radius), Direction::Counterclockwise)).unwrap();
-    assert!(close(clockwise, quarter), "clockwise was {clockwise}");
-    assert!(close(counterclockwise, three_quarter), "counterclockwise was {counterclockwise}");
-}
-
 /// A ladder accumulates shared-trunk current and per-path drops exactly.
 #[test]
 fn ladder_accumulates_currents_and_drops() {

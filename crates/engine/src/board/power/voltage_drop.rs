@@ -6,9 +6,6 @@
 //! resolution, graph construction from board copper and the command adapter are later
 //! slices; nothing in this module reads a project or session.
 
-use super::super::arc::{ArcTrack, geometry::ArcGeometry};
-use crate::CommandError;
-
 /// Resistivity of annealed copper at 20 °C, in ohm-metres. The value and its coefficient
 /// below are the standard-annealed-copper figures published by the NBS copper wire
 /// tables (Circular 31) and reproduced in independent public references such as the
@@ -43,14 +40,6 @@ pub(crate) fn track_resistance_ohm(length_nm: i64, width_nm: i64, thickness_nm: 
 
 /// The exact swept length of one routed arc, radius times angular span.
 ///
-/// The arc's own geometry adapter resolves the span in the authored direction, so a
-/// three-quarter turn measures three quarters of the circumference, never the straight
-/// chord. Arcs whose geometry cannot be resolved refuse rather than approximate.
-pub(crate) fn arc_length_nm(arc: &ArcTrack) -> Result<f64, CommandError> {
-    let geometry = ArcGeometry::from_track(arc).map_err(CommandError::InvalidParams)?;
-    Ok(geometry.radius() * geometry.sweep())
-}
-
 /// The barrel-resistance bounds of one plated through via.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Barrel {

@@ -660,7 +660,7 @@ impl Session {
                         ]
                     },
                     "zones": "ideal equipotential nodes through the fill's contact lists",
-                    "contacts": "mid-span contacts are approximated at the overlap centroid; the error is bounded by the overlap length times resistance per length",
+                    "contacts": "junctions where centerlines meet split the resistance exactly, including on arcs; width-only overlaps on straight tracks are approximated with a shift bounded by the overlap length, and width-only overlaps on arcs are refused as ambiguous",
                     "not_checked": ["pad and pin barrels"]
                 },
                 "loads": drop_rows,

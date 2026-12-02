@@ -924,6 +924,93 @@ mod command {
             assert_eq!(edges.iter().filter(|(low, _)| (*low - 0.5).abs() < 1e-12).count(), 3, "branch edges: {edges:?}");
         }
 
+        /// An arc path between two pads reports its true swept length: the arc
+        /// joins each pad at its endpoint, and the drop matches the analytic
+        /// semicircle. Before the junction fix, any arc contact refused the net.
+        #[test]
+        fn arc_path_reports_true_swept_drop() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000002),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let swept = std::f64::consts::PI * radius;
+            let expected = 0.5 * 1.724e-8 * 1.0393 * swept * 1e-9 / (0.0002 * 0.000035);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
+            assert_eq!(report["edge_total"], 1);
+            assert_eq!(report["edges"][0]["kind"], "arc");
+        }
+
+        /// A tap landing on an arc's centerline near its end splits the arc at that
+        /// junction: the sub-arc lengths and the tap's own drop both match the
+        /// analytic split, so a split placed at the wrong location fails.
+        #[test]
+        fn tap_near_the_end_of_an_arc_splits_at_the_junction() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000003),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A tap from the middle pad — the arc's center — landing on the arc's
+            // centerline 0.3 rad before its end. The tap is routed before the arcs,
+            // because board edits refuse arc boards.
+            let angle = -0.3_f64;
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let landing = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,landing],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            // The tap runs from the arc's center to the circle, so its length is
+            // the radius; the arc carries only the swept span before the junction.
+            let offset = std::f64::consts::TAU - 0.3 - std::f64::consts::PI;
+            let expected = 0.5 * (ohms(radius * offset) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            // Sub-nanometre coordinate rounding moves the split by a similar scale.
+            assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
+        }
+
         /// A comb of one thousand teeth splits the spine at every contact and the
         /// shared listing budget reports the totals with the omitted remainder.
         #[test]

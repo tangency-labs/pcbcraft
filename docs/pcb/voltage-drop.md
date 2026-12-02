@@ -47,10 +47,11 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   current fill are named as a reason rather than reported as unreachable pads.
   A track crossing a zone without an endpoint inside it is `unsupported`,
   because the zone parallels only part of the track.
-- **Mid-span contacts** are approximated at the overlap centroid; the error is
-  bounded by the overlap length times resistance per length and is named in the
-  method block. A contact midway along an arc cannot place its split and is
-  `unsupported`.
+- **Mid-span contacts** split the resistance exactly where the track centerlines
+  meet, including a tap landing on an arc's centerline, which splits the arc at
+  that junction into its true swept sub-lengths. Width-only overlaps on straight
+  tracks are approximated with a shift bounded by the overlap length; width-only
+  overlaps on arcs are `unsupported` as ambiguous.
 - **Pad and pin barrels are not modeled**; vias are.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.

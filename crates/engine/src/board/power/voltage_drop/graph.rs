@@ -11,7 +11,8 @@
 use crate::{
     CommandError,
     board::{
-        arc::ArcTrack,
+        arc::geometry::ArcGeometry,
+        arc::{ArcTrack, Direction},
         clearance::{BoardGeometry, ObjectKind},
         fill::ZoneFill,
         track::{Track, Via},
@@ -358,13 +359,33 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                 }
             }
         } else if let Some(arc) = arcs.get(&id) {
-            let length_nm = super::arc_length_nm(arc)?;
-            let resistance = super::track_resistance_ohm(length_nm as i64, arc.width_nm, thickness_nm, rise_k);
+            let Some(arc_geometry) = item.contour.arc_geometry() else { continue };
+            // Sub-arcs between the endpoints and any junction splits, each at its
+            // true swept length; coincident splits join like the trunk rule.
+            let radius = arc_geometry.radius();
+            let sweep = arc_geometry.sweep();
             let start_node = builder.nodes[&NodeKey::Point { layer, x: arc.start.x_nm, y: arc.start.y_nm }];
             let end_node = builder.nodes[&NodeKey::Point { layer, x: arc.end.x_nm, y: arc.end.y_nm }];
-            let (from, to) = (builder.root(start_node), builder.root(end_node));
-            if from != to {
-                edges.push(GraphEdge { from, to, pessimistic_ohm: resistance, optimistic_ohm: resistance, object: id, kind: EdgeKind::Arc });
+            let mut points: Vec<(f64, usize)> = vec![(0., start_node)];
+            if let Some(splits) = builder.splits.get(&index) {
+                for split in splits {
+                    points.push((split.parameter, split.node));
+                }
+            }
+            points.push((sweep, end_node));
+            points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in points.windows(2) {
+                let span = pair[1].0 - pair[0].0;
+                if span <= 0. {
+                    builder.join(pair[0].1, pair[1].1);
+                    continue;
+                }
+                let length_nm = radius * span;
+                let resistance = super::track_resistance_ohm(length_nm as i64, arc.width_nm, thickness_nm, rise_k);
+                let (from, to) = (builder.root(pair[0].1), builder.root(pair[1].1));
+                if from != to {
+                    edges.push(GraphEdge { from, to, pessimistic_ohm: resistance, optimistic_ohm: resistance, object: id, kind: EdgeKind::Arc });
+                }
             }
         }
     }
@@ -447,6 +468,69 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     Ok(RoutedGraph { node_count: remap.len(), edges: final_edges, pads, refusals: builder.refusals, reasons: builder.reasons })
 }
 
+/// How far a core endpoint may sit from an arc's core while still counting as a
+/// centerline meet. Authored integer coordinates land within a few nanometres of
+/// the exact circle; genuine width-only overlaps sit further out.
+const CENTERLINE_MEET_NM: f64 = 25.;
+
+/// The junction point of one overlapping pair, exact where centerlines meet.
+///
+/// Straight and land pairs use the contour machinery's shared core point, which is
+/// the exact intersection for crossing or touching centerlines. A pair involving
+/// an arc projects the other item's core witnesses onto the arc by angle, clamped
+/// to the sweep, keeping the closest projection; the returned witness gap tells a
+/// centerline meet (about zero) from a width-only overlap.
+fn junction(
+    left: &crate::board::clearance::Object,
+    right: &crate::board::clearance::Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+    arcs: &BTreeMap<Uuid, &ArcTrack>,
+) -> (Point, f64) {
+    let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
+    let Some(arc) = left_arc.or(right_arc) else {
+        return (left.contour.gap_midpoint(&right.contour), 0.);
+    };
+    let other = if left_arc.is_some() { right } else { left };
+    let identity = other.name.parse::<Uuid>().ok();
+    let witnesses: Vec<(f64, f64)> = match other.kind {
+        ObjectKind::Track => match identity.map(|id| (tracks.get(&id), arcs.get(&id))) {
+            Some((Some(track), _)) => vec![(track.start.x_nm as f64, track.start.y_nm as f64), (track.end.x_nm as f64, track.end.y_nm as f64)],
+            Some((_, Some(arc_track))) => {
+                vec![(arc_track.start.x_nm as f64, arc_track.start.y_nm as f64), (arc_track.end.x_nm as f64, arc_track.end.y_nm as f64)]
+            }
+            _ => vec![(other.at.x_nm as f64, other.at.y_nm as f64)],
+        },
+        _ => vec![(other.at.x_nm as f64, other.at.y_nm as f64)],
+    };
+    let (cx, cy) = arc.center();
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for (wx, wy) in witnesses {
+        let angle = (wy - cy).atan2(wx - cx);
+        let clamped = clamp_to_sweep(arc, angle);
+        let projected = arc.point_at_angle(clamped);
+        let gap = (projected.0 - wx).hypot(projected.1 - wy);
+        if best.as_ref().is_none_or(|(best_gap, _)| gap < *best_gap) {
+            best = Some((gap, projected));
+        }
+    }
+    let (gap, (px, py)) = best.unwrap_or((0., (cx, cy)));
+    (Point { x_nm: px.round() as i64, y_nm: py.round() as i64 }, gap)
+}
+
+/// Clamp an angle into the arc's swept range, keeping the nearer end.
+fn clamp_to_sweep(arc: &ArcGeometry, angle: f64) -> f64 {
+    if arc.contains_angle(angle) {
+        return angle;
+    }
+    let start = arc.start_angle();
+    let end = match arc.direction() {
+        Direction::Clockwise => start + arc.sweep(),
+        Direction::Counterclockwise => start - arc.sweep(),
+    };
+    let shortest = |a: f64, b: f64| (((a - b) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs();
+    if shortest(angle, start) <= shortest(angle, end) { start } else { end }
+}
+
 /// Join one overlapping same-net item pair at a shared contact point.
 ///
 /// The contact sits at the contours' shared point. A splittable item whose own
@@ -463,7 +547,7 @@ fn join_pair(
     arcs: &BTreeMap<Uuid, &ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
-    let contact = left.contour.gap_midpoint(&right.contour);
+    let (contact, witness_gap) = junction(left, right, tracks, arcs);
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
         match item.kind {
@@ -488,9 +572,23 @@ fn join_pair(
                 if near(end) {
                     return Ok(Some(builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm })));
                 }
-                if arcs.contains_key(&id) {
-                    builder.refusal("a track is contacted midway along an arc");
-                    return Ok(None);
+                if let Some(arc_geometry) = arcs.get(&id).and_then(|_| item.contour.arc_geometry()) {
+                    // The junction sits beyond both endpoints: split at the junction's
+                    // angle when the centerlines meet, and refuse a width-only
+                    // overlap as ambiguous.
+                    if witness_gap > CENTERLINE_MEET_NM {
+                        builder.refusal("a track overlaps an arc only through its width");
+                        return Ok(None);
+                    }
+                    let (cx, cy) = arc_geometry.center();
+                    let angle = (contact.y_nm as f64 - cy).atan2(contact.x_nm as f64 - cx);
+                    let offset = match arc_geometry.direction() {
+                        Direction::Clockwise => (angle - arc_geometry.start_angle()).rem_euclid(std::f64::consts::TAU),
+                        Direction::Counterclockwise => (arc_geometry.start_angle() - angle).rem_euclid(std::f64::consts::TAU),
+                    };
+                    let node = builder.node(NodeKey::Point { layer, x: contact.x_nm, y: contact.y_nm });
+                    builder.splits.entry(item_index).or_default().push(Split { parameter: offset, node });
+                    return Ok(Some(node));
                 }
                 // Split the straight track at the contact: place the point on the
                 // segment and record it with its own node.
