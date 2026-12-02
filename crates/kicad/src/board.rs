@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 mod outline;
 mod routing;
 mod silkscreen;
-pub use silkscreen::SilkPolygon;
+pub use silkscreen::{SilkPolygon, SilkText};
 mod stackup;
 mod zones;
 pub use outline::Edge;
@@ -35,6 +35,7 @@ pub struct Board {
     pub edges: Vec<Edge>,
     pub stackup: Stackup,
     pub silk_polygons: Vec<SilkPolygon>,
+    pub silk_text: Vec<SilkText>,
     pub zones: Vec<Zone>,
     pub pour_keepouts: Vec<PourKeepout>,
     /// Includes zone records the reader could not represent.
@@ -162,6 +163,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut routes = routing::Routes::default();
     let mut edges = Vec::new();
     let mut silk_polygons = Vec::new();
+    let mut silk_text = Vec::new();
     let mut zones = Vec::new();
     let mut pour_keepouts = Vec::new();
     let mut zone_index = 0;
@@ -244,6 +246,18 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 edges.push(outline::read(&item, edges.len() + 1)?);
             }
+            Some("gr_text") => {
+                if let Some(bottom) = silkscreen::face(&item) {
+                    match silkscreen::text(&item, bottom) {
+                        Ok(text) if silk_text.len() < 512 => silk_text.push(text),
+                        Ok(_) => return Err(Error::TooLarge("the board has more than 512 silkscreen labels".into())),
+                        Err(reason) => notes.add(&format!("board silkscreen text left out: {reason}")),
+                    }
+                } else {
+                    notes.add("board text outside silkscreen left out");
+                }
+            }
+            Some("gr_text_box") => notes.add("board text box left out"),
             _ if let Some(bottom) = silkscreen::face(&item) => match item.head() {
                 Some("gr_poly") => {
                     if let Some(polygon) = silkscreen::polygon(&item, bottom) {
@@ -255,7 +269,6 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                         notes.add("board silkscreen polygon uses unsupported source geometry or style");
                     }
                 }
-                Some("gr_text" | "gr_text_box") => notes.add("board silkscreen text left out"),
                 _ => notes.add("other board silkscreen graphics left out"),
             },
             _ => {}
@@ -271,6 +284,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         edges,
         stackup: stack,
         silk_polygons,
+        silk_text,
         zones,
         pour_keepouts,
         zone_record_count: zone_index,

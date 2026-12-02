@@ -2995,13 +2995,65 @@
               "type": "object"
             },
             "maxItems": 2048,
-            "minItems": 2,
+            "minItems": 1,
             "type": "array"
           },
           "stroke_nm": {
             "maximum": 10000000,
             "minimum": 10000,
             "type": "integer"
+          },
+          "text": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "height_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "horizontal": {
+                "enum": [
+                  "start",
+                  "middle",
+                  "end"
+                ]
+              },
+              "mirrored": {
+                "type": "boolean"
+              },
+              "rotation_mdeg": {
+                "maximum": 359999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vertical": {
+                "enum": [
+                  "top",
+                  "middle",
+                  "bottom"
+                ]
+              },
+              "width_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "height_nm",
+              "width_nm",
+              "rotation_mdeg",
+              "horizontal",
+              "vertical",
+              "mirrored"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -9687,13 +9739,65 @@
               "type": "object"
             },
             "maxItems": 2048,
-            "minItems": 2,
+            "minItems": 1,
             "type": "array"
           },
           "stroke_nm": {
             "maximum": 10000000,
             "minimum": 10000,
             "type": "integer"
+          },
+          "text": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "height_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              },
+              "horizontal": {
+                "enum": [
+                  "start",
+                  "middle",
+                  "end"
+                ]
+              },
+              "mirrored": {
+                "type": "boolean"
+              },
+              "rotation_mdeg": {
+                "maximum": 359999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vertical": {
+                "enum": [
+                  "top",
+                  "middle",
+                  "bottom"
+                ]
+              },
+              "width_nm": {
+                "maximum": 10000000,
+                "minimum": 100000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "content",
+              "height_nm",
+              "width_nm",
+              "rotation_mdeg",
+              "horizontal",
+              "vertical",
+              "mirrored"
+            ],
+            "type": "object"
           }
         },
         "required": [

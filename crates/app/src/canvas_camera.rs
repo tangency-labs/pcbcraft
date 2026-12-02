@@ -333,7 +333,7 @@ impl Camera {
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-            drawing.points.into_iter().flat_map(move |point| extents(point, half))
+            drawing_extent(drawing).flat_map(move |point| extents(point, half))
         });
         let bounds = footprints
             .chain(tracks)
@@ -636,7 +636,7 @@ impl Camera {
             let bounds = project
                 .footprints()
                 .flat_map(board_extent)
-                .chain(project.drawings().into_iter().flat_map(|drawing| drawing.points))
+                .chain(project.drawings().into_iter().flat_map(drawing_extent))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
                 .chain(arcs.flatten())
@@ -902,6 +902,13 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
         }
     }
     out
+}
+
+/// Text's anchor locates the label, but the camera frames the visible glyph strokes.
+fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
+    let paths = drawing.text_paths();
+    let points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    points.into_iter().chain(paths.into_iter().flatten())
 }
 
 /// Fit/reveal includes real copper, mechanical openings and technical extents.

@@ -34,3 +34,10 @@ divider board fixture. KiCad CLI 10.0.8 saved its reference copper with
 `pcb drc --refill-zones --save-board`. The fixture exercises a copper-pour
 keepout beside routed copper, overlapping zone priorities, a thermal
 connection, a board cutout, and an authored zone hole.
+
+`board-text.kicad_pcb` was authored for PCBcraft with a rectangular outline,
+a 90° front-silkscreen label, and a mirrored back-silkscreen label. KiCad
+CLI 10.0.8 generated the reference files using
+`kicad-cli pcb export gerbers --layers F.SilkS,B.SilkS --output gerber/ board-text.kicad_pcb`.
+The verification uses those outputs to check the direction of the strokes
+relative to their anchors. PCBcraft uses its bundled stroke font.
