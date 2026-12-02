@@ -328,6 +328,64 @@ mod command {
         assert_eq!(analyzed, 2, "both routed nets must report segments");
     }
 
+    /// A board with active teardrops refuses the analysis: the copper presentation
+    /// cannot resolve them. The gate once survived an upstream merge only by manual
+    /// inspection, so it is pinned here.
+    #[test]
+    fn teardrop_boards_are_refused() {
+        use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+        let mut session = routed_net();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        // Teardrops require a closed Board Outline, which the routed fixture lacks.
+        let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+        session
+            .apply(
+                crate::ADD_DRAWING,
+                &json!({"layer":edge,"points":[
+                    {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                    {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                    "closed":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let at = crate::schematic::Point { x_nm: 0, y_nm: 10_000_000 };
+        let end = crate::schematic::Point { x_nm: 600_000, y_nm: 10_000_000 };
+        session
+            .apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+        session
+            .apply(crate::ADD_TRACKS, &json!({"layer":layer,"points":[at,end],"width_nm":100_000,"expected_revision":session.revision()}))
+            .unwrap();
+        let (via, track) = {
+            let board_view = view(&session);
+            let via = board_view.vias().iter().find(|via| via.at == at).unwrap().id;
+            let track = board_view.tracks().iter().find(|track| track.start == at).unwrap().id;
+            (via, track)
+        };
+        let record = Record {
+            id: uuid::Uuid::from_u128(0x74656172_0000_4000_8000_000000000001),
+            via,
+            track,
+            parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+        };
+        session
+            .apply(
+                EDIT_TEARDROPS,
+                &json!({"board":board,"expected_revision":session.revision(),
+                    "edits":{"add":[serde_json::to_value(record).unwrap()],"remove":[]}}),
+            )
+            .unwrap();
+        // The copper-geometry gate refuses before any target resolution.
+        let target = {
+            let project = session.project().unwrap();
+            json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":uuid::Uuid::from_u128(9)})
+        };
+        let error = session
+            .execute(TRACK_CAPACITY, &json!({"target":target,"current":{"value":"1","unit":"A"},"temperature_rise":{"value":"10","unit":"K"}}))
+            .unwrap_err();
+        assert!(error.to_string().contains("teardrops are stored but unsupported"), "error was {error}");
+    }
+
     /// A net with more rows than the shared listing budget reports totals and omitted
     /// counts instead of an oversized reply.
     #[test]

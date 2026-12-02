@@ -489,6 +489,7 @@ impl PcbApp {
             ui,
             &candidate,
             self.session.revision(),
+            self.views.active.id(),
             &mut self.views.active.camera,
             &mut self.views.active.schematic.overlap_cache,
             None,

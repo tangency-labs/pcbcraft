@@ -29,9 +29,9 @@ impl Connectivity {
         *self.net_ids.get(*island?)?
     }
 
-    /// Resolve a selected track or via without relying on a possibly duplicated display name.
+    /// Resolve routed copper without relying on a possibly duplicated display name.
     pub(super) fn copper_net(&self, id: &Uuid) -> Option<Uuid> {
-        self.island_net(self.copper.tracks.get(id).or_else(|| self.copper.vias.get(id)))
+        *self.net_ids.get(self.copper.island_for(id)?)?
     }
 
     /// Read the resolved accepted membership of an unambiguous copper object.
@@ -90,11 +90,9 @@ impl<'a> CopperFocus<'a> {
     pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
             Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
-            Some(RouteContact::Copper(id)) => connectivity
-                .nets
-                .get(id)
-                .map(|net| FocusTarget::Net(net))
-                .or_else(|| connectivity.copper.tracks.get(id).or_else(|| connectivity.copper.vias.get(id)).copied().map(FocusTarget::Island)),
+            Some(RouteContact::Copper(id)) => {
+                connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
+            }
             None => None,
         };
         Some(Self { target: route.or_else(|| net.map(FocusTarget::Membership))?, connectivity })
@@ -105,7 +103,7 @@ impl<'a> CopperFocus<'a> {
         match self.target {
             FocusTarget::Net(net) => self.connectivity.nets.get(id).is_some_and(|name| name == net),
             FocusTarget::Membership(net) => self.connectivity.copper_membership(id) == Some(net),
-            FocusTarget::Island(island) => self.connectivity.copper.tracks.get(id).or_else(|| self.connectivity.copper.vias.get(id)) == Some(&island),
+            FocusTarget::Island(island) => self.connectivity.copper.island_for(id) == Some(island),
         }
     }
 
@@ -657,11 +655,12 @@ impl PcbApp {
             }
             return;
         }
-        let (title, reset) = match &edit.address.target {
-            ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
-            ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+        let (title, reset, key) = match &edit.address.target {
+            ColorTarget::Layer(layer) => ("Layer Color", "Reset to default", format!("layer:{layer}")),
+            ColorTarget::Net(net) => ("Net Color", "Use layer color", format!("net:{net}")),
         };
-        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref());
+        let scope = format!("board_color:{}:{}:{key}", edit.source.view().0, edit.address.board.board);
+        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
         let value = match action {
             board::LayerColorAction::Cancel => {
                 if let Some(rules) = edit.return_rules {

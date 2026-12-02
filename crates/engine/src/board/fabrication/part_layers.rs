@@ -1,6 +1,6 @@
 //! Gerber X3 assembly objects, separate from the bare-board fabrication files.
 
-use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output, file_part, xy};
+use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output, Resolved, file_part, xy};
 use crate::{
     board::{
         Footprint,
@@ -23,7 +23,8 @@ const PIN_FLASH_NM: i64 = 100_000;
 const KEY_PIN_FLASH_NM: i64 = 360_000;
 
 impl BoardView<'_> {
-    /// Render Gerber X3 assembly layers from this snapshot, top first, omitting placements
+    /// Render Gerber X3 assembly layers from this snapshot, top first, measured from the board's
+    /// placement origin and named after the project, omitting placements
     /// that are board-only or whose part instance is marked do not populate. Historical placements with
     /// no current part retain their accepted reference; the baseline has no population flag.
     /// Requires a resolved origin, a copper stack, and unique references across both sides,
@@ -31,9 +32,27 @@ impl BoardView<'_> {
     /// library-to-IPC zero is known. Pinned footprints supply numbered lands and closed outlines.
     /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
+        let origin = self.placement_origin()?;
+        self.part_layers_in(origin, file_part(&self.project().name), None, false)
+    }
+
+    /// Render the assembly layers of this snapshot in one resolved export frame under one file
+    /// stem, with the behavior [`Self::gerber_part_layers`] describes. A coordinated export
+    /// passes the `.SameCoordinates` identity of its bare-board files so the package review reads
+    /// every member as registered; `None` writes a standalone render without one. With
+    /// `require_definitions`, a placed, populated component without a resolved footprint
+    /// definition refuses the whole set by reference instead of getting a main flash alone.
+    /// Returns why one file set cannot be written, such as a reused reference, and then
+    /// generates nothing.
+    pub(super) fn part_layers_in(
+        self,
+        origin: Resolved,
+        base: String,
+        same_coordinates: Option<&str>,
+        require_definitions: bool,
+    ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
-        let origin = self.placement_origin()?;
         let frame = origin.frame();
         let project = self.project();
         let mut writers = [Gerber::new(frame), Gerber::new(frame)];
@@ -59,6 +78,11 @@ impl BoardView<'_> {
                 continue;
             }
             let definition = project.board.definition_for(placement);
+            if require_definitions && definition.is_none() {
+                return Err(format!(
+                    "Component {reference} is placed without a footprint definition, so its Gerber X3 assembly layer cannot be generated."
+                ));
+            }
             let (package, manufacturer) = package_metadata(placement, part.and_then(|part| part.part.as_ref()));
             let at = frame.to_output(self.assembly_centroid(placement));
             // Ucamco rev. 2026.05 §5.6.16 defines an IPC-7351B zero, not the library zero.
@@ -89,7 +113,6 @@ impl BoardView<'_> {
                 part_outlines(writer, placement, definition, reference);
             }
         }
-        let base = file_part(&project.name);
         // Ucamco Gerber rev. 2026.05 §5.6.3 and §6.9: physical outer copper layer numbers.
         let files = writers
             .into_iter()
@@ -97,7 +120,7 @@ impl BoardView<'_> {
             .filter(|(writer, _)| !writer.body.is_empty())
             .map(|(writer, (layer, side, label))| Output {
                 name: format!("{base}-Assembly_{label}.gbr"),
-                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", None),
+                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates),
             })
             .collect();
         // Assembly layers carry no drill files and no board edge, so they have no drill tools

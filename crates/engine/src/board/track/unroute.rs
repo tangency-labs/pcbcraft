@@ -242,6 +242,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             layer: drawing.layer,
             points,
             closed: drawing.closed,
+            filled: drawing.filled,
             stroke_nm: drawing.stroke_nm,
         });
     }

@@ -158,6 +158,9 @@ const MIRROR_VERTICAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE,
 /// KiCad's keys for the next and previous grid: N for finer, Shift+N for coarser.
 const FINER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::N);
 const COARSER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::N);
+const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Plus);
+const ZOOM_IN_UNSHIFTED: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Equals);
+const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Minus);
 const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::E);
 const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 /// KiCad's key for switching the display units.
@@ -346,6 +349,8 @@ pub struct PcbApp {
     automation: ui_automation::Automation,
     clipboard_request: Option<(ViewInput, bool)>,
     library_sources: native_sources::Sources,
+    #[cfg(not(target_arch = "wasm32"))]
+    library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
     #[cfg(not(target_arch = "wasm32"))]
@@ -812,7 +817,7 @@ impl PcbApp {
     fn command_row(&self, ui: &mut Ui, id: &str, suffix: &str, shortcut: &str, icon: MenuIcon) -> bool {
         let title = command(id).map_or(id, |c| c.title);
         let label = format!("{title}{suffix}");
-        MenuItem::new(&label).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
+        MenuItem::new(&label).named(&format!("file:{id}")).icon(icon).shortcut(shortcut).enabled(self.session.available(id)).show(ui)
     }
 
     /// Show the File commands and route them through the existing project dialogs and file jobs.
@@ -826,27 +831,28 @@ impl PcbApp {
         }
         let file_ready = !self.files.busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
-        if MenuItem::new("Open…").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
+        if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
         }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
         if IN_BROWSER {
-            if MenuItem::new("Download Project…").icon(MenuIcon::Download).enabled(can_save).show(ui) {
+            if MenuItem::new("Download Project…").named("file:download").icon(MenuIcon::Download).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
         } else {
             let save_shortcut = ui.ctx().format_shortcut(&COMMAND_S);
-            if MenuItem::new("Save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save").named("file:save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
             let save_as_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
-            if MenuItem::new("Save As…").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
+            if MenuItem::new("Save As…").named("file:save_as").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
                 self.dialog = Dialog::SaveEncoding;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if MenuItem::new("Archive Project Folder…")
+                .named("file:archive_folder")
                 .icon(MenuIcon::Save)
                 .enabled(can_save && self.files.archive_source(&self.session).is_some())
                 .show(ui)
@@ -856,7 +862,7 @@ impl PcbApp {
         }
 
         menu::separator(ui);
-        if MenuItem::new("Close Project").enabled(self.can_close_document()).show(ui) {
+        if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
             self.message = self.request_close_document(ui.ctx()).err();
         }
         if self.command_row(ui, "project.rename", "…", "", MenuIcon::Rename) {
@@ -873,15 +879,15 @@ impl PcbApp {
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.
         menu::separator(ui);
         let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
-        if MenuItem::new("Preferences…").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
+        if MenuItem::new("Preferences…").named("file:preferences").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
             self.open_preferences();
         }
-        if MenuItem::new("Keyboard Shortcuts…").icon(MenuIcon::Keyboard).show(ui) {
+        if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
         }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
-            if MenuItem::new("Quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
+            if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
             }
         }
@@ -1411,16 +1417,26 @@ impl PcbApp {
             self.message = Some(error);
         }
         workspace::ribbon_separator(ui);
-        let navigate = [RibbonTool {
-            icon: ToolIcon::Fit,
-            label: "Fit",
-            description: if schematic { "Fit schematic" } else { "Fit board" },
-            shortcut: "",
-            enabled: has_project,
-            active: false,
-            menu_check: None,
-        }];
-        let mut navigate = navigate.to_vec();
+        // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
+        let active = &self.views.active;
+        let canvas = has_project && !active.auxiliary();
+        let selected = canvas
+            && if schematic {
+                !active.schematic.selection.is_empty() || active.schematic.selected_hierarchy.is_some()
+            } else {
+                board_clipboard::any_selected(&active.board)
+            };
+        let tool =
+            |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
+        let mut navigate = vec![
+            tool(ToolIcon::Fit, "Fit", if schematic { "Fit schematic" } else { "Fit board" }, "", has_project),
+            tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected),
+        ];
+        // The zoom steps live in the group's menu, so the ribbon keeps its width in narrow windows.
+        let steps = [
+            tool(ToolIcon::ZoomIn, "Zoom in", "Zoom in", if schematic { "+" } else { "" }, canvas),
+            tool(ToolIcon::ZoomOut, "Zoom out", "Zoom out", if schematic { "-" } else { "" }, canvas),
+        ];
         if !schematic {
             navigate.push(RibbonTool {
                 icon: ToolIcon::FlipView,
@@ -1432,12 +1448,15 @@ impl PcbApp {
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             });
         }
-        match workspace::ribbon_group(ui, "Navigate", &navigate) {
+        let shown = navigate.len();
+        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &steps) {
             Some(0) => self.fit_view(self.views.active.id()),
-            Some(1) => {
+            Some(1) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
+            Some(2) if !schematic => {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
             }
+            Some(step) if step >= shown => self.views.active.camera.zoom_step(if step == shown { 1 } else { -1 }),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -1936,6 +1955,7 @@ impl PcbApp {
                             ui,
                             project,
                             self.session.revision(),
+                            self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
                             self.views.active.schematic.tool.clone(),
@@ -2244,6 +2264,7 @@ impl PcbApp {
             ToolAction::SelectAll => self.select_all_schematic(),
             ToolAction::UnselectAll => self.select(Selection::default()),
             ToolAction::Fit => self.views.active.camera.request_fit(),
+            ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(ctx, self.views.active.id()).err(),
             ToolAction::Grid(spacing) => self.set_view_grid(self.views.active.id(), spacing),
             ToolAction::Repeat(repeat) => self.parts.set_repeat(repeat),
             ToolAction::FlipWire => {
@@ -2380,6 +2401,15 @@ impl PcbApp {
             return;
         }
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        // + and - step the sheet zoom; on a board they already change the active layer, as in
+        // KiCad. = is the unshifted + key on many keyboards.
+        let sheet = self.views.active.workspace == Workspace::Schematic && !self.views.active.auxiliary();
+        if !self.home && !assistant_keys && sheet && !egui::Popup::is_any_open(ctx) {
+            let steps = i32::from(pressed(&ZOOM_IN) || pressed(&ZOOM_IN_UNSHIFTED)) - i32::from(pressed(&ZOOM_OUT));
+            if steps != 0 {
+                self.views.active.camera.zoom_step(steps);
+            }
+        }
         if self.home {
             if !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.home = false;
@@ -2726,13 +2756,13 @@ impl PcbApp {
                 let mut cancel = false;
                 let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
                     ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::button(ui, "Project file or archive…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
                             selected = Some(false);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
                             selected = Some(true);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
                     });
                 });
                 if let Some(folder) = selected {
@@ -2747,13 +2777,13 @@ impl PcbApp {
                 let title = if IN_BROWSER { "Download Project" } else { "Save Project As" };
                 let closing = shell::dialog(ctx, "save_encoding", title, |ui| {
                     ui.vertical(|ui| {
-                        if !IN_BROWSER && pcbcraft_chrome::controls::button(ui, "Project folder…").clicked() {
+                        if !IN_BROWSER && pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:save_as:folder").clicked() {
                             selected = Some(SaveFormat::Folder);
                         }
-                        if pcbcraft_chrome::controls::button(ui, "Packed project (.pc)…").clicked() {
+                        if pcbcraft_chrome::controls::named_button(ui, true, "Packed project (.pc)…", "file:save_as:archive").clicked() {
                             selected = Some(SaveFormat::Archive);
                         }
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:save_as:cancel").clicked();
                     });
                 });
                 if let Some(encoding) = selected {
@@ -2770,10 +2800,16 @@ impl PcbApp {
                     let closing = shell::dialog(ctx, "archive_folder", "Archive Project Folder", |ui| {
                         ui.label("Save the current edits to a compressed .pc and switch to that archive.");
                         ui.label(source.display().to_string());
-                        pcbcraft_chrome::controls::checkbox(ui, &mut trash_source, "Move original folder to Trash");
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut trash_source,
+                            "Move original folder to Trash",
+                            "file:archive_folder:trash",
+                        );
                         ui.horizontal(|ui| {
-                            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
-                            archive = pcbcraft_chrome::controls::button(ui, "Choose archive location…").clicked();
+                            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:archive_folder:cancel").clicked();
+                            archive =
+                                pcbcraft_chrome::controls::named_button(ui, true, "Choose archive location…", "file:archive_folder:choose").clicked();
                         });
                     });
                     if archive {
@@ -3038,6 +3074,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
@@ -3300,6 +3337,8 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     };
     let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
     list.push(("View", "Zoom", zoom_keys));
+    list.push(("Schematic", "Zoom in", "+".to_owned()));
+    list.push(("Schematic", "Zoom out", "-".to_owned()));
     if !pan_keys.is_empty() {
         list.push(("View", "Pan", pan_keys.join(" or ")));
     }

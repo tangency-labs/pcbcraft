@@ -16,7 +16,9 @@ fn fixture() -> (PcbApp, tempfile::TempDir) {
         serde_json::from_slice(include_bytes!("../../../../../libraries/basic-components/footprints/header-1x02-254.json")).unwrap();
     for mut item in [symbol, Item::edit_footprint(&footprint).unwrap()] {
         item.library = "workshop".into();
-        let prepared = engine::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        // Keep the bundled revision as this workshop's published history (connector r4, header r3).
+        let latest = item.revision - 1;
+        let prepared = engine::prepare(Arc::new(item), &manifest, latest, None, true).unwrap();
         pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
     }
     let mut app = PcbApp::default();
@@ -158,6 +160,11 @@ fn publish_to_different_library_and_new_item_in_same_library_are_explicit_copies
         assert_eq!(copied.library, "team");
         assert_ne!(copied.id, item_id);
         assert!(!session.dirty());
+        // #618: the confirmation names the item, and the file is named after it, starting at r1.
+        assert_eq!(app.library_editors.notice.as_deref(), Some(format!("Saved {} to the library.", copied.name).as_str()));
+        let directory = if kind == 1 { "symbols" } else { "footprints" };
+        let file = format!("{}-r1.json", pcbcraft_engine::library::file_names::slug(&copied.name));
+        assert!(destination.join(directory).join(&file).is_file(), "{file} missing in {directory}");
         let original = app.session.libraries().source_items("workshop-source").iter().find(|item| item.key.id == item_id).unwrap();
         assert_eq!(original.inspect(), before);
         assert_eq!(original.key.revision, original_revision);

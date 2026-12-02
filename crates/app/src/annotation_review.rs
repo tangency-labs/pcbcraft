@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use crate::{Dialog, PcbApp, ViewId, editor_view::DocumentTarget};
-use pcbcraft_chrome::{controls, pcb_update as form, settings, shell};
+use pcbcraft_chrome::{controls, pcb_update as form, properties, shell};
 use pcbcraft_engine::{CommandError, Project, SessionScope, SheetTarget, annotation};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -129,17 +129,17 @@ impl PcbApp {
             }
             ui.strong("Scope");
             let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
-            let mut options = vec![(false, "Entire project")];
+            let mut options = vec![(false, "project", "Entire project")];
             if let Some(label) = &sheet_label {
-                options.push((true, label.as_str()));
+                options.push((true, "sheet", label.as_str()));
             }
-            settings::segmented(ui, &mut sheet_scope, &options);
+            properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
             let space = pcbcraft_chrome::Tokens::get().space_8;
             ui.add_space(space);
             // One status row above the report, always present, so a changed state never
             // moves the report or pushes the reason out of the bounded body.
             ui.horizontal(|ui| {
-                again = controls::button(ui, "Preview again").clicked();
+                again = controls::named_button(ui, true, "Preview again", "annotation_review:preview_again").clicked();
                 match (&edit.error, &edit.review) {
                     (Some(error), _) => {
                         ui.label(shell::error(error));
@@ -153,7 +153,7 @@ impl PcbApp {
             ui.add_space(space);
             if let Some(review) = &edit.review {
                 let messages: Vec<_> = review.report.iter().collect();
-                if form::report(ui, &messages, &mut edit.filters, false, true).copy {
+                if form::report(ui, &messages, &mut edit.filters, false, true, "annotation_review:report").copy {
                     ui.ctx().copy_text(review.report.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n"));
                 }
             }

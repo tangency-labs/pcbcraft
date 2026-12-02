@@ -102,6 +102,11 @@ impl PcbApp {
         let current = view.accepts(edit.source, &self.session);
         let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
+        let view = edit.source.view().0;
+        let handle = match &edit.fields {
+            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", edit.footprint),
+            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", edit.footprint, pad.number),
+        };
         let mut apply = false;
         let mut cancel = false;
         let closing = shell::form_dialog_width(
@@ -117,11 +122,11 @@ impl PcbApp {
                     Fields::Footprint { pose, .. } => {
                         if roomy {
                             ui.columns(2, |columns| {
-                                columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
+                                columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
                                 footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
                             });
                         } else {
-                            ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
+                            ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
                             footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
                         }
                     }
@@ -131,11 +136,13 @@ impl PcbApp {
                         let fields = |ui: &mut Ui, pad: &mut RectPad| {
                             ui.add_enabled_ui(can_edit, |ui| {
                                 let id = ui.make_persistent_id("pad_form");
-                                if ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner.clicked() {
+                                let reset = ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner;
+                                pcbcraft_chrome::automation::publish(ui, &reset, format!("{handle}:reset"));
+                                if reset.clicked() {
                                     *pad = (**default).clone();
                                 }
-                                pad_properties::default_fields(ui, id, pad, unit);
-                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers))
+                                pad_properties::default_fields(ui, id, pad, unit, &handle);
+                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(&handle))
                             })
                             .inner
                         };
@@ -160,8 +167,12 @@ impl PcbApp {
                     ui.label(shell::dim("Footprint is locked."));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    apply = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true)).clicked();
-                    cancel = ui.add(controls::action("Cancel", false)).clicked();
+                    let apply_button = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true));
+                    let cancel_button = ui.add(controls::action("Cancel", false));
+                    pcbcraft_chrome::automation::publish(ui, &apply_button, format!("{handle}:apply"));
+                    pcbcraft_chrome::automation::publish(ui, &cancel_button, format!("{handle}:cancel"));
+                    apply = apply_button.clicked();
+                    cancel = cancel_button.clicked();
                 });
             },
         );
@@ -180,14 +191,17 @@ impl PcbApp {
 }
 
 /// Update only the staged footprint pose until the modal publishes it.
-fn pose_fields(ui: &mut Ui, pose: &mut Pose, unit: Unit) {
+fn pose_fields(ui: &mut Ui, pose: &mut Pose, unit: Unit, handle: &str) {
     let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
-    pad_properties::length_in_range(ui, "X", &mut pose.position.x_nm, unit, -limit..=limit);
-    pad_properties::length_in_range(ui, "Y", &mut pose.position.y_nm, unit, -limit..=limit);
+    let x = pad_properties::length_in_range(ui, "X", &mut pose.position.x_nm, unit, -limit..=limit);
+    let y = pad_properties::length_in_range(ui, "Y", &mut pose.position.y_nm, unit, -limit..=limit);
+    pcbcraft_chrome::automation::publish(ui, &x, format!("{handle}:x"));
+    pcbcraft_chrome::automation::publish(ui, &y, format!("{handle}:y"));
     let rotation = properties::field(ui, "Rotation", |ui| ui.add(egui::DragValue::new(&mut pose.rotation).range(0..=359).suffix("°")));
     rotation.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, "Footprint rotation"));
     let mut side = if pose.bottom { "bottom" } else { "top" }.to_owned();
-    properties::choice(ui, "Side", "side", &mut side, &[("top", "Top".into()), ("bottom", "Bottom".into())]);
+    pcbcraft_chrome::automation::publish(ui, &rotation, format!("{handle}:rotation"));
+    properties::named_choice(ui, "Side", "side", &mut side, &[("top", "Top".into()), ("bottom", "Bottom".into())], &format!("{handle}:side"));
     pose.bottom = side == "bottom";
 }
 

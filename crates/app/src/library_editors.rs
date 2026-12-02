@@ -8,6 +8,7 @@ mod export_tests;
 mod form;
 mod io;
 pub(super) mod pin_table;
+mod pin_type_labels;
 pub(super) mod publishing;
 pub(super) mod remap;
 #[cfg(test)]
@@ -48,12 +49,15 @@ pub(super) struct Editors {
     /// Set when a completed save, export, open or publication writes a new notice that is not a failed open.
     notice_written: bool,
 }
+/// Generated reference strokes in footprint coordinates, shared between frames.
+type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
 #[derive(Debug)]
 struct Document {
     session: Session,
     publish_source: Option<String>,
-    /// The library reference preview is derived once per authoring revision.
-    reference_preview: Option<(u64, std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>)>,
+    /// The library reference preview is derived once per authoring revision: the unclipped
+    /// strokes and whether the default pad clearance trims them (#613).
+    reference_preview: Option<(u64, ReferencePaths, bool)>,
     bound_view: Option<crate::ViewId>,
     presentations: BTreeMap<crate::ViewId, views::Presentation>,
     selected: Option<u64>,
@@ -66,6 +70,8 @@ struct Document {
     courtyard_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
+    /// Symbol pins show their electrical-type labels on the canvas.
+    show_pin_types: bool,
     selected_vertex: Option<usize>,
     draft: Option<form::Draft>,
     /// Validated pin-table plan and source state staged in memory by the preview dialog for symbol
@@ -120,6 +126,12 @@ impl Editors {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn document_revision(&self, id: u64) -> Option<u64> {
         self.parts.get(&id).map(|doc| doc.session.revision()).or_else(|| self.documents.get(&id).map(|doc| doc.session.revision()))
+    }
+
+    /// Whether a definition document shows pin-type labels, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn shows_pin_types(&self, id: u64) -> Option<bool> {
+        self.documents.get(&id).map(|doc| doc.show_pin_types)
     }
     #[cfg(not(target_arch = "wasm32"))]
     /// Retain a host-confirmed destination suggestion on the owning part document.
@@ -318,6 +330,7 @@ impl Editors {
                 courtyard_requested: false,
                 details_requested: false,
                 show_courtyard: true,
+                show_pin_types: true,
                 selected_vertex: None,
                 draft: None,
                 staged_pin_table: None,
@@ -523,8 +536,12 @@ impl Document {
     }
     /// A form retains invalid input and its original revision until Apply or Reset.
     fn properties(&mut self, ui: &mut Ui, expanded: bool) {
+        use pcbcraft_chrome::{automation, controls};
+
         properties::inspector_body(ui);
         let item = self.session.snapshot();
+        let view = self.bound_view.map_or(0, |view| view.0);
+        let root = format!("definition_properties:{view}");
         if item.kind == Kind::Symbol {
             let mut action = None;
             ui.horizontal(|ui| {
@@ -533,15 +550,18 @@ impl Document {
                     .selected_text(&item.unit)
                     .show_ui(ui, |ui| {
                         for unit in std::iter::once(&item.unit).chain(item.other_units.keys()) {
-                            if ui.selectable_label(unit == &item.unit, unit).clicked() && unit != &item.unit {
+                            let response = ui.selectable_label(unit == &item.unit, unit);
+                            automation::publish(ui, &response, format!("{root}:unit:{unit}"));
+                            if response.clicked() && unit != &item.unit {
                                 action = Some(Action::SelectUnit { unit: unit.clone() });
                             }
                         }
                     })
                     .response;
                 pcbcraft_chrome::shell::keep_dropdown_above(ui, &unit);
+                automation::publish(ui, &unit, format!("{root}:unit"));
                 unit.labelled_by(label.id);
-                if pcbcraft_chrome::controls::enabled_button(ui, item.other_units.len() < 31, "Add unit")
+                if controls::named_button(ui, item.other_units.len() < 31, "Add unit", format!("{root}:add_unit"))
                     .on_hover_text("Add schematic unit")
                     .clicked()
                 {
@@ -578,22 +598,26 @@ impl Document {
             }
         }
         let snapshot = self.session.snapshot();
+        let reference_clipped = self.selected.is_none() && self.reference_preview(&snapshot).is_some_and(|(_, trimmed)| trimmed);
+        let object = self.selected.map_or_else(|| "definition".to_owned(), |id| id.to_string());
+        let scope = format!("{root}:{}:{object}", snapshot.unit);
         let draft = self.draft.get_or_insert_with(|| form::Draft::new(&snapshot, self.selected, self.session.revision()));
         properties::identity(ui, &form::title(draft), &snapshot.name);
         if let Some(error) = &self.error {
             ui.label(shell::error(error));
         }
-        draft.show(ui, expanded);
+        draft.show(ui, expanded, reference_clipped, &scope);
         let dirty = draft.dirty();
         if expanded
             && self.selected.is_none()
             && let Some(source) = &snapshot.original_source
         {
-            ui.collapsing("Original source", |ui| {
+            let section = ui.collapsing("Original source", |ui| {
                 ui.label(&source.kind);
                 ui.add(egui::Label::new(&source.reference).wrap());
                 ui.add(egui::Label::new(&source.locator).wrap());
             });
+            automation::publish(ui, &section.header_response, format!("{scope}:original_source"));
         }
         if item.kind == Kind::Footprint && self.selected.is_none() {
             ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
@@ -602,8 +626,8 @@ impl Document {
         }
         let (mut apply, mut reset) = (false, false);
         ui.horizontal(|ui| {
-            apply = pcbcraft_chrome::controls::enabled_button(ui, dirty, "Apply").clicked();
-            reset = pcbcraft_chrome::controls::button(ui, "Reset").clicked();
+            apply = controls::named_button(ui, dirty, "Apply", format!("{scope}:apply")).clicked();
+            reset = controls::named_button(ui, true, "Reset", format!("{scope}:reset")).clicked();
         });
         if apply {
             if let Some((revision, action_result)) = self.draft.as_ref().map(|d| (d.revision, d.action())) {
@@ -625,11 +649,12 @@ impl Document {
     /// Match project Browser row metrics, selection and disclosure behavior. Primitive identities
     /// stay stable while their electrical numbers change; folding never changes the definition.
     fn browser(&mut self, ui: &mut Ui) {
-        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, tree_row};
+        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, named_tree_row};
         let item = self.session.snapshot();
+        let scope = format!("definition_browser:{}:{}", self.bound_view.map_or(0, |view| view.0), item.unit);
         let fold_id = ui.make_persistent_id("definition_browser");
         let open = ui.ctx().data(|data| data.get_temp::<bool>(fold_id).unwrap_or(true));
-        let root = tree_row(
+        let root = named_tree_row(
             ui,
             fold_id,
             &TreeRow {
@@ -641,6 +666,7 @@ impl Document {
                 tip: "",
                 selected: self.selection.is_empty(),
             },
+            scope.clone(),
         );
         if root.fold {
             ui.ctx().data_mut(|data| data.insert_temp(fold_id, !open));
@@ -662,7 +688,9 @@ impl Document {
                 tip: "",
                 selected: self.selection.contains(&object_id),
             };
-            if tree_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row).clicked {
+            let response =
+                named_tree_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row, format!("{scope}:object:{object_id}"));
+            if response.clicked {
                 let mut selection = if ui.input(|i| i.modifiers.shift || i.modifiers.command) { self.selection.clone() } else { Default::default() };
                 if !selection.insert(object_id) {
                     selection.remove(&object_id);
@@ -679,14 +707,19 @@ impl Document {
         navigation: Navigation,
         grid: (u8, pcbcraft_chrome::grid::Style),
         active: bool,
+        properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
             authoring::Region::Browser => self.browser(ui),
             authoring::Region::Properties => {
-                self.properties(ui, false);
-                expanded = pcbcraft_chrome::controls::button(ui, "More properties…").clicked();
+                let mut draw = |ui: &mut Ui| {
+                    self.properties(ui, false);
+                    let view = self.bound_view.map_or(0, |view| view.0);
+                    pcbcraft_chrome::controls::named_button(ui, true, "More properties…", format!("definition_properties:{view}:more")).clicked()
+                };
+                expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
             authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active),
         });
@@ -809,10 +842,15 @@ impl PcbApp {
             },
             |ui| {
                 menu::file(ui, |ui| {
-                    if pcbcraft_chrome::MenuItem::new("Open Library Item…").enabled(!self.library_editors.busy()).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Open Library Item…")
+                        .named("definition_file:open")
+                        .enabled(!self.library_editors.busy())
+                        .show(ui)
+                    {
                         intents.borrow_mut().push(Intent::Open);
                     }
                     if pcbcraft_chrome::MenuItem::new(if IN_BROWSER { "Download Library Item…" } else { "Save Library Copy…" })
+                        .named("definition_file:save_copy")
                         .enabled(can_save)
                         .show_response(ui)
                         .on_hover_text("Save an unfinished draft file; this does not publish it to the catalog.")
@@ -820,29 +858,29 @@ impl PcbApp {
                     {
                         intents.borrow_mut().push(Intent::Save(false));
                     }
-                    if pcbcraft_chrome::MenuItem::new("Export Native Definition…").enabled(can_save).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Export Native Definition…").named("definition_file:export").enabled(can_save).show(ui) {
                         intents.borrow_mut().push(Intent::Save(true));
                     }
-                    if pcbcraft_chrome::MenuItem::new("Close Library Item").show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Close Library Item").named("definition_file:close").show(ui) {
                         intents.borrow_mut().push(Intent::Close);
                     }
-                    if !IN_BROWSER && pcbcraft_chrome::MenuItem::new("Quit").show(ui) {
+                    if !IN_BROWSER && pcbcraft_chrome::MenuItem::new("Quit").named("definition_file:quit").show(ui) {
                         intents.borrow_mut().push(Intent::Quit);
                     }
                 });
                 menu::library(ui, |ui| {
                     if self.library_editors.active_kind() == Some(Kind::Symbol) {
-                        if pcbcraft_chrome::MenuItem::new("Preview pin table…").enabled(can_save).show(ui) {
+                        if pcbcraft_chrome::MenuItem::new("Preview pin table…").named("definition_library:pin_table").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::PinTable);
                         }
-                        if pcbcraft_chrome::MenuItem::new("Remap pins…").enabled(can_save).show(ui) {
+                        if pcbcraft_chrome::MenuItem::new("Remap pins…").named("definition_library:remap").enabled(can_save).show(ui) {
                             intents.borrow_mut().push(Intent::Remap);
                         }
                     }
-                    if pcbcraft_chrome::MenuItem::new("Publish…").enabled(can_save && !IN_BROWSER).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
                         intents.borrow_mut().push(Intent::Publish);
                     }
-                    if pcbcraft_chrome::MenuItem::new("Edit copy").enabled(can_save).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new("Edit copy").named("definition_library:edit_copy").enabled(can_save).show(ui) {
                         intents.borrow_mut().push(Intent::Copy);
                     }
                 });
@@ -861,13 +899,17 @@ impl PcbApp {
             },
             |ui| {
                 if tabs.len() > 1 {
-                    pcbcraft_chrome::controls::Choice::from_id_salt("library_documents").selected_text("Documents").show_ui(ui, |ui| {
-                        for (id, name) in &tabs {
-                            if ui.selectable_label(active == Some(*id), name).clicked() {
-                                intents.borrow_mut().push(Intent::Focus(*id));
+                    let response =
+                        pcbcraft_chrome::controls::Choice::from_id_salt("library_documents").selected_text("Documents").show_ui(ui, |ui| {
+                            for (id, name) in &tabs {
+                                let response = ui.selectable_label(active == Some(*id), name);
+                                pcbcraft_chrome::automation::publish(ui, &response, format!("definition_file:documents:{id}"));
+                                if response.clicked() {
+                                    intents.borrow_mut().push(Intent::Focus(*id));
+                                }
                             }
-                        }
-                    });
+                        });
+                    pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
             },
             |ui, width| picked = crate::utilities(ui, width, assistant),
@@ -982,7 +1024,9 @@ impl PcbApp {
         }
     }
     /// Authoring uses the shared workspace picker and ribbon while keeping drawing state,
-    /// file operations and contextual panels owned by the active definition document.
+    /// file operations and contextual panels owned by the active definition document. A changed
+    /// display toggle (Pin types, Courtyard layer) repaints every editor window, since another
+    /// window may show the same document.
     fn library_ribbon(&mut self, ui: &mut Ui, can_save: bool) -> Option<pcbcraft_chrome::workspace::RibbonBackground> {
         use pcbcraft_chrome::workspace::{self, RibbonTool, ToolIcon};
         let entries = self.workspace_entries();
@@ -1015,6 +1059,8 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        // Other windows may show this document; they repaint when a display toggle changes.
+        let display_before = (doc.show_pin_types, doc.show_courtyard);
         let response = workspace::ribbon(
             ui,
             title,
@@ -1053,11 +1099,15 @@ impl PcbApp {
             },
         );
         doc.ribbon_tab = tab;
+        if (doc.show_pin_types, doc.show_courtyard) != display_before {
+            self.repaint_editors(ui.ctx());
+        }
         if let Some(index) = layout_action {
             match index {
                 0 => self.split_editors(ui.ctx(), !split),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One library editor view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
         if let Some(pick) = response.workspace {
@@ -1138,7 +1188,7 @@ impl PcbApp {
         let mut close = false;
         let dismissed = shell::scrolling_dialog_width(ctx, &format!("library_details_{id}"), "Library Properties", 760.0, |ui| {
             doc.properties(ui, true);
-            close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+            close = pcbcraft_chrome::controls::named_button(ui, true, "Close", format!("definition_properties:{}:close", view.0)).clicked();
         });
         if doc.session.revision() != revision {
             self.message = None;

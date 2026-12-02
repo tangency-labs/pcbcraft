@@ -121,10 +121,13 @@ impl Overlay<'_> {
         self.advance()?;
         item.contour = contour;
         item.layers = layers;
-        item.at = Point {
-            x_nm: item.contour.core.iter().map(|p| p.x_nm).sum::<i64>() / 4,
-            y_nm: item.contour.core.iter().map(|p| p.y_nm).sum::<i64>() / 4,
-        };
+        item.at = item.contour.arc_geometry().map_or_else(
+            || Point {
+                x_nm: item.contour.core.iter().map(|p| p.x_nm).sum::<i64>() / 4,
+                y_nm: item.contour.core.iter().map(|p| p.y_nm).sum::<i64>() / 4,
+            },
+            |arc| arc.midpoint(),
+        );
         self.changed.insert(source, Some(item));
         Ok(())
     }
@@ -145,7 +148,7 @@ impl Overlay<'_> {
         };
         self.room(false)?;
         self.advance()?;
-        let at = contour.core[0];
+        let at = contour.arc_geometry().map_or(contour.core[0], |arc| arc.midpoint());
         self.added.insert(
             id,
             Object { name: id.to_string(), kind: ObjectKind::Other, contour, layers, intended_nets: nets, at, island, net: None, mechanical: false },
@@ -220,8 +223,9 @@ impl Overlay<'_> {
         let decisions = gaps
             .into_iter()
             .map(|(id, item, gap)| {
-                let d =
-                    decision(None, 0, gap, &connected, &item.intended_nets, false, self.query.membership_clearance(&connected, &item.intended_nets));
+                let required = self.query.membership_clearance(&connected, &item.intended_nets);
+                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
+                let d = decision(None, 0, gap, &connected, &item.intended_nets, false, required);
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };
                 OverlayDecision {
                     obstacle: id,

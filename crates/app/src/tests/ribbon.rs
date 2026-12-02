@@ -23,11 +23,8 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             h.run();
             let button = h.get_by_label(fit).rect();
             assert_eq!(button.size(), expected);
-            let center = if workspace == Workspace::Board {
-                (button.center().x + h.get_by_label("View the board from below").rect().center().x) / 2.0
-            } else {
-                button.center().x
-            };
+            let last = if workspace == Workspace::Board { "View the board from below" } else { "Zoom to selection" };
+            let center = (button.center().x + h.get_by_label(last).rect().center().x) / 2.0;
             assert!((center - h.get_by_label("Navigate menu").rect().center().x).abs() <= 1.0);
         }
     }

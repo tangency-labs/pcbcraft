@@ -83,6 +83,19 @@ status LEDs and a routed board; a transistor flasher is available as a second
 demo. Both have shareable archives.
 
 <details>
+<summary><strong>Install on Arch Linux</strong></summary>
+
+From a checkout, `make pkg` builds and installs a local package with `pcbcraft` and
+`pcbcraft-cli` (it runs `makepkg -si`). Test builds are versioned
+`<version>+g<commit>` (`.dirty` when tracked files have uncommitted edits), so
+`pacman -Q pcbcraft` shows which commit is installed. Build output goes to
+`~/.cache/pcbcraft-target` (set `PCBCRAFT_TARGET_DIR` to change it), not the source tree.
+`make install PREFIX=/usr/local` copies the binaries without a package. Its build
+directory can be set with `PCBCRAFT_TARGET_DIR` or `CARGO_TARGET_DIR`.
+
+</details>
+
+<details>
 <summary><strong>Run the browser app locally</strong></summary>
 
 Install the WebAssembly target and [Trunk](https://trunkrs.dev), then serve the app:
