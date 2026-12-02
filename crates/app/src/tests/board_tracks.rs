@@ -5036,9 +5036,10 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
             {
                 return false;
             }
+            let (triangles, _) = mesh.indices.as_chunks::<3>();
             let covers = |point| {
-                mesh.indices.chunks_exact(3).any(|triangle| {
-                    let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| mesh.vertices[i as usize].pos);
+                triangles.iter().any(|triangle| {
+                    let [a, b, c] = triangle.map(|i| mesh.vertices[i as usize].pos);
                     let side = |p: egui::Pos2, q: egui::Pos2| {
                         let edge = q - p;
                         let offset: egui::Vec2 = point - p;

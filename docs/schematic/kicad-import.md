@@ -88,9 +88,39 @@ supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
 2 nm long. Successful repairs and unsupported contours appear in the import
-report. Board-level text, other
-non-outline board graphics, and copper zones are deferred. The report also
-covers omitted via treatments and circular-track locks where present.
+report. Board-level text and other non-outline board graphics are deferred.
+The report also covers omitted via treatments and circular-track locks.
+
+Supported copper zone outlines become editable native zones on their declared
+copper layers. KiCad zones spanning multiple layers become one outline per
+layer, sharing a net resolved through verified schematic pad membership.
+The importer preserves priority, clearance, thermal gap and spoke width, pad
+connection style and unconditional removal of disconnected islands where
+specified. The report names skipped zone records, including unsupported
+keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
+and isolated-island area thresholds.
+
+Enclosed outline holes stay attached to their zone and remain free of that
+zone's copper after reopen and refill.
+
+Copper-pour keepouts preserve their polygons and copper layers, and refill
+leaves those areas clear. When the same rule area also restricts tracks,
+vias, pads, or footprints, the import report names the additional
+restrictions it could not preserve. Inspect imported rule areas through the
+board's `pour_keepouts` field in `project.inspect`.
+
+The import carries authored intent. Cached KiCad fill, minimum fill thickness
+and outline smoothing are reported when omitted. When every imported zone layer
+has a usable cached polygon and the board fits the verification limits, the
+importer recalculates a temporary native pour with PCBcraft's own
+[fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and
+circular tracks, along with the resulting physical copper connections. It names
+zones when the comparison is unavailable or differs. The importer
+reports whether it collapsed contour edges up to 10 nm long to make the
+reference usable by the geometry kernel. A match
+covers contacts and connections for this snapshot and the geometry actually
+compared. Clearance and manufacturing checks are separate. The source polygons
+and temporary native pour are both discarded.
 
 An open editor doesn't offer the import: live MCP and the in-app Assistant
 leave it out of their command lists and refuse it. In an editor the import

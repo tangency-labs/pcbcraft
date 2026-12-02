@@ -142,15 +142,10 @@ impl Pours {
             let refuse =
                 |reason: String| format!("Cannot write the {} to Gerber: {reason} No fabrication files were generated.", name(zone.net, zone.layer));
             for island in &zone.islands {
-                for cut_out in &cut_outs {
-                    if !island.region.boolean(cut_out, Operation::Intersection).map_err(|error| refuse(error.to_string()))?.is_empty() {
-                        return Err(refuse(
-                            "its fill reaches a board cut-out or comes closer to it than the \
-                             edge clearance. The profile and DRC treat the cut-out as a hole, but the fill treats every closed outline drawing \
-                             as board and pours across it. Keep the zone outline at least the edge clearance away from the cut-out."
-                                .into(),
-                        ));
-                    }
+                if !cut_outs.is_empty()
+                    && !island.region.boolean(&cut_outs, Operation::Intersection).map_err(|error| refuse(error.to_string()))?.is_empty()
+                {
+                    return Err(refuse("its fill reaches a board cut-out or comes closer to it than the edge clearance.".into()));
                 }
                 let boundaries = island.region.boundaries().map_err(|error| refuse(error.to_string()))?;
                 let contours =
@@ -169,53 +164,13 @@ impl Pours {
     }
 }
 
-/// The board cut-outs, grown by the edge clearance. Match DRC by treating closed drawings
-/// whose boundaries meet as one component, then nesting the components by even-odd parity.
-/// The fill unites every closed drawing and can pour across cut-outs, so refuse any island
-/// that reaches one.
-fn cut_outs(view: BoardView<'_>) -> Result<Vec<Regions>, String> {
-    let outline = view.outline_edges();
-    let components = outline.closed_components();
-    if components.len() < 2 {
-        return Ok(Vec::new());
+/// Grow the voids of the shared board material by the effective edge clearance.
+fn cut_outs(view: BoardView<'_>) -> Result<Regions, String> {
+    let (_, voids) = view.outline_edges().closed_material()?;
+    if voids.is_empty() {
+        return Ok(voids);
     }
-    let component_regions = components
-        .into_iter()
-        .map(|component| {
-            let regions = component
-                .into_iter()
-                .map(|polygon| Regions::polygon(&polygon.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()))
-                .collect::<Result<Vec<_>, _>>()?;
-            Regions::union_all(&regions)
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    let mut nested = Vec::with_capacity(component_regions.len());
-    for (index, polygon) in component_regions.iter().enumerate() {
-        let mut depth = 0;
-        for (other, around) in component_regions.iter().enumerate() {
-            if other != index && polygon.boolean(around, Operation::Difference).map_err(|error| error.to_string())?.is_empty() {
-                depth += 1;
-            }
-        }
-        nested.push((depth, polygon));
-    }
-    if nested.iter().all(|(depth, _)| depth % 2 == 0) {
-        return Ok(Vec::new());
-    }
-    // Shallowest first, so each drawing adds board or removes it inside the ones around it.
-    nested.sort_by_key(|(depth, _)| *depth);
-    let mut board = Regions::union_all(&[]).map_err(|error| error.to_string())?;
-    for (depth, polygon) in &nested {
-        let operation = if depth % 2 == 0 { Operation::Union } else { Operation::Difference };
-        board = board.boolean(polygon, operation).map_err(|error| error.to_string())?;
-    }
-    let holes = Regions::union_all(&component_regions)
-        .map_err(|error| error.to_string())?
-        .boolean(&board, Operation::Difference)
-        .map_err(|error| error.to_string())?;
-    let edge = view.effective_rules().values.edge_clearance_nm;
-    Ok(vec![holes.offset(edge).map_err(|error| error.to_string())?])
+    voids.offset(view.effective_rules().values.edge_clearance_nm).map_err(|error| error.to_string())
 }
 
 /// Round half up, so equal fractions round alike everywhere in the output frame.

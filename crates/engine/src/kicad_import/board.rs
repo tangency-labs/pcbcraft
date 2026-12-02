@@ -24,6 +24,7 @@ mod outline;
 mod routing;
 mod silkscreen;
 mod stackup;
+mod zones;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
@@ -205,10 +206,20 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     outline::import(&mut project, &source.edges, &mut imported.report)?;
     silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
+    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+    zones::import(
+        &mut project,
+        &source.zones,
+        &source.net_names,
+        &copper,
+        &source_nets,
+        source.zone_record_count - complete_keepouts,
+        &mut imported.report,
+    )?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
-    imported.report.note("other board drawings and zones left out");
+    imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
 }
@@ -237,6 +248,18 @@ fn source_net<'a>(net: Option<&'a PadNet>, names: &'a BTreeMap<u32, String>) -> 
         return Err("net name disagrees with its code in the board net table");
     }
     Ok(Some(table_name.or(inline_name).map_or(SourceNet::Code(code), SourceNet::Name)))
+}
+
+/// Address a verified imported pad's terminal in the project net registry.
+fn terminal_anchor(project: &crate::Project, terminal: &TerminalRef) -> Option<crate::nets::Anchor> {
+    Some(crate::nets::Anchor {
+        kind: crate::nets::AnchorKind::Terminal,
+        project: project.id(),
+        scope: project.net_scope(),
+        occurrence: uuid::Uuid::nil(),
+        object: crate::schematic::wiring::parse_id(&terminal.part, "component-")?,
+        terminal: terminal.terminal.clone(),
+    })
 }
 
 /// Compare connected terminal sets independent of generated display names or numeric codes.
@@ -642,6 +665,136 @@ mod tests {
         assert!(!imported.report.notes().any(|(note, _)| note.contains("silkscreen polygon left out")));
     }
 
+    /// A layered thermal zone resolves through verified pads and reopens without source fill.
+    #[test]
+    fn imports_layered_zone_intent_with_a_verified_net() {
+        let source = format!(
+            r#"{}{OUTLINE}
+            (zone (net 3) (net_name "joined") (layers "F.Cu" "B.Cu") (name "Thermal plane")
+              (uuid "6b210b06-806f-4d97-9de3-89792481705f") (priority 7)
+              (connect_pads (clearance 0.25)) (min_thickness 0.15)
+              (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) (island_removal_mode 0))
+              (polygon (pts (xy 7 7) (xy 23 7) (xy 23 14) (xy 7 14) (xy 7 7)))
+              (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 2 1) (xy 2 2))))
+            (zone (name "Track keepout") (layer "F.Cu") (net 0)
+              (keepout (tracks not_allowed)) (polygon (pts (xy 2 2) (xy 5 2) (xy 5 5))))
+            (zone (net "missing") (layer "F.Cu")
+              (polygon (pts (xy 2 2) (xy 5 2) (xy 5 5)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Thermal zones").unwrap(), &source).unwrap();
+        for (label, reason) in [
+            ("Thermal plane", "cached KiCad fill left out"),
+            ("Thermal plane", "minimum fill thickness left out"),
+            ("Track keepout", "keepout rules are unsupported"),
+            ("missing", "no matching schematic net"),
+        ] {
+            assert!(imported.report.notes().any(|(note, _)| note.contains(label) && note.contains(reason)), "{reason}");
+        }
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = project.boards().next().unwrap();
+        let [first, second] = view.zones() else { panic!("expected one zone on each copper face") };
+        let stack = view.setup().unwrap();
+        let layers = stack.copper_stack().map(|row| row.layer).collect::<Vec<_>>();
+        assert_eq!(BTreeSet::from([first.layer, second.layer]), BTreeSet::from([layers[0], layers[3]]));
+        assert_eq!(first.net, second.net);
+        assert_eq!(view.zone_net_state(first.net), "active");
+        assert_eq!(first.points.len(), 4);
+        assert_eq!(first.options, second.options);
+        assert_eq!(first.options.priority, 7);
+        assert_eq!(first.options.clearance_nm, Some(250_000));
+        assert_eq!(first.options.thermal_gap_nm, 300_000);
+        assert_eq!(first.options.spoke_width_nm, 400_000);
+        assert!(first.options.remove_unconnected_islands);
+        assert_eq!(first.options.connection, board::zones::Connection::Thermal);
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+    }
+
+    /// An omitted island policy drops disconnected copper just like explicit mode zero.
+    #[test]
+    fn imported_zones_keep_kicad_default_island_removal() {
+        for (mode, expected) in [("", true), ("(island_removal_mode 0)", true), ("(island_removal_mode 1)", false)] {
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Island policy")
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {mode})
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source).unwrap();
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let view = reopened.boards().next().unwrap();
+            let [zone] = view.zones() else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.remove_unconnected_islands, expected, "{mode}");
+        }
+    }
+
+    /// Saved reference geometry can corroborate contacts or report a changed physical partition.
+    #[test]
+    fn compares_cached_zone_contacts_with_native_refill() {
+        // Move the second resistor to the front, then leave the joined pads to the pour.
+        let placements = ROUTED_BOARD
+            .split_once("        (arc ")
+            .unwrap()
+            .0
+            .replace(r#"(layer "B.Cu") (at 20 10)"#, r#"(layer "F.Cu") (at 20 10)"#)
+            .replace(r#"(layers "B.Cu")"#, r#"(layers "F.Cu")"#);
+        let fixture = format!(
+            r#"{placements}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Signal pour")
+              (connect_pads (clearance 0.25))
+              (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3))
+              (polygon (pts (xy 7 8) (xy 23 8) (xy 23 12) (xy 7 12)))
+              (filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 23 8) (xy 23 12) (xy 7 12)))))"#
+        );
+        let import_fixture = |source: &str| import(super::super::import(SCHEMATIC, "Reference fill").unwrap(), source).unwrap();
+        let matched = import_fixture(&fixture);
+        let has = |report: &crate::kicad_import::Report, query: &str| report.notes().any(|(note, _)| note.contains(query));
+        assert!(has(&matched.report, "native refill matches cached KiCad island contact sets"));
+        let shrunk = fixture.replace(
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 23 8) (xy 23 12)"#,
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 7 8) (xy 15 8) (xy 15 12)"#,
+        );
+        let mismatch = import_fixture(&shrunk);
+        assert!(has(&mismatch.report, "Signal pour\" on F.Cu: native refill differs"));
+        assert!(has(&mismatch.report, "board copper connectivity differs"));
+        let stale = import_fixture(&fixture.replace("(fill yes", "(fill"));
+        assert!(has(&stale.report, "unsupported or over-budget cached fill"));
+        assert!(!has(&stale.report, "native refill matches"));
+        let bytes = crate::persistence::encode_packed(mismatch.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        assert_eq!(view.zones().len(), 1);
+        let no_pour = view.copper().unwrap();
+        assert_eq!(no_pour.pads.values().copied().collect::<BTreeSet<_>>().len(), 4);
+    }
+
+    /// Compare copper that meets the middle of an arc away from either end cap.
+    #[test]
+    fn compares_cached_zone_contacts_at_a_circular_track_sweep() {
+        let fixture = format!(
+            r#"{}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Arc pour")
+              (connect_pads yes (clearance 0.25))
+              (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3))
+              (polygon (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))
+              (filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let import_fixture = |source: &str| import(super::super::import(SCHEMATIC, "Arc reference fill").unwrap(), source).unwrap();
+        let matched = import_fixture(&fixture);
+        assert!(matched.report.notes().any(|(note, _)| note.contains("native refill matches cached KiCad island contact sets")));
+
+        let shrunk = fixture.replace(
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 9.5) (xy 10.8 9.5)))"#,
+            r#"(filled_polygon (layer "F.Cu") (pts (xy 10.8 8) (xy 11.2 8) (xy 11.2 8.5) (xy 10.8 8.5)))"#,
+        );
+        let mismatch = import_fixture(&shrunk);
+        assert!(mismatch.report.notes().any(|(note, _)| note.contains("Arc pour") && note.contains("native refill differs")));
+    }
+
     const STACKUP: &str = r#"
         (general (thickness 1.36))
         (setup (stackup
@@ -738,6 +891,107 @@ mod tests {
         let material = planar_outline(&paths).unwrap();
         assert_eq!(material.contains([10_000_000, 10_000_000]).unwrap(), Some(true));
         assert_eq!(material.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
+    }
+
+    /// Multiple authored polygons describe a zone exterior and a separate enclosed hole.
+    #[test]
+    fn imported_zone_outline_hole_survives_reopen_and_refill() {
+        let fixture = format!(
+            r#"{}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Split clearance")
+              (connect_pads yes (clearance 0.25))
+              (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+              (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))
+              (polygon (pts (xy 15 9) (xy 17 9) (xy 17 11) (xy 15 11)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let import_fixture = |source: &str| import(super::super::import(SCHEMATIC, "Zone hole").unwrap(), source).unwrap();
+        let imported = import_fixture(&fixture);
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        let [zone] = view.zones() else { panic!("expected one imported zone") };
+        assert_eq!(zone.holes.len(), 1);
+        let fill = board::fill::compute(view).unwrap();
+        let [island] = fill.zones[0].islands.as_slice() else { panic!("expected one retained copper island") };
+        assert_eq!(island.region.contains([16_000_000, 10_000_000]).unwrap(), Some(false));
+        assert_eq!(island.region.contains([18_000_000, 10_000_000]).unwrap(), Some(true));
+        assert!(!island.contacts.is_empty());
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
+
+        let invalid = fixture.replace("(xy 15 9) (xy 17 9) (xy 17 11) (xy 15 11)", "(xy 24 9) (xy 26 9) (xy 26 11) (xy 24 11)");
+        let refused = import_fixture(&invalid);
+        assert!(refused.report.notes().any(|(note, _)| note.contains("Split clearance") && note.contains("strictly inside")));
+        assert!(refused.project.boards().next().unwrap().zones().is_empty());
+    }
+
+    /// Check priorities, both kinds of holes, thermals and the pour keepout on reopened copper.
+    #[test]
+    fn imported_pour_keepout_matches_qualified_ki_cad_fixture() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/zone-keepout.kicad_pcb"));
+        let imported = import(super::super::import(SCHEMATIC, "Pour keepout").unwrap(), source).unwrap();
+        let notes = imported.report.notes().collect::<Vec<_>>();
+        assert!(notes.iter().any(|(note, _)| note.contains("native refill matches") && note.contains("routed copper connectivity")), "{notes:?}");
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        assert_eq!(view.zones().len(), 2);
+        let [keepout] = view.pour_keepouts() else { panic!("expected a preserved copper pour keepout") };
+        assert!(keepout.name.contains("Clear beside route"));
+        assert_eq!(keepout.layers.len(), 1);
+        let thermal = view.zones().iter().find(|zone| zone.options.priority == 1).unwrap();
+        assert_eq!(thermal.holes.len(), 1);
+        assert_eq!(thermal.options.connection, board::zones::Connection::Thermal);
+        assert_eq!(thermal.options.spoke_width_nm, 400_000);
+
+        let fill = board::fill::compute(view).unwrap();
+        let [high, low] = fill.zones.as_slice() else { panic!("expected two filled zones") };
+        assert_ne!(high.net, low.net);
+        assert_eq!(low.id, thermal.id);
+        assert!(!high.islands.is_empty());
+        assert!(low.islands.iter().any(|island| !island.contacts.is_empty()));
+        let covered = |point| low.islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true));
+        assert!(covered([15_000_000, 10_000_000]));
+        assert!(covered([9_450_000, 10_000_000]), "west thermal spoke");
+        assert!(!covered([9_600_000, 10_400_000]), "thermal gap between spokes");
+        for point in [[13_000_000, 9_000_000], [18_000_000, 10_000_000], [20_000_000, 5_000_000], [10_000_000, 6_000_000]] {
+            assert!(!covered(point), "{point:?} must remain outside the lower-priority zone copper");
+        }
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
+
+        let extra_rule = source.replace("(tracks allowed)", "(tracks not_allowed)");
+        assert_ne!(source, extra_rule);
+        let partial = import(super::super::import(SCHEMATIC, "Partial rule area").unwrap(), &extra_rule).unwrap();
+        assert_eq!(partial.project.boards().next().unwrap().pour_keepouts().len(), 1);
+        assert!(partial.report.notes().any(|(note, _)| note.contains("Clear beside route") && note.contains("restrictions left out (tracks)")));
+        assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
+    }
+
+    /// Refill an imported thermal zone after reopening its board with an enclosed cutout.
+    #[test]
+    fn imported_zone_refill_preserves_the_board_cutout() {
+        let source = format!(
+            r#"{}{OUTLINE}
+            (zone (net "joined") (layer "F.Cu") (name "Front pour") (priority 3)
+                (connect_pads (clearance 0.25))
+                (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                (polygon (pts (xy 7 3) (xy 23 3) (xy 23 14) (xy 7 14)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Board with a pour cutout").unwrap(), &source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        let zone = &view.zones()[0];
+        assert_eq!(zone.options.priority, 3);
+        assert_eq!(zone.options.connection, board::zones::Connection::Thermal);
+        let fill = board::fill::compute(view).unwrap();
+        let [island] = fill.zones[0].islands.as_slice() else { panic!("expected one retained copper island") };
+        assert_eq!(island.region.contains([18_000_000, 5_000_000]).unwrap(), Some(true));
+        assert_eq!(island.region.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
+        assert_eq!(island.region.contains([21_100_000, 5_000_000]).unwrap(), Some(false));
+        assert!(!island.contacts.is_empty());
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
     }
 
     /// A unique sub-5 µm gap is repaired and reported, while a branch must fail.

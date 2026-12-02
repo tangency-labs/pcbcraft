@@ -495,8 +495,7 @@ fn clearance_read_back_from_the_files_matches_drc() {
 }
 
 /// Outline drawings nest by even-odd parity, as in DRC and the profile: a closed drawing inside a
-/// cut-out is board again. A pour wholly inside that innermost board exports, while pours that
-/// also cover the cut-out ring around it are still refused.
+/// cut-out is board again. Pours on both the inner and outer board can export around the ring.
 #[test]
 fn a_pour_on_the_board_inside_a_cut_out_exports() {
     let mut s = notched_board();
@@ -513,7 +512,12 @@ fn a_pour_on_the_board_inside_a_cut_out_exports() {
     assert!(file(&outputs, "-Top.gbr").contains("G36*"), "the inner board's pour is written");
 
     add_pours(&mut s, Connection::Solid, true);
-    assert!(format!("{:?}", s.export_fabrication(&json!({})).unwrap_err()).contains("cut-out"));
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let read = copper(&output.files, true);
+    let (pours, _) = read_copper(&s, &read, frame);
+    let probe = frame.to_output(at(17 * MM, 29 * MM));
+    assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
 }
 
 /// Two narrow foreign tracks 2 µm apart in Y under a 20 µm clearance rule: the horizontal
@@ -600,37 +604,25 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     }
 }
 
-/// A closed Board Outline drawing inside the board is a cut-out for DRC and the profile file,
-/// but the fill unites every closed outline drawing and pours across it. Export is refused,
-/// naming the zone and the cut-out, before any file is produced, and the board is not edited;
-/// without the cut-out the same pours export.
+/// Zone outlines can span a board cut-out while the exported copper leaves it clear.
 #[test]
-fn pours_reaching_a_board_cut_out_are_refused_before_any_file() {
-    use std::sync::Arc;
-
+fn pours_export_around_the_board_cut_out_without_editing_the_board() {
     let mut s = notched_board();
     let cut_out = [(17, 27), (22, 27), (22, 32), (17, 32)].map(|(x, y)| at(x * MM, y * MM));
     add_fabrication_drawing(&mut s, LayerPurpose::Outline, &cut_out, true);
     add_pours(&mut s, Connection::Solid, true);
     let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
-    // Both ACCEPTED pours reach the cut-out; the first in fill order, which follows zone IDs, is named.
-    let zones: Vec<_> = copper_layers(&s)
-        .into_iter()
-        .map(|copper| format!("net ACCEPTED on {}", view(&s).layers().into_iter().find(|layer| layer.id == copper).unwrap().name))
-        .collect();
-    for error in [s.export_fabrication_archive(&json!({})).unwrap_err(), s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err()] {
-        let text = format!("{error:?}");
-        assert!(zones.iter().any(|zone| text.contains(zone.as_str())), "{text} names one of {zones:?}");
-        for part in ["cut-out", "No fabrication files were generated"] {
-            assert!(text.contains(part), "{text} names {part:?}");
-        }
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let probe = frame.to_output(at(20 * MM, 30 * MM));
+    for top in [true, false] {
+        let read = copper(&output.files, top);
+        let (pours, _) = read_copper(&s, &read, frame);
+        assert!(!pours.is_empty());
+        assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
     }
     assert_eq!(s.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "the refusal edits nothing");
-
-    let mut plain = notched_board();
-    add_pours(&mut plain, Connection::Solid, true);
-    assert!(file(&plain.export_fabrication(&json!({})).unwrap(), "-Top.gbr").contains("G36*"));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
 
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.

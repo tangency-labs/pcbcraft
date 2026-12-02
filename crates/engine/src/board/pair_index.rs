@@ -19,6 +19,9 @@ fn diagonal_margin(distance: f64) -> f64 {
 impl Bounds {
     /// Enclose the integer core and its round expansion in all four directions.
     pub(super) fn from_contour(contour: &Contour) -> Self {
+        if let Some(arc) = contour.arc_geometry() {
+            return Self::from_arc(arc);
+        }
         let xy = contour.bounds();
         let [first, rest @ ..] = contour.core;
         let plus = first.x_nm + first.y_nm;

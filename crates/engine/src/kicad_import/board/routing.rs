@@ -1,6 +1,6 @@
 //! Convert routed copper without snapping or treating contact-derived net names as authored data.
 
-use super::{SourceNet, local, source_net};
+use super::{SourceNet, local, source_net, terminal_anchor};
 use crate::{
     CommandError, Project,
     board::{
@@ -9,7 +9,7 @@ use crate::{
     },
     kicad_import::Report,
     netlist::TerminalRef,
-    nets::{Anchor, AnchorKind, NetAddress},
+    nets::NetAddress,
     schematic::Point,
 };
 use pcbcraft_kicad::board::{Route, RouteGeometry};
@@ -153,15 +153,7 @@ fn verify_contacts<'a>(
         .filter_map(|(&id, island)| {
             let (source, _) = detached.get(island)?;
             let terminal = source_nets.get(source)?.first()?;
-            let component = crate::schematic::wiring::parse_id(&terminal.part, "component-")?;
-            let anchor = Anchor {
-                kind: AnchorKind::Terminal,
-                project: owner,
-                scope,
-                occurrence: Uuid::nil(),
-                object: component,
-                terminal: terminal.terminal.clone(),
-            };
+            let anchor = terminal_anchor(project, terminal)?;
             Some((id, anchor))
         })
         .collect();
