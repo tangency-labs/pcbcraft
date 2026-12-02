@@ -119,7 +119,7 @@ impl PcbApp {
         match command {
             Command::ZoomIn | Command::ZoomOut => {
                 if let Some(view) = self.views.view_mut(id) {
-                    view.camera.zoom_step(if command == Command::ZoomIn { 1 } else { -1 });
+                    view.camera.navigate_bar(command);
                 }
             }
             Command::Fit => self.fit_view(id),

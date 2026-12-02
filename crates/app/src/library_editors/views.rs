@@ -388,6 +388,7 @@ impl PcbApp {
         self.part_drawing_actions(ui, id);
         ui.spacing_mut().item_spacing.y = spacing;
         let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
+        let name = self.canvas_name(view, "Library canvas");
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
@@ -395,6 +396,16 @@ impl PcbApp {
         let revision = doc.session.revision();
         let expanded =
             ui.push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel)).inner;
+        // The bar the canvas measured this frame moves this pane's presentation of the drawing.
+        if let Some(bar) = doc.navigation_bar.take() {
+            let salt = ui.scope_id().with(("canvas_navigation", view));
+            if let Some(command) =
+                pcbcraft_chrome::canvas_navigation::show(ui, salt, &format!("canvas_navigation:{}", view.0), &bar, &name, false, false)
+            {
+                doc.camera.navigate_bar(command);
+                ui.ctx().request_repaint();
+            }
+        }
         // A canvas or property edit that succeeded in this pane is the user's next action, so it
         // replaces older messages, as menu choices and shortcuts do; a refused edit sets its own.
         let edited = doc.session.revision() != revision;

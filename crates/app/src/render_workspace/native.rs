@@ -4,7 +4,7 @@ use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
 use pcbcraft_board_solid::Thickness;
 use pcbcraft_chrome::{
-    Tokens,
+    Tokens, canvas_navigation,
     render_workspace::{self as chrome, Drag, ViewAction, Visibility},
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
@@ -600,6 +600,7 @@ impl PcbApp {
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
+        let name = self.canvas_name(id, "3D canvas");
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -777,6 +778,13 @@ impl PcbApp {
                 }
                 ui.ctx().request_repaint();
             }
+            // The bar sits clear of the cards and the compass; the view has no selection to frame.
+            let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &[browser, layers_panel, filters_panel, navigator]), false);
+            let salt = ui.scope_id().with(("canvas_navigation", id));
+            if let Some(command) = canvas_navigation::show(ui, salt, &format!("canvas_navigation:{}", id.0), &bar, &name, false, false) {
+                state.fit |= navigate_bar(&mut state.camera, command);
+                ui.ctx().request_repaint();
+            }
             if let Some(board) = board
                 && (state.browser_collapsed || !browser.is_positive())
             {
@@ -889,6 +897,19 @@ fn update_trace(
     }
 }
 
+/// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
+/// true when the command asks for Fit, which needs the displayed bounds and the pane's aspect.
+fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> bool {
+    let step = f64::from(crate::canvas_camera::ZOOM_STEP);
+    match command {
+        canvas_navigation::Command::ZoomIn => camera.zoom_at(1.0 / step, None),
+        canvas_navigation::Command::ZoomOut => camera.zoom_at(step, None),
+        canvas_navigation::Command::Fit => return true,
+        canvas_navigation::Command::ZoomToSelection => {}
+    }
+    false
+}
+
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
 fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> bool {
     if !ui.is_enabled() {
@@ -982,6 +1003,20 @@ mod tests {
     };
     use serde_json::json;
     use solidcore_record::Vec3;
+
+    /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
+    /// the pane, which knows the displayed bounds.
+    #[test]
+    fn navigation_bar_steps_the_orbit_distance() {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        let mut camera = Camera { distance: 10.0, ..Camera::default() };
+        assert!(!navigate_bar(&mut camera, Command::ZoomIn));
+        assert!((camera.distance - 8.0).abs() < 1e-9, "{}", camera.distance);
+        assert!(!navigate_bar(&mut camera, Command::ZoomOut));
+        assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
+        assert!(navigate_bar(&mut camera, Command::Fit));
+        assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
 
     /// Add an outline contour through the same revision-checked command used by the PCB editor.
     fn outline(session: &mut Session, points: [[i64; 2]; 4]) {

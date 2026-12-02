@@ -55,10 +55,12 @@ The implementation is in the pinned toolkit's
 [`nav_bar_layout.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/nav_bar_layout.rs)
 and [`navigation_bar.rs`](https://github.com/tangency-labs/solidcraft/blob/f56114219b2d7f6d16de8dd58700479646948f8a/crates/ui-kit/src/navigation_bar.rs).
 `crates/chrome/src/canvas_navigation.rs` adapts these components for the
-fixed bar on schematic and PCB canvases (#773). It installs a four-slot
-catalogue, measures the bar with `nav_bar_layout::measure` and draws it with
+fixed bar on schematic, PCB, symbol/footprint, Manufacturing and 3D canvases
+(#773); canvases without a selection to frame leave out Zoom to selection. It
+installs a four-slot catalogue, measures the bar with `nav_bar_layout::measure` and draws it with
 `navigation_surface`, `navigation_button`, `navigation_tooltip` and a
-`NavigationMenuRow` More menu. It does not call `nav_bar::show`, which always
+`NavigationMenuRow` More menu whose rows show SolidCraft's tooltip with the
+shortcut and outline keyboard focus, which the row does not paint itself. It does not call `nav_bar::show`, which always
 offers Customise, Hide, Reset and Remove, nor `nav_bar::paint_slots`, whose
 disabled slots still hover, click and read as enabled. The proposed
 Search/Checks/Messages drawer is not settled.

@@ -1,7 +1,7 @@
 use super::{PcbApp, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
-use pcbcraft_chrome::{Tokens, board, controls};
+use pcbcraft_chrome::{Tokens, board, canvas_navigation, controls};
 use pcbcraft_engine::{
     board::fabrication::review::{Finding, LayerRole, Mark},
     schematic::Point,
@@ -11,6 +11,7 @@ impl PcbApp {
     /// Render only inside this pane. The review never reads the editable board for geometry.
     pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId) {
         let navigation = self.preferences.navigation;
+        let name = self.canvas_name(id, "Fabrication canvas");
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
         let tokens = Tokens::get();
         let reading = self.manufacturing_files.reading(id, &state.binding);
@@ -105,9 +106,18 @@ impl PcbApp {
         }
         ui.scope_builder(egui::UiBuilder::new().id_salt("manufacturing_canvas").max_rect(canvas), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+            // The artwork has no selection to frame, so the bar steps the zoom and fits; Fit
+            // frames above it.
+            let bar = canvas_navigation::layout(canvas, false);
+            state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
             paint(ui, response, state, navigation);
+            let salt = ui.scope_id().with(("canvas_navigation", id));
+            if let Some(command) = canvas_navigation::show(ui, salt, &format!("canvas_navigation:{}", id.0), &bar, &name, false, false) {
+                state.camera.navigate_bar(command);
+                ui.ctx().request_repaint();
+            }
         });
     }
 }

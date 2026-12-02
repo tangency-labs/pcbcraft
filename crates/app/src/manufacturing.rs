@@ -31,6 +31,12 @@ impl State {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
     }
 
+    /// The canvas zoom, for tests of its navigation.
+    #[cfg(test)]
+    pub(super) fn zoom(&self) -> f32 {
+        self.camera.zoom()
+    }
+
     /// Fit the current package on the next paint using the shared editor camera.
     pub(super) fn fit(&mut self) {
         self.camera.request_fit();

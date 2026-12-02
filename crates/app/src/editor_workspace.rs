@@ -1464,6 +1464,12 @@ impl PcbApp {
         ctx.request_repaint();
     }
 
+    /// The name a pane's navigation bar gives its canvas: `surface`, numbered by the pane while
+    /// the window is split or another pane has focus, so each bar's buttons stay distinct.
+    pub(super) fn canvas_name(&self, id: ViewId, surface: &str) -> String {
+        if self.views.is_split() || self.views.active.id() != id { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() }
+    }
+
     /// Route focus without moving cameras or editing the document. Release text search and
     /// browser drag ownership when a pane takes over; dialog input remains with its owner.
     /// Focus preserves the addressed pane's project or definition binding.
@@ -1739,7 +1745,7 @@ impl PcbApp {
                     .views
                     .view(id)
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
-                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered)));
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered), true));
                 let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
@@ -1839,8 +1845,7 @@ impl PcbApp {
                     && let Some(view) = self.views.view(id)
                 {
                     let sheet = view.workspace == Workspace::Schematic;
-                    let surface = if sheet { "Schematic canvas" } else { "PCB canvas" };
-                    let name = if self.views.is_split() || !active { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() };
+                    let name = self.canvas_name(id, if sheet { "Schematic canvas" } else { "PCB canvas" });
                     let id_salt = ui.scope_id().with(("canvas_navigation", id));
                     // A dialog drawn only in another window leaves this one enabled, so the bar is
                     // blocked here as the canvas's own pan and zoom are.

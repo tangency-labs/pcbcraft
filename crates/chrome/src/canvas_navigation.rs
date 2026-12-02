@@ -3,7 +3,8 @@
 //! fixed, so the toolkit's Customise/Hide/Reset/Remove context menu, which needs stored
 //! preferences and a customiser, is left out. The host owns the camera each command moves.
 use egui::{Id, Rect, Ui};
-use solidcraft_ui_kit::nav_bar_layout::{self, BarLayout};
+use solidcraft_ui_kit::nav_bar_layout;
+pub use solidcraft_ui_kit::nav_bar_layout::BarLayout;
 use solidcraft_ui_kit::navigation_bar::{self, Catalogue, NavigationBar, Slot};
 use solidcraft_ui_kit::{Container, NavigationButton, NavigationKind, NavigationMenuRow, Surface};
 
@@ -49,11 +50,13 @@ fn describe(id: &str, sheet: bool) -> (Command, &'static str, Option<&'static st
 }
 
 /// Where the bar sits at the bottom centre of `content`, the canvas area clear of floating
-/// cards, and which buttons fold into More. `rect` is `Rect::NOTHING` when not even More fits.
-pub fn layout(content: Rect) -> BarLayout {
+/// cards, and which buttons fold into More. A canvas without a selection to frame passes
+/// `zoom_to_selection: false` and gets no Zoom to selection button. `rect` is `Rect::NOTHING`
+/// when not even More fits.
+pub fn layout(content: Rect, zoom_to_selection: bool) -> BarLayout {
     // The toolkit keeps one catalogue per process; PCBcraft installs only this one.
     navigation_bar::install_catalogue(&CATALOGUE);
-    nav_bar_layout::measure(content, &NavigationBar::default(), |_| true, |_| 0.0)
+    nav_bar_layout::measure(content, &NavigationBar::default(), |slot| zoom_to_selection || slot.id != "zoom_selection", |_| 0.0)
 }
 
 /// Draw `bar` on its own layer above the canvas named `canvas` and return the command clicked.
@@ -130,7 +133,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                         ui.set_width(solidcraft_ui_kit::NAV_MORE_WIDTH - inset);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for slot in &bar.overflow {
-                            let (command, label, _) = describe(slot.id, sheet);
+                            let (command, label, key) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
                             let response = ui.add_enabled_ui(enabled(slot), |ui| NavigationMenuRow::new(slot.id, label, slot.icon).show(ui)).inner;
                             // The row paints hover but not keyboard focus, so arrow keys outline it here.
@@ -144,6 +147,8 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                             }
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                             crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
+                            // As in SolidCraft's More, a row names its command and shortcut on hover.
+                            solidcraft_ui_kit::navigation_tooltip(&response, response.rect, solidcraft_ui_kit::NavigationEdge::Bottom, label, key);
                             if response.clicked() {
                                 clicked = Some(command);
                                 // Keyboard activation does not close the menu by itself.
@@ -175,16 +180,21 @@ mod tests {
     /// More, and one too narrow for a single button has no bar.
     #[test]
     fn narrow_canvases_fold_buttons_into_more() {
-        let wide = layout(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
+        let wide = layout(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)), true);
         let ids: Vec<_> = wide.slots.iter().map(|(slot, _)| slot.id).collect();
         assert_eq!(ids, ["zoom_out", "zoom_in", "fit", "zoom_selection"]);
         assert!(wide.overflow.is_empty() && !wide.more.is_positive());
         assert!(wide.rect.bottom() < 600. && (wide.rect.center().x - 400.).abs() < 0.5, "{:?}", wide.rect);
-        let narrow = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)));
+        let narrow = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), true);
         assert_eq!(narrow.slots.len(), 1);
         assert_eq!(narrow.overflow.iter().map(|slot| slot.id).collect::<Vec<_>>(), ["zoom_in", "fit", "zoom_selection"]);
         assert!(narrow.more.is_positive() && narrow.rect.contains_rect(narrow.more));
-        assert!(!layout(Rect::from_min_size(Pos2::ZERO, vec2(40., 600.))).rect.is_positive());
+        assert!(!layout(Rect::from_min_size(Pos2::ZERO, vec2(40., 600.)), true).rect.is_positive());
+        // A canvas without a selection to frame leaves Zoom to selection out, on the bar and in More.
+        let plain = layout(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)), false);
+        assert_eq!(plain.slots.iter().map(|(slot, _)| slot.id).collect::<Vec<_>>(), ["zoom_out", "zoom_in", "fit"]);
+        let folded = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), false);
+        assert_eq!(folded.overflow.iter().map(|slot| slot.id).collect::<Vec<_>>(), ["zoom_in", "fit"]);
     }
 
     type Nodes = Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>;
@@ -232,7 +242,7 @@ mod tests {
         crate::ribbon_icons::install();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)));
+        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), true);
         frame(&ctx, &bar, Vec::new());
         let open = |ctx: &egui::Context| {
             assert_eq!(click(ctx, &bar, bar.more.center()), None);
@@ -263,6 +273,24 @@ mod tests {
         assert!(rect(&frame(&ctx, &bar, Vec::new()).1, "Fit (Canvas)").is_none(), "More stays closed");
     }
 
+    /// Hovering a More row shows its command and shortcut, as SolidCraft's More does.
+    #[test]
+    fn more_rows_name_their_shortcut_on_hover() {
+        crate::ribbon_icons::install();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), true);
+        frame(&ctx, &bar, Vec::new());
+        click(&ctx, &bar, bar.more.center());
+        let (row, _) = rect(&frame(&ctx, &bar, Vec::new()).1, "Zoom in (Canvas)").expect("More lists Zoom in");
+        let shows = |nodes: &Nodes, text: &str| nodes.iter().any(|(_, node)| node.label() == Some(text) || node.value() == Some(text));
+        let tip = (0..120).any(|_| {
+            let nodes = frame(&ctx, &bar, vec![Event::PointerMoved(row.center())]).1;
+            shows(&nodes, "Zoom in") && shows(&nodes, "+")
+        });
+        assert!(tip, "no tooltip with the shortcut on a More row");
+    }
+
     /// Tabbing into More outlines the focused row, which the toolkit row does not paint itself.
     /// The popup fades in, so the outline is found by its width rather than its colour.
     #[test]
@@ -270,7 +298,7 @@ mod tests {
         crate::ribbon_icons::install();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)));
+        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), true);
         frame(&ctx, &bar, Vec::new());
         click(&ctx, &bar, bar.more.center());
         let (row, _) = rect(&frame(&ctx, &bar, Vec::new()).1, "Fit (Canvas)").expect("More lists Fit");
