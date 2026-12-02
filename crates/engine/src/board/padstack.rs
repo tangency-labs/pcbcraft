@@ -376,7 +376,14 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
+            let mut default = default.clone();
+            default.process = None;
+            pad.process.is_none()
+                && pad.number == *number
+                && pad.center == default.center
+                && pad.copper == default.copper
+                && pad.valid()
+                && pad != &default
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
@@ -447,7 +454,15 @@ impl crate::Session {
         let properties = view.pad_properties(id, number).ok_or_else(|| CommandError::NotFound("unknown physical pad".into()))?;
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        if replacement.as_ref() == Some(properties.default) {
+        let mut default = properties.default.clone();
+        let inherited_process = default.process.take();
+        if let Some(pad) = &mut replacement {
+            if pad.process.is_some() && pad.process != inherited_process {
+                return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            }
+            pad.process = None;
+        }
+        if replacement.as_ref() == Some(&default) {
             replacement = None;
         }
         if replacement.as_ref() == properties.overridden.then_some(properties.effective) {

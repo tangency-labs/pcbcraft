@@ -138,6 +138,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
+            process: convert_thermal_process(footprint.thermals),
             outline_cutouts: normalize_outline(closed),
             outline_segments: normalize_outline(open),
             graphics: Vec::new(),
@@ -307,6 +308,8 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         }
         if !definition.layer_artwork.is_empty()
             || !definition.fields.is_empty()
+            || definition.process.is_some()
+            || definition.pads.iter().any(|pad| pad.process.is_some())
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
@@ -494,6 +497,20 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
         ArtworkShape::Text(_) | ArtworkShape::Dimension(_) => return None,
     };
     Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
+}
+
+/// Keep the source-local policy so editing a footprint still changes inherited pad behavior.
+fn convert_thermal_process(source: source::Thermals) -> Option<board::pad_process::Process> {
+    use board::pad_process::{Connection, Process};
+    let zone_connection = match source.connection {
+        Some(0) => Some(Connection::None),
+        Some(1) => Some(Connection::Thermal),
+        Some(2) => Some(Connection::Solid),
+        Some(3) => Some(Connection::ThermalThroughHole),
+        _ => None,
+    };
+    let process = Process { zone_connection, thermal_gap_nm: source.gap_nm, thermal_spoke_width_nm: source.spoke_width_nm };
+    (process != Process::default()).then_some(process)
 }
 
 /// Decode independent process graphics with the face relative to the source mounting side.
@@ -826,6 +843,7 @@ fn convert_pad(
         plated_slot,
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
+        process: convert_thermal_process(pad.thermals),
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -1502,6 +1520,35 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn footprint_and_pad_thermal_settings_keep_their_precedence_on_import() {
+        use crate::board::pad_process::{Connection, Process};
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Original:Thermals" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (zone_connect 0) (thermal_gap 0.65) (thermal_width 0.3)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (zone_connection 2))
+            (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask") (thermal_gap 0.45))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Thermal fixture").unwrap(), source).unwrap();
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        let footprint = definition.process.unwrap();
+        assert_eq!(
+            footprint,
+            Process { zone_connection: Some(Connection::None), thermal_gap_nm: Some(650_000), thermal_spoke_width_nm: Some(300_000) }
+        );
+        let pad = |index: usize| definition.pads[index].process.unwrap().inherit(footprint);
+        assert_eq!(pad(0).zone_connection, Some(Connection::Solid));
+        assert_eq!(pad(0).thermal_gap_nm, Some(650_000));
+        assert_eq!(pad(1).zone_connection, Some(Connection::None));
+        assert_eq!(pad(1).thermal_gap_nm, Some(450_000));
+        assert!(
+            !imported
+                .report
+                .notes()
+                .any(|(note, _)| note.contains("footprint manufacturing settings") || note.contains("pad manufacturing settings"))
+        );
+    }
 
     #[test]
     fn footprint_dimension_board_anchors_reopen_and_follow_placement() {

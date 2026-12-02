@@ -15,7 +15,7 @@ pub use silkscreen::{SilkPolygon, SilkText};
 mod stackup;
 mod zones;
 pub use outline::Edge;
-pub use process::ProcessClearances;
+pub use process::{ProcessClearances, Thermals};
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
 pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
@@ -65,6 +65,7 @@ pub struct Footprint {
     pub fields: Vec<Field>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,
+    pub thermals: Thermals,
     pub private_layers: Vec<String>,
     pub edges: Vec<Edge>,
 }
@@ -139,6 +140,7 @@ pub struct Pad {
     pub padstack: Option<PadStack>,
     /// Aperture overrides belonging to this pad.
     pub process_clearances: ProcessClearances,
+    pub thermals: Thermals,
 }
 
 /// Pad-local polygon geometry, including the authored closed boundary stroke.
@@ -388,6 +390,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
     let board_only = node.all("attr").any(|attributes| attributes.flag("board_only"));
     let process_clearances = ProcessClearances::local(node, true).map_err(bad)?;
+    let thermals = Thermals::local(node).map_err(bad)?;
     let mut pads = Vec::new();
     for pad in node.all("pad") {
         if pads.len() == MAX_PADS_PER_FOOTPRINT {
@@ -474,6 +477,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         private_layers,
         edges,
         process_clearances,
+        thermals,
     })
 }
 
@@ -560,12 +564,7 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
                 "remove_unused_layers"
                     | "remove_unused_layer"
                     | "keep_end_layers"
-                    | "zone_connect"
-                    | "zone_connection"
                     | "thermal_bridge_angle"
-                    | "thermal_gap"
-                    | "thermal_width"
-                    | "thermal_bridge_width"
                     | "front_post_machining"
                     | "back_post_machining"
                     | "clearance"
@@ -603,6 +602,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let process_clearances = ProcessClearances::local(node, false)?;
+    let thermals = Thermals::local(node)?;
     let altered_shape = ["options", "primitives", "chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some());
     let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
     let straight_corners = read_straight_corners(node, &shape, roundrect_ratio);
@@ -622,6 +622,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         net,
         padstack,
         process_clearances,
+        thermals,
     })
 }
 

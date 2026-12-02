@@ -53,7 +53,7 @@
       "minItems": 0,
       "maxItems": 1024,
       "items": {
-        "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_with_stack"
+        "$ref": "#/$defs/pad"
       }
     },
     "user_layers": {
@@ -147,6 +147,9 @@
       "items": {
         "$ref": "#/$defs/field"
       }
+    },
+    "process": {
+      "$ref": "#/$defs/process"
     }
   },
   "required": [
@@ -803,6 +806,138 @@
             "at",
             "size_nm"
           ]
+        }
+      ]
+    },
+    "process": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zone_connection": {
+          "enum": [
+            "solid",
+            "thermal",
+            "none",
+            "thermal_through_hole"
+          ]
+        },
+        "thermal_gap_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "thermal_spoke_width_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        }
+      },
+      "minProperties": 1
+    },
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape",
+        "copper"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+        },
+        "shape": {
+          "anyOf": [
+            {
+              "enum": [
+                "rectangle",
+                "rounded_rectangle",
+                "circle",
+                "oval"
+              ]
+            },
+            {
+              "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon_shape"
+            }
+          ]
+        },
+        "copper": {
+          "enum": [
+            "component_side",
+            "all_copper"
+          ]
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50000000
+        },
+        "drill_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "pad_stack": {
+          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
+        },
+        "plated_slot": {
+          "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
+        },
+        "opposite_copper": {
+          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/land"
+        },
+        "process": {
+          "$ref": "#/$defs/process"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ],
+            "properties": {
+              "corner_radius_nm": {
+                "minimum": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "corner_radius_nm": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "pad_stack",
+              "opposite_copper"
+            ]
+          }
         }
       ]
     }

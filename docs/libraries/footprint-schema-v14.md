@@ -105,9 +105,17 @@ tool geometry and export eligibility against the board stackup.
 
 ## Process overrides and connectivity
 
-A footprint and its pads can carry local clearance, mask and paste margins,
-paste ratios and zone connection and spoke settings. Resolve pad overrides
-before footprint defaults, then fall back to board or zone settings. The
+A footprint and its pads can carry a zone connection mode, thermal gap and
+thermal spoke width. Each pad-level value takes precedence independently of
+the footprint default or the zone setting. Through-hole-only thermal reliefs
+use a solid connection for surface pads. KiCad import retains the written
+footprint and pad settings, and zone refill applies them to the physical pads
+on the zone's net. The `set_footprint_process` editor action sets the
+footprint default. Board-wide rules still apply to foreign copper.
+[KiCad pad connection settings](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html#clearances_pad_connections)
+
+The extended candidate also describes local clearance, mask and paste margins,
+paste ratios, spoke angles and knockout geometry. The
 explicit per-face opening in a pad stack takes precedence over derived mask or
 paste geometry on that face. Pad fabrication properties retain intent such as
 castellation. Before using any of these records on a board, the engine and

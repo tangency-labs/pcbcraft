@@ -336,6 +336,15 @@ class Footprint14CandidateTests(unittest.TestCase):
         ring.append(ring[0])
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_footprint_and_pad_thermal_process_fields(self):
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        document.update(format="pcbcraft-footprint/14", process={"zone_connection": "thermal_through_hole", "thermal_gap_nm": 400000})
+        document["pads"][0]["process"] = {"thermal_spoke_width_nm": 300000}
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document["pads"][0]["process"] = {"thermal_spoke_width_nm": 0}
+        self.assertNotEqual(self.check(document, enable=False).returncode, 0)
+
     def test_native_reference_dimension_uses_documentation_layer(self):
         full = self.example()
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())

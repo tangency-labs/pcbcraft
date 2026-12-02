@@ -116,6 +116,8 @@ pub struct RectPad {
     /// Optional per-layer copper and process aperture overrides.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub pad_stack: Option<Box<super::padstack::PadStack>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub process: Option<super::pad_process::Process>,
 }
 
 /// A slot field must contain actual slot geometry; omit the field for other pad types.
@@ -285,6 +287,8 @@ pub struct FootprintDefinition {
     pub layer_artwork: Vec<super::user_artwork::Artwork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<super::user_artwork::Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub process: Option<super::pad_process::Process>,
     /// Closed through-cutouts in footprint coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
@@ -406,6 +410,7 @@ impl RectPad {
             plated_slot: None,
             opposite_copper: None,
             pad_stack: None,
+            process: None,
         };
         if pad.valid() { Ok(pad) } else { Err("The polygon exceeds footprint pad bounds.".into()) }
     }
@@ -471,6 +476,9 @@ impl RectPad {
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
+        if self.process.is_some_and(|process| !process.valid()) {
+            return false;
+        }
         if let Some(stack) = &self.pad_stack
             && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
         {
@@ -635,6 +643,8 @@ impl FootprintDefinition {
         let has_format_14_content = !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
+            || self.process.is_some()
+            || self.pads.iter().any(|pad| pad.process.is_some())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
@@ -642,7 +652,9 @@ impl FootprintDefinition {
             return Ok(());
         }
         if has_format_14_content {
-            return Err(format!("footprint user artwork, named fields, outline paths and mechanical slots require {USER_ARTWORK_FORMAT}"));
+            return Err(format!(
+                "footprint user artwork, named fields, outline paths, mechanical slots and pad process rules require {USER_ARTWORK_FORMAT}"
+            ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
@@ -694,6 +706,9 @@ impl FootprintDefinition {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
         self.validate_format()?;
+        if self.process.is_some_and(|process| !process.valid()) {
+            return Err("invalid footprint or pad process override".into());
+        }
         super::user_artwork::validate(&self.user_layers, &self.layer_artwork, &self.fields)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {

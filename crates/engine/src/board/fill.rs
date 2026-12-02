@@ -3,6 +3,7 @@
 use super::{
     clearance::{BoardGeometry, Object, ObjectKind},
     geometry::Contour,
+    pad_process::Process,
     track::Copper,
     view::{BoardTarget, BoardView},
     zones::{Connection, Zone},
@@ -122,6 +123,8 @@ struct Obstacle {
     object: Object,
     net: Option<Uuid>,
     pad: bool,
+    process: Process,
+    through_hole: bool,
     clearance_nm: i64,
 }
 
@@ -192,11 +195,34 @@ fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<
     Ok(membership)
 }
 
+/// Index only pads with authored process intent so ordinary copper objects stay cheap to prepare.
+fn pad_process(view: BoardView<'_>) -> BTreeMap<String, (Process, bool)> {
+    let board = &view.project().board;
+    if !board.definitions.values().any(|definition| definition.process.is_some() || definition.pads.iter().any(|pad| pad.process.is_some())) {
+        return BTreeMap::new();
+    }
+    board
+        .footprints()
+        .iter()
+        .filter_map(|footprint| Some((footprint, board.definition_for(footprint)?)))
+        .flat_map(|(footprint, definition)| {
+            definition.pads.iter().filter_map(move |default_pad| {
+                let process = default_pad.process.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                (process != Process::default()).then(|| {
+                    let pad = footprint.pad_overrides.get(&default_pad.number).unwrap_or(default_pad);
+                    (format!("footprint-{}:{}", footprint.id, pad.number), (process, pad.drill_nm.is_some() || pad.plated_slot.is_some()))
+                })
+            })
+        })
+        .collect()
+}
+
 /// Pair each shared copper or mechanical contour with its fill net and effective clearance.
 fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
     let membership = persistent_memberships(view)?;
     let effective = view.effective_rules();
     let default_clearance = effective.values.clearance_nm;
+    let process = pad_process(view);
     let class_rules = super::class_rules::NetRules::new(view, effective).map_err(|e| e.to_string())?;
     Ok(geometry
         .items
@@ -211,7 +237,8 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
             };
             let pad = object.kind == ObjectKind::Pad;
             let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(&object.intended_nets));
-            Obstacle { object, net, pad, clearance_nm }
+            let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
+            Obstacle { object, net, pad, process, through_hole, clearance_nm }
         })
         .collect())
 }
@@ -297,34 +324,30 @@ fn zone_fill(
         cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
     }
     check_cancel(canceled)?;
-    let cuts = if zone.options.connection == Connection::Solid {
+    let mut thermals = Vec::new();
+    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
+    for pad in scope {
+        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
+        if connection == Connection::Solid {
+            continue;
+        }
+        let gap = thermal_gap.max(if connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
+        let b = pad.object.contour.bounds();
+        let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + spoke_width) as f64;
+        if !bounds.is_some_and(|stock| near(stock, b, reach)) {
+            continue;
+        }
+        check_cancel(canceled)?;
+        if connection == Connection::Thermal {
+            thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, memo)?);
+        } else {
+            cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
+        }
+    }
+    let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        let gap =
-            zone.options.thermal_gap_nm.max(if zone.options.connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
-        let pads: Vec<_> = objects
-            .iter()
-            .filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && o.pad)
-            .filter(|o| {
-                let b = o.object.contour.bounds();
-                let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + zone.options.spoke_width_nm) as f64;
-                bounds.is_some_and(|stock| near(stock, b, reach))
-            })
-            .collect();
-        if zone.options.connection == Connection::Thermal {
-            let mut thermals = Vec::with_capacity(pads.len());
-            for pad in pads {
-                check_cancel(canceled)?;
-                thermals.push(Thermal::new(&pad.object, zone.options.spoke_width_nm, zone.options.thermal_gap_nm, memo)?);
-            }
-            templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
-        } else {
-            for pad in pads {
-                check_cancel(canceled)?;
-                cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
-            }
-            Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
-        }
+        templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =

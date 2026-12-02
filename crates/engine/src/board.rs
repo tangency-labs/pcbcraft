@@ -41,6 +41,7 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod pad_process;
 pub mod padstack;
 mod pair_index;
 pub mod power;

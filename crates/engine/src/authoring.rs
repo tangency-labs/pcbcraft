@@ -270,6 +270,8 @@ pub struct Item {
     pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<crate::board::user_artwork::Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub process: Option<crate::board::pad_process::Process>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -458,6 +460,10 @@ pub enum Action {
     SetFootprintFields {
         fields: Vec<crate::board::user_artwork::Field>,
     },
+    /// Set or clear the footprint default for pad zone connections.
+    SetFootprintProcess {
+        process: Option<crate::board::pad_process::Process>,
+    },
     /// Replace the finished non-plated slots on the footprint.
     SetMechanicalSlots {
         mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
@@ -522,6 +528,7 @@ impl Item {
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
+            process: None,
             outline_cutouts: Vec::new(),
             outline_segments: Vec::new(),
             mechanical_slots: Vec::new(),
@@ -571,6 +578,7 @@ impl Item {
                             plated_slot: None,
                             opposite_copper: None,
                             pad_stack: None,
+                            process: None,
                         },
                     },
                 );
@@ -714,6 +722,7 @@ impl Item {
         item.user_layers.clone_from(&definition.user_layers);
         item.layer_artwork.clone_from(&definition.layer_artwork);
         item.fields.clone_from(&definition.fields);
+        item.process = definition.process;
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
         item.outline_segments.clone_from(&definition.outline_segments);
         item.mechanical_slots.clone_from(&definition.mechanical_slots);
@@ -747,6 +756,8 @@ impl Item {
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
+            || self.process.is_some()
+            || self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.process.is_some()))
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
@@ -890,6 +901,8 @@ impl Item {
             let format = if !self.user_layers.is_empty()
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
+                || self.process.is_some()
+                || pads.iter().any(|pad| pad.process.is_some())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()
@@ -921,6 +934,7 @@ impl Item {
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
                 fields: self.fields.clone(),
+                process: self.process,
                 outline_cutouts: self.outline_cutouts.clone(),
                 outline_segments: self.outline_segments.clone(),
                 graphics,
@@ -973,6 +987,7 @@ impl Item {
                 && (!self.user_layers.is_empty()
                     || !self.layer_artwork.is_empty()
                     || !self.fields.is_empty()
+                    || self.process.is_some()
                     || !self.outline_cutouts.is_empty()
                     || !self.outline_segments.is_empty()
                     || !self.mechanical_slots.is_empty()))
@@ -1345,6 +1360,12 @@ impl Session {
                         }
                         next.fields = fields;
                     }
+                    Action::SetFootprintProcess { process } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Pad process settings require a footprint document.".into());
+                        }
+                        next.process = process;
+                    }
                     Action::SetMechanicalSlots { mechanical_slots } => {
                         if next.kind != Kind::Footprint {
                             return Err("Mechanical slots require a footprint document.".into());
@@ -1476,6 +1497,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::SetUserArtwork { .. } => "set_user_artwork",
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::SetFootprintFields { .. } => "set_footprint_fields",
+        Action::SetFootprintProcess { .. } => "set_footprint_process",
         Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
