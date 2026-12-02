@@ -2067,3 +2067,52 @@ fn named_navigation_bar_steps_the_addressed_view() {
     let selection = format!("{base}:zoom_selection");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
 }
+
+/// The Item tab's Edit action is a named target; pressing it twice for the same published
+/// symbol shows the open document the second time instead of failing.
+#[test]
+fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    pcbcraft_storage::library::publishing::create(&root, &manifest).unwrap();
+    let original = pcbcraft_engine::Session::default().libraries().latest_symbol("basic-components", "connector").unwrap();
+    let mut item = pcbcraft_engine::authoring::Item::edit_symbol(&original).unwrap();
+    item.library = "workshop".into();
+    let latest = item.revision - 1;
+    let prepared = pcbcraft_engine::authoring::publishing::prepare(std::sync::Arc::new(item), &manifest, latest, None, true).unwrap();
+    pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let source = std::sync::Arc::new(pcbcraft_storage::library::load(&root).unwrap());
+    h.state_mut().session.install_library_source("workshop-source", source).unwrap();
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "workshop-source".into(),
+        path: root.to_str().unwrap().into(),
+        name: "Workshop".into(),
+        writable: true,
+    });
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let view = h.state().views.active.id().0;
+    h.state_mut()
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"workshop-source","type":1,"item":"connector"}))
+        .unwrap();
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Item:Edit"})).unwrap();
+    let exact = handles["handles"].as_array().unwrap().iter().filter(|handle| handle["name"] == "toolbar:Item:Edit").count();
+    assert_eq!(exact, 1, "{handles}");
+    click_handle(&mut h, "toolbar:Item:Edit");
+    let document = h.state().library_editors.active.unwrap();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"].as_array().unwrap().len(), 1);
+    // Back in the library pane, the same action again.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.state_mut()
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"workshop-source","type":1,"item":"connector"}))
+        .unwrap();
+    h.run();
+    click_handle(&mut h, "toolbar:Item:Edit");
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(h.state().library_editors.active, Some(document));
+    assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
+    assert_eq!(h.state().message, None);
+}

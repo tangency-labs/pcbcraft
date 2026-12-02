@@ -563,3 +563,30 @@ fn catalog_edit_of_an_open_item_switches_to_it_even_at_the_document_limit() {
         assert_eq!(app.library_editors.documents.len(), 4, "{noun}");
     }
 }
+
+/// When the open document was opened from an older revision than the one now selected, the
+/// notice names the open revision so the person knows which one they are looking at.
+#[test]
+fn catalog_edit_of_an_open_item_names_its_open_revision_when_another_is_selected() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let id = app.library_editors.active.unwrap();
+    let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+    // Another revision of the same item appears in the library while the document stays open.
+    let path = app.library_sources.registered[0].path.clone();
+    let path = std::path::Path::new(&path);
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(path).unwrap();
+    let prepared = engine::prepare(app.library_editors.documents[&id].session.snapshot(), &manifest, base, Some(base), false).unwrap();
+    pcbcraft_storage::library::publishing::publish(path, &prepared).unwrap();
+    app.session.install_library_source("workshop-source", Arc::new(pcbcraft_storage::library::load(path).unwrap())).unwrap();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    assert_eq!(app.views.active.library.as_ref().unwrap().selected_key().unwrap().revision, base + 1);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open symbol, open at revision {base}; its edits were kept.").as_str()));
+}
