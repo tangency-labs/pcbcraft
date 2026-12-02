@@ -21,7 +21,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
             group: 0,
             asymmetric_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
-            shape,
+            shape: shape.clone(),
             corner_radius_nm,
             size_nm: (2 * half_x, 2 * half_y),
         };
@@ -424,7 +424,7 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
         start: Point { x_nm: -1_000_000, y_nm: 500_000 },
         end: Point { x_nm: 2_000_000, y_nm: 500_000 },
     };
-    let pad = PadContour { core: square, radius: 0., arc: None };
+    let pad = PadContour::quadrilateral(square);
     let touches = |track: &Track| pad.overlaps_segment(track.start, track.end, track.width_nm as f64 / 2.);
     assert!(touches(&crossing), "crossing near an edge");
     let grazing = Track { start: Point { x_nm: -1_000_000, y_nm: 640_000 }, end: Point { x_nm: 2_000_000, y_nm: 640_000 }, ..crossing.clone() };
@@ -438,7 +438,7 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
 #[test]
 fn a_via_overlapping_a_land_edge_touches_it() {
     let p = |x, y| Point { x_nm: x, y_nm: y };
-    let pad = PadContour { core: [p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)], radius: 0., arc: None };
+    let pad = PadContour::quadrilateral([p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)]);
     let touches = |at| pad.overlaps_segment(at, at, 300_000.);
     assert!(touches(p(300_000, 300_000)), "centered");
     assert!(touches(p(800_000, 300_000)), "center 0.2 mm off the edge, radius 0.3 mm");

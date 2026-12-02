@@ -423,6 +423,16 @@ impl EditorView {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
     }
 
+    /// Whether this view has anything Zoom to selection can frame: selected board objects in a
+    /// board view, otherwise selected sheet objects or a selected sheet symbol or label.
+    pub(super) fn any_selected(&self) -> bool {
+        if self.workspace == Workspace::Board {
+            crate::board_clipboard::any_selected(&self.board)
+        } else {
+            !self.schematic.selection.is_empty() || self.schematic.selected_hierarchy.is_some()
+        }
+    }
+
     /// Return a project target only; definition panes and unavailable placeholders grant no project authority.
     pub(super) fn target(&self) -> Option<DocumentTarget> {
         if self.auxiliary() { None } else { self.binding.map(|binding| binding.target) }
@@ -474,26 +484,47 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
-    /// Frame a file open in the current workspace and defer the PCB fit if it is still parked.
+    /// Frame an opened project's current document and defer the parked document's fit.
     pub(super) fn fit_opened_project(&mut self) {
         match self.workspace {
             Workspace::Schematic => {
-                self.camera.request_fit();
+                self.camera.request_initial_fit();
                 if self.board.target.is_some() {
                     self.parked_camera.request_initial_fit();
                 }
             }
-            Workspace::Board => self.camera.request_initial_fit(),
+            Workspace::Board => {
+                self.camera.request_initial_fit();
+                if self.sheet.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
         }
     }
 
-    /// Explicitly retarget a view after the host validates the document's existence.
+    /// Retarget a view and fit an existing drawing once its canvas is available.
+    /// Blank sheets start at editing scale so the first placed part is legible.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
             DocumentTarget::Sheet(sheet) => {
+                let was_showing_sheet = self.target() == Some(target);
                 self.switch(Workspace::Schematic, session);
                 self.sheet = Some(sheet);
                 self.sync(session);
+                // The PCB workspace can restore this binding before sync runs.
+                if !was_showing_sheet
+                    && self.target() == Some(target)
+                    && self.sheet_snapshot.as_ref().is_some_and(|drawing| {
+                        !drawing.symbols().is_empty()
+                            || !drawing.wires().is_empty()
+                            || !drawing.net_labels().is_empty()
+                            || !drawing.hierarchical_labels().is_empty()
+                            || !drawing.sheet_symbols().is_empty()
+                            || !drawing.texts().is_empty()
+                    })
+                {
+                    self.camera.request_initial_fit();
+                }
             }
             DocumentTarget::Board(board) => {
                 self.switch(Workspace::Board, session);

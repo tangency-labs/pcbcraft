@@ -112,7 +112,7 @@ pub struct PadView {
 }
 
 /// The geometry of one copper land in board coordinates, independent of the hole and terminal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PadLand {
     pub center: Point,
     pub corners: [Point; 4],
@@ -139,6 +139,7 @@ impl ResolvedPadStack {
         let move_land = |land: &mut PadLand| {
             land.center = map(land.center);
             land.corners = land.corners.map(&map);
+            land.shape = land.shape.map_polygon(&map);
         };
         for (id, land) in &mut self.copper {
             *id = layer(*id);
@@ -158,17 +159,20 @@ impl ResolvedPadStack {
 
 impl PadLand {
     /// Resolve the effective land's physical boundary without including its drill.
-    pub fn contour(self) -> super::geometry::Contour {
-        super::geometry::Contour::pad(self.center, self.corners, self.shape, self.corner_radius_nm, self.size_nm)
+    pub fn contour(&self) -> super::geometry::Contour {
+        if let super::definition::PadShape::Polygon { points, stroke_nm } = &self.shape {
+            return super::geometry::Contour::polygon(points.clone(), *stroke_nm);
+        }
+        super::geometry::Contour::pad(self.center, self.corners, &self.shape, self.corner_radius_nm, self.size_nm)
     }
 
     /// Convex core and rounding radius of this resolved pad land in nanometres.
-    pub fn rounded_core(self) -> ([Point; 4], f64) {
+    pub fn rounded_core(&self) -> (Vec<Point>, f64) {
         let contour = self.contour();
-        (contour.core, contour.radius)
+        (contour.vertices().to_vec(), contour.radius)
     }
     /// Test whether a supported board point lies on the outer land.
-    pub fn contains_point(self, point: Point) -> bool {
+    pub fn contains_point(&self, point: Point) -> bool {
         crate::wire::valid_point(&point) && self.contour().overlaps_segment(point, point, 0.)
     }
 }
@@ -182,7 +186,7 @@ impl PadView {
             return None;
         }
         if let Some((_, land)) = self.copper_overrides().iter().find(|(key, _)| *key == layer) {
-            return *land;
+            return land.clone();
         }
         self.default_copper_land()
     }
@@ -193,7 +197,7 @@ impl PadView {
             center: self.center,
             corners: self.copper?,
             size_nm: self.size_nm,
-            shape: self.shape,
+            shape: self.shape.clone(),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.cardinal,
         })
@@ -205,7 +209,7 @@ impl PadView {
             Some(CopperLayers::Resolved { layers, .. }) => layers.len() > self.copper_overrides().len(),
             _ => true,
         };
-        self.default_copper_land().filter(|_| inherits).into_iter().chain(self.copper_overrides().iter().filter_map(|(_, land)| *land))
+        self.default_copper_land().filter(|_| inherits).into_iter().chain(self.copper_overrides().iter().filter_map(|(_, land)| land.clone()))
     }
 
     /// Resolved replacements and explicit omissions, independent of the shared copper land.
@@ -217,12 +221,12 @@ impl PadView {
     /// copper-derived behavior. A present empty aperture suppresses that default.
     pub fn aperture_override(&self, side: Side, paste: bool) -> Option<Option<PadLand>> {
         let index = usize::from(side == Side::Back) + usize::from(paste) * 2;
-        self.stack.as_ref()?.apertures[index]
+        self.stack.as_ref()?.apertures[index].clone()
     }
 
     /// Return the physical land contour used by connectivity and clearance checks.
     pub fn copper_contour(&self) -> Option<super::geometry::Contour> {
-        self.copper.map(|corners| super::geometry::Contour::pad(self.center, corners, self.shape, self.corner_radius_nm, self.size_nm))
+        self.default_copper_land().map(|land| land.contour())
     }
 
     /// Test actual copper, including rotated round/oval/rounded corners. Legacy markers
@@ -507,7 +511,9 @@ impl<'a> BoardView<'a> {
                             copper_layers,
                             stack,
                             cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
-                            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| p.shape),
+                            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
+                                if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
+                            }),
                             corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
                             drill_nm: physical.and_then(|p| p.drill_nm),
                             plated_slot: physical
@@ -797,8 +803,8 @@ pub(super) fn resolve_pad_stack(
                 Some((id, entry.feature.place(pad.center, &transform)))
             }));
         }
-        resolved.apertures = [stack.mounting_mask, stack.opposite_mask, stack.mounting_paste, stack.opposite_paste]
-            .map(|feature| feature.map(|feature| feature.place(pad.center, &transform)));
+        resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
+            .map(|feature| feature.as_ref().map(|feature| feature.place(pad.center, &transform)));
         if footprint.bottom {
             resolved.apertures.swap(0, 1);
             resolved.apertures.swap(2, 3);
@@ -811,7 +817,7 @@ pub(super) fn resolve_pad_stack(
 
 /// Resolve the opposite face by physical order, using the same placement transform as the default land.
 pub(super) fn opposite_land(footprint: &super::Footprint, pad: &super::definition::RectPad, layers: &CopperLayers) -> Option<(Uuid, PadLand)> {
-    let land = pad.opposite_copper?;
+    let land = pad.opposite_copper.as_ref()?;
     let CopperLayers::Resolved { layers, .. } = layers else { return None };
     let layer = if footprint.bottom { layers.first() } else { layers.last() }?;
     Some((*layer, land.place(pad.center, &|point| footprint.point(point))))

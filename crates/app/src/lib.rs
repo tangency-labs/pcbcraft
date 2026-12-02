@@ -50,6 +50,8 @@ mod home;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod kicad_import_ui;
 mod library_editors;
 mod library_preview;
 mod library_workspace;
@@ -256,6 +258,8 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    #[cfg(not(target_arch = "wasm32"))]
+    KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     AddLibrary(Option<String>),
@@ -834,6 +838,10 @@ impl PcbApp {
         let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
+            self.request_kicad_import(ui.ctx());
         }
 
         menu::separator(ui);
@@ -1421,12 +1429,7 @@ impl PcbApp {
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
         let active = &self.views.active;
         let canvas = has_project && !active.auxiliary();
-        let selected = canvas
-            && if schematic {
-                !active.schematic.selection.is_empty() || active.schematic.selected_hierarchy.is_some()
-            } else {
-                board_clipboard::any_selected(&active.board)
-            };
+        let selected = canvas && active.any_selected();
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
         let mut navigate = vec![
@@ -2674,6 +2677,8 @@ impl PcbApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
@@ -3033,7 +3038,15 @@ impl PcbApp {
                     self.file_notice = Some(self.files.open_notice());
                 }
                 project_files::Update::Message(text) => self.file_notice = Some(text),
-                project_files::Update::Error(error) => self.message = Some(error),
+                #[cfg(not(target_arch = "wasm32"))]
+                project_files::Update::Imported(report) => self.finish_kicad_import(report),
+                project_files::Update::Error(error) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
+                        self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
+                    }
+                    self.message = Some(error);
+                }
             }
             self.repaint_editors(ctx);
         }

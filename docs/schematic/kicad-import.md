@@ -1,8 +1,8 @@
 # KiCad schematic import
 
 PCBcraft can import a KiCad schematic as a new, editable project
-([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The command line
-loads the root `.kicad_sch` and its child sheets, including repeated
+([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
+load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
 self-contained sheet. Board import is tracked separately.
 
@@ -13,6 +13,15 @@ out and listed.
 
 ## Running it
 
+- **Desktop:** choose **File → Import…** or **Import…** on Home. The file
+  picker lists KiCad projects and schematics. A root `.kicad_sch` imports
+  its schematic hierarchy. A `.kicad_pro` also finds its same-name board
+  and imports supported board limits and default routing sizes. If the
+  schematic is missing, the picker asks where to find it. The editor opens
+  a new unsaved project and shows the import report. Use **Save As** to
+  choose its native location. Canceling or a refusal leaves the previous
+  project open. Live MCP can use `file.import_kicad` with an absolute
+  project or schematic `path` and an optional absolute `board` path.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -23,12 +32,17 @@ out and listed.
   typical 8 MiB schematic once escaped as JSON; text that escapes heavily
   (many quotes, backslashes or control characters, or non-ASCII text from a
   client that escapes it) can exceed that, and the CLI has no such limit.
-- **Command line:** `pcbcraft-cli import-kicad SCHEMATIC DESTINATION` writes a
+- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro` or root
+  `.kicad_sch` and writes a
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.
   The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
   Existing destinations are never replaced.
+
+Ordinary symbol pins that touch in the KiCad schematic keep their electrical
+connection in PCBcraft. The import preserves their original positions and draws
+no extra wire at the contact.
 
 To import the matching board's embedded packages, routed copper, and board outline at the same time, use
 `pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION`. This pins the
@@ -41,6 +55,11 @@ the PCB without creating schematic parts or being removed by Update PCB.
 Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
+
+A custom SMD pad with one filled, strictly convex polygon can be imported when
+its circular anchor lies entirely inside the stroked polygon. The converter
+keeps the pad number, outline, stroke, orientation and source layer membership.
+Other custom primitive combinations still stop import with a pad reference.
 
 Board-only logos can carry supported stroke artwork. A footprint with no
 supported pads, holes or artwork reports an error with its reference.
@@ -132,12 +151,10 @@ covers contacts and connections for this snapshot and the geometry actually
 compared. Clearance and manufacturing checks are separate. The source polygons
 and temporary native pour are both discarded.
 
-An open editor doesn't offer the import: live MCP and the in-app Assistant
-leave it out of their command lists and refuse it. In an editor the import
-would block the window while it runs, and a request can expire before it
-finishes; a live request may also be at most 64 KiB. Offering it there needs the import prepared off the window's thread
-and checked again against the request, the project and unsaved work before it
-replaces anything. There is no desktop menu entry yet.
+The desktop and CLI resolve child sheets from the local filesystem and can
+import a matching routed board at the same time. The browser editor
+does not open KiCad projects. The synchronous headless import command remains
+limited to a self-contained sheet.
 
 A symbol pin placed directly on a sheet pin or hierarchical port requires a
 wire between separate endpoints before import. The importer reports the source
@@ -191,8 +208,6 @@ file, sheet occurrence, and contact coordinates.
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
 - Diagonal wires, and symbols turned by other than a quarter turn.
-- Pins of two ordinary symbols touching without a wire. Power symbols and labels
-  on pins connect as in KiCad.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.

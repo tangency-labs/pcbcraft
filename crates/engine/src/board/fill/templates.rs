@@ -64,10 +64,11 @@ fn relative(p: [i64; 2], origin: [i64; 2]) -> [i64; 2] {
 }
 
 impl ContourPlacement {
-    fn new(contour: &Contour, margin: i64) -> Self {
-        let at = position(contour.core[0]);
-        let core = contour.core.map(|point| relative(position(point), at));
-        Self { profile: ContourProfile { core, radius: (contour.radius + margin as f64).to_bits() }, at }
+    fn new(contour: &Contour, margin: i64) -> Option<Self> {
+        let points = contour.compact_core()?;
+        let at = position(points[0]);
+        let core = points.map(|point| relative(position(point), at));
+        Some(Self { profile: ContourProfile { core, radius: (contour.radius + margin as f64).to_bits() }, at })
     }
 
     fn relative_to(self, origin: [i64; 2]) -> Self {
@@ -95,7 +96,9 @@ impl Keepout {
         if let Some(arc) = contour.arc_geometry() {
             return Ok(Self::plane(super::arcs::exclusion(arc, margin)?));
         }
-        let placement = ContourPlacement::new(contour, margin);
+        let Some(placement) = ContourPlacement::new(contour, margin) else {
+            return Ok(Self::plane(region(contour, margin)?));
+        };
         let region = placement.build(contour, margin, memo)?;
         Ok(Self { region, placement: Some(placement) })
     }
@@ -151,7 +154,7 @@ fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ThermalPad {
-    gap: ContourPlacement,
+    gap: Option<ContourPlacement>,
     spokes: Spokes,
 }
 
@@ -166,7 +169,10 @@ impl Thermal {
         let contour = &object.contour;
         let margin = gap + CLEARANCE_RESERVE_NM;
         let placement = ContourPlacement::new(contour, margin);
-        let gap_shape = placement.build(contour, margin, memo)?;
+        let gap_shape = match placement {
+            Some(placement) => placement.build(contour, margin, memo)?,
+            None => region(contour, margin)?,
+        };
         let spokes = Spokes::new(object, width, gap);
         let bounds = gap_shape.bounds_nm().ok_or("Thermal clearance has no material.")?;
         Ok(Self { pad: ThermalPad { gap: placement, spokes }, gap: gap_shape, bounds: join(bounds, spokes.bounds()) })
@@ -186,7 +192,7 @@ fn local_profile(key: &ThermalProfile, memo: &Memo, canceled: Option<&AtomicBool
     if let Some(result) = memo.profiles().thermals.get(key).cloned() {
         return Some(result);
     }
-    let gaps = key.pads.iter().map(|pad| pad.gap.instantiate(memo)).collect::<Option<Vec<_>>>()?;
+    let gaps = key.pads.iter().map(|pad| pad.gap?.instantiate(memo)).collect::<Option<Vec<_>>>()?;
     let foreign = Cuts::new(key.foreign.iter().map(|cut| cut.instantiate(memo)).collect::<Option<Vec<_>>>()?);
     let candidates = key.pads.iter().flat_map(|pad| pad.spokes.regions());
     let shapes = cuts::thermal_gaps(None, &foreign, gaps, candidates, canceled).ok()?;
@@ -210,11 +216,11 @@ fn use_template(
     if neighbors.len() > FOREIGN_CUTS_PER_TEMPLATE || stock.covers_box(extent).ok() != Some(true) {
         return None;
     }
-    let origin = group.first()?.pad.gap.at;
+    let origin = group.first()?.pad.gap?.at;
     let key = ThermalProfile {
         pads: group
             .iter()
-            .map(|thermal| ThermalPad { gap: thermal.pad.gap.relative_to(origin), spokes: thermal.pad.spokes.relative_to(origin) })
+            .map(|thermal| ThermalPad { gap: thermal.pad.gap.map(|gap| gap.relative_to(origin)), spokes: thermal.pad.spokes.relative_to(origin) })
             .collect(),
         foreign: neighbors.into_iter().map(|index| placements[index].map(|cut| cut.relative_to(origin))).collect::<Option<_>>()?,
     };

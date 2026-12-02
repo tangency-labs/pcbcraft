@@ -4,7 +4,7 @@ use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
 use pcbcraft_board_solid::Thickness;
 use pcbcraft_chrome::{
-    Tokens,
+    Tokens, canvas_navigation,
     render_workspace::{self as chrome, Drag, ViewAction, Visibility},
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
@@ -597,9 +597,12 @@ impl PcbApp {
     }
 
     /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
-    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>) {
+    /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
+        let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
+        let mut bar_rect = Rect::NOTHING;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -735,19 +738,24 @@ impl PcbApp {
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
+        // The bar sits clear of the cards, the compass and what the window floats over the pane;
+        // the view has no selection to frame. Fit and the notices keep above it.
+        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
+        let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
+            let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
             let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
-            let aspect = canvas.width() / canvas.height();
             let pixels_per_point = ui.ctx().pixels_per_point();
             let image_rect = canvas.round_to_pixels(pixels_per_point);
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
-                state.camera.fit_aspect(bounds, f64::from(aspect));
+                fit_clear(&mut state.camera, bounds, canvas, clear);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -775,6 +783,11 @@ impl PcbApp {
                     // The compass offers Turn Around only with a hover label, and chrome passes none.
                     ViewAction::TurnAround => {}
                 }
+                ui.ctx().request_repaint();
+            }
+            bar_rect = bar.rect;
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
+                state.fit |= navigate_bar(&mut state.camera, command);
                 ui.ctx().request_repaint();
             }
             if let Some(board) = board
@@ -814,19 +827,19 @@ impl PcbApp {
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
             if let Some(error) = &state.error {
-                chrome::render_notice(ui, canvas, error, false);
+                chrome::render_notice(ui, notices, error, false);
             } else if updating {
                 let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
-                chrome::render_notice(ui, canvas, progress, true);
+                chrome::render_notice(ui, notices, progress, true);
             } else if state.empty {
-                chrome::render_notice(ui, canvas, "No visible board geometry.", false);
+                chrome::render_notice(ui, notices, "No visible board geometry.", false);
             } else if let Some(error) = &trace.error {
-                chrome::render_notice(ui, canvas, error, false);
+                chrome::render_notice(ui, notices, error, false);
             } else if trace.pending
                 && trace.submitted.is_some()
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
-                chrome::render_notice(ui, canvas, message, true);
+                chrome::render_notice(ui, notices, message, true);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -849,6 +862,7 @@ impl PcbApp {
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
         }
+        self.note_navigation_bar(bar_rect);
     }
 }
 
@@ -887,6 +901,34 @@ fn update_trace(
             ctx.request_repaint();
         }
     }
+}
+
+/// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free. The board's
+/// centre stays the camera target in the middle of the canvas, the orbit pivot, so the
+/// bounds are framed in the largest canvas-centred area inside `clear` and the view is widened
+/// by the share of the canvas height that area leaves out. Without such an area the whole
+/// canvas is used.
+fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
+    let c = canvas.center();
+    let half = egui::vec2((c.x - clear.left()).min(clear.right() - c.x), (c.y - clear.top()).min(clear.bottom() - c.y));
+    let frame = Rect::from_center_size(c, 2.0 * half);
+    let frame = if clear.is_positive() && frame.is_positive() { frame } else { canvas };
+    if camera.fit_aspect(bounds, f64::from(frame.width() / frame.height())) {
+        camera.zoom_at(f64::from(canvas.height() / frame.height()), None);
+    }
+}
+
+/// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
+/// true when the command asks for Fit, which needs the displayed bounds and the pane's aspect.
+fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> bool {
+    let step = f64::from(crate::canvas_camera::ZOOM_STEP);
+    match command {
+        canvas_navigation::Command::ZoomIn => camera.zoom_at(1.0 / step, None),
+        canvas_navigation::Command::ZoomOut => camera.zoom_at(step, None),
+        canvas_navigation::Command::Fit => return true,
+        canvas_navigation::Command::ZoomToSelection => {}
+    }
+    false
 }
 
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
@@ -982,6 +1024,49 @@ mod tests {
     };
     use serde_json::json;
     use solidcore_record::Vec3;
+
+    /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
+    /// the pane, which knows the displayed bounds.
+    #[test]
+    fn navigation_bar_steps_the_orbit_distance() {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        let mut camera = Camera { distance: 10.0, ..Camera::default() };
+        assert!(!navigate_bar(&mut camera, Command::ZoomIn));
+        assert!((camera.distance - 8.0).abs() < 1e-9, "{}", camera.distance);
+        assert!(!navigate_bar(&mut camera, Command::ZoomOut));
+        assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
+        assert!(navigate_bar(&mut camera, Command::Fit));
+        assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
+
+    /// Fit frames the board inside the area the bar leaves clear, not behind the bar, and keeps
+    /// the board's centre as the orbit pivot in the middle of the canvas, so orbiting or
+    /// snapping to an axis after Fit still turns the board about its centre.
+    #[test]
+    fn fit_keeps_the_board_above_the_navigation_bar() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+        let clear = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 240.));
+        let bounds = Bounds { min: Vec3::new(-50., -40., 0.), max: Vec3::new(50., 40., 2.) };
+        let mut camera = Camera::default();
+        fit_clear(&mut camera, &bounds, canvas, clear);
+        let radius = bounds.diagonal();
+        let center = (bounds.min + bounds.max) * 0.5;
+        let at_center =
+            |camera: &Camera| [camera.target.x - center.x, camera.target.y - center.y, camera.target.z - center.z].iter().all(|d| d.abs() < 1e-9);
+        assert!(at_center(&camera), "{:?}", camera.target);
+        for _ in 0..2 {
+            for x in [bounds.min.x, bounds.max.x] {
+                for y in [bounds.min.y, bounds.max.y] {
+                    for z in [bounds.min.z, bounds.max.z] {
+                        let (sx, sy, _) = camera.to_screen(Vec3::new(x, y, z), 400., 300., radius).unwrap();
+                        assert!((0.0..=400.0).contains(&sx) && (0.0..=240.0).contains(&sy), "({x}, {y}, {z}) at ({sx}, {sy})");
+                    }
+                }
+            }
+            camera.orbit(40.0, -15.0);
+            assert!(at_center(&camera), "orbit keeps the pivot at the board's centre");
+        }
+    }
 
     /// Add an outline contour through the same revision-checked command used by the PCB editor.
     fn outline(session: &mut Session, points: [[i64; 2]; 4]) {
@@ -1247,6 +1332,87 @@ mod tests {
         trace.clear_frames();
         assert!(trace.enabled);
         assert_eq!(trace.settle_remaining(settled), None);
+    }
+
+    /// Verify the arc's reflected sweep and layer visibility along with back-face label strokes.
+    #[test]
+    fn render_circular_tracks_and_standalone_board_text() {
+        use crate::render_workspace::scene::{Material, Selection, layer_bit, layers};
+        use pcbcraft_engine::{
+            board::arc::{ArcTrack, Direction, SET_ARCS},
+            schematic::Point,
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        outline(&mut session, [[-6_000_000, -6_000_000], [6_000_000, -6_000_000], [6_000_000, 6_000_000], [-6_000_000, 6_000_000]]);
+        let board = session.project().unwrap().boards().next().unwrap();
+        let front = copper::layers(board)[0].id;
+        let silk = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Back)).unwrap().id;
+        let arc = ArcTrack {
+            id: uuid::Uuid::from_u128(17),
+            layer: front,
+            width_nm: 250_000,
+            center: Point { x_nm: 0, y_nm: 0 },
+            start: Point { x_nm: 3_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 3_000_000 },
+            direction: Direction::Clockwise,
+        };
+        session
+            .apply(
+                ADD_DRAWING,
+                &json!({
+                    "layer":silk, "points":[{"x_nm":-1_000_000,"y_nm":-2_000_000}],"closed":false,"stroke_nm":150_000,
+                    "text":{"content":"F","height_nm":1_500_000,"width_nm":1_500_000,
+                        "rotation_mdeg":90_000,"horizontal":"start","vertical":"top","mirrored":true},
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                SET_ARCS,
+                &json!({"board":session.project().unwrap().board_target().unwrap().board,"arcs":[arc],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let covers = |triangles: &[[Vec3; 3]], [x, y]: [f64; 2]| {
+            triangles.iter().any(|&[a, b, c]| {
+                let cross = |p: Vec3, q: Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+                let sides = [cross(a, b), cross(b, c), cross(c, a)];
+                sides.iter().all(|side| *side >= 0.) || sides.iter().all(|side| *side <= 0.)
+            })
+        };
+        let selection = |tracks| Visibility { tracks, ..Visibility::ALL };
+        let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
+        for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
+            let mut triangles = Vec::new();
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, layer_mask, selection(tracks), |layer, t| {
+                assert_eq!(layer, Some(front));
+                triangles.push(t);
+            })
+            .unwrap();
+            assert_eq!(covers(&triangles, [on_arc, -on_arc]), visible);
+            assert!(!covers(&triangles, [on_arc, on_arc]));
+            assert!(!covers(&triangles, [1.5, -1.5]), "the chord is air");
+        }
+
+        let silk_mask = layer_bit(layers(board).iter().position(|l| l.id == silk).unwrap());
+        let mut triangles = Vec::new();
+        let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, artwork_only: false };
+        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selected, |material, layer, t| {
+            assert!(material == Material::Silkscreen);
+            assert_eq!(layer, silk);
+            assert!(t[0].z < -1.6);
+            triangles.push(t);
+        })
+        .unwrap();
+        assert!(!triangles.is_empty());
+        let drawing = board.drawings().into_iter().find(|drawing| drawing.text.is_some()).unwrap();
+        for point in drawing.text_paths().iter().flatten() {
+            assert!(covers(&triangles, [point.x_nm as f64 * 1e-6, -point.y_nm as f64 * 1e-6]));
+        }
     }
 
     /// View layers independently or together from the Layers panel without editing the board.

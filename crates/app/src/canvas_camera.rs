@@ -17,7 +17,7 @@ const BOARD_FIT_MAX_ZOOM: f32 = 8.0;
 /// Closest zoom Zoom to selection reaches, so one small or point-like object stays in context.
 const SELECTION_MAX_ZOOM: f32 = 8.0;
 /// Scale change of one Zoom in or Zoom out step.
-const ZOOM_STEP: f32 = 1.25;
+pub(crate) const ZOOM_STEP: f32 = 1.25;
 /// Start empty boards at 32 logical points/mm so ordinary copper widths are visible.
 const INITIAL_BOARD_ZOOM: f32 = 4.0;
 /// A wheel notch settles within this interval; live pinch gestures remain immediate.
@@ -221,8 +221,8 @@ impl Camera {
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If a board
-    /// has yet to be framed, each copy fits to its own canvas on first paint.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If the
+    /// document has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
         self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
@@ -354,6 +354,18 @@ impl Camera {
         self.zoom_at(self.zoom * ZOOM_STEP.powi(steps), self.uncovered_center());
     }
 
+    /// Apply a navigation bar step or Fit. Zoom to selection depends on the caller's selection,
+    /// so it leaves the camera alone here.
+    pub(crate) fn navigate_bar(&mut self, command: pcbcraft_chrome::canvas_navigation::Command) {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        match command {
+            Command::ZoomIn => self.zoom_step(1),
+            Command::ZoomOut => self.zoom_step(-1),
+            Command::Fit => self.request_fit(),
+            Command::ZoomToSelection => {}
+        }
+    }
+
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
     /// markers and text notes at the current zoom. Nothing for an empty selection or stale IDs.
     /// Label names need a painter to measure, so callers that frame them add those bounds.
@@ -477,7 +489,7 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
-    /// Fit a freshly opened board when its canvas is shown, even after switching or splitting.
+    /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
         self.fit_requested = Some(FitRequest::Initial);

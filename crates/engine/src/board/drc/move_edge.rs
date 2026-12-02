@@ -36,9 +36,8 @@ impl MoveEdge {
 
     /// Visit at most sixteen polygon edges, component decisions or distance candidates.
     pub(in crate::board) fn step(&mut self, outline: &Outline, contour: &Contour) -> Result<Option<EdgeDecision>, CommandError> {
-        let anchors = outline_anchors(contour);
         for _ in 0..16 {
-            if let Some(&point) = anchors.get(self.anchor) {
+            if let Some(point) = (!self.outside).then(|| outline_anchors(contour).nth(self.anchor)).flatten() {
                 if let Some(poly) = outline.polygons.get(self.polygon) {
                     if let Some(&a) = poly.get(self.vertex) {
                         #[cfg(test)]
@@ -71,7 +70,6 @@ impl MoveEdge {
                 } else if self.around.is_multiple_of(2) {
                     self.outside = true;
                     self.target = self.innermost.and_then(|(_, c)| self.drawings[c]);
-                    self.anchor = anchors.len();
                 } else {
                     self.anchor += 1;
                     self.polygon = 0;

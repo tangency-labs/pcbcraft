@@ -33,7 +33,12 @@ pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
 /// Add pinned native placements to a matching schematic, including board-only mechanical parts.
 /// Validate the routing and its physical contacts before publishing the imported project.
-pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandError> {
+pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> {
+    import_with_settings(imported, text, None)
+}
+
+/// Assign the source defaults before bringing in copper and recomputing the zone comparisons.
+pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
@@ -49,7 +54,13 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     let mut scratch = crate::Session::default();
     scratch.open_snapshot(imported.project.clone());
     scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
-    let mut project = scratch.open_project()?.clone();
+    let mut project = if let Some(settings) = settings {
+        imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+        super::project_settings::apply(&mut imported, settings)?;
+        (*imported.project).clone()
+    } else {
+        scratch.open_project()?.clone()
+    };
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
         .components
@@ -177,7 +188,9 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
                 omitted_artwork,
             );
         }
-        if definition.has_padstacks() {
+        if definition.pads.iter().any(RectPad::has_polygon) {
+            definition.format = definition::POLYGON_PAD_FORMAT.into();
+        } else if definition.has_padstacks() {
             definition.format = definition::LAYER_PADSTACK_FORMAT.into();
         }
         if owner.is_none() && definition.pads.is_empty() && definition.non_plated_holes.is_empty() && definition.artwork.is_empty() {
@@ -344,11 +357,34 @@ fn degrees(angle: i32) -> Result<u16, &'static str> {
 
 /// Convert the land's written geometry and the independent finished hole.
 fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bottom: bool, copper: &[String]) -> Result<RectPad, String> {
-    if pad.altered_shape {
+    if pad.altered_shape && pad.polygon.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
     }
     let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
-    let base = land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?;
+    let base = if let Some(polygon) = &pad.polygon {
+        if pad.kind != PadKind::Surface || pad.padstack.is_some() || pad.size_nm[0] != pad.size_nm[1] {
+            return Err("custom polygon requires a circular surface anchor and one shared land".into());
+        }
+        let points: std::sync::Arc<[_]> =
+            polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
+        if !PadShape::valid_polygon(&points, polygon.stroke_nm) {
+            return Err("custom pad polygon must be simple and strictly convex".into());
+        }
+        let contour = crate::board::geometry::Contour::polygon(points.clone(), polygon.stroke_nm);
+        if contour.boundary_margin_nm(ZERO) < pad.size_nm[0] as f64 / 2. {
+            return Err("the custom pad anchor extends beyond its polygon".into());
+        }
+        let axis_span = |axis: fn(&Point) -> i64| 2 * points.iter().map(|point| axis(point).abs()).max().unwrap_or_default() + polygon.stroke_nm;
+        LandGeometry {
+            width_nm: axis_span(|p| p.x_nm),
+            height_nm: axis_span(|p| p.y_nm),
+            rotation,
+            shape: PadShape::Polygon { points, stroke_nm: polygon.stroke_nm },
+            corner_radius_nm: 0,
+        }
+    } else {
+        land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?
+    };
     let plated = pad.kind == PadKind::Plated;
     let mounting = if bottom { "B.Cu" } else { "F.Cu" };
     let opposite = if bottom { "F.Cu" } else { "B.Cu" };
@@ -378,7 +414,7 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
                 }
             };
             for layer in layers {
-                if resolved_lands.insert(layer.as_str(), geometry).is_some() {
+                if resolved_lands.insert(layer.as_str(), geometry.clone()).is_some() {
                     return Err(format!("overlapping pad-stack geometry on {layer}"));
                 }
             }
@@ -397,7 +433,7 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
         let feature = if !has_layer(layer, "*.Cu") {
             Some(LayerFeature::Omitted)
         } else {
-            resolved_lands.get(layer).filter(|&&shape| shape != base).map(|&geometry| shape(geometry))
+            resolved_lands.get(layer).filter(|geometry| *geometry != &base).cloned().map(shape)
         };
         if let Some(feature) = feature {
             stack.copper.push(CopperOverride { layer: selector, feature });
@@ -406,8 +442,8 @@ fn convert_pad(pad: &source::Pad, number: String, center: Point, angle: i32, bot
     for (layer, is_mounting) in [(mounting, true), (opposite, false)] {
         let copper_present = has_layer(layer, "*.Cu");
         let face = &layer[..1];
-        let geometry = resolved_lands.get(layer).copied().unwrap_or(base);
-        let mask = aperture(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry);
+        let geometry = resolved_lands.get(layer).cloned().unwrap_or_else(|| base.clone());
+        let mask = aperture(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry.clone());
         let paste = aperture(has_layer(&format!("{face}.Paste"), "*.Paste"), copper_present && !plated, geometry);
         if is_mounting {
             stack.mounting_mask = mask;
@@ -508,6 +544,49 @@ mod tests {
         (segment (start 12 10) (end 20 10) (width 0.25) (layer "B.Cu") (net "joined")
             (uuid "394af7fd-fe33-446b-b55e-c0a4632a7cd0"))
         (segment (start 2 10) (end 4 10) (width 0.25) (layer "In1.Cu") (net 0)))"#;
+
+    /// Copper contact, native round trip, and fabrication all use one exact custom outline.
+    #[test]
+    fn custom_polygon_pad_keeps_stroke_copper_mask_and_paste() {
+        use crate::persistence::{decode_packed, encode_packed};
+
+        let source = ROUTED_BOARD.replace(
+            r#"(pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined"))"#,
+            r#"(pad "2" smd custom (at 0 0) (size 0.1 0.1) (layers "F.Cu" "F.Mask" "F.Paste") (net "joined")
+                (options (clearance outline) (anchor circle))
+                (primitives (gr_poly (pts (xy -0.3 -0.2) (xy 0.2 -0.2) (xy 0.3 -0.1) (xy 0.3 0.2) (xy -0.3 0.2))
+                    (width 0.09) (fill yes))))"#,
+        );
+        let source = source.replace("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)");
+        let source = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            source.strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Polygon pads").unwrap(), &source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note == "custom or altered pad shape geometry left out"));
+        let archive = encode_packed(imported.project).unwrap();
+        let project = decode_packed(&archive).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let part = view.footprints().find(|part| part.reference == "R1").unwrap();
+        let pad = part.pads.iter().find(|pad| pad.number == "2").unwrap();
+        let contour = pad.copper_contour().unwrap();
+        assert_eq!(contour.rounded_core().map(|(points, radius)| (points.len(), radius)), Some((5, 45_000.)));
+        assert!(pad.contains_point(Point { x_nm: 10_000_000, y_nm: 9_755_001 }));
+        assert!(!pad.contains_point(Point { x_nm: 10_000_000, y_nm: 9_754_999 }));
+        let copper = view.copper_with_nets().unwrap().0;
+        let front_track = view.tracks().iter().find(|track| track.start == pad.center).unwrap();
+        assert_eq!(copper.tracks[&front_track.id], copper.vias[&view.vias()[0].id]);
+
+        let outputs = view.fabrication_outputs().unwrap();
+        for suffix in ["-Top.gbr", "-Mask_Top.gbr", "-Paste_Top.gbr"] {
+            let gerber = &outputs.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
+            assert!(gerber.contains("%AMPolyPad"), "{suffix}");
+            assert!(gerber.contains("20,1,0.090000,") && gerber.contains("1,1,0.090000,"), "{suffix}");
+            let anchor = format!("X{}Y{}D03*", pad.center.x_nm, -pad.center.y_nm);
+            assert!(gerber.contains(&anchor), "{suffix}");
+        }
+    }
 
     /// A front arc, through via and back track share the schematic net after offline reopen.
     #[test]
@@ -1205,7 +1284,7 @@ mod tests {
             let front = board.footprints().find(|footprint| footprint.reference == "R1").unwrap();
             let back_layer = board.setup().unwrap().copper_stack().last().unwrap().layer;
             let back_land = front.pads[0].copper_land_on(back_layer).unwrap();
-            assert_eq!((front.pads[1].shape, front.pads[1].corner_radius_nm), expected);
+            assert_eq!((front.pads[1].shape.clone(), front.pads[1].corner_radius_nm), expected);
             assert_eq!((back_land.shape, back_land.corner_radius_nm), (expected.0, if expected.1 == 0 { 0 } else { 375_000 }));
         }
     }

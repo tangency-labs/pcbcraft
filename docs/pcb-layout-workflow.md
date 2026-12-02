@@ -151,7 +151,8 @@ PCB Layout to watch outline and hole changes as you edit or undo. The left
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
 along a board axis or return to the isometric view. **Fit** frames the board in
-the current orientation.
+the current orientation, above the navigation bar at the bottom of the view,
+whose **Zoom out**, **Zoom in** and **Fit** buttons act on this view only.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
@@ -165,15 +166,15 @@ Metal adapter.
 The preview shows the substrate from a closed Board Outline, including cutouts
 and supported round through holes. It uses the declared finished stackup
 thickness or displays a nominal 1.6 mm when no thickness is specified.
-The board faces show straight exterior tracks, footprint pads and through-via
+The board faces show straight and circular exterior tracks, footprint pads and through-via
 rings. Completed copper pours appear on their assigned layers, with clearance gaps and
 physical drill openings. The 3D view follows **Pour copper** and **Remove pours** in PCB Layout.
 Round plated pad and via holes show copper on their inner walls.
 Toggle the **Board substrate**, copper, solder mask and silkscreen layers independently in
 **Layers** below the compass. The front and back solder mask show pad openings and authored
 mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
-on their side of the board. Silkscreen shows footprint references, footprint artwork and board drawings on
-their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
+on their side of the board. Silkscreen shows footprint references, footprint artwork, board drawings
+and board text on their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
 pads, vias and plating. These controls apply to the current pane and keep its
 camera in place. Mask and silkscreen use their PCB Layout layer colors.
