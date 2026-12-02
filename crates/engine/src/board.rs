@@ -22,6 +22,7 @@ pub mod drc;
 pub mod fabrication;
 pub mod fill;
 pub(crate) mod footprint_delta;
+pub mod footprint_rule_area;
 pub mod geometry;
 pub mod identity;
 pub mod land_pattern;
@@ -581,6 +582,14 @@ impl Board {
         if !next.valid() {
             return Err("Replacement footprint is outside supported bounds.".into());
         }
+        if !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), next.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup".into());
+        }
         if let Some(baseline) = &mut self.baseline {
             Arc::make_mut(baseline).replace_reviewed_package(old, &assignment)?;
         }
@@ -593,6 +602,15 @@ impl Board {
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
             return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        if let Some(definition) = self.definition_for(&footprint)
+            && !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), footprint.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup");
         }
         self.append_saved(footprint)
     }

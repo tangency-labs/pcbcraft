@@ -150,6 +150,12 @@
     },
     "process": {
       "$ref": "#/$defs/process"
+    },
+    "rule_areas": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {"$ref": "#/$defs/pour_rule_area"}
     }
   },
   "required": [
@@ -166,9 +172,6 @@
   "dependentRequired": {
     "reference_offset": [
       "reference"
-    ],
-    "layer_artwork": [
-      "user_layers"
     ]
   },
   "anyOf": [
@@ -210,6 +213,9 @@
       ]
     },
     {
+      "required": ["rule_areas"]
+    },
+    {
       "required": [
         "mechanical_slots"
       ]
@@ -236,6 +242,30 @@
     }
   ],
   "$defs": {
+    "pour_rule_area": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "boundary": {"$ref": "#/$defs/rule_area_ring"},
+        "holes": {
+          "type": "array",
+          "maxItems": 84,
+          "items": {"$ref": "#/$defs/rule_area_ring"}
+        },
+        "layers": {
+          "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"}
+        },
+        "disallow": {"const": ["pours"]}
+      },
+      "required": ["id", "boundary", "layers", "disallow"]
+    },
+    "rule_area_ring": {
+      "type": "array", "minItems": 3, "maxItems": 256, "uniqueItems": true,
+      "items": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"}
+    },
     "layer": {
       "oneOf": [
         {

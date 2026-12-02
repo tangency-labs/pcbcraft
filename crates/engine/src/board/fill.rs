@@ -6,7 +6,7 @@ use super::{
     pad_process::Process,
     track::Copper,
     view::{BoardTarget, BoardView},
-    zones::{Connection, Zone},
+    zones::{Connection, PourKeepout, Zone},
 };
 use crate::schematic::Point;
 use pcbcraft_geometry::planar::{DisplayMesh, Operation, Regions};
@@ -248,6 +248,7 @@ fn zone_fill(
     objects: &[Obstacle],
     fill: &mut Fill,
     memo: &Memo,
+    footprint_keepouts: &[PourKeepout],
     canceled: Option<&AtomicBool>,
 ) -> Result<ZoneFill, String> {
     let rules = view.effective_rules().values;
@@ -256,7 +257,7 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
-    for keepout in view.pour_keepouts().iter().filter(|area| area.layers.contains(&zone.layer)) {
+    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&zone.layer)) {
         check_cancel(canceled)?;
         let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
@@ -396,6 +397,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
+    let footprint_keepouts = super::footprint_rule_area::placed(view)?;
     let board = board_region(view)?;
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
@@ -419,7 +421,8 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let result = zone_fill(view, zone, inset, &objects, &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
+            let result = zone_fill(view, zone, inset, &objects, &mut fill, &memo, &footprint_keepouts, canceled)
+                .map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);

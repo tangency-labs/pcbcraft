@@ -832,6 +832,7 @@ impl Session {
         }
         if !before.same_topology(&setup) {
             super::padstack::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
+            super::footprint_rule_area::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
         }
         let silkscreen = params
             .get("silkscreen")

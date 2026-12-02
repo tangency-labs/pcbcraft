@@ -25,6 +25,7 @@ pub struct Zone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PourKeepout {
     pub label: String,
+    pub name: Option<String>,
     pub layers: Vec<String>,
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
@@ -156,7 +157,8 @@ pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout
     }
     let layers = read_layers(node)?;
     let (points, holes) = read_outline(node)?;
-    Ok(PourKeepout { label, layers, points, holes, unsupported_rules })
+    let name = unique(node, "name")?.and_then(super::single_word).filter(|name| !name.is_empty()).map(str::to_owned);
+    Ok(PourKeepout { label, name, layers, points, holes, unsupported_rules })
 }
 
 /// Read the layer set shared by authored zones and pour keepouts.

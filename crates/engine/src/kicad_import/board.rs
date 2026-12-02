@@ -135,6 +135,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
             mechanical_slots: Vec::new(),
+            rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
@@ -317,6 +318,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
+            || !definition.rule_areas.is_empty()
         {
             definition.format = definition::USER_ARTWORK_FORMAT.into();
         } else if definition.pads.iter().any(RectPad::has_polygon) {
@@ -333,6 +335,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             && !definition.fields.iter().any(|field| field.visible && field.layer.is_some())
             && definition.outline_cutouts.is_empty()
             && definition.outline_segments.is_empty()
+            && definition.rule_areas.is_empty()
         {
             return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
         }
@@ -504,6 +507,70 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
     Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
 }
 
+/// Some placed footprint records in KiCad, including dimensions and zones, use board coordinates.
+fn board_to_footprint(point: pcbcraft_kicad::Point, origin: pcbcraft_kicad::Point, rotation: u16, bottom: bool) -> Point {
+    let (x_nm, y_nm) = board::rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, (360 - rotation) % 360);
+    Point { x_nm: if bottom { -x_nm } else { x_nm }, y_nm }
+}
+
+/// Resolve the written board layers against the footprint's source mounting face.
+fn convert_footprint_keepouts(
+    footprint: &source::Footprint,
+    rotation: u16,
+    bottom: bool,
+    copper: &[String],
+    report: &mut super::Report,
+) -> Vec<board::footprint_rule_area::RuleArea> {
+    use board::{
+        footprint_rule_area::{self, Restriction, RuleArea},
+        zones::MAX_TOTAL_POINTS,
+    };
+    let last = copper.len() - 1;
+    let select = |index| match if bottom { last - index } else { index } {
+        0 => CopperSelector::Mounting,
+        relative if relative == last => CopperSelector::Opposite,
+        relative => CopperSelector::Inner { index: relative as u8 },
+    };
+    let at = |point| board_to_footprint(point, footprint.at.position, rotation, bottom);
+    let mut result = Vec::new();
+    let mut points = 0;
+    for (index, source) in footprint.pour_keepouts.iter().enumerate() {
+        let reject = |report: &mut super::Report, why| report.note(&format!("{}: {why}; copper pour keepout left out", source.label));
+        let layers = if source.layers.as_slice() == ["*.Cu"] {
+            Some((0..copper.len()).map(select).collect())
+        } else {
+            source.layers.iter().map(|name| copper.iter().position(|layer| layer == name).map(select)).collect()
+        };
+        let Some(layers) = layers else {
+            reject(report, "unknown or non-copper layer");
+            continue;
+        };
+        let area = RuleArea {
+            id: format!("rule-area-{}", index + 1),
+            name: source.name.clone(),
+            boundary: source.points.iter().copied().map(at).collect(),
+            holes: source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect(),
+            layers,
+            disallow: [Restriction::Pours],
+        };
+        let area_points = footprint_rule_area::point_count(&area);
+        if points + area_points > MAX_TOTAL_POINTS {
+            reject(report, "native footprint rule area capacity reached");
+            continue;
+        }
+        if let Err(why) = footprint_rule_area::validate(std::slice::from_ref(&area)) {
+            report.note(&format!("{}: {why}; copper pour keepout left out", source.label));
+            continue;
+        }
+        if !source.unsupported_rules.is_empty() {
+            report.note(&format!("{}: additional keepout restrictions left out ({})", source.label, source.unsupported_rules.join(", ")));
+        }
+        points += area_points;
+        result.push(area);
+    }
+    result
+}
+
 /// Keep the source-local policy so editing a footprint still changes inherited pad behavior.
 fn convert_pad_process(source: source::PadProcess) -> Option<board::pad_process::Process> {
     use board::pad_process::{Connection, Process};
@@ -631,10 +698,7 @@ fn convert_dimension(
     use source::dimension::Kind;
     let inverse = (360 - rotation) % 360;
     let reflect = |x: i64| if bottom { -x } else { x };
-    let at = |point: pcbcraft_kicad::Point| {
-        let (x_nm, y_nm) = board::rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, inverse);
-        Point { x_nm: reflect(x_nm), y_nm }
-    };
+    let at = |point| board_to_footprint(point, origin, rotation, bottom);
     let [from, to] = source.anchors.map(at);
     let distance = ((to.x_nm - from.x_nm) as f64).hypot((to.y_nm - from.y_nm) as f64);
     let dimension = match source.kind {
@@ -2114,6 +2178,67 @@ mod tests {
         assert_eq!(partial.project.boards().next().unwrap().pour_keepouts().len(), 1);
         assert!(partial.report.notes().any(|(note, _)| note.contains("Clear beside route") && note.contains("restrictions left out (tracks)")));
         assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
+    }
+
+    #[test]
+    fn footprint_rule_area_keeps_its_opening_and_moves_with_the_footprint() {
+        use crate::board::padstack::CopperSelector;
+        let source = format!(
+            r#"{}{OUTLINE}
+            (footprint "Original:RuleArea" (layer "F.Cu") (at 12 12 90) (attr board_only) (property "Reference" "H1")
+              (zone (net 0) (layer "F.Cu") (name "Body opening")
+                (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+                (polygon (pts (xy 14 7) (xy 17 7) (xy 17 11) (xy 14 11)))
+                (polygon (pts (xy 15.6 8) (xy 16.4 8) (xy 16.4 9) (xy 15.6 9)))))
+            (zone (net "joined") (layer "F.Cu") (name "Front pour") (priority 3)
+                (connect_pads full (clearance 0.25))
+                (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) (island_removal_mode 1))
+                (polygon (pts (xy 7 3) (xy 23 3) (xy 23 14) (xy 7 14)))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Footprint rule area").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("additional keepout restrictions left out (tracks)")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().find(|definition| !definition.rule_areas.is_empty()).unwrap();
+        let [area] = definition.rule_areas.as_slice() else { panic!("expected one footprint area") };
+        assert_eq!(area.name.as_deref(), Some("Body opening"));
+        assert_eq!(area.layers, [CopperSelector::Mounting]);
+        assert_eq!(area.boundary[0], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
+        let editor = crate::authoring::Item::from_footprint(definition).unwrap();
+        let draft = crate::authoring::Item::decode(&editor.encode().unwrap()).unwrap();
+        assert_eq!(draft.footprint().unwrap().rule_areas, definition.rule_areas);
+        let mut authoring = crate::authoring::Session::new(editor, true).unwrap();
+        let action = crate::authoring::Action::SetFootprintRuleAreas { rule_areas: Vec::new() };
+        authoring.execute_change(authoring.revision(), action).unwrap();
+        assert!(authoring.inspect()["item"].get("rule_areas").is_none());
+        authoring.execute_change(authoring.revision(), crate::authoring::Action::Undo).unwrap();
+        assert_eq!(authoring.inspect()["item"]["rule_areas"], serde_json::to_value(&definition.rule_areas).unwrap());
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        assert!(view.pour_keepouts().is_empty(), "the keepout remains owned by the footprint");
+        fn covered(view: board::view::BoardView<'_>, point: [i64; 2]) -> bool {
+            board::fill::compute(view).unwrap().zones[0].islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true))
+        }
+        assert!(!covered(view, [15_000_000, 8_500_000]));
+        assert!(covered(view, [16_000_000, 8_500_000]), "enclosed opening allows copper");
+        let footprint = view.footprints().find(|footprint| footprint.reference == "H1").unwrap().id;
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint": footprint, "x_nm":16_000_000, "y_nm":12_000_000, "side":"front", "rotation":90,
+                    "expected_revision":session.revision(),
+                }),
+            )
+            .unwrap();
+        let moved = session.project().unwrap().boards().next().unwrap();
+        assert!(covered(moved, [15_000_000, 8_500_000]));
+        assert!(!covered(moved, [19_000_000, 8_500_000]));
+        assert!(covered(moved, [20_000_000, 8_500_000]));
     }
 
     /// Refill an imported thermal zone after reopening its board with an enclosed cutout.

@@ -804,6 +804,7 @@ impl Document {
             .chain(labels)
             .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
         let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
+        let extents = extents.chain(item.rule_areas.iter().flat_map(|rule| rule.rings()).flatten().copied());
         let extents = extents.chain(item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
             let r = (slot.width_nm() + 1) / 2;
             slot.cap_centres()
@@ -1331,6 +1332,10 @@ impl Document {
         for (points, closed) in outlines {
             let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
             board::drawing(&painter, points, closed, None, false, false, Tokens::get().board_ink);
+        }
+        for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
+            let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, true, None, false, false, Tokens::get().route_collision.gamma_multiply(0.65));
         }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);

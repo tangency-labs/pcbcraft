@@ -133,8 +133,14 @@ retaining distinct nets. Jumper groups describe a connection inside the
 component, with an optional setting for repeated pad numbers. Rule areas
 belong to the footprint and resolve their local polygons and copper selectors
 after placement. The standalone checker verifies references and group
-membership. The board engine must verify connectivity and exact layer
-resolution before applying those rules.
+membership. The board engine must verify connectivity before applying the
+candidate net ties and jumper groups. Footprint rule areas with a pour
+exclusion now follow the component through a move or a flip. Their copper
+selectors resolve against the placed stackup, and refill clips around the
+area while allowing copper through its enclosed openings. The
+`set_footprint_rule_areas` action replaces the authored areas in one
+revision-checked edit. KiCad restrictions beyond pours are reported during
+import.
 
 ## Reference assets
 

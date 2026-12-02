@@ -48,6 +48,7 @@
     {"required": ["mechanical_slots"]},
     {"required": ["outline_cutouts"]},
     {"required": ["outline_segments"]},
+    {"required": ["rule_areas"]},
     {"required": ["layer_artwork"]},
     {"required": ["artwork"]},
     {"required": ["silkscreen"]},
@@ -678,6 +679,11 @@
           "maxItems": 256,
           "items": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
           "uniqueItems": true
+        },
+        "holes": {
+          "type": "array",
+          "maxItems": 84,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area_ring"}
         },
         "layers": {
           "type": "array",

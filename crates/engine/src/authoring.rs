@@ -278,6 +278,8 @@ pub struct Item {
     pub outline_segments: Vec<Vec<Point>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -464,6 +466,10 @@ pub enum Action {
     SetFootprintProcess {
         process: Option<crate::board::pad_process::Process>,
     },
+    /// Replace the footprint-owned copper exclusion areas.
+    SetFootprintRuleAreas {
+        rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    },
     /// Replace the finished non-plated slots on the footprint.
     SetMechanicalSlots {
         mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
@@ -532,6 +538,7 @@ impl Item {
             outline_cutouts: Vec::new(),
             outline_segments: Vec::new(),
             mechanical_slots: Vec::new(),
+            rule_areas: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -726,6 +733,7 @@ impl Item {
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
         item.outline_segments.clone_from(&definition.outline_segments);
         item.mechanical_slots.clone_from(&definition.mechanical_slots);
+        item.rule_areas.clone_from(&definition.rule_areas);
         for primitive in definition
             .pads
             .iter()
@@ -761,6 +769,7 @@ impl Item {
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
+            || !self.rule_areas.is_empty()
         {
             return USER_ARTWORK_ITEM_FORMAT;
         }
@@ -906,6 +915,7 @@ impl Item {
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()
+                || !self.rule_areas.is_empty()
             {
                 footprint::USER_ARTWORK_FORMAT
             } else if pads.iter().any(footprint::RectPad::has_polygon) {
@@ -931,6 +941,7 @@ impl Item {
                 pads,
                 non_plated_holes,
                 mechanical_slots: self.mechanical_slots.clone(),
+                rule_areas: self.rule_areas.clone(),
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
                 fields: self.fields.clone(),
@@ -990,7 +1001,8 @@ impl Item {
                     || self.process.is_some()
                     || !self.outline_cutouts.is_empty()
                     || !self.outline_segments.is_empty()
-                    || !self.mechanical_slots.is_empty()))
+                    || !self.mechanical_slots.is_empty()
+                    || !self.rule_areas.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1366,6 +1378,12 @@ impl Session {
                         }
                         next.process = process;
                     }
+                    Action::SetFootprintRuleAreas { rule_areas } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Footprint rule areas require a footprint document.".into());
+                        }
+                        next.rule_areas = rule_areas;
+                    }
                     Action::SetMechanicalSlots { mechanical_slots } => {
                         if next.kind != Kind::Footprint {
                             return Err("Mechanical slots require a footprint document.".into());
@@ -1498,6 +1516,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::SetFootprintFields { .. } => "set_footprint_fields",
         Action::SetFootprintProcess { .. } => "set_footprint_process",
+        Action::SetFootprintRuleAreas { .. } => "set_footprint_rule_areas",
         Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",

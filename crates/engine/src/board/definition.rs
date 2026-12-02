@@ -284,6 +284,8 @@ pub struct FootprintDefinition {
     pub fields: Vec<super::user_artwork::Field>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub process: Option<super::pad_process::Process>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<super::footprint_rule_area::RuleArea>,
     /// Closed through-cutouts in footprint coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
@@ -649,6 +651,7 @@ impl FootprintDefinition {
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
+            || !self.rule_areas.is_empty()
             || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
@@ -713,6 +716,7 @@ impl FootprintDefinition {
             return Err("invalid footprint or pad process override".into());
         }
         super::user_artwork::validate(&self.user_layers, &self.layer_artwork, &self.fields)?;
+        super::footprint_rule_area::validate(&self.rule_areas)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
@@ -736,6 +740,7 @@ impl FootprintDefinition {
                 && self.mechanical_slots.is_empty()
                 && self.outline_cutouts.is_empty()
                 && self.outline_segments.is_empty()
+                && self.rule_areas.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
                     && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
