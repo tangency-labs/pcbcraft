@@ -31,6 +31,22 @@ pub struct SlotDrill {
     pub width_nm: i64,
 }
 
+/// A recess profile cut concentrically into a round through drill.
+#[derive(Clone, Copy, Debug)]
+pub enum RecessProfile {
+    Counterbore { depth_nm: i64 },
+    Countersink { included_angle_mdeg: u32 },
+}
+
+/// A secondary stock removal starting on either face of the substrate.
+#[derive(Clone, Copy, Debug)]
+pub struct Recess {
+    pub pilot: RoundDrill,
+    pub diameter_nm: i64,
+    pub from_bottom: bool,
+    pub profile: RecessProfile,
+}
+
 /// A derived triangle mesh, in board coordinates rounded to whole nanometres.
 #[derive(Debug)]
 pub struct BoardMesh {
@@ -53,8 +69,42 @@ pub fn build(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) ->
 
 /// Build the board substrate with both round drills and straight slots.
 pub fn build_with_slots(paths: &[OutlinePath], drills: &[RoundDrill], slots: &[SlotDrill], thickness_nm: i64) -> Result<Body> {
-    let (regions, unique) = inputs(paths, drills, thickness_nm)?;
-    let solid = kernel::substrate(&regions, unique, slots, thickness_nm)?;
+    build_with_recesses(paths, drills, slots, &[], thickness_nm)
+}
+
+/// Build the substrate with concentric counterbores or countersinks in round drills.
+pub fn build_with_recesses(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    recesses: &[Recess],
+    thickness_nm: i64,
+) -> Result<Body> {
+    let (regions, drills) = inputs(paths, drills, thickness_nm)?;
+    for recess in recesses {
+        if !drills.contains(&recess.pilot)
+            || !((recess.pilot.diameter_nm + 1)..=MAX_LENGTH_NM).contains(&recess.diameter_nm)
+            || i128::from(recess.pilot.center.0.into_iter().map(i64::abs).max().unwrap_or_default()) * 2 + i128::from(recess.diameter_nm)
+                > i128::from(MAX_LENGTH_NM) * 2
+        {
+            return Err(invalid("a recess must fit in the geometry range and widen an existing round drill"));
+        }
+        let depth_nm = match recess.profile {
+            RecessProfile::Counterbore { depth_nm } => depth_nm as f64,
+            RecessProfile::Countersink { included_angle_mdeg } => {
+                if !(1..180_000).contains(&included_angle_mdeg) {
+                    return Err(invalid("the countersink angle must be between 0 and 180 degrees"));
+                }
+                let half_angle = (f64::from(included_angle_mdeg) / 2_000.0).to_radians();
+                (recess.diameter_nm - recess.pilot.diameter_nm) as f64 / (2.0 * half_angle.tan())
+            }
+        };
+        if depth_nm <= 0.0 || depth_nm >= thickness_nm as f64 {
+            return Err(invalid("the recess depth must be positive and less than the finished board thickness"));
+        }
+    }
+    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
+    let solid = if recesses.is_empty() { solid } else { kernel::cut_recesses(solid, recesses, thickness_nm)? };
     Ok(Body { name: "Board substrate".into(), solid })
 }
 

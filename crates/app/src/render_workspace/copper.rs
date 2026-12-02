@@ -87,18 +87,34 @@ pub(super) fn visit(
     let footprints: Vec<_> = board.footprints().collect();
     let drills = round_drills(board, &footprints);
     let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
+    let recesses: Vec<_> = board.machined_recesses().collect();
+    let mut by_depth = BTreeMap::new();
+    if !recesses.is_empty() {
+        for face in std::iter::once(front).chain(std::iter::once(back)).chain(faces.values().copied()) {
+            let depth = face_depth(face, thickness_nm);
+            by_depth.entry(depth).or_insert_with(|| {
+                let holes = drill_at_depth(&drills, &recesses, depth, thickness_nm);
+                let extent = holes.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
+                (holes, extent)
+            });
+        }
+    }
+    let recess_drills =
+        |face: Face| by_depth.get(&face_depth(face, thickness_nm)).map_or((&drills, max_drill), |(holes, extent)| (holes.as_ref(), *extent));
 
     for track in board.tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
-        subtract_drills(&mut copper, &drills, max_drill)?;
+        let (holes, extent) = recess_drills(face);
+        subtract_drills(&mut copper, holes, extent)?;
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
     for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = arc_region(track)?;
-        subtract_drills(&mut copper, &drills, max_drill)?;
+        let (holes, extent) = recess_drills(face);
+        subtract_drills(&mut copper, holes, extent)?;
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
@@ -126,9 +142,18 @@ pub(super) fn visit(
                     let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
                     copper = copper.boolean(&opening, Operation::Difference)?;
                 }
-                let mesh = copper.display_mesh(CHORD_NM)?;
-                for &face in faces {
-                    visit_face(&mesh, face, &mut emit);
+                if recesses.is_empty() {
+                    let mesh = copper.display_mesh(CHORD_NM)?;
+                    for &face in faces {
+                        visit_face(&mesh, face, &mut emit);
+                    }
+                } else {
+                    for &face in faces {
+                        let mut copper = copper.clone();
+                        let (holes, extent) = recess_drills(face);
+                        subtract_drills(&mut copper, holes, extent)?;
+                        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+                    }
                 }
                 Ok(())
             };
@@ -151,6 +176,15 @@ pub(super) fn visit(
     let mut meshes = BTreeMap::new();
     for via in board.vias() {
         let at = board1_xy(via.at);
+        if !recesses.is_empty() {
+            for &face in &via_faces {
+                let mut copper = Regions::circle(at, via.diameter_nm)?;
+                let (holes, extent) = recess_drills(face);
+                subtract_drills(&mut copper, holes, extent)?;
+                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+            }
+            continue;
+        }
         let dims = (via.diameter_nm, via.drill_nm);
         let radius = via.diameter_nm as f64 * 0.5;
         let envelope = [at[0] as f64 - radius, at[1] as f64 - radius, at[0] as f64 + radius, at[1] as f64 + radius];
@@ -204,6 +238,31 @@ pub(super) fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>
     vias.chain(footprint_drills).collect()
 }
 
+pub(super) fn face_depth(face: Face, thickness_nm: i64) -> i64 {
+    ((-face.z / MM_PER_NM).round() as i64).clamp(0, thickness_nm)
+}
+
+type DrillSet = BTreeSet<([i64; 2], i64)>;
+
+/// Each face sees the through pilots and any wider circles left by secondary tools at its depth.
+pub(super) fn drill_at_depth<'a>(
+    drills: &'a DrillSet,
+    recesses: &[pcbcraft_engine::board::post_machining::ResolvedRecess],
+    depth_nm: i64,
+    thickness_nm: i64,
+) -> std::borrow::Cow<'a, DrillSet> {
+    let mut result = std::borrow::Cow::Borrowed(drills);
+    for recess in recesses {
+        if let Some(diameter) = recess.diameter_at_depth(depth_nm.clamp(0, thickness_nm), thickness_nm) {
+            let center = board1_xy(recess.center);
+            let drills = result.to_mut();
+            drills.remove(&(center, recess.pilot_nm));
+            drills.insert((center, diameter));
+        }
+    }
+    result
+}
+
 /// Reject disjoint candidates without asking the Boolean kernel to clip them.
 fn overlaps_circle(bounds: [f64; 4], point: [i64; 2], diameter: i64) -> bool {
     let [x, y] = point.map(|v| v as f64);
@@ -253,6 +312,27 @@ fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut(Option<uuid:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_recess_uses_the_cross_section_at_each_copper_depth() {
+        use pcbcraft_engine::{
+            board::post_machining::Operation as Machining, board::post_machining::ResolvedRecess, board::user_artwork::LocalSide, schematic::Point,
+        };
+
+        let at = [1_000_000, -2_000_000];
+        let pilot = 800_000;
+        let thickness = 1_600_000;
+        let drills = BTreeSet::from([(at, pilot)]);
+        let recesses = [ResolvedRecess {
+            center: Point { x_nm: at[0], y_nm: -at[1] },
+            pilot_nm: pilot,
+            from_bottom: true,
+            operation: Machining::Countersink { side: LocalSide::Mounting, diameter_nm: 1_600_000, angle_mdeg: 90_000 },
+        }];
+        assert_eq!(drill_at_depth(&drills, &recesses, 0, thickness).as_ref(), &drills);
+        assert_eq!(drill_at_depth(&drills, &recesses, 1_400_000, thickness).as_ref(), &BTreeSet::from([(at, 1_200_000)]));
+        assert_eq!(drill_at_depth(&drills, &recesses, thickness, thickness).as_ref(), &BTreeSet::from([(at, 1_600_000)]));
+    }
 
     /// A copper track ending at a through via must leave the drilled air open on the face.
     #[test]

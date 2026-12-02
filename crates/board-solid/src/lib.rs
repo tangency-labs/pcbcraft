@@ -6,11 +6,14 @@
 
 pub mod assembly;
 
-use pcbcraft_engine::board::view::{BoardTarget, BoardView};
+use pcbcraft_engine::board::{
+    post_machining::Operation,
+    view::{BoardTarget, BoardView},
+};
 use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{
     Body, ErrorCode, GeometryError, Result, Transform,
-    substrate::{self, BoardPoint, OutlinePath, RoundDrill, SlotDrill},
+    substrate::{self, BoardPoint, OutlinePath, Recess, RecessProfile, RoundDrill, SlotDrill},
 };
 
 /// The nominal fallback used when the stackup has no finished thickness declaration.
@@ -57,11 +60,8 @@ impl BoardSolid {
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let (thickness, outline, drills) = board_profile(board)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
-        let body = substrate::build_with_slots(&outline, &drills, &slot_drills(board), thickness.nm())?.transformed(&Transform::translation([
-            0,
-            0,
-            -thickness.nm(),
-        ]))?;
+        let body = substrate::build_with_recesses(&outline, &drills, &slot_drills(board), &recesses(board), thickness.nm())?
+            .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
 }
@@ -69,7 +69,19 @@ impl BoardSolid {
 /// Build a disposable 3D display mesh and report the same thickness source as the solid.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
     let (thickness, outline, drills) = board_profile(board)?;
-    Ok((substrate::display_board_with_slots(&outline, &drills, &slot_drills(board), thickness.nm(), chord_nm)?, thickness))
+    let recesses = recesses(board);
+    let slots = slot_drills(board);
+    let mesh = if recesses.is_empty() {
+        substrate::display_board_with_slots(&outline, &drills, &slots, thickness.nm(), chord_nm)?
+    } else {
+        let body = substrate::build_with_recesses(&outline, &drills, &slots, &recesses, thickness.nm())?;
+        let mut mesh = substrate::tessellate(&body, chord_nm)?;
+        for point in &mut mesh.positions_nm {
+            point[2] -= thickness.nm();
+        }
+        mesh
+    };
+    Ok((mesh, thickness))
 }
 
 /// Return planar board stock for surface artwork in the same frame as the display mesh.
@@ -82,6 +94,26 @@ pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar
     }
     let cutters = slots.into_iter().map(SlotDrill::profile).collect::<Result<Vec<_>>>()?;
     stock.boolean(&Regions::union_all(&cutters)?, Operation::Difference)
+}
+
+fn recesses(board: BoardView<'_>) -> Vec<Recess> {
+    board
+        .machined_recesses()
+        .map(|hole| {
+            let (diameter_nm, profile) = match hole.operation {
+                Operation::Counterbore { diameter_nm, depth_nm, .. } => (diameter_nm, RecessProfile::Counterbore { depth_nm }),
+                Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                    (diameter_nm, RecessProfile::Countersink { included_angle_mdeg: angle_mdeg })
+                }
+            };
+            Recess {
+                pilot: RoundDrill { center: board1_point(hole.center), diameter_nm: hole.pilot_nm },
+                diameter_nm,
+                from_bottom: hole.from_bottom,
+                profile,
+            }
+        })
+        .collect()
 }
 
 /// Resolve plated and non-plated slot profiles in the substrate coordinate frame.
@@ -105,7 +137,6 @@ fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
 fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
-    board.require_post_machining_support().map_err(|why| GeometryError::new(ErrorCode::InvalidParams, why))?;
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });

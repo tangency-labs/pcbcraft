@@ -1,6 +1,7 @@
 //! Authored secondary operations on a round plated drill.
 
 use super::{definition::MAX_OFFSET_NM, user_artwork::LocalSide, view::BoardView};
+use crate::schematic::Point;
 use serde::{Deserialize, Serialize};
 
 /// A local recess, addressed relative to the footprint's mounting face.
@@ -38,7 +39,53 @@ pub(super) fn valid(operations: &[Operation], through_diameter_nm: Option<i64>) 
         })
 }
 
-impl BoardView<'_> {
+/// One physical recess located at an installed pad's through drill.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedRecess {
+    pub center: Point,
+    pub pilot_nm: i64,
+    pub from_bottom: bool,
+    pub operation: Operation,
+}
+
+impl ResolvedRecess {
+    /// Diameter removed by the secondary tool at a depth measured from the front surface.
+    /// The result is absent where only the pilot remains.
+    pub fn diameter_at_depth(self, depth_nm: i64, thickness_nm: i64) -> Option<i64> {
+        let depth = if self.from_bottom { thickness_nm - depth_nm } else { depth_nm };
+        match self.operation {
+            Operation::Counterbore { depth_nm, diameter_nm, .. } => (depth <= depth_nm).then_some(diameter_nm),
+            Operation::Countersink { angle_mdeg, diameter_nm, .. } => {
+                let half_angle = (f64::from(angle_mdeg) / 2_000.0).to_radians();
+                let diameter = (diameter_nm as f64 - 2.0 * depth as f64 * half_angle.tan()).round() as i64;
+                (diameter > self.pilot_nm).then_some(diameter)
+            }
+        }
+    }
+}
+
+impl<'a> BoardView<'a> {
+    /// Project secondary pad drills into board coordinates and resolve their physical face.
+    pub fn machined_recesses(self) -> impl Iterator<Item = ResolvedRecess> + 'a {
+        let board = &self.project().board;
+        board.footprints().iter().flat_map(|footprint| {
+            footprint
+                .projected_pads(board.definition_for(footprint))
+                .filter_map(|(_, center, pad)| {
+                    let pad = pad?;
+                    Some((center, pad, pad.drill_nm?))
+                })
+                .flat_map(move |(center, pad, pilot_nm)| {
+                    pad.machining.iter().copied().map(move |operation| ResolvedRecess {
+                        center,
+                        pilot_nm,
+                        from_bottom: footprint.bottom ^ (operation.side() == LocalSide::Opposite),
+                        operation,
+                    })
+                })
+        })
+    }
+
     /// Physical outputs must account for every authored recess before they can certify stock.
     pub fn require_post_machining_support(self) -> Result<(), String> {
         let board = &self.project().board;

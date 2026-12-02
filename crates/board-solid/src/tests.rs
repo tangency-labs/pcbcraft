@@ -75,6 +75,70 @@ fn footprint_cutout_moves_the_substrate_opening() {
 }
 
 #[test]
+fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
+    use pcbcraft_engine::kicad_import;
+
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    let source = r#"(kicad_pcb (version 20260206)
+        (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+        (footprint "Original:Machined" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (front_post_machining counterbore (size 1.6) (depth 0.3)))
+          (pad "2" thru_hole circle (at 3 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (back_post_machining countersink (size 1.6) (angle 90)))))"#;
+    let project = kicad_import::board::import(kicad_import::import(schematic, "Machined mesh").unwrap(), source).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session);
+    let result = display_board(board, 5_000);
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let (mesh, thickness) = result.unwrap();
+    let z = thickness.nm();
+    let footprint = board.footprints().next().unwrap();
+    let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
+    let offset = |[x, y]: [i64; 2], dx| [x + dx, y + 1_230];
+    assert_eq!(surface_hits(&mesh, offset(bore, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(bore, 650_000), z), [true, false]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 650_000), z), [false, true]);
+    assert_eq!(surface_hits(&mesh, offset(bore, 900_000), z), [true, true]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 900_000), z), [true, true]);
+    assert!(mesh.positions_nm.iter().any(|point| point[2] == -300_000));
+    assert!(mesh.positions_nm.iter().any(|point| point[2] == -z + 400_000));
+    let solid = BoardSolid::build(board).unwrap();
+    let step = String::from_utf8(write_step("Machined board", &[solid.body]).unwrap()).unwrap();
+    assert!(step.contains("CONICAL_SURFACE"));
+
+    let id = footprint.id;
+    apply(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":10_000_000,"y_nm":10_000_000,"side":"front","rotation":0}));
+    let board = view(&session);
+    let footprint = board.footprints().next().unwrap();
+    let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
+    let mesh = display_board(board, 5_000).unwrap().0;
+    assert_eq!(surface_hits(&mesh, offset(bore, 650_000), z), [false, true]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 650_000), z), [true, false]);
+}
+
+fn surface_hits(mesh: &substrate::BoardMesh, point: [i64; 2], thickness: i64) -> [bool; 2] {
+    [-thickness, 0].map(|height| {
+        mesh.triangles.iter().any(|triangle| {
+            let [a, b, c] = triangle.map(|index| mesh.positions_nm[index as usize]);
+            if [a[2], b[2], c[2]] != [height; 3] {
+                return false;
+            }
+            let edge = |u: [i64; 3], v: [i64; 3], [x, y]: [i64; 2]| {
+                i128::from(v[0] - u[0]) * i128::from(y - u[1]) - i128::from(v[1] - u[1]) * i128::from(x - u[0])
+            };
+            let winding = edge(a, b, [c[0], c[1]]).signum();
+            winding != 0 && [edge(a, b, point), edge(b, c, point), edge(c, a, point)].into_iter().all(|d| d * winding >= 0)
+        })
+    })
+}
+
+#[test]
 fn substrate_uses_finished_through_slot_dimensions() {
     use pcbcraft_engine::kicad_import;
     let schematic = "(kicad_sch (version 20231120) (lib_symbols))";

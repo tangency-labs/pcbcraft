@@ -105,10 +105,11 @@ plated and non-plated drill files use the straight routing cycle in
 
 Round plated pads retain counterbore and countersink records, including the
 operation's face, diameter, and depth or angle. KiCad import preserves the
-original through drill and the machining operations independently. Physical
-output currently requires a board without these operations. Backdrills,
-non-plated recesses, machined substrate geometry, and manufacturing output
-for the recesses still need runtime support.
+original through drill and the machining operations independently. The 3D
+substrate and STEP export cut the secondary profiles on the corresponding
+board faces. Fabrication output and clearance checks still require boards
+without secondary machining. Backdrills and non-plated recesses also need
+runtime support.
 
 ## Process overrides and connectivity
 
