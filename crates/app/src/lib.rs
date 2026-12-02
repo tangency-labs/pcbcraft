@@ -121,6 +121,7 @@ pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAr
 use project_files::SaveFormat;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
 const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
@@ -2864,6 +2865,9 @@ impl PcbApp {
                 let mut reporting = false;
                 let closing = shell::dialog(ctx, "about_dialog", "About PCBCraft", |ui| {
                     ui.label(format!("PCBCraft {}", display_version()));
+                    if let Some(revision) = BUILD_SHA {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("Commit {revision}")).monospace()).wrap().selectable(true));
+                    }
                     ui.label("Electronics design for people and AI agents working together on the same board.");
                     ui.label(dim("MIT OR Apache-2.0. Third-party notices are in ATTRIBUTION.md."));
                     workspace::ribbon_licenses(ui);
