@@ -6,6 +6,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+pub mod assets;
 pub mod dimension;
 mod outline;
 mod process;
@@ -63,6 +64,7 @@ pub struct Footprint {
     pub pads: Vec<Pad>,
     pub artwork: Vec<Artwork>,
     pub fields: Vec<Field>,
+    pub models: Vec<assets::BodyModel>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,
     pub pad_process: PadProcess,
@@ -431,6 +433,20 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             Err(why) => notes.add(&format!("{label}: {why}; area left out")),
         }
     }
+    let mut models = Vec::new();
+    for (index, entry) in node.all("model").enumerate() {
+        if index >= 32 {
+            notes.add("footprint model exceeds the 32-model import limit");
+            continue;
+        }
+        match assets::body_model(entry) {
+            Ok(model) => models.push(model),
+            Err(why) => notes.add(&format!("footprint {reference:?}, model {}: {why}; reference left out", index + 1)),
+        }
+    }
+    for _ in node.all("image") {
+        notes.add("footprint reference image bytes left out");
+    }
     let mut artwork = Vec::new();
     let mut fields = Vec::new();
     let mut artwork_omission = None;
@@ -483,6 +499,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         pads,
         artwork,
         fields,
+        models,
         private_layers,
         pour_keepouts,
         edges,

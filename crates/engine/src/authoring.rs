@@ -280,6 +280,13 @@ pub struct Item {
     pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::board::footprint_assets::Asset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -466,6 +473,12 @@ pub enum Action {
     SetFootprintProcess {
         process: Option<crate::board::pad_process::Process>,
     },
+    /// Replace linked assets and their reference placements together.
+    SetFootprintAssets {
+        assets: Vec<crate::board::footprint_assets::Asset>,
+        imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+        reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+    },
     /// Replace the footprint-owned copper exclusion areas.
     SetFootprintRuleAreas {
         rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
@@ -539,6 +552,9 @@ impl Item {
             outline_segments: Vec::new(),
             mechanical_slots: Vec::new(),
             rule_areas: Vec::new(),
+            assets: Vec::new(),
+            imported_body_models: Vec::new(),
+            reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -734,6 +750,9 @@ impl Item {
         item.outline_segments.clone_from(&definition.outline_segments);
         item.mechanical_slots.clone_from(&definition.mechanical_slots);
         item.rule_areas.clone_from(&definition.rule_areas);
+        item.assets.clone_from(&definition.assets);
+        item.imported_body_models.clone_from(&definition.imported_body_models);
+        item.reference_images.clone_from(&definition.reference_images);
         for primitive in definition
             .pads
             .iter()
@@ -770,6 +789,9 @@ impl Item {
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
             || !self.rule_areas.is_empty()
+            || !self.assets.is_empty()
+            || !self.imported_body_models.is_empty()
+            || !self.reference_images.is_empty()
         {
             return USER_ARTWORK_ITEM_FORMAT;
         }
@@ -916,6 +938,9 @@ impl Item {
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()
                 || !self.rule_areas.is_empty()
+                || !self.assets.is_empty()
+                || !self.imported_body_models.is_empty()
+                || !self.reference_images.is_empty()
             {
                 footprint::USER_ARTWORK_FORMAT
             } else if pads.iter().any(footprint::RectPad::has_polygon) {
@@ -942,6 +967,9 @@ impl Item {
                 non_plated_holes,
                 mechanical_slots: self.mechanical_slots.clone(),
                 rule_areas: self.rule_areas.clone(),
+                assets: self.assets.clone(),
+                imported_body_models: self.imported_body_models.clone(),
+                reference_images: self.reference_images.clone(),
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
                 fields: self.fields.clone(),
@@ -1002,7 +1030,10 @@ impl Item {
                     || !self.outline_cutouts.is_empty()
                     || !self.outline_segments.is_empty()
                     || !self.mechanical_slots.is_empty()
-                    || !self.rule_areas.is_empty()))
+                    || !self.rule_areas.is_empty()
+                    || !self.assets.is_empty()
+                    || !self.imported_body_models.is_empty()
+                    || !self.reference_images.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1378,6 +1409,14 @@ impl Session {
                         }
                         next.process = process;
                     }
+                    Action::SetFootprintAssets { assets, imported_body_models, reference_images } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Reference assets require a footprint document.".into());
+                        }
+                        next.assets = assets;
+                        next.imported_body_models = imported_body_models;
+                        next.reference_images = reference_images;
+                    }
                     Action::SetFootprintRuleAreas { rule_areas } => {
                         if next.kind != Kind::Footprint {
                             return Err("Footprint rule areas require a footprint document.".into());
@@ -1516,6 +1555,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
         Action::SetFootprintFields { .. } => "set_footprint_fields",
         Action::SetFootprintProcess { .. } => "set_footprint_process",
+        Action::SetFootprintAssets { .. } => "set_footprint_assets",
         Action::SetFootprintRuleAreas { .. } => "set_footprint_rule_areas",
         Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",

@@ -39,7 +39,6 @@
   "required": ["format", "library", "id", "revision", "name", "license", "source", "pads", "graphics"],
   "dependentRequired": {
     "reference_offset": ["reference"],
-    "imported_body_models": ["assets"],
     "reference_images": ["assets"]
   },
   "anyOf": [
@@ -723,6 +722,7 @@
       "additionalProperties": false,
       "properties": {
         "asset": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "source_path": {"type": "string", "minLength": 1, "maxLength": 2048},
         "offset": {
           "type": "object",
           "additionalProperties": false,
@@ -756,7 +756,7 @@
         "opacity_ppm": {"type": "integer", "minimum": 0, "maximum": 1000000},
         "visible": {"type": "boolean"}
       },
-      "required": ["asset"]
+      "anyOf": [{"required": ["asset"]}, {"required": ["source_path"]}]
     },
     "reference_image": {
       "type": "object",
@@ -767,7 +767,8 @@
         "width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
         "height_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
         "rotation_mdeg": {"type": "integer", "minimum": 0, "maximum": 359999},
-        "opacity_ppm": {"type": "integer", "minimum": 0, "maximum": 1000000}
+        "opacity_ppm": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "visible": {"type": "boolean"}
       },
       "required": ["asset", "center", "width_nm", "height_nm"]
     }

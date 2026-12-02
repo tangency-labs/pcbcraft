@@ -135,6 +135,9 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             pads: Vec::new(),
             non_plated_holes: Vec::new(),
             mechanical_slots: Vec::new(),
+            assets: Vec::new(),
+            imported_body_models: footprint.models.iter().map(convert_body_model).collect(),
+            reference_images: Vec::new(),
             rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
@@ -149,6 +152,9 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             reference_offset: None,
             orientation: None,
         };
+        if !definition.imported_body_models.is_empty() {
+            imported.report.add("footprint model references retained without resolving model files", definition.imported_body_models.len());
+        }
         let mut mapping = BTreeMap::<String, Vec<String>>::new();
         let mut unconnected = Vec::new();
         let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
@@ -319,6 +325,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
             || !definition.rule_areas.is_empty()
+            || !definition.imported_body_models.is_empty()
         {
             definition.format = definition::USER_ARTWORK_FORMAT.into();
         } else if definition.pads.iter().any(RectPad::has_polygon) {
@@ -505,6 +512,22 @@ fn convert_artwork_shape(source: &source::Artwork, bottom: bool) -> Option<Graph
         ArtworkShape::Text(_) | ArtworkShape::Dimension(_) => return None,
     };
     Some(Graphic { geometry, stroke_nm: source.stroke_nm, fill: if source.filled { Fill::Solid } else { Fill::None } })
+}
+
+/// Record model provenance in its own coordinate frame for a later explicit asset binding.
+fn convert_body_model(source: &source::assets::BodyModel) -> board::footprint_assets::BodyModel {
+    use crate::library::parts::PointNm;
+    use board::footprint_assets::{Axes, BodyModel};
+    let axes = |[x, y, z]: [u32; 3]| Axes { x, y, z };
+    BodyModel {
+        asset: None,
+        source_path: Some(source.path.clone()),
+        offset: source.offset_nm.map(|[x_nm, y_nm, z_nm]| PointNm { x_nm, y_nm, z_nm }),
+        rotation_mdeg: source.rotation_mdeg.map(axes),
+        scale_ppm: source.scale_ppm.map(axes),
+        opacity_ppm: source.opacity_ppm,
+        visible: source.visible,
+    }
 }
 
 /// Some placed footprint records in KiCad, including dimensions and zones, use board coordinates.
@@ -2602,6 +2625,55 @@ mod tests {
         assert!(reopened.components.is_empty());
         assert_eq!(reopened.board.footprints(), board_only);
         assert!(reopened.footprint_assignments().is_empty());
+    }
+
+    #[test]
+    fn footprint_model_reference_retains_pose_and_accepts_a_verified_identity() {
+        use crate::library::parts::PointNm;
+        use board::footprint_assets::{Asset, Axes, MediaType, Storage};
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1")
+              (model "body.step" (offset (xyz -1 2.5 0.03)) (scale (xyz 1 2 0.5))
+                 (rotate (xyz 90 -10 0)) (opacity 0.5) (hide yes))
+              (model "secondary.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"#,
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Model references").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, count)| note.contains("references retained without resolving model files") && count == 2));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().find(|definition| !definition.imported_body_models.is_empty()).unwrap();
+        let mut models = definition.imported_body_models.clone();
+        assert_eq!(models[0].source_path.as_deref(), Some("body.step"));
+        assert_eq!(models[0].offset, Some(PointNm { x_nm: -1_000_000, y_nm: 2_500_000, z_nm: 30_000 }));
+        assert_eq!(models[0].rotation_mdeg, Some(Axes { x: 90_000, y: 350_000, z: 0 }));
+        assert_eq!(models[0].scale_ppm, Some(Axes { x: 1_000_000, y: 2_000_000, z: 500_000 }));
+        assert_eq!((models[0].visible, models[0].opacity_ppm), (Some(false), Some(500_000)));
+        assert_eq!(models[1].source_path.as_deref(), Some("secondary.wrl"));
+
+        let mut editor = crate::authoring::Session::new(crate::authoring::Item::from_footprint(definition).unwrap(), true).unwrap();
+        let mut step = Asset {
+            id: "original-model".into(),
+            sha256: "a".repeat(64),
+            media_type: MediaType::Step,
+            path: "../body.step".into(),
+            storage: Storage::LibraryRelative,
+        };
+        models[0].asset = Some(step.id.clone());
+        let action = |step| crate::authoring::Action::SetFootprintAssets {
+            assets: vec![step],
+            imported_body_models: models.clone(),
+            reference_images: Vec::new(),
+        };
+        let before = editor.inspect();
+        assert!(editor.execute_change(editor.revision(), action(step.clone())).is_err());
+        assert_eq!(editor.inspect(), before);
+        step.path = "models/body.step".into();
+        editor.execute_change(editor.revision(), action(step)).unwrap();
+        let encoded = editor.snapshot().encode().unwrap();
+        let reopened = crate::authoring::Item::decode(&encoded).unwrap().footprint().unwrap();
+        assert_eq!(reopened.imported_body_models, models);
     }
 
     /// Artwork discarded at either stage names the affected placement in a successful import.

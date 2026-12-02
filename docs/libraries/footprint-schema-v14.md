@@ -148,12 +148,16 @@ checking.
 
 ## Reference assets
 
-Imported footprint model references can retain multiple asset identities,
-offsets, rotations, scales and visibility. They record the source footprint's
-defaults for interchange. Explicit component model selection remains on the
+Format 14 stores model offsets, rotations, scales, opacity and visibility.
+KiCad import retains the written model path and transform as provenance.
+The import report identifies model files that need an explicit asset binding.
+The `set_footprint_assets` action edits the asset catalog, model placements
+and reference-image records together. Validation checks that every asset ID
+matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the
 [package variant](../design/3d-model-records.md#binding-to-a-package-variant).
-Reference images are for editing the definition and are hidden in board and
-fabrication views. Both reference a footprint asset catalog with relative
+Reference-image records keep their placement and visibility. Rendering their
+bytes in the Footprint Editor and importing embedded KiCad images still need
+asset loading. Both reference a footprint asset catalog with relative
 paths and hashes. Copying or embedding an asset is a separate operation that
 requires its provenance and redistribution rights. Checking the footprint
 document performs no asset fetch and leaves the referenced files intact.

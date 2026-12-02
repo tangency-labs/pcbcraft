@@ -15910,6 +15910,7 @@
                   "set_footprint_outline",
                   "set_footprint_fields",
                   "set_footprint_process",
+                  "set_footprint_assets",
                   "set_footprint_rule_areas",
                   "set_mechanical_slots",
                   "generate_courtyard",

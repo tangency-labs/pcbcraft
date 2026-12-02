@@ -137,7 +137,9 @@ def validate_candidate(document: dict) -> None:
                 raise ValueError("post-machining diameter must exceed the original hole width")
     for field, media in (("imported_body_models", "model/"), ("reference_images", "image/")):
         for item in document.get(field, []):
-            asset = assets.get(item["asset"])
+            if field == "imported_body_models" and "asset" not in item and "source_path" in item:
+                continue
+            asset = assets.get(item.get("asset"))
             if asset is None or not asset["media_type"].startswith(media):
                 raise ValueError(f"{field} must reference an asset with a matching media type")
 

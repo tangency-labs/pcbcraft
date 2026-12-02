@@ -286,6 +286,12 @@ pub struct FootprintDefinition {
     pub process: Option<super::pad_process::Process>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_areas: Vec<super::footprint_rule_area::RuleArea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::board::footprint_assets::Asset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
     /// Closed through-cutouts in footprint coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
@@ -652,6 +658,9 @@ impl FootprintDefinition {
             || !self.fields.is_empty()
             || self.process.is_some()
             || !self.rule_areas.is_empty()
+            || !self.assets.is_empty()
+            || !self.imported_body_models.is_empty()
+            || !self.reference_images.is_empty()
             || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
@@ -717,6 +726,7 @@ impl FootprintDefinition {
         }
         super::user_artwork::validate(&self.user_layers, &self.layer_artwork, &self.fields)?;
         super::footprint_rule_area::validate(&self.rule_areas)?;
+        super::footprint_assets::validate(&self.assets, &self.imported_body_models, &self.reference_images)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
