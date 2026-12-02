@@ -71,7 +71,7 @@ impl PcbApp {
             rows.push(("home:save_as", "Save As…", key(&SAVE_AS), can_save, Some(Action::SaveAs)));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        rows.insert(3, ("home:import_kicad", "Import KiCad Schematic…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
         let first_save = if IN_BROWSER { 3 } else { 4 };
         rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
         let first_app = rows.len();

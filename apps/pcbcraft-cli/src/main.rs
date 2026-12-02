@@ -16,8 +16,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
-       pcbcraft-cli import-kicad SCHEMATIC DESTINATION
-                        Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
+       pcbcraft-cli import-kicad SOURCE DESTINATION
+                        Import a KiCad project (.kicad_pro) or root schematic (.kicad_sch) as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.

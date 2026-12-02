@@ -840,11 +840,9 @@ impl PcbApp {
             self.open_project_file(ui.ctx());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        MenuItem::new("Import").named("file:import").enabled(file_ready).submenu(ui, |ui| {
-            if MenuItem::new("KiCad Schematic…").named("file:import:kicad").show(ui) {
-                self.request_kicad_import(ui.ctx());
-            }
-        });
+        if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
+            self.request_kicad_import(ui.ctx());
+        }
 
         menu::separator(ui);
         let can_save = self.can_save_project();

@@ -1430,9 +1430,9 @@ mod live {
         WindowCommand {
             id: "file.import_kicad",
             title: "Import KiCad Project",
-            summary: "Import the root KiCad schematic and child sheets, optionally with the matching routed board, into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            summary: "Import a KiCad project file with its companions, or a root KiCad schematic and its child sheets, into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
             params: &[
-                Param { name: "path", summary: "Absolute path of the root .kicad_sch", required: true, kind: Kind::Path },
+                Param { name: "path", summary: "Absolute path of a .kicad_pro or root .kicad_sch", required: true, kind: Kind::Path },
                 Param { name: "board", summary: "Absolute path of the matching .kicad_pcb", required: false, kind: Kind::Path },
             ],
         },
@@ -2322,7 +2322,7 @@ mod live {
                 }
                 ("file.import_kicad", _, _) => {
                     if self.files.dirty(&self.session) {
-                        return Err("Save the open project's changes before importing a KiCad schematic.".into());
+                        return Err("Save the open project's changes before importing a KiCad file.".into());
                     }
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
                     let board = params["board"].as_str().map(std::path::PathBuf::from);

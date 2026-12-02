@@ -119,7 +119,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 /// Native import either selects sources interactively or receives explicit paths from live MCP.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
-    Picker { include_board: bool },
+    Picker,
     Paths { schematic: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
@@ -147,7 +147,7 @@ pub(super) struct ProjectFiles {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) kicad_import_source: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) kicad_import_board: Option<std::path::PathBuf>,
+    pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -446,33 +446,50 @@ impl ProjectFiles {
         let cancelled = Arc::clone(&cancel);
         let ctx = ctx.clone();
         let destination = match &input {
-            KiCadInput::Picker { .. } => None,
+            KiCadInput::Picker => None,
             KiCadInput::Paths { schematic, .. } => Some(schematic.display().to_string()),
         };
         #[cfg(test)]
-        let picked = (self.kicad_import_source.take(), self.kicad_import_board.take());
+        let picked = (self.kicad_import_source.take(), self.kicad_import_schematic.take());
         std::thread::Builder::new()
             .name("pcbcraft-import-kicad".to_owned())
             .spawn(move || {
-                let sources = match input {
-                    KiCadInput::Paths { schematic, board } => Some((schematic, board)),
-                    KiCadInput::Picker { include_board } => {
-                        #[cfg(not(test))]
-                        {
-                            native::pick_kicad_sources(include_board, &cancelled)
+                let result = (|| {
+                    use pcbcraft_storage::kicad;
+                    let (path, board, root) = match input {
+                        KiCadInput::Paths { schematic, board } => (schematic, board, None),
+                        KiCadInput::Picker => {
+                            #[cfg(not(test))]
+                            let path = native::pick_kicad_source(&cancelled);
+                            #[cfg(test)]
+                            let path = picked.0;
+                            let Some(path) = path.filter(|_| !cancelled.load(Ordering::Relaxed)) else {
+                                return Ok(Outcome::Cancelled);
+                            };
+                            let root = if kicad::is_project_file(&path)
+                                && !path.with_extension("kicad_sch").try_exists().map_err(|error| format!("{}: {error}", path.display()))?
+                            {
+                                #[cfg(not(test))]
+                                let root = native::pick_kicad_schematic(&path);
+                                #[cfg(test)]
+                                let root = picked.1;
+                                let Some(root) = root else {
+                                    return Ok(Outcome::Cancelled);
+                                };
+                                Some(root)
+                            } else {
+                                None
+                            };
+                            (path, None, root)
                         }
-                        #[cfg(test)]
-                        {
-                            picked.0.zip(if include_board { picked.1.map(Some) } else { Some(None) })
-                        }
+                    };
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Cancelled);
                     }
-                };
-                let result = match sources.filter(|_| !cancelled.load(Ordering::Relaxed)) {
-                    Some((schematic, board)) => pcbcraft_storage::kicad::import_project(&schematic, board.as_deref())
+                    kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
                         .map(Outcome::Imported)
-                        .map_err(|error| format!("Could not import {}: {error}", schematic.display())),
-                    None => Ok(Outcome::Cancelled),
-                };
+                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                })();
                 let _ = send.send(result);
                 ctx.request_repaint();
             })

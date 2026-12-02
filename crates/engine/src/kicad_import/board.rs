@@ -33,7 +33,12 @@ pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
 /// Add pinned native placements to a matching schematic, including board-only mechanical parts.
 /// Validate the routing and its physical contacts before publishing the imported project.
-pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandError> {
+pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> {
+    import_with_settings(imported, text, None)
+}
+
+/// Assign the source defaults before bringing in copper and recomputing the zone comparisons.
+pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
@@ -49,7 +54,13 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     let mut scratch = crate::Session::default();
     scratch.open_snapshot(imported.project.clone());
     scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
-    let mut project = scratch.open_project()?.clone();
+    let mut project = if let Some(settings) = settings {
+        imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+        super::project_settings::apply(&mut imported, settings)?;
+        (*imported.project).clone()
+    } else {
+        scratch.open_project()?.clone()
+    };
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
         .components

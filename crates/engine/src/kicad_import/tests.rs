@@ -545,6 +545,12 @@ fn shared_symbol_contacts_preserve_pin_identity_and_nets_through_reopen() {
     assert_eq!(project.wires()[0].terminals().len(), 1);
     assert_eq!(nets(project), separate);
 
+    let touching = import(&fixture("").replace("(at 20 0 0)", "(at 0 0 0)"), "Touching shared pins").unwrap().project;
+    let expected_touch = BTreeSet::from([net(&["U1.1", "U1.2", "U2.1", "U2.2"])]);
+    assert_eq!(nets(&touching), expected_touch);
+    let reopened_touch = decode_documents(&encode_documents(touching).unwrap()).unwrap();
+    assert_eq!(nets(&reopened_touch), expected_touch);
+
     let wired = import(&fixture(&wire(&[(0.0, 0.0), (20.0, 0.0)])), "Wired contacts").unwrap().project;
     let saved = encode_documents(wired).unwrap();
     let reopened = decode_documents(&saved).unwrap();

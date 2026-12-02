@@ -187,7 +187,7 @@ impl PcbApp {
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
             Then::Open => self.choose_open_location(ctx),
             #[cfg(not(target_arch = "wasm32"))]
-            Then::ImportKiCad => self.choose_kicad_sources(),
+            Then::ImportKiCad => self.pick_kicad_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::OpenRecent(path) => {
                 self.file_notice = None;

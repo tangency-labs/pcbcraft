@@ -15,6 +15,7 @@
 
 pub mod board;
 pub mod hierarchy;
+pub mod project_settings;
 mod symbols;
 mod wiring;
 
@@ -81,7 +82,7 @@ pub struct Report {
 
 impl Report {
     /// Count one more of `what`.
-    fn note(&mut self, what: &str) {
+    pub fn note(&mut self, what: &str) {
         self.add(what, 1);
     }
 

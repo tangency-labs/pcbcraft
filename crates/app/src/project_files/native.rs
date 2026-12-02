@@ -91,30 +91,24 @@ pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
     load(&path).map(Outcome::Opened)
 }
 
-/// Ask for the root and, when requested, the matching board. Dismissing either picker
-/// cancels the whole import before any conversion starts.
+/// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
-pub(super) fn pick_kicad_sources(include_board: bool, cancelled: &std::sync::atomic::AtomicBool) -> Option<(PathBuf, Option<PathBuf>)> {
+pub(super) fn pick_kicad_source(cancelled: &std::sync::atomic::AtomicBool) -> Option<PathBuf> {
     use std::sync::atomic::Ordering;
     if cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    let schematic = rfd::FileDialog::new().set_title("Choose the root KiCad schematic").add_filter("KiCad schematic", &["kicad_sch"]).pick_file()?;
-    if cancelled.load(Ordering::Relaxed) {
-        return None;
-    }
-    let board = if include_board {
-        Some(
-            rfd::FileDialog::new()
-                .set_title("Choose the matching KiCad board")
-                .set_directory(schematic.parent().unwrap_or(Path::new(".")))
-                .add_filter("KiCad board", &["kicad_pcb"])
-                .pick_file()?,
-        )
-    } else {
-        None
-    };
-    Some((schematic, board))
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
+}
+
+/// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Locate the KiCad project's schematic")
+        .set_directory(project.parent().unwrap_or(Path::new(".")))
+        .add_filter("KiCad schematic", &["kicad_sch"])
+        .pick_file()
 }
 
 /// Load a project from a chosen path without changing the active editor. Resolve nameless

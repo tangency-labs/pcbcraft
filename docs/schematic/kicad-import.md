@@ -13,14 +13,15 @@ out and listed.
 
 ## Running it
 
-- **Desktop:** choose **File → Import → KiCad Schematic…** or **Import KiCad
-  Schematic…** on Home, then pick the root `.kicad_sch`. Enable **Include
-  matching PCB** to select a `.kicad_pcb` after the schematic. The editor asks about
-  unsaved work before opening the picker. When the import finishes, it opens a
-  new unsaved project and shows the import report. Use **Save As** to choose its
-  native location. Canceling or a refusal leaves the previous project open.
-  Live MCP can use `file.import_kicad` with an absolute `path` to the root
-  schematic and an optional absolute `board` path.
+- **Desktop:** choose **File → Import…** or **Import…** on Home. The file
+  picker lists KiCad projects and schematics. A root `.kicad_sch` imports
+  its schematic hierarchy. A `.kicad_pro` also finds its same-name board
+  and imports supported board limits and default routing sizes. If the
+  schematic is missing, the picker asks where to find it. The editor opens
+  a new unsaved project and shows the import report. Use **Save As** to
+  choose its native location. Canceling or a refusal leaves the previous
+  project open. Live MCP can use `file.import_kicad` with an absolute
+  project or schematic `path` and an optional absolute `board` path.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -31,7 +32,8 @@ out and listed.
   typical 8 MiB schematic once escaped as JSON; text that escapes heavily
   (many quotes, backslashes or control characters, or non-ASCII text from a
   client that escapes it) can exceed that, and the CLI has no such limit.
-- **Command line:** `pcbcraft-cli import-kicad SCHEMATIC DESTINATION` writes a
+- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro` or root
+  `.kicad_sch` and writes a
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.

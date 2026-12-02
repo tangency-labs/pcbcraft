@@ -6,21 +6,22 @@ use pcbcraft_engine::kicad_import::Report;
 
 #[derive(Debug)]
 pub(super) enum Status {
-    ChooseSources { include_board: bool },
     Loading,
     Imported(Report),
     Failed(String),
 }
 
 impl PcbApp {
-    /// Use the normal Save, Don't Save, and Cancel prompt before asking for a schematic.
+    /// Use the normal Save, Don't Save, and Cancel prompt before opening the import picker.
     pub(super) fn request_kicad_import(&mut self, ctx: &egui::Context) {
         self.unless_unsaved(unsaved::Then::ImportKiCad, ctx);
     }
 
-    /// Show the source options after the usual unsaved-project decision.
-    pub(super) fn choose_kicad_sources(&mut self) {
-        self.dialog = Dialog::KiCadImport(Status::ChooseSources { include_board: false });
+    /// Open the native picker after the unsaved-project decision.
+    pub(super) fn pick_kicad_source(&mut self, ctx: &egui::Context) {
+        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker, ctx) {
+            self.dialog = Dialog::KiCadImport(Status::Failed(error));
+        }
     }
 
     /// Capture the current revision and start the common native import worker.
@@ -30,26 +31,6 @@ impl PcbApp {
         self.message = None;
         self.dialog = Dialog::KiCadImport(Status::Loading);
         Ok(())
-    }
-
-    /// Let the user include the matching board before starting the native picker sequence.
-    fn kicad_sources_dialog(&mut self, ctx: &egui::Context, mut include_board: bool) {
-        let (mut proceed, mut cancel) = (false, false);
-        let dismissed = shell::dialog(ctx, "kicad_sources", "Import KiCad Project", |ui| {
-            let option = controls::checkbox(ui, &mut include_board, "Include matching PCB");
-            pcbcraft_chrome::automation::publish(ui, &option, "file:import:kicad:include_board");
-            ui.horizontal(|ui| {
-                proceed = controls::named_button(ui, true, "Choose Files…", "file:import:kicad:choose").clicked();
-                cancel = controls::named_button(ui, true, "Cancel", "file:import:kicad:options_cancel").clicked();
-            });
-        });
-        if proceed {
-            if let Err(error) = self.begin_kicad_import(KiCadInput::Picker { include_board }, ctx) {
-                self.dialog = Dialog::KiCadImport(Status::Failed(error));
-            }
-        } else if !cancel && !dismissed {
-            self.dialog = Dialog::KiCadImport(Status::ChooseSources { include_board });
-        }
     }
 
     /// Bind views to the newly adopted project and show the conversion report.
@@ -67,27 +48,22 @@ impl PcbApp {
     /// Keep progress visible without blocking the editor. Cancel abandons the captured worker
     /// result and preserves the open project. Show a scrollable report for either outcome.
     pub(super) fn kicad_import_dialog(&mut self, ctx: &egui::Context, status: Status) {
-        if let Status::ChooseSources { include_board } = status {
-            self.kicad_sources_dialog(ctx, include_board);
-            return;
-        }
         if matches!(status, Status::Loading) && !self.files.busy() {
             return;
         }
         let mut clicked = false;
         let loading = matches!(status, Status::Loading);
         let title = match &status {
-            Status::ChooseSources { .. } | Status::Loading => "Import KiCad Project",
+            Status::Loading => "Import",
             Status::Imported(_) => "KiCad Import Report",
             Status::Failed(_) => "KiCad Import Failed",
         };
         let dismissed = shell::dialog(ctx, "kicad_import", title, |ui| {
             match &status {
-                Status::ChooseSources { .. } => {}
                 Status::Loading => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Choose the KiCad sources or wait for import to finish.");
+                        ui.label("Waiting for the file picker or import to finish.");
                     });
                     if let Some(error) = &self.message {
                         ui.label(shell::error(error.as_str()));
