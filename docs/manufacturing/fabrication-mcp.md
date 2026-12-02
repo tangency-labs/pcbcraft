@@ -90,7 +90,11 @@ To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
 `workspace: "manufacturing"` and the desired pane placement, then call
 `app.open_fabrication_package` with that view ID and an absolute ZIP path.
 The `last_fabrication_export` field in `inspect_editor` reports the last
-successful desktop export path for the current project opening.
+successful desktop export path for the current project opening. A successful
+bare-board export may contain [native Gerber arcs](../pcb/circular-copper-records.md#gerber-export);
+Manufacturing flattens circular strokes into display chords against its shared
+1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
+still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
 details, preflight findings, or an error. A failed read preserves the previous
 package. Use `app.set_fabrication_layer` with the exact member filename to set

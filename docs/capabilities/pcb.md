@@ -237,11 +237,12 @@ and vias. Queries retain board, snapshot, revision and rule authority, with
 conservative candidates and an exhaustive reference.
 [Exact circular copper records](../pcb/circular-copper-records.md) support
 revision-checked replacement, dry-run diffs, native save and reopen. Their
-geometry contributes to connectivity, ratsnest, via inspection, clearance and
-DRC. PCB Layout displays arcs for viewing and navigation. Copper preparation,
-route planning, PCB editing, transforms and clipboard still refuse boards
-containing arcs, as do default fabrication exports and recipes that select
-copper layers.
+geometry contributes to connectivity, ratsnest, via inspection, clearance, DRC,
+zone refill and
+[native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
+PCB Layout displays arcs for viewing and navigation. Copper preparation, route
+planning, PCB editing, transforms and clipboard still refuse boards containing
+arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Geometry consumers refuse boards with these

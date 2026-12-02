@@ -6,6 +6,8 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod circular;
+
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
@@ -547,11 +549,22 @@ struct ReadAperture {
     function: Option<&'static str>,
 }
 
+/// One decoded Gerber arc in the file's Y-up frame.
+#[derive(Debug, PartialEq, Eq)]
+struct ReadArc {
+    start: Point,
+    end: Point,
+    center: Point,
+    clockwise: bool,
+    width: i64,
+}
+
 #[derive(Debug, Default)]
 struct ReadGerber {
     apertures: BTreeMap<usize, ReadAperture>,
     flashes: Vec<(Point, ReadAperture)>,
     strokes: Vec<(Point, Point, ReadAperture)>,
+    arcs: Vec<ReadArc>,
     regions: Vec<Vec<Point>>,
     region_functions: Vec<&'static str>,
     rounded: BTreeMap<usize, ReadRounded>,
@@ -568,6 +581,7 @@ struct ReadGerber {
 enum Drawn {
     Flash(Point, usize),
     Stroke(Point, Point, usize),
+    Arc,
     Region,
     Pour(usize),
 }
@@ -732,8 +746,9 @@ fn board_zero_frame_id() -> String {
 
 /// Read the fixture subset: file identity, modes, standard and rounded apertures,
 /// the writer's per-definition/region TA/TD pairs and object attribute lifetimes,
-/// operation order and contour closure.
-/// This is not a general Gerber parser or a CAM validity check.
+/// operation order and structural contour closure.
+/// Reconstruct circular centers from the preceding current point and signed I/J;
+/// this is not a general Gerber parser or a CAM validity check.
 fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str) -> Result<ReadGerber, &'static str> {
     if text.contains('\r') || !text.ends_with('\n') {
         return Err("invalid line endings");
@@ -945,7 +960,7 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
             multi_quadrant = true;
         } else if matches!(line, "G01*" | "G02*" | "G03*") {
-            if line != "G01*" && (!multi_quadrant || region.as_ref().is_none_or(|(function, _)| *function != "Conductor")) {
+            if line != "G01*" && (!multi_quadrant || region.as_ref().is_some_and(|(function, _)| *function != "Conductor")) {
                 return Err("unsupported circular mode");
             }
             mode = if line == "G01*" {
@@ -1002,8 +1017,15 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                         if aperture.kind != 'C' {
                             return Err("unsupported stroke aperture");
                         }
-                        read.strokes.push((position.ok_or("draw without position")?, point, aperture));
-                        read.drawn.push(Drawn::Stroke(position.ok_or("draw without position")?, point, selected.ok_or("undefined aperture")?));
+                        let start = position.ok_or("draw without position")?;
+                        if let Some((i, j)) = offset {
+                            let center = Point { x_nm: start.x_nm + i, y_nm: start.y_nm + j };
+                            read.arcs.push(ReadArc { start, end: point, center, clockwise: mode == "G02*", width: aperture.width });
+                            read.drawn.push(Drawn::Arc);
+                        } else {
+                            read.strokes.push((start, point, aperture));
+                            read.drawn.push(Drawn::Stroke(start, point, selected.ok_or("undefined aperture")?));
+                        }
                         read.objects.push((aperture.function, object.clone()));
                     }
                     "02*" => (),

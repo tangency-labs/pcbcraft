@@ -1284,10 +1284,10 @@ zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
 nonempty `arcs`. Formats 41, 42, 43 and 59 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
-single-file writer refuses them. Copper connectivity, ratsnest, via inspection
-and engine short detection evaluate exact circular contact geometry; clearance,
-DRC, preparation, transforms, clipboard, rendering/editing and fabrication
-refuse rather than flatten these records.
+single-file writer refuses them. Connectivity, ratsnest, via inspection, clearance
+queries, DRC and zone refill use the saved curves. PCB Layout displays them for
+viewing and navigation; straight-only editing, transforms and clipboard operations
+still refuse boards containing arcs. Fabrication emits native Gerber strokes.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is
