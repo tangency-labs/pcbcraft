@@ -754,8 +754,10 @@ fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
 
 /// Use the authored endpoints to locate off-board arc copper. Edge distances separately
 /// catch any part of the sweep crossing the outline between those anchors.
-fn outline_anchors(contour: &Contour) -> [Point; 4] {
-    contour.arc_geometry().map_or(contour.core, |arc| [arc.start_point(), arc.end_point(), arc.start_point(), arc.end_point()])
+fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
+    let arc = contour.arc_geometry();
+    let vertices = if arc.is_none() { contour.vertices() } else { &[] };
+    vertices.iter().copied().chain(arc.into_iter().flat_map(|arc| [arc.start_point(), arc.end_point()]))
 }
 
 impl Outline {
@@ -832,7 +834,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        outline_anchors(contour).into_iter().all(|point| self.on_board(point))
+        outline_anchors(contour).all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -855,7 +857,7 @@ impl Outline {
     /// an outline edge, so copper starting on the outline is marked where it is outside; when
     /// every off-board anchor touches an edge, it is the first one.
     pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
-        let mut off = outline_anchors(contour).into_iter().filter(|point| !self.on_board(*point));
+        let mut off = outline_anchors(contour).filter(|point| !self.on_board(*point));
         let point = off.next()?;
         let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
         let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
@@ -869,7 +871,7 @@ impl Outline {
     /// off-board anchor lies outside every closed contour. Nesting depth counts distinct
     /// enclosing components so meeting outer contours do not outrank a nested cut-out.
     fn innermost_cut_out(&self, contour: &Contour) -> Option<Uuid> {
-        let point = outline_anchors(contour).into_iter().find(|point| !self.on_board(*point))?;
+        let point = outline_anchors(contour).find(|point| !self.on_board(*point))?;
         let enclosing: Vec<(usize, &[Point], Uuid)> = self
             .polygons
             .iter()

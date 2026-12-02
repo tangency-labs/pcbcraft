@@ -91,6 +91,22 @@ pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
     load(&path).map(Outcome::Opened)
 }
 
+/// Choose one interchange entry point. The file type determines the import scope.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_source() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
+}
+
+/// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Locate the KiCad project's schematic")
+        .set_directory(project.parent().unwrap_or(Path::new(".")))
+        .add_filter("KiCad schematic", &["kicad_sch"])
+        .pick_file()
+}
+
 /// Load a project from a chosen path without changing the active editor. Resolve nameless
 /// directories (`..`, filesystem roots and Windows drive/share roots) on this worker, where
 /// filesystem lookup may block. Named targets keep the ordinary parent normalization.

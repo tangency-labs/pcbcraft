@@ -16,8 +16,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
-       pcbcraft-cli import-kicad SCHEMATIC DESTINATION
-                        Import a KiCad schematic (.kicad_sch) and its referenced sheets as a new project
+       pcbcraft-cli import-kicad SOURCE DESTINATION
+                        Import a KiCad project (.kicad_pro) or root schematic (.kicad_sch) as a new project
                         at DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
@@ -85,29 +85,7 @@ fn main() -> ExitCode {
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
 fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
-    use std::io::Read;
-    let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
-    let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
-    let root = source.file_name().and_then(|name| name.to_str()).ok_or("the KiCad schematic filename is not UTF-8")?;
-    let occurrences = pcbcraft_engine::kicad_import::hierarchy::load(root, |file, remaining| {
-        let path = folder.join(file).canonicalize().map_err(|error| error.to_string())?;
-        if !path.starts_with(folder) || !path.is_file() {
-            return Err("sheet source is outside the project directory or is not a regular file".into());
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
-        String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
-    })
-    .map_err(|error| error.to_string())?;
-    let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-    let mut imported = pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name).map_err(|error| error.to_string())?;
-    if let Some(board) = board {
-        use pcbcraft_engine::kicad_import::board::{MAX_TEXT_BYTES, import};
-        let mut text = String::new();
-        let file = std::fs::File::open(board).map_err(|error| format!("{}: {error}", board.display()))?;
-        file.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(|error| format!("{}: {error}", board.display()))?;
-        imported = import(imported, &text).map_err(|error| format!("{}: {error}", board.display()))?;
-    }
+    let imported = pcbcraft_storage::kicad::import_project(source, board)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {

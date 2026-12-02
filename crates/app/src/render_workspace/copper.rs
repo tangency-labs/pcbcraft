@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{
+    arc::{ArcTrack, Direction, geometry::ArcGeometry},
     definition::CopperBinding,
     setup::{Layer, Side, Stratum},
     view::{BoardView, CopperLayers, FootprintView},
@@ -94,6 +95,13 @@ pub(super) fn visit(
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
+    for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
+        let Some(face) = faces.get(&track.layer).copied() else { continue };
+        let mut copper = arc_region(track)?;
+        subtract_drills(&mut copper, &drills, max_drill)?;
+        visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+    }
+
     for footprint in footprints {
         for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
             let Some(base) = pad.default_copper_land() else { continue };
@@ -113,7 +121,7 @@ pub(super) fn visit(
                     return Ok(());
                 }
                 let (core, radius) = land.rounded_core();
-                let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
+                let mut copper = Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 if let Some(slot) = pad.plated_slot {
                     let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
@@ -128,7 +136,7 @@ pub(super) fn visit(
             emit_land(base, &sides)?;
             for (layer, land) in overrides {
                 if let (Some(land), Some(face)) = (land, faces.get(layer)) {
-                    emit_land(*land, std::slice::from_ref(face))?;
+                    emit_land(land.clone(), std::slice::from_ref(face))?;
                 }
             }
         }
@@ -174,6 +182,18 @@ pub(super) fn visit(
     Ok(())
 }
 
+/// Build a round-ended copper region in board/1, reflecting the editor's Y-down arc without
+/// changing the authored sweep, width or layer. Both exposed copper and mask tint use it.
+pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
+    let arc = ArcGeometry::from_track(track)
+        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    let sweep = match arc.direction() {
+        Direction::Clockwise => -arc.sweep(),
+        Direction::Counterclockwise => arc.sweep(),
+    };
+    Regions::circular_stroke(board1_xy(track.center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+}
+
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.
 pub(super) fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
     let vias = board.vias().iter().map(|via| (board1_xy(via.at), via.drill_nm));
@@ -198,6 +218,12 @@ fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diame
     let left = (bounds[0] - radius).floor() as i64;
     let right = (bounds[2] + radius).ceil() as i64;
     drills.range(([left, i64::MIN], i64::MIN)..=([right, i64::MAX], i64::MAX))
+}
+
+/// Whether a display envelope may include any round drill. A false result proves it
+/// safe to tessellate contained artwork directly, without generating a Boolean operand.
+pub(super) fn may_overlap_drill(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> bool {
+    nearby_drills(drills, bounds, max_diameter).any(|&(point, diameter)| overlaps_circle(bounds, point, diameter))
 }
 
 /// Every intersecting round drill remains air, including holes centered at a track endpoint.

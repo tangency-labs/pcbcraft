@@ -245,6 +245,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             closed: drawing.closed,
             filled: drawing.filled,
             stroke_nm: drawing.stroke_nm,
+            text: drawing.text.clone(),
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })
@@ -295,7 +296,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 asymmetric_drill: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                 center,
-                shape: pad.shape,
+                shape: pad.land().place(pad.center, &|point| footprint.point(point)).shape,
                 corner_radius_nm: pad.corner_radius_nm,
                 size_nm: (pad.width_nm, pad.height_nm),
             });

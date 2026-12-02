@@ -109,7 +109,7 @@ impl Motion {
                     continue;
                 }
                 let Some(hull) = super::super::hull::Hull::grown(
-                    &shape.core,
+                    shape.vertices(),
                     shape.radius + item.contour.radius + hit.clearance_nm as f64 + 2.,
                     Posture::Diagonal,
                 ) else {

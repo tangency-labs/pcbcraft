@@ -221,8 +221,8 @@ impl Camera {
     }
 
     /// Seed another view from the currently displayed transform and grid, leaving its host
-    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If a board
-    /// has yet to be framed, each copy fits to its own canvas on first paint.
+    /// geometry unset. Splitting cancels wheel motion, explicit Fit and centering. If the
+    /// document has yet to be framed, each copy fits to its own canvas on first paint.
     pub(crate) fn fork_navigation(&mut self) -> Self {
         self.cancel_zoom();
         self.fit_requested = self.fit_requested.filter(|fit| *fit == FitRequest::Initial);
@@ -333,7 +333,7 @@ impl Camera {
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-            drawing.points.into_iter().flat_map(move |point| extents(point, half))
+            drawing_extent(drawing).flat_map(move |point| extents(point, half))
         });
         let bounds = footprints
             .chain(tracks)
@@ -477,7 +477,7 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
-    /// Fit a freshly opened board when its canvas is shown, even after switching or splitting.
+    /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
         self.fit_requested = Some(FitRequest::Initial);
@@ -636,7 +636,10 @@ impl Camera {
             let bounds = project
                 .footprints()
                 .flat_map(board_extent)
-                .chain(project.drawings().into_iter().flat_map(|drawing| drawing.points))
+                .chain(project.drawings().into_iter().flat_map(|drawing| {
+                    let half = if drawing.text.is_some() { (drawing.stroke_nm.unwrap_or(0) + 1) / 2 } else { 0 };
+                    drawing_extent(drawing).flat_map(move |point| extents(point, half))
+                }))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
                 .chain(arcs.flatten())
@@ -902,6 +905,13 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
         }
     }
     out
+}
+
+/// Text's anchor locates the label, but the camera frames the visible glyph strokes.
+fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
+    let paths = drawing.text_paths();
+    let points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    points.into_iter().chain(paths.into_iter().flatten())
 }
 
 /// Fit/reveal includes real copper, mechanical openings and technical extents.
@@ -1274,6 +1284,55 @@ mod tests {
         let before = camera.screen(target, canvas);
         assert!(!camera.set_uncovered(canvas, settled));
         assert_eq!(camera.screen(target, canvas), before);
+    }
+
+    #[test]
+    fn board_fit_includes_the_full_silkscreen_text_stroke() {
+        use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, Session, board::setup::LayerPurpose};
+        use serde_json::json;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Silkscreen)
+            .unwrap()
+            .id;
+        let stroke_nm = 3_500_000;
+        for x_nm in [0, 55_000_000] {
+            session
+                .apply(
+                    ADD_DRAWING,
+                    &json!({
+                        "layer":layer,"points":[{"x_nm":x_nm,"y_nm":0}],"closed":false,"stroke_nm":stroke_nm,
+                        "text":{"content":"H","height_nm":7_000_000,"width_nm":7_000_000,
+                            "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+                        "expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+        }
+        let board = session.project().unwrap().boards().next().unwrap();
+        let xs: Vec<_> = board.drawings().iter().flat_map(|drawing| drawing.text_paths().into_iter().flatten().map(|p| p.x_nm)).collect();
+        let ink_width = (xs.iter().max().unwrap() - xs.iter().min().unwrap() + stroke_nm) as f32;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let mut camera = Camera::default();
+        camera.request_fit();
+        let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let response = ui.allocate_rect(rect, egui::Sense::hover());
+            camera.navigate_board(&response, rect, board, false, Navigation::default());
+        });
+        output.textures_delta.clear();
+        let margin = theme::SCHEMATIC_FIT_MARGIN * 2.;
+        let expected = (rect.width() - margin) / (ink_width * theme::SCHEMATIC_GRID_SPACING / GRID_NM as f32 + margin);
+        assert!((camera.zoom - expected).abs() < 0.0001, "zoom {} should frame the complete ink at {expected}", camera.zoom);
     }
 
     /// Fit brings a free text note that lies beyond the paper fully into view, lettering included.

@@ -829,7 +829,9 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+            let format = if pads.iter().any(footprint::RectPad::has_polygon) {
+                footprint::POLYGON_PAD_FORMAT
+            } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
                 for pad in &mut pads {
                     pad.adopt_legacy_stack();
                 }
@@ -1468,10 +1470,10 @@ mod tests {
             },
         };
         pad.pad_stack = Some(Box::new(PadStack {
-            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }],
-            mounting_mask: Some(feature),
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: feature.clone() }],
+            mounting_mask: Some(feature.clone()),
             opposite_mask: Some(LayerFeature::Omitted),
-            mounting_paste: Some(feature),
+            mounting_paste: Some(feature.clone()),
             opposite_paste: Some(feature),
         }));
         let transform = Transform {
@@ -1486,7 +1488,7 @@ mod tests {
         assert_eq!(pad.center, center);
         let stack = pad.pad_stack.unwrap();
         assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
-        for feature in [Some(stack.copper[0].feature), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
+        for feature in [Some(stack.copper[0].feature.clone()), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
             let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
             assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
             assert_eq!(land.geometry.rotation, 245);
