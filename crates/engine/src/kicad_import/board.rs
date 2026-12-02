@@ -137,6 +137,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             mechanical_slots: Vec::new(),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
+            fields: Vec::new(),
             outline_cutouts: normalize_outline(closed),
             outline_segments: normalize_outline(open),
             graphics: Vec::new(),
@@ -244,17 +245,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         for artwork in &footprint.artwork {
             if source::is_user_artwork_layer(&artwork.layer) {
                 if let Some((layer, item)) = convert_user_artwork(artwork, rotation, bottom, footprint.private_layers.contains(&artwork.layer)) {
-                    if layer.visibility == board::user_artwork::Visibility::Board
-                        && let Some(setup) = board.setup.as_mut()
-                    {
-                        let uuid = board::user_artwork::board_layer_id(target.board, &layer.id);
-                        if !setup.layers().iter().any(|existing| existing.id == uuid) {
-                            *setup = setup.with_technical_layer_id(uuid, layer.name.clone(), board::setup::LayerPurpose::User, None)?;
-                        }
-                    }
-                    if !definition.user_layers.iter().any(|existing| existing.id == layer.id) {
-                        definition.user_layers.push(layer);
-                    }
+                    bind_user_layer(&mut definition, &mut board, target.board, layer)?;
                     definition.layer_artwork.push(item);
                 } else {
                     omitted_artwork += 1;
@@ -265,6 +256,36 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
                 omitted_artwork += 1;
             }
         }
+        for (index, source) in footprint.fields.iter().enumerate() {
+            use board::user_artwork::{Artwork, Field, FieldRole};
+            let role = match source.name.as_str() {
+                "Reference" => FieldRole::Reference,
+                "Value" => FieldRole::Value,
+                _ => FieldRole::Custom,
+            };
+            let mut field = Field {
+                id: format!("field-{}", index + 1),
+                name: source.name.clone(),
+                value: source.value.clone(),
+                visible: source.visible,
+                role,
+                layer: None,
+                at: None,
+                style: None,
+            };
+            if let Some(artwork) = &source.artwork {
+                let private = footprint.private_layers.contains(&artwork.layer);
+                if let Some((layer, Artwork::Text { layer: address, text })) = convert_user_artwork(artwork, rotation, bottom, private) {
+                    bind_user_layer(&mut definition, &mut board, target.board, layer)?;
+                    field.layer = Some(address);
+                    field.at = Some(text.at);
+                    field.style = Some(text.style);
+                } else {
+                    omitted_artwork += 1;
+                }
+            }
+            definition.fields.push(field);
+        }
         if omitted_artwork > 0 {
             imported.report.add(
                 &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
@@ -272,6 +293,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             );
         }
         if !definition.layer_artwork.is_empty()
+            || !definition.fields.is_empty()
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
@@ -288,6 +310,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
             && definition.mechanical_slots.is_empty()
             && definition.artwork.is_empty()
             && definition.layer_artwork.is_empty()
+            && !definition.fields.iter().any(|field| field.visible && field.layer.is_some())
             && definition.outline_cutouts.is_empty()
             && definition.outline_segments.is_empty()
         {
@@ -515,6 +538,27 @@ fn convert_user_artwork(
     };
     item.validate().ok()?;
     Some((layer, item))
+}
+
+/// Bind board-visible artwork to the shared user layer while retaining private layers locally.
+fn bind_user_layer(
+    definition: &mut FootprintDefinition,
+    board: &mut board::Board,
+    target: uuid::Uuid,
+    layer: board::user_artwork::Layer,
+) -> Result<(), CommandError> {
+    if layer.visibility == board::user_artwork::Visibility::Board
+        && let Some(setup) = board.setup.as_mut()
+    {
+        let uuid = board::user_artwork::board_layer_id(target, &layer.id);
+        if !setup.layers().iter().any(|existing| existing.id == uuid) {
+            *setup = setup.with_technical_layer_id(uuid, layer.name.clone(), board::setup::LayerPurpose::User, None)?;
+        }
+    }
+    if !definition.user_layers.iter().any(|existing| existing.id == layer.id) {
+        definition.user_layers.push(layer);
+    }
+    Ok(())
 }
 
 /// Undo KiCad's already-flipped local coordinates for native mirror-on-placement.
@@ -1342,6 +1386,70 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn footprint_properties_keep_names_visibility_and_user_layer_placement() {
+        use crate::board::user_artwork::{self as user, Content};
+        use crate::persistence::{decode_packed, encode_packed};
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Original:Fields" (layer "F.Cu") (at 12 14 90) (attr board_only)
+            (property "Reference" "H1")
+            (property "Process" "Hand place" (at 2 3 90) (layer "Dwgs.User")
+              (effects (font (size 1 1) (thickness 0.15))))
+            (property "Orderable" "ABC-123" (at 0 1 90) (layer "Dwgs.User") (hide yes)
+              (effects (font (size 1 1) (thickness 0.15))))
+            (property "Notes" "Use original housing")
+            (property "Value" "Holder" (at 4 5 90) (layer "Dwgs.User")
+              (effects (font (size 1 1) (thickness 0.15))))))"#;
+        let project = import(super::super::import(MECHANICAL_SCHEMATIC, "Field fixture").unwrap(), source).unwrap().project;
+        let bytes = encode_packed(project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().next().unwrap();
+        let [process, orderable, notes, value] = definition.fields.as_slice() else { panic!("expected four named fields") };
+        assert_eq!(value.role, user::FieldRole::Value);
+        assert_eq!((process.name.as_str(), process.value.as_str(), process.visible), ("Process", "Hand place", true));
+        assert_eq!(process.at, Some(Point { x_nm: 2_000_000, y_nm: 3_000_000 }));
+        assert_eq!(process.style.unwrap().rotation_mdeg, 0);
+        assert_eq!((orderable.name.as_str(), orderable.value.as_str(), orderable.visible), ("Orderable", "ABC-123", false));
+        assert!(orderable.layer.is_some() && orderable.at.is_some());
+        assert!(notes.layer.is_none() && notes.at.is_none());
+
+        let board = project.boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let placement = project.board.footprints().first().unwrap();
+        assert_eq!(footprint.value, "Holder");
+        let expected: Vec<_> = user::paths(&[], &definition.fields, None, |_| true)
+            .map(|(_, path)| path.points.into_iter().map(|point| placement.point(point)).collect::<Vec<_>>())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(footprint.user_graphics.iter().map(|graphic| graphic.points.clone()).collect::<Vec<_>>(), expected);
+
+        let item = crate::authoring::Item::from_footprint(definition).unwrap();
+        let item = crate::authoring::Item::decode(&item.encode().unwrap()).unwrap();
+        assert_eq!(item.footprint().unwrap().fields, definition.fields);
+        let mut session = crate::authoring::Session::new(item, false).unwrap();
+        let mut fields = definition.fields.clone();
+        fields[0].value = "Reflow".into();
+        session.execute(session.revision(), crate::authoring::Action::SetFootprintFields { fields: fields.clone() }).unwrap();
+        assert_eq!(session.snapshot().fields, fields);
+
+        let artwork = user::Artwork::Text {
+            layer: process.layer.clone().unwrap(),
+            text: user::Text { at: process.at.unwrap(), style: process.style.unwrap(), content: Content::Field { id: process.id.clone() } },
+        };
+        session
+            .execute(
+                session.revision(),
+                crate::authoring::Action::SetUserArtwork { user_layers: definition.user_layers.clone(), layer_artwork: vec![artwork] },
+            )
+            .unwrap();
+        let before = session.revision();
+        let error = session.execute(before, crate::authoring::Action::SetFootprintFields { fields: Vec::new() }).unwrap_err();
+        assert!(error.contains("unknown footprint field"), "{error}");
+        assert_eq!(session.revision(), before);
+    }
 
     #[test]
     fn non_plated_slot_reopens_and_exports_as_a_routed_opening() {

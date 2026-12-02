@@ -513,10 +513,18 @@ impl<'a> BoardView<'a> {
                 .or_else(|| component.map(|component| component.reference()))
                 .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
-            let value = component
-                .map(|component| component.display_value())
-                .or_else(|| historical.map(|part| part.display_value()))
-                .unwrap_or_else(|| definition.map(|definition| definition.name.as_str()).unwrap_or_default().into());
+            let value =
+                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
+                    definition
+                        .map_or("", |definition| {
+                            definition
+                                .fields
+                                .iter()
+                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
+                                .map_or(definition.name.as_str(), |field| field.value.as_str())
+                        })
+                        .into()
+                });
             let pins = footprint.terminals_by_pad();
             let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
             #[cfg(test)]
@@ -727,20 +735,19 @@ fn user_graphics(
         .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
         .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
         .collect();
-    let mut graphics: Vec<_> = definition
-        .layer_artwork
-        .iter()
-        .filter_map(|item| layers.get(item.layer_id()).map(|id| (item, *id)))
-        .flat_map(|(item, layer)| {
-            item.paths_with(reference, value).map(move |path| UserGraphicView {
-                layer,
-                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                closed: path.closed,
-                stroke_nm: path.stroke_nm,
-                triangles: path.triangles,
+    let mut graphics: Vec<_> =
+        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| layers.contains_key(layer))
+            .filter_map(|(local_layer, path)| {
+                let layer = *layers.get(local_layer)?;
+                Some(UserGraphicView {
+                    layer,
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
             })
-        })
-        .collect();
+            .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))

@@ -57,6 +57,50 @@ pub enum Content {
     Literal { value: String },
     Reference,
     Value,
+    Field { id: String },
+}
+
+/// The source value and optional presentation of a named footprint field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub id: String,
+    pub name: String,
+    pub value: String,
+    pub visible: bool,
+    pub role: FieldRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<LayerRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TextStyle>,
+}
+
+/// Reference and value fields can follow the live component data after placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldRole {
+    Reference,
+    Value,
+    Custom,
+}
+
+impl Field {
+    /// Resolve an authored default for the editor and live component text for the board.
+    fn content<'a>(&'a self, component: Option<(&'a str, &'a str)>) -> &'a str {
+        match (self.role, component) {
+            (FieldRole::Reference, Some((reference, _))) => reference,
+            (FieldRole::Value, Some((_, value))) => value,
+            _ => &self.value,
+        }
+    }
+
+    /// A field may carry metadata alone. Only fields with all three presentation parts draw.
+    fn text(&self) -> Option<(&str, Text)> {
+        let LayerRef::User { id } = self.layer.as_ref()?;
+        Some((id, Text { at: self.at?, style: self.style?, content: Content::Field { id: self.id.clone() } }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,13 +130,14 @@ pub struct Path {
 
 impl Text {
     /// Adapt the footprint's local text to the same solid lettering used by board drawings.
-    fn drawing(&self, reference: &str, value: &str) -> drawing::Drawing {
+    fn drawing(&self, component: Option<(&str, &str)>, fields: &[Field]) -> drawing::Drawing {
         // Live component values can be longer than supported board lettering.
         let preview = |value: &str| value.chars().filter(|ch| !ch.is_control()).take(128).collect();
         let content = match &self.content {
             Content::Literal { value } => value.clone(),
-            Content::Reference => preview(reference),
-            Content::Value => preview(value),
+            Content::Reference => preview(component.map_or("REF", |(reference, _)| reference)),
+            Content::Value => preview(component.map_or("Value", |(_, value)| value)),
+            Content::Field { id } => fields.iter().find(|field| field.id == *id).map_or_else(String::new, |field| preview(field.content(component))),
         };
         drawing::Drawing {
             id: Uuid::from_u128(1),
@@ -112,6 +157,30 @@ impl Text {
             }),
         }
     }
+
+    /// Resolve field and label text into the same local stroke paths as board text.
+    fn paths(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
+        let stroke_nm = self.style.stroke_nm;
+        self.drawing(component, fields).text_paths().into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
+    }
+
+    /// Validate the label with its authored text and require any linked field to exist.
+    fn validate(&self, fields: &[Field]) -> Result<(), String> {
+        if let Content::Field { id } = &self.content
+            && !fields.iter().any(|field| field.id == *id)
+        {
+            return Err(format!("unknown footprint field {id}"));
+        }
+        self.drawing(None, fields).validate()?;
+        if self
+            .paths(None, fields)
+            .flat_map(|path| path.points)
+            .any(|p| p.x_nm.unsigned_abs() > definition::MAX_OFFSET_NM as u64 || p.y_nm.unsigned_abs() > definition::MAX_OFFSET_NM as u64)
+        {
+            return Err("user artwork text extends outside the footprint bounds".into());
+        }
+        Ok(())
+    }
 }
 
 impl Artwork {
@@ -126,15 +195,15 @@ impl Artwork {
 
     /// Resolve paths for an unplaced library footprint.
     pub fn paths(&self) -> impl Iterator<Item = Path> {
-        self.paths_with("REF", "Value")
+        self.paths_with(None, &[])
     }
 
     /// Resolve placement text before transforming paths into board coordinates.
-    pub(super) fn paths_with(&self, reference: &str, value: &str) -> impl Iterator<Item = Path> + use<> {
+    fn paths_with(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
         let (paths, closed, stroke_nm, filled) = match self {
             Self::Shape { shape, .. } => (shape.paths(), shape.closed(), shape.stroke_nm, shape.fill == Fill::Solid),
             Self::Text { text, .. } => {
-                let drawing = text.drawing(reference, value);
+                let drawing = text.drawing(component, fields);
                 (drawing.text_paths(), false, text.style.stroke_nm, false)
             }
         };
@@ -149,6 +218,11 @@ impl Artwork {
 
     /// Refuse unsupported fill or decoration before the footprint can be pinned.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        self.validate_with(&[])
+    }
+
+    /// Validate shape or text against the definition's field table.
+    fn validate_with(&self, fields: &[Field]) -> Result<(), String> {
         match self {
             Self::Shape { shape, .. } if shape.fill != Fill::Background && !matches!(shape.geometry, Geometry::Text { .. }) => {
                 let minimum = if shape.fill == Fill::Solid { 0 } else { 1 };
@@ -158,17 +232,7 @@ impl Artwork {
                 }
                 Ok(())
             }
-            Self::Text { text, .. } => {
-                text.drawing("REF", "Value").validate()?;
-                if self
-                    .paths()
-                    .flat_map(|path| path.points)
-                    .any(|p| p.x_nm.unsigned_abs() > definition::MAX_OFFSET_NM as u64 || p.y_nm.unsigned_abs() > definition::MAX_OFFSET_NM as u64)
-                {
-                    return Err("user artwork text extends outside the footprint bounds".into());
-                }
-                Ok(())
-            }
+            Self::Text { text, .. } => text.validate(fields),
             _ => Err("unsupported footprint user artwork; use a shape or literal text".into()),
         }
     }
@@ -178,9 +242,29 @@ fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::
     polygon_triangles(&points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect::<Vec<_>>())
 }
 
+/// Project artwork and visible field presentations on the requested local layers.
+pub fn paths<'a>(
+    artwork: &'a [Artwork],
+    fields: &'a [Field],
+    component: Option<(&'a str, &'a str)>,
+    includes_layer: impl Fn(&str) -> bool + Copy + 'a,
+) -> impl Iterator<Item = (&'a str, Path)> {
+    let authored = artwork
+        .iter()
+        .filter(move |item| includes_layer(item.layer_id()))
+        .flat_map(move |item| item.paths_with(component, fields).map(move |path| (item.layer_id(), path)));
+    let positioned = fields
+        .iter()
+        .filter(|field| field.visible)
+        .filter_map(Field::text)
+        .filter(move |(layer, _)| includes_layer(layer))
+        .flat_map(move |(layer, text)| text.paths(component, fields).map(move |path| (layer, path)));
+    authored.chain(positioned)
+}
+
 /// Check authored names, references and paths before accepting a footprint definition.
-pub(super) fn validate(layers: &[Layer], artwork: &[Artwork]) -> Result<(), String> {
-    if layers.len() > 64 || artwork.len() > 512 {
+pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) -> Result<(), String> {
+    if layers.len() > 64 || artwork.len() > 512 || fields.len() > 64 {
         return Err("footprint user artwork exceeds its layer or object limit".into());
     }
     let mut ids = BTreeSet::new();
@@ -197,11 +281,35 @@ pub(super) fn validate(layers: &[Layer], artwork: &[Artwork]) -> Result<(), Stri
             return Err("invalid or duplicate footprint user layer".into());
         }
     }
+    let mut field_ids = BTreeSet::new();
+    let mut field_roles = BTreeSet::new();
+    for field in fields {
+        if !definition::valid_id(&field.id)
+            || !field_ids.insert(field.id.as_str())
+            || (field.role != FieldRole::Custom && !field_roles.insert(field.role))
+            || field.name.trim().is_empty()
+            || field.name.chars().count() > 128
+            || field.name.chars().any(char::is_control)
+            || field.value.trim().is_empty()
+            || field.value.chars().count() > 2048
+            || field.value.chars().any(char::is_control)
+        {
+            return Err("invalid or duplicate footprint field".into());
+        }
+        if let Some((layer, text)) = field.text() {
+            if !ids.contains(layer) {
+                return Err(format!("unknown footprint field layer {layer}"));
+            }
+            text.validate(fields)?;
+        } else if field.layer.is_some() || field.at.is_some() || field.style.is_some() {
+            return Err("a positioned footprint field needs its layer, anchor and style".into());
+        }
+    }
     for item in artwork {
         if !ids.contains(item.layer_id()) {
             return Err(format!("unknown footprint user layer {}", item.layer_id()));
         }
-        item.validate()?;
+        item.validate_with(fields)?;
     }
     Ok(())
 }

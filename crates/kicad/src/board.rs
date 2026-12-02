@@ -61,10 +61,20 @@ pub struct Footprint {
     pub board_only: bool,
     pub pads: Vec<Pad>,
     pub artwork: Vec<Artwork>,
+    pub fields: Vec<Field>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,
     pub private_layers: Vec<String>,
     pub edges: Vec<Edge>,
+}
+
+/// A named source property and its optional supported user-layer presentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub value: String,
+    pub visible: bool,
+    pub artwork: Option<Artwork>,
 }
 
 /// A local footprint graphic on a named KiCad layer.
@@ -408,9 +418,23 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         }
     }
     let mut artwork = Vec::new();
+    let mut fields = Vec::new();
     let mut artwork_omission = None;
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
+        if item.head() == Some("property")
+            && let Some(field) = read_field(item)
+        {
+            if fields.len() == 64 {
+                notes.add("footprint field exceeds the 64-field import limit");
+                continue;
+            }
+            let retained_presentation = field.artwork.is_some();
+            fields.push(field);
+            if retained_presentation || !graphical_property {
+                continue;
+            }
+        }
         if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
             if outline::is_edge(item) {
                 continue;
@@ -444,10 +468,38 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         board_only,
         pads,
         artwork,
+        fields,
         private_layers,
         edges,
         process_clearances,
     })
+}
+
+/// Keep custom property metadata and user-layer text. Other positioned fields remain reportable omissions.
+fn read_field(item: &Node<'_>) -> Option<Field> {
+    let name = item.text(0)?;
+    let value = item.text(1)?;
+    let user_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_user_artwork_layer(layer));
+    if matches!(name, "Reference" | "Value") && user_layer.is_none() {
+        return None;
+    }
+    if name.trim().is_empty()
+        || name.chars().count() > 128
+        || name.chars().any(char::is_control)
+        || value.trim().is_empty()
+        || value.chars().count() > 2048
+        || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let visible = !(item.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
+        || item.args().iter().skip(2).any(|part| part.word() == Some("hide"))
+        || item.child("effects").is_some_and(|effects| effects.flag("hide")));
+    let artwork = user_layer.and_then(|layer| {
+        let text = silkscreen::property_text(item).ok()?;
+        Some(Artwork { layer: layer.into(), stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) })
+    });
+    Some(Field { name: name.into(), value: value.into(), visible, artwork })
 }
 
 /// Whether the source layer holds nondirectional user documentation.

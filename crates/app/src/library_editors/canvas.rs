@@ -767,7 +767,8 @@ impl Document {
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
         if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
-            let paths = item.layer_artwork.iter().flat_map(|artwork| artwork.paths()).collect();
+            let paths =
+                pcbcraft_engine::board::user_artwork::paths(&item.layer_artwork, &item.fields, None, |_| true).map(|(_, path)| path).collect();
             self.user_artwork_paths = Some((revision, paths));
         }
         let t = Tokens::get();

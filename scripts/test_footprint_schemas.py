@@ -336,6 +336,20 @@ class Footprint14CandidateTests(unittest.TestCase):
         ring.append(ring[0])
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_footprint_fields_keep_user_layer_and_text_link(self):
+        full = self.example()
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        document.update(
+            format="pcbcraft-footprint/14",
+            fields=full["fields"],
+            user_layers=full["user_layers"],
+            layer_artwork=full["layer_artwork"][:2],
+        )
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document.pop("fields")
+        self.assertIn("unknown footprint field", self.check(document, enable=False).stderr)
+
     def test_native_footprint_slot_can_be_the_only_placement_geometry(self):
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
         slot = dict(self.example()["mechanical_slots"][0], mounting_mask=True)

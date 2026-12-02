@@ -139,6 +139,14 @@
           }
         }
       }
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/field"
+      }
     }
   },
   "required": [
@@ -202,6 +210,26 @@
       "required": [
         "mechanical_slots"
       ]
+    },
+    {
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "contains": {
+            "required": [
+              "layer",
+              "visible"
+            ],
+            "properties": {
+              "visible": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -328,6 +356,22 @@
           },
           "required": [
             "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "field"
+            },
+            "id": {
+              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
           ]
         }
       ]
@@ -482,6 +526,65 @@
           ]
         }
       ]
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "layer": {
+          "$ref": "#/$defs/layer"
+        },
+        "at": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "style": {
+          "$ref": "#/$defs/text_style"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "role": {
+          "enum": [
+            "reference",
+            "value",
+            "custom"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "value",
+        "visible",
+        "role"
+      ],
+      "dependentRequired": {
+        "at": [
+          "layer",
+          "style"
+        ],
+        "layer": [
+          "at",
+          "style"
+        ],
+        "style": [
+          "at",
+          "layer"
+        ]
+      }
     }
   }
 }

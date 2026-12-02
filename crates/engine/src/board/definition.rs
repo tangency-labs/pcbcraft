@@ -283,6 +283,8 @@ pub struct FootprintDefinition {
     pub user_layers: Vec<super::user_artwork::Layer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_artwork: Vec<super::user_artwork::Artwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<super::user_artwork::Field>,
     /// Closed through-cutouts in footprint coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
@@ -632,6 +634,7 @@ impl FootprintDefinition {
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_format_14_content = !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
+            || !self.fields.is_empty()
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
@@ -639,7 +642,7 @@ impl FootprintDefinition {
             return Ok(());
         }
         if has_format_14_content {
-            return Err(format!("footprint user artwork, outline paths and mechanical slots require {USER_ARTWORK_FORMAT}"));
+            return Err(format!("footprint user artwork, named fields, outline paths and mechanical slots require {USER_ARTWORK_FORMAT}"));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
@@ -691,7 +694,7 @@ impl FootprintDefinition {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
         self.validate_format()?;
-        super::user_artwork::validate(&self.user_layers, &self.layer_artwork)?;
+        super::user_artwork::validate(&self.user_layers, &self.layer_artwork, &self.fields)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
         if self.non_plated_holes.len() > MAX_MECHANICAL_HOLES || self.non_plated_holes.iter().any(|hole| !hole.valid()) {
             return Err("invalid circular non-plated hole count, centre or finished diameter".into());
@@ -716,6 +719,7 @@ impl FootprintDefinition {
                 && self.outline_cutouts.is_empty()
                 && self.outline_segments.is_empty()
                 && (self.layer_artwork.is_empty()
+                    && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
                     && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()

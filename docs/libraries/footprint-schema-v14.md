@@ -48,11 +48,16 @@ problem and remains unavailable for fabrication, pours and substrate geometry. C
 requires validation of the complete copper contact. Mask, paste and other
 technical artwork retain their independent layer selection.
 
-Artwork can also hold dimensions and positioned text. A text item may carry
-literal content, the current designator or value, or a named `fields` entry.
-Fields each own their content and visibility and may have their own position
-and styling. A user-layer guide can keep its line and lettering on the same
-layer, while an editor-only note can remain on another.
+A text item can carry literal content, the current designator or value, or
+a named `fields` entry. Each field has a stable ID, name, value and visibility.
+Adding its layer, anchor and style positions it on a user layer. Metadata-only
+fields stay available in the definition. A positioned field can follow the live
+component designator or value, and hidden fields retain their presentation
+settings. The `app.library_edit` action `set_footprint_fields` replaces fields
+in one revision-checked edit and refuses changes that leave dangling text
+references. KiCad board import preserves supported user-layer property
+presentations and custom property metadata. Technical-layer field presentation
+and dimensions are described in the extended candidate.
 
 ## Pads and finished openings
 

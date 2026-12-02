@@ -28,7 +28,16 @@ pub struct SilkText {
 
 /// Preserve supported effects and give names to styling that would change the text.
 pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
-    let content_index = usize::from(node.head() == Some("fp_text"));
+    text_with_content(node, bottom, usize::from(node.head() == Some("fp_text")), false)
+}
+
+/// A footprint property carries its value in the second position and may be hidden.
+pub(super) fn property_text(node: &Node<'_>) -> Result<SilkText, &'static str> {
+    text_with_content(node, false, 1, true)
+}
+
+/// Decode text layout, including the stored layout of a hidden footprint property.
+fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, allow_hidden: bool) -> Result<SilkText, &'static str> {
     let content = node.text(content_index).ok_or("missing text")?;
     if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
         return Err("empty, multiline, or over-limit text");
@@ -55,8 +64,10 @@ pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static s
         _ => return Err("invalid text anchor"),
     };
     let effects = unique(node, "effects")?.ok_or("missing text effects")?;
-    if (node.child("hide").is_some() || node.args().iter().skip(content_index + 1).any(|part| part.word() == Some("hide")))
-        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")))
+    let hidden = node.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
+        || node.args().iter().skip(content_index + 1).any(|part| part.word() == Some("hide"));
+    if (!allow_hidden && hidden)
+        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")) && !(allow_hidden && entry.word() == Some("hide")))
     {
         return Err("hidden text or unsupported text effects");
     }

@@ -269,6 +269,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<crate::board::user_artwork::Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_cutouts: Vec<Vec<Point>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline_segments: Vec<Vec<Point>>,
@@ -452,6 +454,10 @@ pub enum Action {
         #[serde(default)]
         outline_segments: Option<Vec<Vec<Point>>>,
     },
+    /// Replace the named footprint fields, keeping artwork bindings valid.
+    SetFootprintFields {
+        fields: Vec<crate::board::user_artwork::Field>,
+    },
     /// Replace the finished non-plated slots on the footprint.
     SetMechanicalSlots {
         mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
@@ -515,6 +521,7 @@ impl Item {
             original_source: None,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
+            fields: Vec::new(),
             outline_cutouts: Vec::new(),
             outline_segments: Vec::new(),
             mechanical_slots: Vec::new(),
@@ -706,6 +713,7 @@ impl Item {
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
         item.layer_artwork.clone_from(&definition.layer_artwork);
+        item.fields.clone_from(&definition.fields);
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
         item.outline_segments.clone_from(&definition.outline_segments);
         item.mechanical_slots.clone_from(&definition.mechanical_slots);
@@ -738,6 +746,7 @@ impl Item {
     fn footprint_format(&self) -> &'static str {
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
+            || !self.fields.is_empty()
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
@@ -880,6 +889,7 @@ impl Item {
             }
             let format = if !self.user_layers.is_empty()
                 || !self.layer_artwork.is_empty()
+                || !self.fields.is_empty()
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()
@@ -910,6 +920,7 @@ impl Item {
                 mechanical_slots: self.mechanical_slots.clone(),
                 user_layers: self.user_layers.clone(),
                 layer_artwork: self.layer_artwork.clone(),
+                fields: self.fields.clone(),
                 outline_cutouts: self.outline_cutouts.clone(),
                 outline_segments: self.outline_segments.clone(),
                 graphics,
@@ -961,6 +972,7 @@ impl Item {
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
                     || !self.layer_artwork.is_empty()
+                    || !self.fields.is_empty()
                     || !self.outline_cutouts.is_empty()
                     || !self.outline_segments.is_empty()
                     || !self.mechanical_slots.is_empty()))
@@ -1327,6 +1339,12 @@ impl Session {
                             next.outline_segments = segments;
                         }
                     }
+                    Action::SetFootprintFields { fields } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Named fields require a footprint document.".into());
+                        }
+                        next.fields = fields;
+                    }
                     Action::SetMechanicalSlots { mechanical_slots } => {
                         if next.kind != Kind::Footprint {
                             return Err("Mechanical slots require a footprint document.".into());
@@ -1457,6 +1475,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Metadata { .. } => "metadata",
         Action::SetUserArtwork { .. } => "set_user_artwork",
         Action::SetFootprintOutline { .. } => "set_footprint_outline",
+        Action::SetFootprintFields { .. } => "set_footprint_fields",
         Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
