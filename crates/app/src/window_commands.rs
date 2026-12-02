@@ -192,11 +192,30 @@ mod live {
         arrangements::{Action, Start},
         canvas_camera::MAX_ZOOM,
         editor_layout::HostId,
+        editor_view::{DocumentTarget, EditorView},
         editor_windows::ViewAction,
         preferences::{PaperBackground, Preferences, ScrollAction, SelectionFollow, ThemeChoice, ZoomAround},
         schematic_canvas::Tool,
     };
     use pcbcraft_chrome::workspace::PanelStyle;
+
+    #[cfg(test)]
+    thread_local! { static INSPECTION_SHEETS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    /// Resolve the visible inspection document once. Checking sheet identity does not require a geometry projection.
+    fn inspection_document(view: &EditorView, project: &pcbcraft_engine::Project) -> Option<DocumentTarget> {
+        let document = view.target()?;
+        let available = match document {
+            DocumentTarget::Sheet(target) if view.workspace == Workspace::Schematic && view.filters.pins => project.sheets().any(|sheet| {
+                #[cfg(test)]
+                INSPECTION_SHEETS_VISITED.with(|count| count.set(count.get() + 1));
+                sheet.target == target
+            }),
+            DocumentTarget::Board(target) if view.workspace == Workspace::Board && view.filters.pads => project.board_view(target).is_some(),
+            _ => false,
+        };
+        available.then_some(document)
+    }
 
     /// Read one offered interval, including JSON's whole-number float spellings. Integer
     /// numbers are checked exactly before floating-point values; only 0, 1, 5 and 10 match.
@@ -1894,22 +1913,15 @@ mod live {
                 let targets = crate::inspection_selection::parse(&syntax["targets"]).map_err(pcbcraft_mcp::Failure::from)?;
                 let state = self.views.view(view).ok_or_else(|| pcbcraft_mcp::Failure::from("The addressed view closed"))?;
                 let project = self.session.project().ok_or_else(|| pcbcraft_mcp::Failure::from("No project is open. Open or create one first."))?;
-                for target in &targets {
-                    let owned = match *target {
-                        Source::Terminal(target) => {
-                            state.workspace == Workspace::Schematic
-                                && state.filters.pins
-                                && state.target() == Some(crate::editor_view::DocumentTarget::Sheet(target.sheet))
-                                && project.for_sheet(target.sheet).is_some()
-                        }
-                        Source::Pad(target) => {
-                            state.workspace == Workspace::Board
-                                && state.filters.pads
-                                && state.target() == Some(crate::editor_view::DocumentTarget::Board(target.board))
-                                && project.board_view(target.board).is_some()
-                        }
-                    };
-                    if !owned {
+                if !targets.is_empty() {
+                    let document = inspection_document(state, project);
+                    if targets.iter().any(|target| {
+                        let owner = match target {
+                            Source::Terminal(target) => DocumentTarget::Sheet(target.sheet),
+                            Source::Pad(target) => DocumentTarget::Board(target.board),
+                        };
+                        Some(owner) != document
+                    }) {
                         return Err(pcbcraft_mcp::Failure::from(
                             "Inspection target is unavailable, hidden, filtered or belongs to another view document",
                         ));
@@ -2954,6 +2966,43 @@ mod live {
             )
             .unwrap_err();
             assert_eq!(missing.code(), "not_found", "{missing}");
+            assert!(app.views.active.inspection.is_empty());
+        }
+
+        /// The live ownership precheck visits the last sheet just once, even at the target cap.
+        #[test]
+        fn live_inspection_visits_the_sheet_list_once_for_many_terminals() {
+            let mut app = PcbApp::default();
+            app.session.apply("project.new", &json!({})).unwrap();
+            for index in 1..64 {
+                let revision = app.session.revision();
+                app.session
+                    .apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":format!("Sheet {index}"),"expected_revision":revision}))
+                    .unwrap();
+            }
+            let project = app.session.project().unwrap();
+            let project_id = project.id();
+            let sheet = project.sheets().last().unwrap().target;
+            app.views.active.open_document(DocumentTarget::Sheet(sheet), &app.session);
+            let view = app.views.active.id();
+            app.set_selection_filters(view, &json!({"pins":true})).unwrap();
+            let targets: Vec<_> = (1..=256)
+                .map(|n| {
+                    json!({"kind":"terminal","project":project_id,"sheet":sheet.id(),
+                    "symbol":format!("00000000-0000-4000-8000-{n:012x}"),"terminal":"1"})
+                })
+                .collect();
+            let revision = app.session.revision();
+            let request = json!({"method":"engine.execute","params":{"command":"view.select_inspection","version":2,"inspect":false,
+                "params":{"view":view.0,"targets":targets,"expected_revision":revision,"history_root_revision":app.session.history_root_revision()}}});
+            let before = app.session.inspect();
+            INSPECTION_SHEETS_VISITED.with(|count| count.set(0));
+            let ctx = egui::Context::default();
+            let error = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
+            // Missing symbols stop the call after ownership validation, before the selection handler.
+            assert_eq!(error.code(), "not_found", "{error}");
+            assert_eq!(INSPECTION_SHEETS_VISITED.with(std::cell::Cell::get), 64);
+            assert_eq!(app.session.inspect(), before);
             assert!(app.views.active.inspection.is_empty());
         }
 
