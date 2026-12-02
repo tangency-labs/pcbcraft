@@ -68,7 +68,8 @@ file and project revision unchanged.
 ## Filling and checking
 
 Fill runs automatically after committed board or electrical edits. **Layout →
-Board → Pour copper** explicitly recalculates it. The status bar shows active
+Board → Pour copper** explicitly recalculates it. Circular tracks participate
+as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
@@ -110,8 +111,8 @@ their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting
 plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
-A non-plated hole gets clearance on every copper layer. Boards containing arcs or
-teardrops report fill as unavailable until those shapes have clearance support.
+A non-plated hole gets clearance on every copper layer. Circular tracks participate in zone clearance and connectivity on their copper layer.
+Active teardrops still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping

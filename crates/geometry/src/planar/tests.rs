@@ -458,3 +458,49 @@ fn covered_holes_preserve_the_union_with_adjacent_cutters() {
     assert!(actual.boolean(&expected, Operation::Difference).unwrap().is_empty());
     assert!(expected.boolean(&actual, Operation::Difference).unwrap().is_empty());
 }
+
+/// The circular side and round caps give the exact swept area for either traversal.
+#[test]
+fn circular_stroke_keeps_its_curve_and_caps() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    for (start, sweep) in [(0., FRAC_PI_2), (FRAC_PI_2, -FRAC_PI_2)] {
+        let copper = Regions::circular_stroke([0, 0], 5. * MM as f64, start, sweep, 0.5 * MM as f64).unwrap();
+        area_is(&copper, 5. * FRAC_PI_2 + PI * 0.25);
+        assert_eq!(copper.contains([3 * MM, 4 * MM]).unwrap(), Some(true));
+        assert_eq!(copper.contains([5 * MM, -400_000]).unwrap(), Some(true));
+        assert_eq!(copper.contains([2_500_000, 2_500_000]).unwrap(), Some(false));
+        let boundary = copper.boundaries().unwrap();
+        assert_eq!(boundary[0].outer.len(), 4);
+        assert!(boundary[0].outer.iter().all(|edge| matches!(edge, Edge::Arc { .. })));
+    }
+}
+
+/// Sweeps over half a turn and expansions reaching the circle center retain material.
+#[test]
+fn circular_stroke_supports_long_sweeps_and_large_expansion() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let copper = Regions::circular_stroke([0, 0], 5. * MM as f64, 0., 3. * FRAC_PI_2, 0.5 * MM as f64).unwrap();
+    area_is(&copper, 15. * FRAC_PI_2 + PI * 0.25);
+    assert_eq!(copper.contains([-5 * MM, 0]).unwrap(), Some(true));
+    assert_eq!(copper.contains([3 * MM, -4 * MM]).unwrap(), Some(false));
+
+    let wide = Regions::circular_stroke([0, 0], MM as f64, 0., FRAC_PI_2, 2. * MM as f64).unwrap();
+    assert_eq!(wide.contains([0, 0]).unwrap(), Some(true));
+    assert_eq!(wide.contains([2 * MM, 2 * MM]).unwrap(), Some(true));
+    assert_eq!(wide.contains([-2 * MM, -2 * MM]).unwrap(), Some(false));
+    assert!(Regions::circular_stroke([0, 0], MM as f64, 0., 2. * PI, MM as f64).is_err());
+}
+
+/// Payloads from the previous preparation contract must be refused before use.
+#[test]
+fn worker_rejects_a_stale_kernel_pin() {
+    let stock = rectangle(0, 0, MM, MM);
+    let bytes = stock.worker_bytes().unwrap();
+    let (version, pin, regions): (u32, String, serde_json::Value) = serde_json::from_slice(&bytes).unwrap();
+    assert!(include_str!("../../../../Cargo.toml").contains(&format!("rev = \"{pin}\"")));
+    let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
+    assert!(Regions::from_worker_bytes(&stale).is_err());
+    assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
+}

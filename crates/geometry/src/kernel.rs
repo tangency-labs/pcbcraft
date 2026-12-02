@@ -116,8 +116,10 @@ pub(crate) fn write(part_name: &str, bodies: &[(&str, &KernelBody)]) -> Result<S
         bodies,
         |body| body.0.to_record().map(|(record, _)| record),
         |records| {
-            let list =
-                records.iter().map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new() }).collect();
+            let list = records
+                .iter()
+                .map(|(name, record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
+                .collect();
             solidcore_step::write::product::bodies(list, &header).map_err(export_error)
         },
     )
@@ -140,7 +142,7 @@ pub(crate) fn write_assembly(name: &str, parts: &[(&str, Vec<(&str, &KernelBody)
                 let bodies = rest
                     .by_ref()
                     .take(bodies.len())
-                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new() })
+                    .map(|(body, record)| ExportBody { name: (*body).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
                     .collect();
                 products.push(ExportProduct { name: (*part).to_string(), bodies, children: Vec::new() });
             }

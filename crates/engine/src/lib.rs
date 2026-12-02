@@ -2896,7 +2896,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REFILL_ZONES,
         title: "Pour Copper",
-        summary: "Recalculate source-owned copper zones without changing native files, dirty state or undo. Headless execution returns ready fill; a live editor may return pending while its worker calculates.",
+        summary: "Refill authored copper zones around straight and circular tracks. Headless execution returns the completed fill. A live editor may return pending while the worker runs. Refilling preserves native files, dirty state and undo history.",
         params: &[BOARD],
     },
     Command {
@@ -4617,14 +4617,15 @@ impl Session {
     /// of copper geometry. Fabrication checks its copper support in the writer because a
     /// configured run can leave copper out. Design checking understands native arcs and still
     /// refuses active teardrops. Track merge and unroute refuse active teardrops at admission for
-    /// both preview and apply. State-specific setup diagnostics remain with handlers.
+    /// both preview and apply. Zone refill, removal and status also support circular tracks.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry =
             id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN)
+            && !matches!(id, board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;

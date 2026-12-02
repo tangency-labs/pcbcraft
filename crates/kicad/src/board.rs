@@ -11,9 +11,11 @@ mod routing;
 mod silkscreen;
 pub use silkscreen::SilkPolygon;
 mod stackup;
+mod zones;
 pub use outline::Edge;
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
+pub use zones::{CachedFill, Zone, ZoneConnection};
 
 const MAX_BYTES: usize = 32 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
@@ -33,6 +35,9 @@ pub struct Board {
     pub edges: Vec<Edge>,
     pub stackup: Stackup,
     pub silk_polygons: Vec<SilkPolygon>,
+    pub zones: Vec<Zone>,
+    /// Includes zone records the reader could not represent.
+    pub zone_record_count: usize,
     pub notes: Notes,
 }
 
@@ -156,6 +161,9 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut routes = routing::Routes::default();
     let mut edges = Vec::new();
     let mut silk_polygons = Vec::new();
+    let mut zones = Vec::new();
+    let mut zone_index = 0;
+    let mut fill_budget = zones::FillBudget::default();
     let mut stack = Stackup::default();
     let mut saw_general = false;
     let mut saw_setup = false;
@@ -210,6 +218,17 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     return Err(Error::InvalidRecord(format!("board net table repeats code {code}")));
                 }
             }
+            Some("zone") => {
+                zone_index += 1;
+                if zone_index > 4096 {
+                    return Err(Error::TooLarge("the board has more than 4096 zone records".into()));
+                }
+                let label = zones::label(&item, zone_index);
+                match zones::read(&item, label.clone(), &mut fill_budget) {
+                    Ok(zone) => zones.push(zone),
+                    Err(why) => notes.add(&format!("{label}: {why}; zone left out")),
+                }
+            }
             _ if outline::is_edge(&item) => {
                 if edges.len() == 512 {
                     return Err(Error::TooLarge("the board has more than 512 Edge.Cuts records".into()));
@@ -243,6 +262,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         edges,
         stackup: stack,
         silk_polygons,
+        zones,
+        zone_record_count: zone_index,
         notes,
     })
 }
