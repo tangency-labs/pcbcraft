@@ -249,6 +249,13 @@ fn zone_fill(
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
+    for keepout in view.pour_keepouts().iter().filter(|area| area.layers.contains(&zone.layer)) {
+        check_cancel(canceled)?;
+        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
+            cuts.push(Keepout::plane(region));
+        }
+    }
     for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);

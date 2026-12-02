@@ -769,3 +769,69 @@ fn electrical_intent_wire_refuses_repeated_members() {
     assert_eq!(body(&cleared)["revision"], json!(revision + 1), "the refusals published nothing");
     assert_eq!(body(&reply(&mut server, &inspect))["intent"]["working_voltage"], Value::Null);
 }
+
+/// Track capacity reports the same per-segment result through live and headless
+/// dispatch, including a net whose board presence is an explicit via assignment,
+/// and keeps its report when full inspection is suppressed.
+#[test]
+fn track_capacity_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_BOARD_SETUP, board::power, board::setup::LayerPurpose,
+    };
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    {
+        // Give both copper strata a finished 35 µm thickness through the shared setup command.
+        let project = setup.project().unwrap();
+        let mut board_setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+        for stratum in board_setup["stackup"]["strata"].as_array_mut().unwrap() {
+            if stratum["kind"] == "copper" {
+                stratum["thickness_nm"] = json!(35_000);
+            }
+        }
+        if board_setup["stackup"].get("layer_groups").is_none() {
+            board_setup["stackup"]["layer_groups"] = json!([]);
+        }
+        apply(&mut setup, SET_BOARD_SETUP, json!({"board":board,"setup":board_setup}));
+    }
+    let layer =
+        setup.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let target = {
+        let project = setup.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|net| net["id"].is_string()).unwrap()["id"].clone();
+        json!({"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":net})
+    };
+    apply(&mut setup, ADD_VIA, json!({"board":board,"target":target,"at":{"x_nm":0,"y_nm":10_000_000}}));
+    apply(
+        &mut setup,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layer,"points":[{"x_nm":0,"y_nm":10_000_000},{"x_nm":0,"y_nm":13_000_000}],"width_nm":200_000}),
+    );
+    let project = setup.snapshot().unwrap();
+    let query = json!({"command":power::TRACK_CAPACITY,"inspect":false,"params":{
+        "target":target,
+        "current":{"value":"0.5","unit":"A"},
+        "temperature_rise":{"value":"10","unit":"K"}
+    }});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    let segments = report["track_capacity"]["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0]["status"], "within");
+    assert_eq!(segments[0]["thickness_nm"], json!(35_000));
+    let capacity: f64 = segments[0]["capacity"]["value"].as_str().unwrap().parse().unwrap();
+    assert!((capacity - 0.7446).abs() < 0.7446 * 0.005, "capacity was {capacity}");
+    assert_eq!(report["track_capacity"]["version"], json!(1));
+    assert_eq!(report["track_capacity"]["requested_current"]["provenance"], json!("request"));
+    assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
+}

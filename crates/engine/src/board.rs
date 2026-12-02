@@ -41,6 +41,7 @@ pub mod outline;
 pub mod output_recipe;
 pub mod padstack;
 mod pair_index;
+pub mod power;
 pub mod ratsnest;
 pub mod reference;
 pub(crate) mod relations;
@@ -446,6 +447,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
     pub(crate) zones: Vec<zones::Zone>,
+    pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,
     pub(crate) pad_override_format: bool,
     pub(crate) baseline: Option<Arc<update::Baseline>>,

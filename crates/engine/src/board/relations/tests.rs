@@ -506,6 +506,15 @@ fn a_legacy_project_six_keeps_project_json_across_relation_add_and_delete() {
 #[test]
 fn a_native_outline_datum_lost_witness_reopen_no_motion() {
     let mut s = board::track::tests::routed_fixture();
+    let keepout = board::zones::PourKeepout {
+        name: "no pour".into(),
+        layers: board::track::tests::copper_layers(&s),
+        points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 1_000_000 }],
+        holes: vec![],
+    };
+    let mut project = s.snapshot().unwrap();
+    Arc::make_mut(&mut Arc::make_mut(&mut project).board).pour_keepouts.push(keepout.clone());
+    s.open_snapshot(project);
     board::drc::tests::outline(&mut s);
     let board_id = s.project().unwrap().board_target().unwrap().board;
     run(&mut s, crate::SET_PLACEMENT_ORIGIN, json!({"board":board_id,"origin":{"kind":"outline_lower_left"}})).unwrap();
@@ -534,6 +543,7 @@ fn a_native_outline_datum_lost_witness_reopen_no_motion() {
     let response = run(&mut s, APPLY, decision(&p)).unwrap();
     assert_eq!(response["clipboard"], cut_text);
     assert_eq!(response["clipboard_notice"], copy["clipboard_notice"]);
+    assert_eq!(s.project().unwrap().board.pour_keepouts.as_slice(), std::slice::from_ref(&keepout));
     assert_eq!(s.project().unwrap().board.footprints(), before.as_slice());
     let stored = bytes(&s);
     assert_eq!(transaction::certify(s.snapshot().unwrap()).unwrap(), p["candidate_digest"].as_str().unwrap());
@@ -545,6 +555,7 @@ fn a_native_outline_datum_lost_witness_reopen_no_motion() {
     assert_eq!(bytes(&s), stored);
     let (_, ops) = trace(|| s.open_snapshot(decode_documents(&stored).unwrap()));
     assert!(ops.is_empty());
+    assert_eq!(s.project().unwrap().board.pour_keepouts.as_slice(), std::slice::from_ref(&keepout));
     assert_eq!(bytes(&s), stored);
     assert_eq!(run(&mut s, FEATURES, json!({})).unwrap()["features"], json!([]));
     board::drc::tests::outline(&mut s);
@@ -1646,12 +1657,12 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `ea514493362b`.
+/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `3445418cb8aa`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "b92c26ad9c7ee6e58ae4a00d1c04c7951a4f3ece706c6f853e9f8ab332c2bfeb");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f57463ac2f59657c31b43cf621d493f7367828abefd03ca08582271576b28bff");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
