@@ -198,5 +198,7 @@ pub(crate) fn accumulate(node_count: usize, edges: &[ResistiveEdge], source: usi
     Ok(Flow { edge_currents_a, load_drops_v })
 }
 
+pub(crate) mod graph;
+
 #[cfg(test)]
 mod tests;
