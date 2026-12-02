@@ -28,3 +28,9 @@ tests compare the import with KiCad's nets.
 | `exclusions-kicad10.kicad_sch`, `.xml` | One resistor, R1, placed with `(exclude_from_sim yes)` and `(in_pos_files no)` while its library symbol keeps the defaults. KiCad's netlist marks R1 `exclude_from_pos_files` |
 | `jumper-kicad10.kicad_sch`, `.xml` | A part whose library symbol has `(jumper_pin_groups ("1" "2"))`, with separate wire stubs on its two pins and the label `JUMPER_BUS` on pin 1 only. KiCad puts J1.1 and J1.2 on `/JUMPER_BUS` |
 | `jumper-control.kicad_sch`, `.xml` | The same without the jumper group: KiCad puts J1.2 on a net of its own |
+
+`zone-keepout.kicad_pcb` was authored for PCBcraft using the original
+divider board fixture. KiCad CLI 10.0.8 saved its reference copper with
+`pcb drc --refill-zones --save-board`. The fixture exercises a copper-pour
+keepout beside routed copper, overlapping zone priorities, a thermal
+connection, a board cutout, and an authored zone hole.
