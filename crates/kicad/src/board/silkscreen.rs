@@ -35,6 +35,9 @@ pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static s
     if content.contains("${") {
         return Err("text variable expansion is unsupported");
     }
+    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
+        return Err("overbar, superscript, and subscript markup is unsupported");
+    }
     let layer = unique(node, "layer")?.ok_or("missing text layer")?;
     if layer.args().len() != 1 {
         return Err("knockout text is unsupported");

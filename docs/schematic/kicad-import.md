@@ -92,13 +92,14 @@ report.
 
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
-setting. Select a label in PCB Layout to edit its content in Properties or
-drag it to move it. Layout and Gerber export both draw the PCBcraft Technical
-stroke font. The import report identifies omitted text boxes, custom fonts,
-stylized or hidden text, variable expressions, and text on other artwork
-layers. Text on Edge.Cuts is an invalid outline record. The report also covers
-other unsupported board graphics, omitted via treatments, and circular-track
-locks.
+setting. When board editing is enabled, select a label in PCB Layout to edit
+its content in Properties or drag it to move it. The circular-track restriction
+above also applies to label selection and editing. Layout and Gerber export
+both draw the PCBcraft Technical stroke font. The import report identifies
+omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
+overbar, superscript and subscript markup, and text on other artwork layers.
+Text on Edge.Cuts is an invalid outline record. The report also covers other
+unsupported board graphics, omitted via treatments, and circular-track locks.
 
 Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per

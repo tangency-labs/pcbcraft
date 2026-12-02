@@ -524,7 +524,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();

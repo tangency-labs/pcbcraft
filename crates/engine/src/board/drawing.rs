@@ -188,6 +188,10 @@ impl Drawing {
             0,
             super::silkscreen::Settings { text_height_nm: style.height_nm, stroke_width_nm: stroke_nm, ..Default::default() },
         );
+        let scale_x = style.width_nm as f64 / style.height_nm as f64;
+        for point in paths.iter_mut().flatten() {
+            point.x_nm = (point.x_nm as f64 * scale_x).round() as i64;
+        }
         let Some((left, right)) = paths
             .iter()
             .flatten()
@@ -209,7 +213,7 @@ impl Drawing {
         let angle = style.rotation_mdeg as f64 / 1000.;
         let (sin, cos) = angle.to_radians().sin_cos();
         for point in paths.iter_mut().flatten() {
-            let x = ((point.x_nm - x_anchor) as f64 * style.width_nm as f64 / style.height_nm as f64).round() as i64;
+            let x = point.x_nm - x_anchor;
             let x = if style.mirrored { -x } else { x };
             let y = point.y_nm - y_anchor;
             let (x, y) = if style.rotation_mdeg.is_multiple_of(1000) {
