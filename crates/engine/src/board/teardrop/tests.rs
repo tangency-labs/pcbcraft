@@ -1728,6 +1728,65 @@ mod regeneration {
         assert_eq!(session.snapshot().unwrap().board.setup.as_ref().unwrap().stackup().layer_groups.len(), GROUPS);
     }
 
+    /// A native move yields inside keepout validation even at the board-wide vertex limit.
+    #[test]
+    fn moved_via_steps_maximum_keepouts_before_publish() {
+        use crate::board::zones::{MAX_POINTS, MAX_TOTAL_POINTS, PourKeepout, ZONE_VALIDATION_EDGES_PER_UNIT, take_outline_edges_checked};
+        use crate::persistence::{BoardSizeCheck, ENTRY_POINT, project_board_path};
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+        let ring: Vec<_> = (0..MAX_POINTS)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / MAX_POINTS as f64;
+                point((5_000_000.0 * angle.cos()).round() as i64, (5_000_000.0 * angle.sin()).round() as i64)
+            })
+            .collect();
+        Arc::make_mut(&mut project.board).pour_keepouts = (0..MAX_TOTAL_POINTS / MAX_POINTS)
+            .map(|i| PourKeepout { name: format!("Area {i}"), layers: vec![layer], points: ring.clone(), holes: Vec::new() })
+            .collect();
+        session.open_snapshot(Arc::new(project));
+        session.apply("project.rename", &json!({"name":"Budgeted keepouts"})).unwrap();
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        for cancel in [true, false] {
+            let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+            let mut total_edges = 0;
+            let _ = take_outline_edges_checked();
+            for _ in 0..50_000 {
+                let done = job.step(1);
+                let edges = take_outline_edges_checked();
+                assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT, "processed {edges} outline edges in one move step");
+                total_edges += edges;
+                if done || (cancel && total_edges == MAX_POINTS / 2) {
+                    break;
+                }
+            }
+            if cancel {
+                assert_eq!(total_edges, MAX_POINTS / 2);
+                assert!(job.take_result().unwrap().is_none());
+                drop(job);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!(session.revision(), revision);
+                assert_eq!((session.undo.len(), session.redo.len()), history);
+            } else {
+                assert_eq!(total_edges, MAX_TOTAL_POINTS);
+                session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+        let committed = session.snapshot().unwrap();
+        let saved = encode_documents(committed.clone()).unwrap();
+        let mut meter = BoardSizeCheck::new(true);
+        while !meter.step(&committed, 1).unwrap() {}
+        assert_eq!(meter.byte_count(), saved[&project_board_path(&saved[ENTRY_POINT]).unwrap().unwrap()].len());
+    }
+
     /// In the copper job's size check, a saved baseline net with many names and many distinct
     /// terminals is stepped one budget unit at a time: no step writes more than one board record,
     /// progress advances by one per step, and a job dropped in the middle of that baseline leaves

@@ -30,12 +30,19 @@ pub(crate) const ZONE_VALIDATION_EDGES_PER_UNIT: usize = 32;
 #[cfg(test)]
 thread_local! {
     static ZONE_EDGES_STEPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTLINE_EDGES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Return and reset the count of zone outline edges checked by [`ZoneValidationSteps::step`].
 #[cfg(test)]
 pub(crate) fn take_zone_edges_stepped() -> usize {
     ZONE_EDGES_STEPPED.with(|count| count.replace(0))
+}
+
+/// Count actual outline work, including any eager validation outside the stepped path.
+#[cfg(test)]
+pub(crate) fn take_outline_edges_checked() -> usize {
+    OUTLINE_EDGES_CHECKED.with(|count| count.replace(0))
 }
 
 /// Future fill connection intent, without generating copper or spokes in this slice.
@@ -124,28 +131,73 @@ pub(crate) const MAX_POUR_KEEPOUTS: usize = 64;
 
 /// Validate persisted rule areas before refill or writing a board document.
 pub(crate) fn validate_pour_keepouts(project: &Project) -> Result<(), String> {
-    let keepouts = &project.board.pour_keepouts;
-    let points = |area: &PourKeepout| area.points.len() + area.holes.iter().map(Vec::len).sum::<usize>();
-    if keepouts.is_empty() {
-        return Ok(());
-    }
-    if keepouts.len() > MAX_POUR_KEEPOUTS || keepouts.iter().map(points).sum::<usize>() > MAX_TOTAL_POINTS {
-        return Err("Copper pour keepout resource limit exceeded.".into());
-    }
-    let setup = project.board.setup.as_ref().ok_or("Copper pour keepouts require a board setup.")?;
-    let copper: BTreeSet<_> = setup.copper_stack().map(|layer| layer.layer).collect();
-    for area in keepouts {
-        if area.name.trim().is_empty()
-            || area.name.len() > 512
-            || area.layers.is_empty()
-            || area.layers.iter().copied().collect::<BTreeSet<_>>().len() != area.layers.len()
-            || area.layers.iter().any(|layer| !copper.contains(layer))
-        {
-            return Err("A copper pour keepout needs a bounded name and distinct copper layers.".into());
-        }
-        material(&area.points, &area.holes)?;
-    }
+    let mut checks = PourKeepoutSteps::default();
+    while !checks.step(project)? {}
     Ok(())
+}
+
+/// Advance through authored rule areas without validating the entire board in one Save or edit step.
+#[derive(Default)]
+pub(crate) struct PourKeepoutSteps {
+    area: usize,
+    ring: usize,
+    edge: usize,
+    twice_area: i128,
+    points: usize,
+    copper: Option<BTreeSet<Uuid>>,
+}
+
+impl PourKeepoutSteps {
+    /// Check at most one edge batch, or verify the planar topology of one area whose rings passed.
+    pub(crate) fn step(&mut self, project: &Project) -> Result<bool, String> {
+        let keepouts = &project.board.pour_keepouts;
+        let Some(area) = keepouts.get(self.area) else { return Ok(true) };
+        if keepouts.len() > MAX_POUR_KEEPOUTS {
+            return Err("Copper pour keepout resource limit exceeded.".into());
+        }
+        if self.ring == 0 && self.edge == 0 {
+            let setup = project.board.setup.as_ref().ok_or("Copper pour keepouts require a board setup.")?;
+            let copper = self.copper.get_or_insert_with(|| setup.copper_stack().map(|layer| layer.layer).collect());
+            if area.name.len() > 512
+                || area.name.trim().is_empty()
+                || area.layers.is_empty()
+                || area.layers.len() > copper.len()
+                || area.layers.iter().copied().collect::<BTreeSet<_>>().len() != area.layers.len()
+                || area.layers.iter().any(|layer| !copper.contains(layer))
+            {
+                return Err("A copper pour keepout needs a bounded name and distinct copper layers.".into());
+            }
+            if area.holes.len() > MAX_POINTS / 3 || area.holes.iter().fold(area.points.len(), |n, h| n.saturating_add(h.len())) > MAX_POINTS {
+                return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
+            }
+            self.points += area.points.len() + area.holes.iter().map(Vec::len).sum::<usize>();
+            if self.points > MAX_TOTAL_POINTS {
+                return Err("Copper pour keepout resource limit exceeded.".into());
+            }
+        }
+        let ring = if self.ring == 0 { Some(&area.points) } else { area.holes.get(self.ring - 1) };
+        if let Some(ring) = ring {
+            if self.edge == 0 {
+                validate_outline_vertices(ring)?;
+            }
+            let end = (self.edge + ZONE_VALIDATION_EDGES_PER_UNIT).min(ring.len());
+            validate_outline_edges(ring, self.edge, end, &mut self.twice_area)?;
+            self.edge = end;
+            if end == ring.len() {
+                if self.twice_area == 0 {
+                    return Err("A zone must enclose a nonzero area.".into());
+                }
+                self.edge = 0;
+                self.twice_area = 0;
+                self.ring += 1;
+            }
+            return Ok(false);
+        }
+        validate_holes_topology(&area.points, &area.holes)?;
+        self.area += 1;
+        self.ring = 0;
+        Ok(self.area == keepouts.len())
+    }
 }
 
 /// Integer orientation avoids floating-point tolerance and overflow at coordinate limits.
@@ -177,6 +229,8 @@ fn validate_outline_vertices(points: &[Point]) -> Result<(), String> {
 /// Check outline edges `start..end` against all non-adjacent following edges while accumulating
 /// twice the signed polygon area.
 fn validate_outline_edges(points: &[Point], start: usize, end: usize, area: &mut i128) -> Result<(), String> {
+    #[cfg(test)]
+    OUTLINE_EDGES_CHECKED.with(|count| count.set(count.get() + (end - start)));
     let count = points.len();
     for i in start..end {
         let (a, b) = (points[i], points[(i + 1) % count]);
