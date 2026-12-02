@@ -1249,6 +1249,87 @@ mod tests {
         assert_eq!(trace.settle_remaining(settled), None);
     }
 
+    /// Verify the arc's reflected sweep and layer visibility along with back-face label strokes.
+    #[test]
+    fn render_circular_tracks_and_standalone_board_text() {
+        use crate::render_workspace::scene::{Material, Selection, layer_bit, layers};
+        use pcbcraft_engine::{
+            board::arc::{ArcTrack, Direction, SET_ARCS},
+            schematic::Point,
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        outline(&mut session, [[-6_000_000, -6_000_000], [6_000_000, -6_000_000], [6_000_000, 6_000_000], [-6_000_000, 6_000_000]]);
+        let board = session.project().unwrap().boards().next().unwrap();
+        let front = copper::layers(board)[0].id;
+        let silk = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Back)).unwrap().id;
+        let arc = ArcTrack {
+            id: uuid::Uuid::from_u128(17),
+            layer: front,
+            width_nm: 250_000,
+            center: Point { x_nm: 0, y_nm: 0 },
+            start: Point { x_nm: 3_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 3_000_000 },
+            direction: Direction::Clockwise,
+        };
+        session
+            .apply(
+                ADD_DRAWING,
+                &json!({
+                    "layer":silk, "points":[{"x_nm":-1_000_000,"y_nm":-2_000_000}],"closed":false,"stroke_nm":150_000,
+                    "text":{"content":"F","height_nm":1_500_000,"width_nm":1_500_000,
+                        "rotation_mdeg":90_000,"horizontal":"start","vertical":"top","mirrored":true},
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                SET_ARCS,
+                &json!({"board":session.project().unwrap().board_target().unwrap().board,"arcs":[arc],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let covers = |triangles: &[[Vec3; 3]], [x, y]: [f64; 2]| {
+            triangles.iter().any(|&[a, b, c]| {
+                let cross = |p: Vec3, q: Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+                let sides = [cross(a, b), cross(b, c), cross(c, a)];
+                sides.iter().all(|side| *side >= 0.) || sides.iter().all(|side| *side <= 0.)
+            })
+        };
+        let selection = |tracks| Visibility { tracks, ..Visibility::ALL };
+        let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
+        for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
+            let mut triangles = Vec::new();
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, layer_mask, selection(tracks), |layer, t| {
+                assert_eq!(layer, Some(front));
+                triangles.push(t);
+            })
+            .unwrap();
+            assert_eq!(covers(&triangles, [on_arc, -on_arc]), visible);
+            assert!(!covers(&triangles, [on_arc, on_arc]));
+            assert!(!covers(&triangles, [1.5, -1.5]), "the chord is air");
+        }
+
+        let silk_mask = layer_bit(layers(board).iter().position(|l| l.id == silk).unwrap());
+        let mut triangles = Vec::new();
+        let selected = Selection { layers: silk_mask, visibility: Visibility::ALL, fill: None, artwork_only: false };
+        super::super::surfaces::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, selected, |material, layer, t| {
+            assert!(material == Material::Silkscreen);
+            assert_eq!(layer, silk);
+            assert!(t[0].z < -1.6);
+            triangles.push(t);
+        })
+        .unwrap();
+        assert!(!triangles.is_empty());
+        let drawing = board.drawings().into_iter().find(|drawing| drawing.text.is_some()).unwrap();
+        for point in drawing.text_paths().iter().flatten() {
+            assert!(covers(&triangles, [point.x_nm as f64 * 1e-6, -point.y_nm as f64 * 1e-6]));
+        }
+    }
+
     /// View layers independently or together from the Layers panel without editing the board.
     #[test]
     fn copper_layers_isolate_pads_and_tracks_without_refitting() {

@@ -14,6 +14,8 @@ enum Action {
     New,
     NewBoard,
     Open,
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportKiCad,
     Save,
     SaveAs,
     CloseProject,
@@ -70,7 +72,9 @@ impl PcbApp {
             rows.push(("home:save", "Save", key(&COMMAND_S), can_save, Some(Action::Save)));
             rows.push(("home:save_as", "Save As…", key(&SAVE_AS), can_save, Some(Action::SaveAs)));
         }
-        let first_save = 3;
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        let first_save = if IN_BROWSER { 3 } else { 4 };
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.project().is_none() {
             rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
@@ -85,12 +89,12 @@ impl PcbApp {
             if index == first_save || index == first_app {
                 home::separator(ui);
             }
-            let response = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
             #[cfg(not(target_arch = "wasm32"))]
-            if matches!(picked, Some(Action::Recovery)) {
-                pcbcraft_chrome::automation::publish_enabled(ui, &response, id, enabled);
+            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
-            if response.clicked() {
+            if row.clicked() {
                 *action = picked;
             }
         }
@@ -178,6 +182,8 @@ impl PcbApp {
             Action::New => self.new_project(ctx),
             Action::NewBoard => self.unless_unsaved(super::unsaved::Then::NewBoard, ctx),
             Action::Open => self.open_project_file(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::ImportKiCad => self.request_kicad_import(ctx),
             Action::Save => {
                 self.home = false;
                 self.primary_save(ctx);
