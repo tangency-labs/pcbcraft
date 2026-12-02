@@ -79,13 +79,12 @@ mask flags open the same capsule on the selected faces. The
 one revision-checked edit.
 
 Import takes the finished slot dimensions from the source footprint. The
-non-plated drill writer uses the straight routing cycle in
+plated and non-plated drill files use the straight routing cycle in
 [Ucamco XNC 2021.11, sections 3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=13).
 
 The extended machining records carry the side and the applicable diameter,
 depth, angle or stop layer. Backdrill uses the board-resolved copper selector
-and requires a round plated opening. Both plated and non-plated slots retain
-their independent dimensions and rotation. The checker compares basic hole
+and requires a round plated opening. The checker compares basic hole
 dimensions. The native reader must verify layer reach, remaining material,
 tool geometry and export eligibility against the board stackup.
 

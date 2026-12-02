@@ -186,8 +186,10 @@ margin around the opening. A [format 8 footprint](footprint-schema.md) can overr
 copper of a circular plated pad. In format 9, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
 The connector's barrel still spans the board when an inner land is omitted.
-Non-plated slots and custom pad contours remain unsupported. Fabrication export refuses a board with a plated slot rather than
-omitting the machining operation. Footprints allow up to 1,024 distinct pads,
+Fabrication export writes straight plated and non-plated slots in their
+respective drill files, using the finished slot width. See the
+[format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
+non-plated slots. Footprints allow up to 1,024 distinct pads,
 and formats 4, 6 and 7 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of

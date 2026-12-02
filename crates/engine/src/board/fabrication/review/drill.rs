@@ -91,7 +91,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 
-/// Recognize the writer's round through-hole file functions, including the copper layer span.
+/// Recognize the writer's drill and rout through-hole file functions, including the copper layer span.
 fn file_function(value: &str) -> Result<LayerRole, String> {
     let fields: Vec<_> = value.splitn(5, ',').collect();
     let [plating, "1", last, kind] = fields.as_slice() else {

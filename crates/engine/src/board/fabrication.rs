@@ -783,7 +783,7 @@ impl BoardView<'_> {
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
-    /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.fabrication_selection(Selection::default())
     }
@@ -817,11 +817,6 @@ impl BoardView<'_> {
             self.require_linear_copper()?;
         }
         let board = &self.project().board;
-        if selection.drill()
-            && board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots())
-        {
-            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
-        }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
@@ -1015,8 +1010,7 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via and plated pad drill hits by diameter.
-    /// A plated pad drill below half the output unit returns an error because its tool size would round to zero.
+    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
@@ -1028,6 +1022,9 @@ impl BoardView<'_> {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
                 holes.entry(drill).or_default().push([pad.center; 2]);
+            }
+            if let Some(slot) = pad.plated_slot {
+                add_routed_opening(&mut holes, slot, "Plated")?;
             }
         }
         Ok(holes)
@@ -1050,14 +1047,7 @@ impl BoardView<'_> {
                 holes.entry(hole.diameter_nm).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
-                let width = slot.width_nm();
-                if width < DRILL_UNIT_NM / 2 {
-                    return Err(format!(
-                        "Non-plated slot width {width} nm in footprint-{} rounds to zero at the 0.001 mm output resolution.",
-                        footprint.id
-                    ));
-                }
-                holes.entry(width).or_default().push(slot.cap_centres());
+                add_routed_opening(&mut holes, slot, "Non-plated")?;
             }
         }
         Ok(holes)
@@ -1066,6 +1056,20 @@ impl BoardView<'_> {
 
 /// Tool diameter mapped to the cap centres of each finished opening. Equal centres are a drill.
 type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+
+/// Preserve a finished slot, refusing widths or cap centres lost before output.
+fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
+    let width = slot.width_nm();
+    if width < DRILL_UNIT_NM / 2 {
+        return Err(format!("{plating} slot width {width} nm rounds to zero at the 0.001 mm output resolution."));
+    }
+    let [start, end] = slot.cap_centres();
+    if start == end && slot.length_nm() != width {
+        return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
+    }
+    holes.entry(width).or_default().push([start, end]);
+    Ok(())
+}
 
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
@@ -1131,9 +1135,9 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
             } else {
                 let end = xy(*b);
                 if start == end {
-                    return Err("A non-plated slot's routing endpoints coincide at the 0.001 mm drill output resolution.".into());
+                    return Err("A slot's routing endpoints coincide at the 0.001 mm drill output resolution.".into());
                 }
-                // Ucamco XNC 2021.11 §§3.6–3.12. The tool diameter is the finished slot width.
+                // Ucamco XNC 2021.11 §§3.6–3.12. Use the finished width, after plating for PTH.
                 let _ = writeln!(text, "G00{start}\nM15\nG01{end}\nM16\nG05");
             }
         }

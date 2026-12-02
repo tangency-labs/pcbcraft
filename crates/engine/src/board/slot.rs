@@ -90,7 +90,7 @@ impl PlatedSlot {
             [-half, half].map(|x| ((x * cos).round() as i64, (-x * sin).round() as i64))
         };
         let cap_centres = offsets.map(|(dx, dy)| Point { x_nm: center.x_nm + dx, y_nm: center.y_nm + dy });
-        Some(ResolvedPlatedSlot { cap_centres, width_nm: self.width_nm })
+        Some(ResolvedPlatedSlot { cap_centres, width_nm: self.width_nm, length_nm: self.length_nm })
     }
 }
 
@@ -126,6 +126,7 @@ impl MechanicalSlot {
 pub struct ResolvedPlatedSlot {
     cap_centres: [Point; 2],
     width_nm: i64,
+    length_nm: i64,
 }
 
 impl ResolvedPlatedSlot {
@@ -142,6 +143,11 @@ impl ResolvedPlatedSlot {
     /// Diameter of both round caps and the perpendicular width of the straight section.
     pub fn width_nm(self) -> i64 {
         self.width_nm
+    }
+
+    /// Authored finished length before placement quantizes the cap centres.
+    pub fn length_nm(self) -> i64 {
+        self.length_nm
     }
 
     /// Opposite corners of an integer box enclosing both caps.
