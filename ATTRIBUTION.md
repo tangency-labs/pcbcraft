@@ -288,9 +288,10 @@ follows SolidCraft's bottom navigation bar in `crates/ui-kit/src/nav_bar.rs` and
 its catalogue in `crates/ui-egui/src/navigation_slots.rs` at revision
 `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
 2026 SolidCraft contributors). It measures the bar with the pinned toolkit's
-`nav_bar_layout::measure` and draws its surface, buttons, tooltips and More menu
-with the toolkit's navigation components; the per-slot loop is written for
-PCBcraft so a disabled button is truly disabled. PCBcraft supplies its own four
+`nav_bar_layout::measure` and draws its surface, buttons and More menu with the
+toolkit's navigation components. PCBcraft adapts the hover delay and placement
+from `crates/ui-kit/src/navigation_menu.rs` and uses the standard toolkit tooltip
+frame. The per-slot loop gives disabled buttons the proper input state. PCBcraft supplies its own four
 zoom slots and leaves out the customisable bar and its context menu. The
 `zoom_in`, `zoom_out` and `zoom_selection` masters in
 `crates/chrome/assets/navigation/` keep the magnifier of SolidCraft's

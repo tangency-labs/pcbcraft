@@ -2,11 +2,11 @@
 //! shared toolkit's bar: its layout, slot buttons, tooltips and More overflow. PCBcraft's bar is
 //! fixed, so the toolkit's Customise/Hide/Reset/Remove context menu, which needs stored
 //! preferences and a customiser, is left out. The host owns the camera each command moves.
-use egui::{Id, Rect, Ui};
+use egui::{Id, Rect, RectAlign, Response, Tooltip, Ui, pos2};
 use solidcraft_ui_kit::nav_bar_layout;
 pub use solidcraft_ui_kit::nav_bar_layout::BarLayout;
 use solidcraft_ui_kit::navigation_bar::{self, Catalogue, NavigationBar, Slot};
-use solidcraft_ui_kit::{Container, NavigationButton, NavigationKind, NavigationMenuRow, Surface};
+use solidcraft_ui_kit::{Container, NAV_POPUP_GAP, NAV_TOOLTIP_DELAY, NavigationButton, NavigationEdge, NavigationKind, NavigationMenuRow, Surface};
 
 /// What a click on the bar asks the canvas to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,42 @@ fn describe(id: &str, sheet: bool) -> (Command, &'static str, Option<&'static st
         "fit" => (Command::Fit, "Fit", None),
         _ => (Command::ZoomToSelection, "Zoom to selection", None),
     }
+}
+
+/// Use the shared theme-matched tooltip surface, anchored beyond the bar or overflow row.
+fn tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, shortcut: Option<&str>) {
+    let ctx = &response.ctx;
+    let delay_id = response.id.with("nav_tooltip_delay");
+    if !response.hovered() {
+        ctx.data_mut(|data| data.remove::<f64>(delay_id));
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let began = ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(delay_id, || now));
+    let remaining = NAV_TOOLTIP_DELAY - (now - began);
+    if remaining > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(NAV_TOOLTIP_DELAY)));
+        return;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let (y, align) = match edge {
+        NavigationEdge::Bottom => (along.top(), RectAlign::TOP),
+        NavigationEdge::Top => (along.bottom(), RectAlign::BOTTOM),
+    };
+    let mut tip = Tooltip::for_widget(response).gap(NAV_POPUP_GAP);
+    tip.popup = tip.popup.anchor(pos2(response.rect.center().x, y)).align(align).frame(Container::new(ctx, Surface::Toast).tooltip_frame(ctx));
+    Container::show_tooltip(response.id, tip, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if let Some(key) = shortcut {
+                egui::Frame::NONE
+                    .stroke(t.primary_border(t.dialog_border))
+                    .corner_radius(t.radius_sm)
+                    .inner_margin(egui::Margin::symmetric(t.space_4 as i8, 0))
+                    .show(ui, |ui| ui.monospace(key));
+            }
+        });
+    });
 }
 
 /// Where the bar sits at the bottom centre of `content`, the canvas area clear of floating
@@ -114,7 +150,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                     .inner;
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                 crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
-                solidcraft_ui_kit::navigation_tooltip(&response, bar.rect, prefs.edge, label, key);
+                tooltip(&response, bar.rect, prefs.edge, label, key);
                 if response.clicked() {
                     clicked = Some(command);
                 }
@@ -132,7 +168,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                 let more = solidcraft_ui_kit::navigation_button(ui, bar.more, button);
                 more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("More ({canvas})")));
                 crate::automation::publish(ui, &more, format!("{scope}:more"));
-                solidcraft_ui_kit::navigation_tooltip(&more, bar.rect, prefs.edge, "More", None);
+                tooltip(&more, bar.rect, prefs.edge, "More", None);
                 let inset = 2.0 * (f32::from(solidcraft_ui_kit::NAV_POPUP_PADDING) + solidcraft_ui_kit::NAV_BORDER);
                 Container::new(ui.ctx(), Surface::Popup)
                     .menu(&more)
@@ -157,8 +193,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                             }
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled(slot), format!("{label} ({canvas})")));
                             crate::automation::publish_enabled(ui, &response, format!("{scope}:{}", slot.id), enabled(slot));
-                            // As in SolidCraft's More, a row names its command and shortcut on hover.
-                            solidcraft_ui_kit::navigation_tooltip(&response, response.rect, solidcraft_ui_kit::NavigationEdge::Bottom, label, key);
+                            tooltip(&response, response.rect, NavigationEdge::Bottom, label, key);
                             if response.clicked() {
                                 clicked = Some(command);
                                 // Keyboard activation does not close the menu by itself.
@@ -309,6 +344,37 @@ mod tests {
             shows(&nodes, "Zoom in") && shows(&nodes, "+")
         });
         assert!(tip, "no tooltip with the shortcut on a More row");
+    }
+
+    /// A hovered action uses the standard tooltip surface in both themes, including after a theme switch.
+    #[test]
+    fn navigation_tooltip_matches_the_active_theme() {
+        crate::ribbon_icons::install();
+        let ctx = egui::Context::default();
+        let bar = layout(Rect::from_min_size(Pos2::ZERO, vec2(130., 600.)), true);
+        let (_, button) = &bar.slots[0];
+        crate::theme::apply(&ctx, false);
+        frame(&ctx, &bar, Vec::new());
+        frame(&ctx, &bar, vec![Event::PointerMoved(button.center())]);
+        for dark in [false, true] {
+            crate::theme::apply(&ctx, dark);
+            let fill = Container::new(&ctx, Surface::Toast).tooltip_frame(&ctx).fill;
+            let matched = (0..120).any(|_| {
+                // The tooltip frame groups its shadow and fill into one shape.
+                run(&ctx, &bar, Vec::new(), true)
+                    .2
+                    .iter()
+                    .flat_map(|clipped| match &clipped.shape {
+                        egui::Shape::Vec(shapes) => shapes.as_slice(),
+                        shape => std::slice::from_ref(shape),
+                    })
+                    .any(|shape| {
+                        matches!(shape, egui::Shape::Rect(shape)
+                        if shape.fill == fill && shape.rect.bottom() < bar.rect.top() && shape.rect.x_range().contains(button.center().x))
+                    })
+            });
+            assert!(matched, "the tooltip above Zoom out should use the standard fill (dark = {dark})");
+        }
     }
 
     /// Tabbing into More outlines the focused row, which the toolkit row does not paint itself.
