@@ -350,6 +350,7 @@ fn large_board_pair_registry_sizing_respects_the_poll_budget() {
         layer,
         net: late,
         points: vec![crate::Point { x_nm: 0, y_nm: 0 }, crate::Point { x_nm: 10_000_000, y_nm: 0 }, crate::Point { x_nm: 0, y_nm: 10_000_000 }],
+        holes: Vec::new(),
         options: crate::board::zones::Options::default(),
     });
     let original_bytes = encode_documents(Arc::new(project)).unwrap();
