@@ -474,26 +474,47 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
-    /// Frame a file open in the current workspace and defer the PCB fit if it is still parked.
+    /// Frame an opened project's current document and defer the parked document's fit.
     pub(super) fn fit_opened_project(&mut self) {
         match self.workspace {
             Workspace::Schematic => {
-                self.camera.request_fit();
+                self.camera.request_initial_fit();
                 if self.board.target.is_some() {
                     self.parked_camera.request_initial_fit();
                 }
             }
-            Workspace::Board => self.camera.request_initial_fit(),
+            Workspace::Board => {
+                self.camera.request_initial_fit();
+                if self.sheet.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
         }
     }
 
-    /// Explicitly retarget a view after the host validates the document's existence.
+    /// Retarget a view and fit an existing drawing once its canvas is available.
+    /// Blank sheets start at editing scale so the first placed part is legible.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
             DocumentTarget::Sheet(sheet) => {
+                let was_showing_sheet = self.target() == Some(target);
                 self.switch(Workspace::Schematic, session);
                 self.sheet = Some(sheet);
                 self.sync(session);
+                // The PCB workspace can restore this binding before sync runs.
+                if !was_showing_sheet
+                    && self.target() == Some(target)
+                    && self.sheet_snapshot.as_ref().is_some_and(|drawing| {
+                        !drawing.symbols().is_empty()
+                            || !drawing.wires().is_empty()
+                            || !drawing.net_labels().is_empty()
+                            || !drawing.hierarchical_labels().is_empty()
+                            || !drawing.sheet_symbols().is_empty()
+                            || !drawing.texts().is_empty()
+                    })
+                {
+                    self.camera.request_initial_fit();
+                }
             }
             DocumentTarget::Board(board) => {
                 self.switch(Workspace::Board, session);
