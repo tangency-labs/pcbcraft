@@ -112,7 +112,7 @@ pub(super) fn visit(
                 if faces.is_empty() {
                     return Ok(());
                 }
-                let (core, radius) = land.contour().rounded_core();
+                let (core, radius) = land.rounded_core();
                 let mut copper = Regions::rounded_core(&core.map(board1_xy), radius)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 if let Some(slot) = pad.plated_slot {
