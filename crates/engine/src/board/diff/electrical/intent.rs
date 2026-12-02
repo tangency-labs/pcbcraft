@@ -2,7 +2,10 @@
 
 use super::UnmatchedReason;
 use crate::{
-    board::{update::TerminalKey, view::BoardView},
+    board::{
+        update::{NetOrigin, TerminalKey},
+        view::BoardView,
+    },
     identity::Kind,
     nets::{NetAddress, Registry, State},
 };
@@ -47,24 +50,30 @@ pub(super) fn project_intent(view: BoardView<'_>) -> Vec<Net> {
         .flatten()
         .copied()
         .collect();
-    let components: BTreeMap<_, _> = project
-        .all_symbols()
-        .filter(|symbol| baseline.is_none() || project.component_is_board_eligible(symbol.component))
-        .map(|symbol| (symbol.ordinal, symbol.component))
-        .collect();
+    let symbols: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
     let mut current = BTreeMap::<Vec<TerminalKey>, Vec<Option<Uuid>>>::new();
     let mut pinless = BTreeSet::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
         let mut keys: Vec<_> = terminals
             .iter()
-            .filter_map(|pin| Some(TerminalKey { component: *components.get(&pin.symbol)?, terminal: pin.number().into() }))
+            .filter_map(|pin| {
+                let component = *symbols.get(&pin.symbol)?;
+                project.component_is_board_eligible(component).then(|| TerminalKey { component, terminal: pin.number().into() })
+            })
             .collect();
         keys.sort_unstable();
         keys.dedup();
         let id = ids.as_ref().ok().and_then(|ids| ids.get(index).copied().flatten());
-        if terminals.is_empty() {
-            pinless.extend(id);
-        } else if !keys.is_empty() && (baseline.is_some() || keys.len() >= 2 || !electrical.net_names(index).is_empty() || id.is_some()) {
+        if keys.is_empty() {
+            // Active nets with only board-excluded schematic pins (such as power symbols) act as
+            // terminal-free intent unless they collide with a component still accepted in baseline.
+            let collides_with_baseline = baseline.is_some_and(|baseline| {
+                terminals.iter().any(|pin| symbols.get(&pin.symbol).is_some_and(|component| baseline.components.contains_key(component)))
+            });
+            if !collides_with_baseline {
+                pinless.extend(id);
+            }
+        } else if baseline.is_some() || keys.len() >= 2 || !electrical.net_names(index).is_empty() || id.is_some() {
             current.entry(keys).or_default().push(id);
         }
     }
@@ -92,7 +101,15 @@ pub(super) fn project_intent(view: BoardView<'_>) -> Vec<Net> {
         Net { terminals, address, stable, unavailable }
     };
     let mut projected: Vec<_> = if let Some(baseline) = baseline {
-        baseline.nets.iter().map(|row| make_net(row.terminals.clone(), current.get(&row.terminals).map(Vec::as_slice))).collect()
+        baseline
+            .nets
+            .iter()
+            .map(|row| {
+                let candidates =
+                    (row.accepted_origin() == Some(NetOrigin::Schematic)).then(|| current.get(&row.terminals).map(Vec::as_slice)).flatten();
+                make_net(row.terminals.clone(), candidates)
+            })
+            .collect()
     } else {
         current.into_iter().map(|(keys, candidates)| make_net(keys, Some(&candidates))).collect()
     };

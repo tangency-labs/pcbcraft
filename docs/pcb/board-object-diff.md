@@ -37,20 +37,23 @@ for details it keeps. This object comparison does not resolve copper geometry.
 
 `board::diff::electrical::compare` takes the same two revisions and board
 address. It returns a separate JSON-serializable report. Like the object
-comparison, it refuses boards that store circular arc tracks or via teardrops. When a board has an
-accepted baseline, a net must have the same complete eligible terminal group
+comparison, it refuses boards that store circular arc tracks or via teardrops.
+When a board has an accepted baseline, an accepted schematic net (not a pad-only
+or unknown-origin singleton) must have the same complete eligible terminal group
 in the current schematic before its existing registry UUID can be used for
 comparison. The baseline does not itself store a net UUID. A new board without
-an accepted baseline uses current schematic intent. Terminal evidence across
-revisions uses persistent component UUIDs and logical terminal numbers. Shared terminals and saved branch lineage can rule out
-a one-to-one match but cannot create one. The lineage check follows replaced
-intermediate branches without crossing an already shared branch. The only
-pairing key is the scoped persistent net UUID: neither display names,
-terminal-set equality, nor list positions are substitutes. Pending
-topology changes, missing identities, absent counterparts and ambiguous
-matches have explicit reasons in `unmatched`. A terminal-free schematic group
-can match another terminal-free group by persistent UUID and receive copper
-from an explicitly assigned via, without standing in for an accepted terminal group.
+an accepted baseline uses current board-eligible schematic intent. Terminal
+evidence across revisions uses persistent component UUIDs and logical terminal
+numbers. Shared terminals and saved branch lineage can rule out a one-to-one
+match but cannot create one. The lineage check follows replaced intermediate
+branches without crossing an already shared branch. The only pairing key is the
+scoped persistent net UUID: neither display names, terminal-set equality, nor
+list positions are substitutes. Pending topology changes, missing identities,
+absent counterparts and ambiguous matches have explicit reasons in `unmatched`.
+A schematic group with no board-eligible terminals (such as a standalone label
+or power-symbol-only net) can match another terminal-free group by persistent
+UUID and receive copper from an explicitly assigned via, without standing in for
+an accepted terminal group or an accepted baseline component.
 
 For matched nets, the engine compares the centreline length of straight
 segments, rounded per segment to a nanometre and reported in millimetres.

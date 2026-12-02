@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Session,
     board::{
-        arc,
+        arc, teardrop,
         track::{
             self,
             tests::{copper_layers, route, routed_fixture, view},
@@ -397,4 +397,244 @@ fn boards_with_arc_tracks_are_refused_before_measuring_copper() {
         assert_eq!(compare(old, new, board), Err(BoardDiffError::UnsupportedArcs));
     }
     assert!(compare(&before, &before, board).is_ok());
+}
+
+/// Via teardrops are not covered by copper island or length measurement, so a revision storing
+/// one is refused in either order rather than silently measured without the teardrop.
+#[test]
+fn boards_with_via_teardrops_are_refused_before_measuring_copper() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let a = Point { x_nm: 0, y_nm: -30_000_000 };
+    route(&mut session, layer, &[a, Point { x_nm: 5_000_000, ..a }]).unwrap();
+    let net = intent::project_intent(view(&session))[0].address.unwrap();
+    edit(&mut session, track::ADD_VIA, json!({"at":a,"target":{"kind":"persistent","project":net.project,"scope":net.scope,"net":net.net}}));
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    let before_view = before.board_view(board).unwrap();
+    let record = teardrop::Record {
+        id: Uuid::from_u128(0x7ea4),
+        via: before_view.vias()[0].id,
+        track: before_view.tracks()[0].id,
+        parameters: teardrop::Parameters { length: teardrop::Length::Percent(50), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    let mut after = before.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut after).board).teardrops.push(record);
+    assert_eq!(after.board_view(board).unwrap().teardrops().len(), 1);
+    for (old, new) in [(&before, &after), (&after, &before), (&after, &after)] {
+        assert_eq!(compare(old, new, board), Err(BoardDiffError::UnsupportedTeardrops));
+    }
+    assert!(compare(&before, &before, board).is_ok());
+}
+
+/// Change one manufacturing attribute on a component through the shared symbol-fields command.
+fn set_board_excluded(session: &mut Session, component: u64, excluded: bool) {
+    let project = session.project().unwrap();
+    let part = &project.components[&component];
+    let symbol = project.all_symbols().find(|symbol| symbol.component == component).unwrap().id();
+    let mut metadata = serde_json::to_value(&part.metadata).unwrap();
+    metadata["attributes"]["exclude_from_board"] = json!(excluded);
+    let params = json!({"symbol":symbol,"reference":part.reference,"value":part.value,"metadata":metadata});
+    edit(session, crate::SET_SYMBOL_FIELDS, params);
+}
+
+/// Pad-only and legacy unknown-origin singleton baseline rows must fail closed instead of
+/// adopting an unaccepted schematic net UUID that later appears on the same terminal.
+#[test]
+fn pad_only_and_unknown_origin_baseline_rows_never_adopt_unaccepted_schematic_nets() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let mut footprint: Value = serde_json::from_str(include_str!("../../../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    let mut extra = footprint["pads"][0].clone();
+    extra["number"] = json!("3");
+    extra["center"] = json!({"x_nm":0,"y_nm":3_000_000});
+    footprint["pads"].as_array_mut().unwrap().push(extra);
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":"three-pad","documents":{
+                "library.json":include_str!("../../../../../../examples/native-parts/library.json"),
+                "footprints/three.json":footprint.to_string()
+            }}),
+        )
+        .unwrap();
+    let symbol = session.project().unwrap().symbols()[0].clone();
+    edit(
+        &mut session,
+        crate::ASSIGN_FOOTPRINT,
+        json!({"component":symbol.component_id(),"library":"parts-demo","definition":"resistor-0603","definition_revision":1,
+            "mapping":{"1":["1","3"],"2":"2"}}),
+    );
+    edit(&mut session, crate::board::assignment::PLACE_ASSIGNED_FOOTPRINT, json!({"component":symbol.component_id(),"x_nm":0,"y_nm":0}));
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut session, update::INITIALIZE_BASELINE, json!({}));
+
+    let board = view(&session).target;
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(baseline.nets.len(), 1);
+    assert_eq!(baseline.nets[0].accepted_origin(), Some(update::NetOrigin::PadOnly));
+    let before = session.snapshot().unwrap();
+
+    // Add an unaccepted schematic net label and promote its UUID on the pad-only terminal,
+    // and route copper touching its pad without running a board update.
+    let pin = before.symbols()[0].terminals()[0];
+    let at = before.terminal_position(pin).unwrap();
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"SHIELD","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    edit(&mut session, crate::nets::PROMOTE, json!({"anchor":{"symbol":symbol.id(),"terminal":"1"}}));
+    let pad_center = track::lands(view(&session)).into_iter().find(|land| land.key.1 == "1").unwrap().center;
+    let layer = copper_layers(&session)[0];
+    route(&mut session, layer, &[pad_center, Point { x_nm: pad_center.x_nm - 5_000_000, y_nm: pad_center.y_nm }]).unwrap();
+    let track_id = view(&session).tracks()[0].id;
+    let after = session.snapshot().unwrap();
+    assert_eq!(before.board.baseline, after.board.baseline);
+    let row = after.electrical_connectivity().net_index_for(pin).unwrap();
+    assert!(after.persistent_net_ids().unwrap()[row].is_some());
+
+    let report = compare(&before, &after, board).unwrap();
+    assert!(report.changes.is_empty(), "{report:?}");
+    assert_eq!(report.unmatched.len(), 2);
+    assert!(report.unmatched.iter().all(|row| row.net.is_none() && row.reason == UnmatchedReason::AcceptedTopologyDiffers));
+    assert_eq!(
+        report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id: track_id, reason: PhysicalOnlyReason::UnmatchedNet, length_mm: Some(5.) }]
+    );
+
+    // Legacy format-4 unnamed singletons have unknown origin (None) and must also fail closed.
+    let to_legacy = |snapshot: &Arc<Project>| {
+        let mut copy = snapshot.as_ref().clone();
+        let baseline = Arc::make_mut(Arc::make_mut(&mut copy.board).baseline.as_mut().unwrap());
+        baseline.format = update::DISPLAY_FORMAT.into();
+        baseline.nets[0].origin = None;
+        baseline.validate().unwrap();
+        assert_eq!(baseline.nets[0].accepted_origin(), None);
+        Arc::new(copy)
+    };
+    let legacy_before = to_legacy(&before);
+    let legacy_after = to_legacy(&after);
+    let legacy_report = compare(&legacy_before, &legacy_after, board).unwrap();
+    assert!(legacy_report.changes.is_empty(), "{legacy_report:?}");
+    assert_eq!(legacy_report.unmatched.len(), 2);
+    assert!(legacy_report.unmatched.iter().all(|row| row.net.is_none() && row.reason == UnmatchedReason::AcceptedTopologyDiffers));
+    assert_eq!(
+        legacy_report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id: track_id, reason: PhysicalOnlyReason::UnmatchedNet, length_mm: Some(5.) }]
+    );
+}
+
+/// An active schematic net whose only pins belong to board-excluded components (such as power
+/// symbols) resolves as terminal-free intent for explicit vias, while excluding an already
+/// accepted baseline component still fails closed until a reviewed board update removes it.
+#[test]
+fn excluded_only_net_via_contributes_routed_mm_on_baselined_board() {
+    let mut session = routed_fixture();
+    edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":-50_000_000,"y_nm":0}));
+    let excluded = session.project().unwrap().symbols().last().unwrap().clone();
+    set_board_excluded(&mut session, excluded.component, true);
+    let pin = excluded.terminals()[0];
+    let pin_at = session.project().unwrap().terminal_position(pin).unwrap();
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"AUX_PWR","style":"global","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm}));
+
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let row = registry["nets"].as_array().unwrap().iter().find(|r| r["name"] == "AUX_PWR").unwrap();
+    let layer = copper_layers(&session)[0];
+    let via_at = Point { x_nm: 0, y_nm: -30_000_000 };
+    edit(&mut session, track::ADD_VIA, json!({"at":via_at,"target":{"kind":"derived","anchor":row["anchor"]}}));
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    let address = view(&session).vias()[0].net_assignment.unwrap();
+    let electrical = before.electrical_connectivity();
+    let net_index = electrical.net_index_for(pin).unwrap();
+    assert!(!electrical.nets[net_index].is_empty());
+    assert!(!before.component_is_board_eligible(excluded.component));
+
+    route(&mut session, layer, &[via_at, Point { x_nm: 5_000_000, ..via_at }]).unwrap();
+    let after = session.snapshot().unwrap();
+    let report = compare(&before, &after, board).unwrap();
+    assert_eq!(
+        report.changes,
+        [NetChange { net: address, before_length_mm: 0., after_length_mm: 5., length_delta_mm: 5., split_islands: 0, joined_islands: 0 }]
+    );
+    assert!(report.unmatched.is_empty() && report.physical_only.is_empty(), "{report:?}");
+
+    // Excluding every component of an already-accepted baseline net must NOT convert it into
+    // terminal-free intent while those components remain in baseline.components.
+    let accepted_components: Vec<_> = after.board.baseline.as_ref().unwrap().components.keys().copied().collect();
+    for component in accepted_components {
+        set_board_excluded(&mut session, component, true);
+    }
+    let pending_removal = session.snapshot().unwrap();
+    let pending_report = compare(&after, &pending_removal, board).unwrap();
+    assert!(pending_report.changes.is_empty(), "{pending_report:?}");
+    assert!(
+        pending_report
+            .unmatched
+            .iter()
+            .any(|row| row.side == RevisionSide::After && row.net.is_none() && row.reason == UnmatchedReason::AcceptedTopologyDiffers),
+        "{pending_report:?}"
+    );
+    assert!(
+        intent::project_intent(pending_removal.board_view(board).unwrap())
+            .iter()
+            .filter(|net| net.terminals.is_empty())
+            .all(|net| net.address == Some(address))
+    );
+}
+
+/// On a board with no accepted baseline, board-excluded components must never leak into
+/// projected terminals, and an excluded-only net remains terminal-free across baseline adoption.
+#[test]
+fn board_excluded_components_never_leak_into_unbaselined_intent() {
+    let (mut session, pins) = circuit(3);
+    let components: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.component).collect();
+    let excluded = components[2];
+    set_board_excluded(&mut session, excluded, true);
+    connect(&mut session, &pins[0], &pins[2]);
+    connect(&mut session, &pins[2], &pins[1]);
+
+    let excluded_symbol = session.project().unwrap().symbols()[2].clone();
+    let pin2 = excluded_symbol.terminals()[1];
+    let pin2_at = session.project().unwrap().terminal_position(pin2).unwrap();
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"SHIELD_ONLY","style":"global","x_nm":pin2_at.x_nm,"y_nm":pin2_at.y_nm}));
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let row = registry["nets"].as_array().unwrap().iter().find(|r| r["name"] == "SHIELD_ONLY").unwrap();
+    let via_at = Point { x_nm: 0, y_nm: -30_000_000 };
+    edit(&mut session, track::ADD_VIA, json!({"at":via_at,"target":{"kind":"derived","anchor":row["anchor"]}}));
+    edit(&mut session, crate::nets::PROMOTE, json!({"anchor":pins[0]}));
+
+    let before = session.snapshot().unwrap();
+    assert!(before.board.baseline.is_none());
+    let board = before.board_target().unwrap();
+    let shield = view(&session).vias()[0].net_assignment.unwrap();
+    let projected = intent::project_intent(before.board_view(board).unwrap());
+    assert!(projected.iter().all(|net| net.terminals.iter().all(|key| key.component != excluded)), "excluded component leaked into terminals");
+    assert!(
+        projected.iter().any(|net| net.terminals
+            == [TerminalKey { component: components[0], terminal: "1".into() }, TerminalKey { component: components[1], terminal: "1".into() }]),
+        "eligible terminals connected through excluded symbol should stay joined"
+    );
+    assert!(projected.iter().any(|net| net.terminals.is_empty() && net.address == Some(shield)));
+
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for component in [components[0], components[1]] {
+        edit(
+            &mut session,
+            crate::ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    }
+    let layer = copper_layers(&session)[0];
+    route(&mut session, layer, &[via_at, Point { x_nm: 5_000_000, ..via_at }]).unwrap();
+    edit(&mut session, update::INITIALIZE_BASELINE, json!({}));
+    let after = session.snapshot().unwrap();
+    assert!(after.board.baseline.is_some());
+
+    let report = compare(&before, &after, board).unwrap();
+    assert_eq!(
+        report.changes,
+        [NetChange { net: shield, before_length_mm: 0., after_length_mm: 5., length_delta_mm: 5., split_islands: 0, joined_islands: 0 }]
+    );
+    assert!(report.unmatched.is_empty() && report.physical_only.is_empty(), "{report:?}");
 }
