@@ -617,6 +617,14 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     for drawing in view.drawings().into_iter().filter(|drawing| {
         layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
     }) {
+        if drawing.text.is_some() {
+            if let Some(width) = drawing.stroke_nm {
+                for path in drawing.text_paths() {
+                    gerber.stroke(&path, width, Some(ApertureFunction::Material));
+                }
+            }
+            continue;
+        }
         let mut points = drawing.points;
         if drawing.filled {
             gerber.region(&points, ApertureFunction::Material);

@@ -88,8 +88,18 @@ supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
 2 nm long. Successful repairs and unsupported contours appear in the import
-report. Board-level text and other non-outline board graphics are deferred.
-The report also covers omitted via treatments and circular-track locks.
+report.
+
+Standalone regular stroke text on either silkscreen face imports as editable
+board text, preserving its anchor, rotation, size, justification, and mirror
+setting. When board editing is enabled, select a label in PCB Layout to edit
+its content in Properties or drag it to move it. The circular-track restriction
+above also applies to label selection and editing. Layout and Gerber export
+both draw the PCBcraft Technical stroke font. The import report identifies
+omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
+overbar, superscript and subscript markup, and text on other artwork layers.
+Text on Edge.Cuts is an invalid outline record. The report also covers other
+unsupported board graphics, omitted via treatments, and circular-track locks.
 
 Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per
@@ -97,11 +107,17 @@ layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
 connection style and unconditional removal of disconnected islands where
 specified. The report names skipped zone records, including unsupported
-keepouts, invalid outline cutouts, hatched fills, through-hole-only thermal connections
+keepout rules, invalid outline cutouts, hatched fills, through-hole-only thermal connections
 and isolated-island area thresholds.
 
 Enclosed outline holes stay attached to their zone and remain free of that
 zone's copper after reopen and refill.
+
+Copper-pour keepouts preserve their polygons and copper layers, and refill
+leaves those areas clear. When the same rule area also restricts tracks,
+vias, pads, or footprints, the import report names the additional
+restrictions it could not preserve. Inspect imported rule areas through the
+board's `pour_keepouts` field in `project.inspect`.
 
 The import carries authored intent. Cached KiCad fill, minimum fill thickness
 and outline smoothing are reported when omitted. When every imported zone layer

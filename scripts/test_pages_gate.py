@@ -1,4 +1,4 @@
-"""Check the full CI gates for Pages and nightly packages."""
+"""Check the full CI gates for Pages, Nightly and release drafts."""
 import ast
 import os
 from pathlib import Path
@@ -72,11 +72,27 @@ class PagesGateTests(unittest.TestCase):
 
     def test_all_validation_jobs_feed_the_gate_without_a_deployment_cycle(self):
         graph = jobs()
-        validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "pages-deploy"}
+        validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "pages-deploy", "prepare-release"}
         self.assertEqual(needs(graph["checks"]), validation)
         self.assertEqual(needs(graph["nightly-packages"]), {"changes"})
         self.assertEqual(needs(graph["nightly-release"]), {"checks", "nightly-packages"})
         self.assertEqual(needs(graph["pages-deploy"]), {"changes", "checks", "web"})
+        self.assertEqual(needs(graph["prepare-release"]), {"changes", "checks"})
+
+    def test_release_drafts_require_full_release_branch_ci(self):
+        release = {"github.ref": "refs/heads/release"}
+        for event in ("push", "workflow_dispatch"):
+            self.assertTrue(job_allowed("prepare-release", **{**release, "github.event_name": event}))
+        for changes in (
+            {"github.ref": "refs/heads/main"},
+            {"github.event_name": "pull_request"},
+            {"github.event_name": "schedule"},
+            {"needs.changes.outputs.mode": "docs"},
+            {"needs.checks.result": "failure"},
+            {"needs.checks.result": "skipped"},
+            {"cancelled": True},
+        ):
+            self.assertFalse(job_allowed("prepare-release", **{**release, **changes}))
 
     def test_intentional_upstream_skip_does_not_suppress_qualified_pages_deploy(self):
         # Full main CI skips quick-compile, then the aggregate checks job succeeds.

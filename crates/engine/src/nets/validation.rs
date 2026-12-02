@@ -486,7 +486,7 @@ impl Project {
     }
 
     /// The current schematic endpoint of a live anchor; junction anchors have none.
-    fn anchor_endpoint(&self, anchor: &Anchor) -> Option<crate::WireEndpoint> {
+    pub(crate) fn anchor_endpoint(&self, anchor: &Anchor) -> Option<crate::WireEndpoint> {
         match anchor.kind {
             AnchorKind::Terminal => self.component_terminal(anchor.object, &anchor.terminal).map(crate::WireEndpoint::Terminal),
             AnchorKind::Label => Some(crate::WireEndpoint::NetLabel(anchor.object)),

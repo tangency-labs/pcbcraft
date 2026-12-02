@@ -310,6 +310,24 @@ optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
 keep their values on each net. Class lists update assignments to existing rule
 definitions. An invalid or repeated electrical target rejects the entire edit.
 
+## Track current capacity
+
+`pcb.analyze_track_capacity` checks every routed track of one addressed net
+against a requested current and an allowed temperature rise with the published
+IPC-2221 relationship. The request takes a scoped net target, persistent or
+derived as the net-class chooser accepts, a current in exact amperes and a
+temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
+copper thickness with basis, outer or inner class, typed capacity and status —
+plus command-local findings for exceeded segments, with request provenance on
+the inputs, named method sources, and totals and omitted counts when the
+shared segment-and-finding listing budget truncates a very large net. Vias, pads and zone copper are
+named as not checked, unknown copper thickness stays unknown, and branch
+currents are not resolved, so every segment is checked against the full
+requested current. The command is read-only, works headless and live, and
+keeps its report with `inspect: false`. See
+[Track current capacity](pcb/track-capacity.md) for the method, sources and
+net resolution.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

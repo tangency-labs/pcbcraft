@@ -97,8 +97,10 @@ pub(super) fn visit(
                     visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, &mut emit)?;
                 }
             }
+            // Text anchors have no ink of their own. Layout and export resolve the label's strokes.
             for drawing in drawings.iter().filter(|drawing| {
-                selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                drawing.text.is_none()
+                    && selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 if drawing.filled {
                     use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, planar_outline};

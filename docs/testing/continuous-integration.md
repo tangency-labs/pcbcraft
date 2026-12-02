@@ -16,6 +16,7 @@ aggregate `checks` result reports whether the selected stage passed.
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
@@ -86,10 +87,10 @@ release and ordinary development profiles are unchanged. Platforms have separate
 cache keys, and only main saves caches. Linux quick and native checks share a
 cache. The native, browser, and WASI jobs cache compiled dependencies and omit
 workspace crate outputs so more targets can fit in the repository's cache
-storage. The first run under a new key builds cold. The Linux and Windows test
-jobs have 45 and 75 minutes, respectively, to allow cold builds to finish and
-save a cache. The defaults are `ubuntu-latest`, `windows-latest` and
-`macos-latest`.
+storage. A cache miss requires a cold build. The Linux test job has 45 minutes,
+and the Windows and macOS test jobs each have 105 minutes to allow for
+compilation, tests and cache upload. The defaults are `ubuntu-latest`,
+`windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
@@ -112,9 +113,11 @@ exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
 [Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow. For full CI on main, nightly packages build alongside the
+preview workflow. For full CI on `main`, nightly packages build alongside the
 platform checks and are staged as workflow artifacts. CI updates the rolling
 Nightly prerelease after all checks and package builds succeed and the commit
 is still current.
-The manual **Prepare release** workflow builds the same native packages and
-creates the version tag and draft GitHub release.
+
+On `release`, full CI qualifies the exact candidate commit and stages a draft
+with the same native packages. See [Releasing PCBcraft](../releasing.md) for
+versioning and publication.
