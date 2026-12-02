@@ -126,6 +126,7 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1306,11 +1307,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_pour_keepouts = board.format == POUR_KEEPOUT_BOARD_FORMAT;
-    if supports_pour_keepouts != board.pour_keepouts.as_ref().is_some_and(|areas| !areas.is_empty())
+    let supports_text = board.format == BOARD_TEXT_FORMAT;
+    if supports_text != board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        return Err("board.json: text requires board format 65, and format 65 requires a text drawing".into());
+    }
+    let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
         || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
     {
-        return Err("board.json: a nonempty pour_keepouts array requires board format 64, and format 64 requires a pour keepout".into());
+        return Err("board.json: a nonempty pour_keepouts array requires board format 64 or later, and format 64 requires a pour keepout".into());
     }
     let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
@@ -1639,7 +1645,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -1651,7 +1658,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            POUR_KEEPOUT_BOARD_FORMAT
+            BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
             | FILLED_DRAWING_BOARD_FORMAT
             | BOARD_ONLY_FORMAT
@@ -2149,7 +2157,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = POUR_KEEPOUT_BOARD_FORMAT;
+    const NEWEST: &'static str = BOARD_TEXT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3530,7 +3538,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.pour_keepouts.is_empty() {
+        if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+            BOARD_TEXT_FORMAT
+        } else if !board.pour_keepouts.is_empty() {
             POUR_KEEPOUT_BOARD_FORMAT
         } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
             ZONE_HOLES_BOARD_FORMAT

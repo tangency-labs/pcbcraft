@@ -44,7 +44,7 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], report: &mut Report)
     let mut drawings = Drawings::default();
     for contour in contours {
         let points = contour.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect();
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: true, filled: false, stroke_nm: None });
+        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: true, filled: false, stroke_nm: None, text: None });
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;
     Arc::make_mut(&mut project.board).drawings = Some(drawings);

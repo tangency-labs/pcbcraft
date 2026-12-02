@@ -11,6 +11,83 @@ pub struct SilkPolygon {
     pub points: Vec<Point>,
 }
 
+/// Editable standalone text written with KiCad's regular stroke style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilkText {
+    pub content: String,
+    pub bottom: bool,
+    pub at: Point,
+    pub rotation_mdeg: u32,
+    pub height_nm: i64,
+    pub width_nm: i64,
+    pub thickness_nm: i64,
+    pub horizontal: i8,
+    pub vertical: i8,
+    pub mirrored: bool,
+}
+
+/// Preserve supported effects and give names to styling that would change the text.
+pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
+    let content = node.text(0).ok_or("missing text")?;
+    if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
+        return Err("empty, multiline, or over-limit text");
+    }
+    if content.contains("${") {
+        return Err("text variable expansion is unsupported");
+    }
+    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
+        return Err("overbar, superscript, and subscript markup is unsupported");
+    }
+    let layer = unique(node, "layer")?.ok_or("missing text layer")?;
+    if layer.args().len() != 1 {
+        return Err("knockout text is unsupported");
+    }
+    let position = unique(node, "at")?.ok_or("missing text anchor")?;
+    let at = point(position).ok_or("invalid text anchor")?;
+    let rotation_mdeg = match position.args().len() {
+        2 => 0,
+        3 => {
+            let angle = position.number(2).ok_or("invalid text angle")?;
+            ((angle.rem_euclid(360.) * 1000.).round() as u32) % 360_000
+        }
+        _ => return Err("invalid text anchor"),
+    };
+    let effects = unique(node, "effects")?.ok_or("missing text effects")?;
+    if (node.child("hide").is_some() || node.args().iter().skip(1).any(|part| part.word() == Some("hide")))
+        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")))
+    {
+        return Err("hidden text or unsupported text effects");
+    }
+    let font = unique(effects, "font")?.ok_or("missing font")?;
+    if font.args().iter().any(|entry| !matches!(entry.head(), Some("face" | "size" | "thickness")))
+        || optional_word(font, "face")?.is_some_and(|name| name != "KiCad Font")
+    {
+        return Err("custom fonts, bold, italic, and line spacing are unsupported");
+    }
+    let size = unique(font, "size")?.ok_or("missing text size")?;
+    if size.args().len() != 2 {
+        return Err("invalid text size");
+    }
+    let height_nm = size.number(0).and_then(nm).ok_or("invalid text height")?;
+    let width_nm = size.number(1).and_then(nm).ok_or("invalid text width")?;
+    let thickness_nm =
+        optional_word(font, "thickness")?.map(|v| v.parse().ok().and_then(nm)).unwrap_or(Some(height_nm / 6)).ok_or("invalid text thickness")?;
+    let (mut horizontal, mut vertical, mut mirrored) = (0, 0, false);
+    if let Some(justify) = unique(effects, "justify")? {
+        for word in justify.args() {
+            match word.word() {
+                Some("left") if horizontal == 0 => horizontal = -1,
+                Some("right") if horizontal == 0 => horizontal = 1,
+                Some("top") if vertical == 0 => vertical = -1,
+                Some("bottom") if vertical == 0 => vertical = 1,
+                Some("mirror") if !mirrored => mirrored = true,
+                _ => return Err("unknown or conflicting text justification"),
+            }
+        }
+    }
+    Ok(SilkText { content: content.to_owned(), bottom, at, rotation_mdeg, height_nm, width_nm, thickness_nm, horizontal, vertical, mirrored })
+}
+
 /// Board silk records are distinct from local footprint artwork.
 pub(super) fn face(node: &Node<'_>) -> Option<bool> {
     match node.child("layer")?.text(0)? {
