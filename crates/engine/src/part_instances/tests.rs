@@ -13,6 +13,7 @@ mod fields;
 mod metadata;
 mod retained;
 mod supply_range;
+mod supply_snapshot;
 mod table;
 mod voltage_rating;
 

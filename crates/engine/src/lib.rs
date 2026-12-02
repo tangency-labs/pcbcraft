@@ -43,6 +43,7 @@ mod session_scope;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
+pub mod supply_fixtures;
 pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
@@ -3878,6 +3879,8 @@ pub struct Session {
     /// One disposable captured-board query cache; history snapshots never retain this cache.
     clearance_cache: std::sync::Mutex<Option<board::clearance::Cached>>,
     libraries: Arc<library::sources::Catalog>,
+    /// Host-injected synthetic observations, deliberately outside project and library history.
+    supply_fixtures: Option<std::collections::BTreeMap<library::parts::Reference, supply_fixtures::Snapshot>>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -3908,6 +3911,7 @@ impl Default for Session {
             clearance_identity: Arc::new(()),
             clearance_cache: std::sync::Mutex::new(None),
             libraries: Arc::new(library::sources::Catalog::bundled()),
+            supply_fixtures: None,
             project: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -4295,6 +4299,8 @@ impl Session {
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// With host-injected supply fixtures, native components report their exact selected
+    /// orderable's synthetic `supply_snapshot` (null when there is no observation).
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
@@ -4307,6 +4313,10 @@ impl Session {
                 "components": p.components.values().map(|part| {
                     let mut value = part.inspect();
                     if let Some(choices) = p.pin_functions.owner(part.ordinal) { value["pin_functions"] = json!(choices); }
+                    if self.supply_fixtures_enabled() && let Some(selection) = &part.part {
+                        let snapshot = selection.manufacturer.as_ref().and_then(|record| self.supply_fixture(&record.reference()));
+                        value["supply_snapshot"] = json!(snapshot);
+                    }
                     value
                 }).collect::<Vec<_>>(),
                 "sheet_instances": p.occurrence_instances(),

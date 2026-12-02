@@ -63,6 +63,14 @@
 
 ## Implementation notes
 
+For host-injected synthetic fixtures only, a published orderable's Part Library form and a
+placed native symbol's **Library** properties tab can show a collapsed **Supply snapshot**.
+Each observed price, stock or lifecycle value is labeled with its date and source. Missing
+observations are unknown, not zero. `project.inspect` reads the same fixture for the exact
+selected orderable revision; generic selections and unmatched revisions report `null` when
+fixture mode is enabled. Normal sessions omit the field and the section. The fixture is
+session-only; it neither changes the project or the native part files nor reads a live catalog.
+
 [Footprint definitions can include circular non-plated through holes](../libraries/footprint-library.md#definition-and-placement-contract),
 with editor controls, placement transforms, offline storage, and mechanical
 obstacles for routing and design checks. They have no copper or net, and
