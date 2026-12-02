@@ -15615,6 +15615,34 @@
         "additionalProperties": false,
         "properties": {
           "action": {
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "edit_pins"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "changes": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "changes"
+                  ]
+                }
+              }
+            ],
             "if": {
               "properties": {
                 "operation": {

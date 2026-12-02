@@ -27,18 +27,24 @@ type Shared = (Option<String>, crate::schematic::ElectricalType, Vec<crate::sche
 /// Apply pin-table changes to a candidate item, allocating inserted IDs from `cursor`.
 ///
 /// Errors leave the caller's candidate to be discarded; the session commits nothing. Rejects
-/// footprint documents, an empty batch or one larger than the drawing limit, a change that
-/// names an unknown unit or a non-pin primitive, a second change to the same pin, and a replacement
-/// that alters the terminal number. Name, electrical type and alternate functions of every changed
-/// pin are copied to all appearances of that number in other units, so a terminal shared by units
-/// stays consistent; two changes that disagree on that metadata are rejected. Deletions and
+/// footprint documents, an empty batch or one larger than every unit's existing pins could be
+/// deleted and refilled within the per-drawing limit, a change that names an unknown unit or a
+/// non-pin primitive, a second change to the same pin, and a replacement that alters the terminal
+/// number. The per-unit pin limit itself is enforced by the document validation after this step.
+///
+/// A replacement whose name, electrical type and alternate functions differ from the pin it
+/// replaces is an explicit metadata edit: that metadata is copied to all appearances of the
+/// number in other units, so a terminal shared by units stays consistent. Replacements that keep
+/// the pin's metadata (geometry-only edits) follow an explicit edit of the same terminal instead
+/// of conflicting with it; two explicit edits that disagree are rejected. Deletions and
 /// replacements apply before additions. An added pin whose number another unit already shows joins
 /// that terminal and takes its metadata; an added pin with a new number keeps its own.
 pub(super) fn apply(item: &mut Item, changes: Vec<PinChange>, cursor: &mut u64) -> Result<(), String> {
     if item.kind != Kind::Symbol {
         return Err("Pin table edits require a symbol document.".into());
     }
-    if changes.is_empty() || changes.len() > item.max_objects() {
+    let units = item.other_units.len() + 1;
+    if changes.is_empty() || changes.len() > item.max_objects().saturating_mul(2).saturating_mul(units) {
         return Err("Choose 1 or more pin changes within the drawing limit.".into());
     }
     let mut touched = BTreeSet::new();
@@ -51,17 +57,19 @@ pub(super) fn apply(item: &mut Item, changes: Vec<PinChange>, cursor: &mut u64) 
                     return Err("Pin table rows can only hold pins.".into());
                 };
                 let objects = unit_objects(item, &unit)?;
-                let Some(Primitive::Pin { number: before, .. }) = objects.get(&object) else {
+                let Some((before, previous)) = objects.get(&object).and_then(shared_metadata) else {
                     return Err("Unknown pin in the pin table.".into());
                 };
-                if *before != number {
+                if before != number {
                     return Err("Renumber pins through the pin remap review.".into());
                 }
                 if !touched.insert(object) {
                     return Err("A pin table edit changes the same pin twice.".into());
                 }
                 objects.insert(object, primitive);
-                share(&mut shared, number, metadata)?;
+                if metadata != previous {
+                    share(&mut shared, number, metadata)?;
+                }
             }
             PinChange::Insert { unit, primitive } => {
                 let Some((number, metadata)) = shared_metadata(&primitive) else {
@@ -79,14 +87,22 @@ pub(super) fn apply(item: &mut Item, changes: Vec<PinChange>, cursor: &mut u64) 
             }
         }
     }
+    let mut existing = BTreeMap::new();
+    if !inserts.is_empty() {
+        for primitive in std::iter::once(&item.objects).chain(item.other_units.values()).flat_map(BTreeMap::values) {
+            if let Primitive::Pin { number, .. } = primitive
+                && !shared.contains_key(number)
+                && !existing.contains_key(number)
+                && let Some((number, metadata)) = shared_metadata(primitive)
+            {
+                existing.insert(number, metadata);
+            }
+        }
+    }
     let mut added = BTreeSet::new();
     for (unit, number, metadata, primitive) in inserts {
         if !shared.contains_key(&number) {
-            let current = std::iter::once(&item.objects)
-                .chain(item.other_units.values())
-                .flat_map(BTreeMap::values)
-                .find_map(|pin| shared_metadata(pin).filter(|(existing, _)| *existing == number));
-            if let Some((_, current)) = current {
+            if let Some(current) = existing.remove(&number) {
                 shared.insert(number.clone(), current);
             } else {
                 added.insert(number.clone());

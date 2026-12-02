@@ -340,6 +340,16 @@ impl ColumnSort {
             sort.apply(items, |item| cell(item, column));
         }
     }
+
+    /// Sort by `column`, A to Z when `ascending`, otherwise Z to A, as a header click would.
+    pub fn by(column: usize, ascending: bool) -> Self {
+        Self(Some((column, if ascending { kit::Sort::Ascending } else { kit::Sort::Descending })))
+    }
+
+    /// The sorted column, or `None` while the table shows the listed order.
+    pub fn column(self) -> Option<usize> {
+        self.0.map(|(column, _)| column)
+    }
 }
 
 /// A read-only table whose headers sort the display. A header click steps that column through
@@ -464,17 +474,32 @@ pub fn edit_table(
 }
 
 /// A cell's value as plain text, as in the library tables. The whole cell takes the click, not
-/// only its text, and is announced by its value, or by `empty` while it has none; `handle` is its
-/// live MCP target. Returns true when it was clicked.
+/// only its text, and is announced as a button by its value, or by `empty` while it has none;
+/// `handle` is its live MCP target. Returns true when it was clicked.
 pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str) -> bool {
+    paint_cell(ui, text, empty, error, handle, true).clicked()
+}
+
+/// A read-only cell's value as plain text, drawn like [`cell_value`] but announced as a label and
+/// not clickable, so assistive technology and live MCP do not offer an action that does nothing.
+/// `handle` is its live MCP target for reading the value.
+pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) {
+    paint_cell(ui, text, empty, false, handle, false);
+}
+
+/// Paint a cell's text over the full cell, with the button role and a click sense only when
+/// `editable`.
+fn paint_cell(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str, editable: bool) -> egui::Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), egui::Sense::click());
+    let sense = if editable { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), sense);
     let font = egui::TextStyle::Body.resolve(ui.style());
     kit::paint_text(ui, rect, text, font, if error { t.error } else { t.text }, false);
     let name = if text.is_empty() { empty } else { text };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let role = if editable { egui::Role::Button } else { egui::Role::Label };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), name));
     crate::automation::publish(ui, &response, handle);
-    response.clicked()
+    response
 }
 
 /// The single-line field of the Properties panel in a cell, focused when it opens. Returns the

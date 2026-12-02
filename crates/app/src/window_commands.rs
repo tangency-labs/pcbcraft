@@ -333,6 +333,20 @@ mod live {
                             },
                             "required": ["clearance_nm"]
                         },
+                        "allOf": [{
+                            "if": {
+                                "properties": {
+                                    "operation": {"const": "edit_pins"}
+                                },
+                                "required": ["operation"]
+                            },
+                            "then": {
+                                "properties": {
+                                    "changes": {"type": "array", "minItems": 1, "items": {"type": "object"}}
+                                },
+                                "required": ["changes"]
+                            }
+                        }],
                         "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
@@ -2602,20 +2616,12 @@ mod live {
                     "{source}: generate_courtyard with optional fields must be accepted"
                 );
                 assert!(!schema_accepts(schema, &json!({"clearance_nm": 250_000})), "{source}: missing operation must be rejected");
-                for operation in [
-                    "insert",
-                    "replace",
-                    "replace_many",
-                    "edit_pins",
-                    "delete",
-                    "transform",
-                    "duplicate",
-                    "paste",
-                    "array",
-                    "metadata",
-                    "undo",
-                    "redo",
-                ] {
+                let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
+                assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
+                assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
+                for operation in
+                    ["insert", "replace", "replace_many", "delete", "transform", "duplicate", "paste", "array", "metadata", "undo", "redo"]
+                {
                     assert!(
                         schema_accepts(schema, &json!({"operation": operation})),
                         "{source}: operation `{operation}` must not require clearance_nm"

@@ -290,16 +290,20 @@ terminal, not a duplicate. A click on a value edits it in place with the field o
 dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
 **Add pin** row adds a pin that continues the unit's last pin, and each row's bin
 deletes it. An added pin whose number another unit already shows joins that terminal
-and takes its name and type. A pin without a native lead shows an empty length and
-keeps no lead unless a length is entered.
+and takes its name and type. A sorted table stays sorted when a pin is added or an
+edit in the sorted column ends. A pin without a native lead shows an empty length
+and keeps no lead unless a length is entered; its style and orientation are
+read-only until then.
 
 **OK** applies all changed, added and deleted pins as one library transaction, so
 one Undo reverts the table. Name and electrical type stay the same in every unit
-that shows a terminal. A changed number of an existing pin changes its electrical
+that shows a terminal: a row that only moves a pin follows a name or type changed
+in another unit's row, while two different new names for one terminal are refused. A changed number of an existing pin changes its electrical
 identity, so OK does not apply it: after the other changes, the
 [pin remap review](#review-pin-renumbering) opens with the new numbers entered.
-**Copy CSV** and **Save CSV…** export the displayed rows; **Import…** opens the
-pin-table preview. Live automation submits the same transaction with the
+**Copy CSV** and **Save CSV…** export the displayed rows: those the **Unit**
+filter shows, in the displayed order, with every column. **Import…** opens the
+pin-table preview; it is unavailable while the table holds unapplied changes. Live automation submits the same transaction with the
 `edit_pins` action of `app.library_edit`; each change is
 `{"change":"replace","unit","object","primitive"}`, `{"change":"insert","unit","primitive"}`
 or `{"change":"delete","unit","object"}`. A replacement that alters the terminal

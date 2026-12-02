@@ -203,3 +203,94 @@ fn pin_table_opens_from_the_ribbon_and_applies_an_added_pin() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(pins(h.state(), id).len(), 3);
 }
+
+/// Add pin keeps the draft when the highest number has no successor, and finds the lowest pin
+/// on the last row's X even when the X values are spelled differently.
+#[test]
+fn pin_table_add_pin_handles_the_last_number_and_equal_x_spellings() {
+    let (mut app, _) = open_table();
+    let mut draft = take_draft(&mut app);
+    draft.rows[0].number = u64::MAX.to_string();
+    draft.add_row();
+    assert_eq!(draft.rows.len(), 2, "no row is added after the highest possible number");
+    assert!(draft.error.as_deref().is_some_and(|error| error.contains("highest possible number")), "{:?}", draft.error);
+
+    let mut draft = take_draft(&mut open_table().0);
+    draft.rows[0].x = "0.0".into();
+    draft.rows[0].y = "5.08".into();
+    draft.rows[1].x = "0".into();
+    draft.rows[1].y = "0".into();
+    draft.add_row();
+    assert_eq!(draft.rows[2].y, "7.62", "one pitch below the lowest pin at X 0, whichever spelling");
+}
+
+/// A sorted table stays sorted when a pin is added, and rows keep their keys.
+#[test]
+fn pin_table_keeps_the_selected_sort_after_adding_a_pin() {
+    let (mut app, _) = open_table();
+    let mut draft = take_draft(&mut app);
+    // Sort by Number (display column 0 of a single-unit table), Z to A.
+    draft.sort = pcbcraft_chrome::library_workspace::ColumnSort::by(0, false);
+    draft.resort();
+    draft.add_row();
+    draft.resort();
+    let numbers: Vec<_> = draft.rows.iter().map(|row| row.number.as_str()).collect();
+    assert_eq!(numbers, ["3", "2", "1"]);
+    let keys: Vec<_> = draft.rows.iter().map(|row| row.key).collect();
+    assert_eq!(keys, [2, 1, 0], "rows keep the keys they were opened or added with");
+}
+
+/// Import waits while the table holds unapplied edits, so opening it cannot drop them; an
+/// unchanged table, including one whose edit was typed back, may import.
+#[test]
+fn pin_table_import_waits_for_unapplied_edits() {
+    let (mut app, _) = open_table();
+    let mut draft = take_draft(&mut app);
+    assert!(!draft.has_edits(), "a freshly opened table has no edits");
+    let name = draft.rows[0].name.clone();
+    draft.rows[0].name = "CLK".into();
+    assert!(draft.has_edits(), "a changed name is an edit");
+    draft.rows[0].name = name;
+    assert!(!draft.has_edits(), "typing the old value back leaves nothing to apply");
+    draft.rows[0].x = "wide".into();
+    assert!(draft.has_edits(), "text that does not parse is kept as an edit");
+    let mut draft = take_draft(&mut open_table().0);
+    let key = draft.rows[0].key;
+    draft.delete_row(key);
+    assert!(draft.has_edits(), "a deleted row is an edit");
+}
+
+/// CSV export follows the unit filter and the displayed order.
+#[test]
+fn pin_table_csv_exports_the_displayed_rows() {
+    let (mut app, id) = open_table();
+    take_draft(&mut app);
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    app.begin_library_pin_list(id).unwrap();
+    let mut draft = take_draft(&mut app);
+    draft.unit_filter = draft.units.iter().position(|unit| unit == "unit-b");
+    draft.add_row();
+    let csv = draft.csv();
+    let lines: Vec<_> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "the header and the one pin of unit B: {csv}");
+    assert!(lines[1].starts_with("unit-b,"), "{csv}");
+}
+
+/// Style and orientation of a pin without a native lead are read-only until a length is entered,
+/// so OK cannot silently drop them; the unit is always read-only.
+#[test]
+fn pin_table_offers_lead_style_only_with_a_length() {
+    let (mut app, _) = open_table();
+    let mut draft = take_draft(&mut app);
+    let row = &mut draft.rows[0];
+    if let Some(Primitive::Pin { appearance, .. }) = &mut row.original {
+        *appearance = None;
+    }
+    row.length.clear();
+    assert!(!row.editable(0), "the unit is never edited here");
+    assert!(!row.editable(4) && !row.editable(5), "no lead, no style or orientation");
+    assert!(row.editable(2) && row.editable(6), "name and length stay editable");
+    row.length = "2.54".into();
+    assert!(row.editable(4) && row.editable(5), "a length gives the pin a lead to style");
+}

@@ -135,3 +135,52 @@ fn edit_pins_keeps_a_shared_terminal_consistent_across_units() {
     let error = session.execute(session.revision(), Action::EditPins { changes: conflict }).unwrap_err();
     assert!(error.contains("same name and type"), "{error}");
 }
+
+/// Renaming a shared terminal in one unit while only moving its appearance in another unit is one
+/// edit, not a conflict: the moved appearance takes the new name and keeps its new position.
+#[test]
+fn edit_pins_renames_a_shared_terminal_while_another_unit_moves_it() {
+    let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), true).unwrap();
+    let first_unit = session.snapshot().unit.clone();
+    let (_, pin) = pins(&session.snapshot().objects)["1"].clone();
+    session.execute(session.revision(), Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    session.execute(session.revision(), Action::Insert { primitive: pin.clone() }).unwrap();
+    session.execute(session.revision(), Action::SelectUnit { unit: first_unit.clone() }).unwrap();
+    let item = session.snapshot();
+    let (active, shown) = pins(&item.objects)["1"].clone();
+    let (moved, other) = pins(&item.other_units["unit-b"])["1"].clone();
+    let changes = vec![
+        PinChange::Replace { unit: first_unit, object: active, primitive: renamed(&shown, "CLK", ElectricalType::Input) },
+        PinChange::Replace { unit: "unit-b".into(), object: moved, primitive: numbered(&other, "1", 5_080_000) },
+    ];
+    session.execute(session.revision(), Action::EditPins { changes }).unwrap();
+    let item = session.snapshot();
+    for objects in [&item.objects, &item.other_units["unit-b"]] {
+        let Primitive::Pin { name, electrical_type, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
+        assert_eq!((name.as_deref(), *electrical_type), (Some("CLK"), ElectricalType::Input));
+    }
+    let Primitive::Pin { at, .. } = &pins(&item.other_units["unit-b"])["1"].1 else { panic!("pin expected") };
+    assert_eq!(at.y_nm, 5_080_000, "the geometry-only edit still applies");
+}
+
+/// The batch bound follows the per-unit drawing limit: a multi-unit edit may change more pins in
+/// total than one drawing holds. Per-unit pin counts and positions stay with document validation,
+/// so this checks only the batch bound of [`apply`].
+#[test]
+fn edit_pins_accepts_a_batch_larger_than_one_drawing_across_units() {
+    let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), true).unwrap();
+    let first_unit = session.snapshot().unit.clone();
+    let (_, pin) = pins(&session.snapshot().objects)["1"].clone();
+    session.execute(session.revision(), Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    let mut item = (*session.snapshot()).clone();
+    let limit = item.max_objects();
+    let insert = |index: usize| {
+        let unit = if index.is_multiple_of(2) { first_unit.clone() } else { "unit-b".to_string() };
+        PinChange::Insert { unit, primitive: numbered(&pin, &format!("N{index}"), 0) }
+    };
+    let mut cursor = item.allocation.object + 1;
+    apply(&mut item, (0..=limit).map(insert).collect(), &mut cursor).unwrap();
+    let mut item = (*session.snapshot()).clone();
+    let error = apply(&mut item, (0..=limit * 4).map(insert).collect(), &mut cursor).unwrap_err();
+    assert!(error.contains("drawing limit"), "{error}");
+}

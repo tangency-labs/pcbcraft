@@ -261,11 +261,19 @@ impl Draft {
 
     /// Add a pin to the filtered unit, or to the active unit when all units are shown, numbered
     /// after the highest number. It continues the unit's last row: the same X, style, orientation
-    /// and lead length, one pin pitch below the lowest pin on that X. An empty unit starts at the
-    /// origin with the default lead.
+    /// and lead length, one pin pitch below the lowest pin on that X, comparing X as a length so
+    /// `0` and `0.0` are one column. An empty unit starts at the origin with the default lead.
+    ///
+    /// When the highest number has no successor, no row is added and the draft keeps an error that
+    /// asks for the number to be corrected.
     fn add_row(&mut self) {
         let unit = self.unit_filter.and_then(|index| self.units.get(index)).unwrap_or(&self.active_unit).clone();
-        let number = self.rows.iter().filter_map(|row| row.number.trim().parse::<u64>().ok()).max().map_or(1, |n| n + 1).to_string();
+        let highest = self.rows.iter().filter_map(|row| row.number.trim().parse::<u64>().ok()).max();
+        let Some(number) = highest.map_or(Some(1), |n| n.checked_add(1)) else {
+            self.error = Some(format!("Pin number {} is the highest possible number. Correct it before adding a pin.", u64::MAX));
+            return;
+        };
+        let number = number.to_string();
         let default = PinAppearance::default();
         let (x, style, orientation, length) = match self.rows.iter().rev().find(|row| row.unit == unit) {
             Some(last) => {
@@ -273,7 +281,13 @@ impl Draft {
             }
             None => ("0".into(), index_of(&STYLES, &default.style), index_of(&ORIENTATIONS, &default.orientation), mm(default.length_nm)),
         };
-        let lowest = self.rows.iter().filter(|row| row.unit == unit && row.x == x).filter_map(|row| units::parse_length(&row.y, Unit::Mm).ok()).max();
+        let column = units::parse_length(&x, Unit::Mm).ok();
+        let lowest = self
+            .rows
+            .iter()
+            .filter(|row| row.unit == unit && column.map_or(row.x == x, |x_nm| units::parse_length(&row.x, Unit::Mm) == Ok(x_nm)))
+            .filter_map(|row| units::parse_length(&row.y, Unit::Mm).ok())
+            .max();
         let y = lowest.map_or(0, |y| y + pcbcraft_engine::schematic::GRID_NM * 2);
         self.rows.push(Row {
             key: self.next_key,
@@ -290,6 +304,19 @@ impl Draft {
             y: mm(y),
         });
         self.next_key += 1;
+    }
+
+    /// Whether the draft holds anything OK would apply: a deleted or added row, a changed number,
+    /// or a row whose pin differs from the one it was opened with. A row that does not parse counts
+    /// as changed, since its typed text would otherwise be lost.
+    fn has_edits(&self) -> bool {
+        !self.deleted.is_empty()
+            || self.rows.iter().any(|row| match &row.original {
+                Some(original @ Primitive::Pin { number, .. }) => {
+                    row.number.trim() != number || row.primitive(number).map_or(true, |primitive| primitive != *original)
+                }
+                _ => true,
+            })
     }
 
     /// Remove a row; an existing pin is remembered for deletion on OK.
@@ -342,12 +369,33 @@ impl Draft {
         Ok((changes, remaps))
     }
 
-    /// All rows as comma-separated text with a header, in the displayed order.
+    /// Reorder the rows by the selected sort, starting from the listed order (opened, then added),
+    /// so rows keep their keys and with them the edited cell and delete targets.
+    fn resort(&mut self) {
+        // The listed order is the order rows were opened or added in.
+        self.rows.sort_by_key(|row| row.key);
+        let sort = self.sort;
+        let first = self.first_column();
+        sort.apply(&mut self.rows, |row, index| row.cell(index + first));
+    }
+
+    /// The [`HEADERS`] column of the table's first displayed column: Unit only for several units.
+    fn first_column(&self) -> usize {
+        if self.units.len() > 1 { 0 } else { 1 }
+    }
+
+    /// Whether `row` passes the unit filter.
+    fn shows(&self, row: &Row) -> bool {
+        self.unit_filter.and_then(|index| self.units.get(index)).is_none_or(|unit| row.unit == *unit)
+    }
+
+    /// The displayed rows as comma-separated text with a header: those the unit filter shows, in
+    /// the displayed order. Every column is written, including Unit for a single-unit symbol.
     fn csv(&self) -> String {
         let quote = |text: &str| if text.contains([',', '"', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_owned() };
         let mut text = HEADERS.join(",");
         text.push('\n');
-        for row in &self.rows {
+        for row in self.rows.iter().filter(|row| self.shows(row)) {
             text.push_str(&(0..HEADERS.len()).map(|column| quote(row.cell(column))).collect::<Vec<_>>().join(","));
             text.push('\n');
         }
@@ -439,6 +487,17 @@ impl Row {
         }
     }
 
+    /// Whether the table edits `column` of this row. The unit is fixed, and style and orientation
+    /// describe the lead, so a pin without a native lead offers them only once a length is entered;
+    /// otherwise OK would keep the pin without a lead and drop the choice.
+    fn editable(&self, column: usize) -> bool {
+        match column {
+            0 => false,
+            4 | 5 => self.has_lead() || !self.length.trim().is_empty(),
+            _ => true,
+        }
+    }
+
     /// Whether the pin needs a lead length: every pin except an existing one drawn without a
     /// native lead.
     fn has_lead(&self) -> bool {
@@ -449,14 +508,18 @@ impl Row {
     ///
     /// A click anywhere in a cell starts editing it; a dropdown opens its list at once. A text
     /// field ends the edit when it loses focus, a dropdown when an option is picked or its list
-    /// closes. The unit column is never edited here. The cell is the live MCP target
-    /// `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns the new
-    /// edit state for the table.
+    /// closes. Read-only cells ([`Row::editable`]) are plain labels. The cell is the live MCP
+    /// target `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns
+    /// the new edit state for the table.
     fn draw_cell(&mut self, ui: &mut Ui, column: usize, editing: bool, opened: bool) -> Option<bool> {
         let handle = format!("{HANDLE}:pin-{}:{}", self.key, COLUMN_KEYS[column]);
+        if !self.editable(column) {
+            library_workspace::cell_text(ui, self.cell(column), HEADERS[column], &handle);
+            return None;
+        }
         if !editing {
             let clicked = library_workspace::cell_value(ui, self.cell(column), HEADERS[column], self.invalid(column), &handle);
-            return (clicked && column != 0).then_some(true);
+            return clicked.then_some(true);
         }
         let id = ("library_pin_list_cell", self.key, column);
         let choice = |ui: &mut Ui, value: &mut usize, keys: &[&str], labels: &[&str]| {
@@ -539,6 +602,7 @@ impl PcbApp {
         let tokens = pcbcraft_chrome::Tokens::get();
         let (count, range, duplicates) = draft.summary();
         let several_units = draft.units.len() > 1;
+        let edited = draft.has_edits();
         let mut copy = false;
         // The browser has no file export; only native builds set this.
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
@@ -582,17 +646,19 @@ impl PcbApp {
                 if !IN_BROWSER {
                     save = controls::form_button(ui, !draft.is_exporting(), "Save CSV…", format!("{HANDLE}:save")).clicked();
                 }
-                import = controls::form_button(ui, true, "Import…", format!("{HANDLE}:import")).clicked();
+                // Import replaces this dialog, so it waits until no table edit would be lost.
+                import = controls::form_button(ui, !edited, "Import…", format!("{HANDLE}:import"))
+                    .on_disabled_hover_text("Apply or cancel the table changes before importing.")
+                    .clicked();
             });
-            let first = if several_units { 0 } else { 1 };
+            let first = draft.first_column();
             let headers: Vec<(&str, f32)> = (first..HEADERS.len()).map(|column| (HEADERS[column], MIN_WIDTHS[column])).collect();
-            let filter = draft.unit_filter.and_then(|index| draft.units.get(index)).cloned();
-            let shown: Vec<usize> =
-                (0..draft.rows.len()).filter(|&index| filter.as_ref().is_none_or(|unit| draft.rows[index].unit == *unit)).collect();
+            let shown: Vec<usize> = (0..draft.rows.len()).filter(|&index| draft.shows(&draft.rows[index])).collect();
             let keys: Vec<String> = shown.iter().map(|&index| format!("pin-{}", draft.rows[index].key)).collect();
             let editing = draft.editing;
             let opened = std::mem::take(&mut draft.opened);
             let mut next = None;
+            let mut ended = None;
             let rows = &mut draft.rows;
             let output = library_workspace::edit_table(
                 ui,
@@ -612,7 +678,10 @@ impl PcbApp {
                     let active = editing == Some((key, column));
                     match rows[index].draw_cell(ui, column, active, active && opened) {
                         Some(true) => next = Some(Some((key, column))),
-                        Some(false) if active => next = Some(None),
+                        Some(false) if active => {
+                            next = Some(None);
+                            ended = Some(col);
+                        }
                         _ => {}
                     }
                 },
@@ -621,7 +690,8 @@ impl PcbApp {
                 draft.opened = next.is_some();
                 draft.editing = next;
             }
-            resorted = output.sorted;
+            // An edit that ends in the sorted column can move its row.
+            resorted = output.sorted || (ended.is_some() && ended == draft.sort.column());
             added = output.added;
             delete = output.deleted.and_then(|row| shown.get(row)).map(|&index| draft.rows[index].key);
             ui.label(shell::dim("OK applies the changes as one Undo step. Changed numbers of existing pins go to the pin remap review."));
@@ -636,14 +706,11 @@ impl PcbApp {
         if form.close {
             return;
         }
-        if resorted {
-            // The listed order is the order rows were opened or added in.
-            draft.rows.sort_by_key(|row| row.key);
-            let sort = draft.sort;
-            sort.apply(&mut draft.rows, |row, index| row.cell(if several_units { index } else { index + 1 }));
-        }
         if added {
             draft.add_row();
+        }
+        if resorted || added {
+            draft.resort();
         }
         if let Some(key) = delete {
             draft.delete_row(key);
@@ -658,7 +725,7 @@ impl PcbApp {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = save;
-        if import {
+        if import && !draft.has_edits() {
             match self.begin_library_pin_table(draft.document) {
                 Ok(()) => return,
                 Err(error) => draft.error = Some(error),

@@ -469,15 +469,18 @@ impl PcbApp {
                     clear_text = true;
                 }
                 ui.add_space(tokens.space_8);
-                let detected_suffix = if draft.delimiter == Delimiter::Auto && !is_empty {
+                // Auto names the detected delimiter only while it is the active choice; with an
+                // explicit delimiter selected it stays "Auto", so the option that restores detection
+                // remains recognisable.
+                let auto_label = if draft.delimiter == Delimiter::Auto && !is_empty {
                     format!("Auto ({})", draft.preview.delimiter.label())
                 } else {
-                    draft.delimiter.label().to_owned()
+                    Delimiter::Auto.label().to_owned()
                 };
                 let mut value = draft.delimiter.as_str().to_owned();
                 let options: Vec<(&str, String)> = Delimiter::ALL
                     .iter()
-                    .map(|mode| (mode.as_str(), if *mode == Delimiter::Auto { detected_suffix.clone() } else { mode.label().to_owned() }))
+                    .map(|mode| (mode.as_str(), if *mode == Delimiter::Auto { auto_label.clone() } else { mode.label().to_owned() }))
                     .collect();
                 ui.allocate_ui(egui::vec2(DELIMITER_WIDTH, tokens.control_height), |ui| {
                     pcbcraft_chrome::properties::named_choice(
