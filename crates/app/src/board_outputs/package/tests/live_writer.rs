@@ -1,6 +1,6 @@
 //! Drive the real staging writer in a private child, with no production test hook.
 
-use super::{PackageMode, PackagePublication, Stage, expected, populate, publish_package_folder, read_package, runs};
+use super::{PackageMode, PackagePublication, Stage, expected, populate, private_parent, publish_package_folder, read_package, runs};
 use rustix::process::Signal;
 use std::{
     env, fs,
@@ -22,14 +22,14 @@ const READY: u8 = 0xa5;
 
 /// Interrupt before the first member, after each member, and after the manifest.
 #[test]
-fn terminated_writer_leaves_the_previous_package_and_retry_cleans_staging() {
+pub(super) fn terminated_writer_leaves_the_previous_package_and_retry_cleans_staging() {
     let (old, new) = runs();
     let old_bytes = expected(&old);
     let new_bytes = expected(&new);
     assert!(new.files().len() >= 2);
     assert_ne!(old_bytes, new_bytes);
     for boundary in 0..=new.files().len() + 1 {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = private_parent().unwrap();
         let root = scratch.path().to_owned();
         let checked = catch_unwind(|| {
             let destination = root.join("fab");

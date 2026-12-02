@@ -16,8 +16,11 @@ use {
         io::Errno,
     },
     std::{
-        io,
+        env, io,
         os::unix::fs::{FileTypeExt, PermissionsExt},
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
     },
 };
 
@@ -25,6 +28,16 @@ use {
 mod live_writer;
 
 const RECIPE: Uuid = Uuid::from_u128(7);
+#[cfg(target_os = "linux")]
+const COLLABORATIVE_UMASK_PROBE: &str = "PCBCRAFT_FAB_TEST_COLLABORATIVE_UMASK";
+
+/// Create an owner-only scratch parent so positive tests do not depend on the runner's umask.
+#[cfg(target_os = "linux")]
+fn private_parent() -> io::Result<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
 
 /// Use the real command path and provider, including a revision change between generations.
 fn runs() -> (GeneratedRun, GeneratedRun) {
@@ -89,7 +102,7 @@ fn handled_faults_at_every_write_boundary_preserve_the_previous_complete_package
     assert!(new.files().len() >= 2);
     assert_ne!(expected(&old), expected(&new));
     for stop in 0..=new.files().len() + 1 {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_parent().unwrap();
         let destination = dir.path().join("fab");
         assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
         assert_eq!(read_package(&destination), expected(&old));
@@ -124,7 +137,7 @@ fn handled_faults_at_every_write_boundary_preserve_the_previous_complete_package
 #[test]
 fn staged_verification_failure_never_reaches_rename() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     for corrupt_manifest in [false, true] {
@@ -173,7 +186,7 @@ fn xattr_policy_distinguishes_kernel_labels_from_access_controls() {
 #[test]
 fn publish_accepts_user_attributes_on_staged_and_prior_packages() -> io::Result<()> {
     let (old, new) = runs();
-    let dir = tempfile::tempdir()?;
+    let dir = private_parent()?;
     let destination = dir.path().join("fab");
     let attribute = "user.pcbcraft_test";
     match lsetxattr(dir.path(), attribute, b"probe", XattrFlags::CREATE) {
@@ -219,7 +232,7 @@ fn publish_refuses_posix_acl_on_staged_or_prior_package() -> io::Result<()> {
         32, 0, 0, 0, 255, 255, 255, 255, // other: ---
     ];
     let (old, new) = runs();
-    let dir = tempfile::tempdir()?;
+    let dir = private_parent()?;
     let destination = dir.path().join("fab");
     assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create), Ok(PackagePublication::Published));
     match lsetxattr(&destination, ACL, &OWNER_ONLY_DEFAULT, XattrFlags::CREATE) {
@@ -264,7 +277,7 @@ fn publish_refuses_posix_acl_on_staged_or_prior_package() -> io::Result<()> {
 #[test]
 fn create_never_overwrites_and_replace_never_adopts_unrelated_files() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     fs::create_dir(&destination).unwrap();
     let err = publish_package_folder(&destination, &old, PackageMode::Create).unwrap_err();
@@ -295,7 +308,7 @@ fn create_never_overwrites_and_replace_never_adopts_unrelated_files() {
 #[test]
 fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     let err = publish_with(
@@ -342,7 +355,7 @@ fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
 #[test]
 fn retry_reclaims_only_its_own_interrupted_stage() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     let other = Stage::begin(dir.path(), &dir.path().join("other-package")).unwrap();
@@ -376,7 +389,7 @@ fn retry_reclaims_only_its_own_interrupted_stage() {
 #[test]
 fn retry_recovers_marker_only_and_post_exchange_slots() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     let stage = Stage::begin(dir.path(), &destination).unwrap();
     let slot = stage.package().parent().unwrap().to_owned();
@@ -405,7 +418,7 @@ fn retry_recovers_marker_only_and_post_exchange_slots() {
 fn fifo_parent_is_refused_at_directory_open() {
     use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let fifo = dir.path().join("fifo");
     mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
     let _keep_open = open(&fifo, OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).unwrap();
@@ -422,7 +435,7 @@ fn fifo_parent_is_refused_at_directory_open() {
 fn retry_recovers_empty_setup_directories_without_owner_access() {
     let (old, new) = runs();
     for inner in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_parent().unwrap();
         let destination = dir.path().join("fab");
         publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
         let stage = Stage::begin(dir.path(), &destination).unwrap();
@@ -451,7 +464,7 @@ fn retry_recovers_empty_setup_directories_without_owner_access() {
 fn retry_preserves_inaccessible_nonempty_setup_directories() {
     let (old, new) = runs();
     for inner in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_parent().unwrap();
         let destination = dir.path().join("fab");
         publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
         let stage = Stage::begin(dir.path(), &destination).unwrap();
@@ -483,10 +496,12 @@ fn retry_preserves_inaccessible_nonempty_setup_directories() {
 fn shared_writable_parent_is_refused_without_staging() {
     let (old, _) = runs();
     let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
-    let failure = publish_package_folder(&dir.path().join("fab"), &old, PackageMode::Create).unwrap_err();
-    assert!(failure.contains("not writable by others"), "{failure}");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    for mode in [0o770, 0o775, 0o757] {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let failure = publish_package_folder(&dir.path().join("fab"), &old, PackageMode::Create).unwrap_err();
+        assert!(failure.contains("not writable by others"), "{mode:#o}: {failure}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
 
 /// A matching pathname is not proof of ownership. Leave an unmarked stage untouched.
@@ -494,7 +509,7 @@ fn shared_writable_parent_is_refused_without_staging() {
 #[test]
 fn an_unmarked_slot_is_not_recovered() {
     let (old, _) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     let stage = Stage::begin(dir.path(), &destination).unwrap();
     let slot = stage.package().parent().unwrap().to_owned();
@@ -514,7 +529,7 @@ fn an_unmarked_slot_is_not_recovered() {
 #[test]
 fn corrupt_prior_provenance_refuses_replacement() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     for (container, missing) in [
@@ -601,7 +616,7 @@ fn corrupt_prior_provenance_refuses_replacement() {
 #[test]
 fn exchange_never_widens_the_prior_posix_modes() {
     let (old, new) = runs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_parent().unwrap();
     let destination = dir.path().join("fab");
     publish_package_folder(&destination, &old, PackageMode::Create).unwrap();
     fs::set_permissions(destination.join(&old.files()[0].name), fs::Permissions::from_mode(0o400)).unwrap();
@@ -618,6 +633,74 @@ fn exchange_never_widens_the_prior_posix_modes() {
     assert_eq!(fs::metadata(&destination).unwrap().permissions().mode() & 0o777, 0o500);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Exercise positive fixtures and the shared-parent guard under a collaborative `0002` umask
+/// in an isolated child process, never changing the parallel test runner's process umask.
+#[cfg(target_os = "linux")]
+#[test]
+fn package_tests_hold_under_collaborative_umask() {
+    let mut child = Command::new("sh")
+        .args(["-c", "umask 0002; exec \"$@\"", "package-umask"])
+        .arg(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "board_outputs::package::tests::collaborative_umask_probe", "--nocapture"])
+        .env(COLLABORATIVE_UMASK_PROBE, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "umask 0002 probe failed ({}): {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Child entry point for a shell-scoped `0002` umask; never mutates the test runner's umask.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "helper for package_tests_hold_under_collaborative_umask"]
+fn collaborative_umask_probe() {
+    if env::var_os(COLLABORATIVE_UMASK_PROBE).is_none() {
+        return;
+    }
+    let default_dir = tempfile::tempdir().unwrap();
+    let default_mode = fs::metadata(default_dir.path()).unwrap().permissions().mode() & 0o777;
+    assert_ne!(default_mode & 0o022, 0, "expected collaborative umask to leave group/other write bits on default tempdir, got {default_mode:#o}");
+    let (old, _) = runs();
+    let refused = publish_package_folder(&default_dir.path().join("fab"), &old, PackageMode::Create).unwrap_err();
+    assert!(refused.contains("not writable by others"), "{refused}");
+    assert_eq!(fs::read_dir(default_dir.path()).unwrap().count(), 0);
+
+    let private = private_parent().unwrap();
+    assert_eq!(fs::metadata(private.path()).unwrap().permissions().mode() & 0o777, 0o700);
+
+    handled_faults_at_every_write_boundary_preserve_the_previous_complete_package();
+    staged_verification_failure_never_reaches_rename();
+    publish_accepts_user_attributes_on_staged_and_prior_packages().unwrap();
+    publish_refuses_posix_acl_on_staged_or_prior_package().unwrap();
+    create_never_overwrites_and_replace_never_adopts_unrelated_files();
+    publish_distinguishes_rename_refusal_from_post_commit_sync_failure();
+    retry_reclaims_only_its_own_interrupted_stage();
+    retry_recovers_marker_only_and_post_exchange_slots();
+    fifo_parent_is_refused_at_directory_open();
+    retry_recovers_empty_setup_directories_without_owner_access();
+    retry_preserves_inaccessible_nonempty_setup_directories();
+    shared_writable_parent_is_refused_without_staging();
+    an_unmarked_slot_is_not_recovered();
+    corrupt_prior_provenance_refuses_replacement();
+    exchange_never_widens_the_prior_posix_modes();
+    live_writer::terminated_writer_leaves_the_previous_package_and_retry_cleans_staging();
 }
 
 /// A target without a qualified transaction writes nothing for either publish mode.
