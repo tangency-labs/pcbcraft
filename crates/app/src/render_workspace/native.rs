@@ -903,17 +903,19 @@ fn update_trace(
     }
 }
 
-/// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free: frame them
-/// for the clear area's shape, widen the view by the share of the height the bar takes, then
-/// move the picture to the clear area's centre.
+/// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free. The board's
+/// centre stays the camera target in the middle of the canvas, the orbit pivot, so the
+/// bounds are framed in the largest canvas-centred area inside `clear` and the view is widened
+/// by the share of the canvas height that area leaves out. Without such an area the whole
+/// canvas is used.
 fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
-    let clear = if clear.is_positive() { clear } else { canvas };
-    if !camera.fit_aspect(bounds, f64::from(clear.width() / clear.height())) {
-        return;
+    let c = canvas.center();
+    let half = egui::vec2((c.x - clear.left()).min(clear.right() - c.x), (c.y - clear.top()).min(clear.bottom() - c.y));
+    let frame = Rect::from_center_size(c, 2.0 * half);
+    let frame = if clear.is_positive() && frame.is_positive() { frame } else { canvas };
+    if camera.fit_aspect(bounds, f64::from(frame.width() / frame.height())) {
+        camera.zoom_at(f64::from(canvas.height() / frame.height()), None);
     }
-    camera.zoom_at(f64::from(canvas.height() / clear.height()), None);
-    let shift = clear.center() - canvas.center();
-    camera.pan(f64::from(shift.x), f64::from(shift.y), f64::from(canvas.height()));
 }
 
 /// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
@@ -1037,22 +1039,32 @@ mod tests {
         assert!((camera.distance - 10.0).abs() < 1e-9);
     }
 
-    /// Fit frames the board inside the area the bar leaves clear, not behind the bar.
+    /// Fit frames the board inside the area the bar leaves clear, not behind the bar, and keeps
+    /// the board's centre as the orbit pivot in the middle of the canvas, so orbiting or
+    /// snapping to an axis after Fit still turns the board about its centre.
     #[test]
     fn fit_keeps_the_board_above_the_navigation_bar() {
         let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
-        let clear = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 150.));
+        let clear = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 240.));
         let bounds = Bounds { min: Vec3::new(-50., -40., 0.), max: Vec3::new(50., 40., 2.) };
         let mut camera = Camera::default();
         fit_clear(&mut camera, &bounds, canvas, clear);
         let radius = bounds.diagonal();
-        for x in [bounds.min.x, bounds.max.x] {
-            for y in [bounds.min.y, bounds.max.y] {
-                for z in [bounds.min.z, bounds.max.z] {
-                    let (sx, sy, _) = camera.to_screen(Vec3::new(x, y, z), 400., 300., radius).unwrap();
-                    assert!((0.0..=400.0).contains(&sx) && (0.0..=150.0).contains(&sy), "({x}, {y}, {z}) at ({sx}, {sy})");
+        let center = (bounds.min + bounds.max) * 0.5;
+        let at_center =
+            |camera: &Camera| [camera.target.x - center.x, camera.target.y - center.y, camera.target.z - center.z].iter().all(|d| d.abs() < 1e-9);
+        assert!(at_center(&camera), "{:?}", camera.target);
+        for _ in 0..2 {
+            for x in [bounds.min.x, bounds.max.x] {
+                for y in [bounds.min.y, bounds.max.y] {
+                    for z in [bounds.min.z, bounds.max.z] {
+                        let (sx, sy, _) = camera.to_screen(Vec3::new(x, y, z), 400., 300., radius).unwrap();
+                        assert!((0.0..=400.0).contains(&sx) && (0.0..=240.0).contains(&sy), "({x}, {y}, {z}) at ({sx}, {sy})");
+                    }
                 }
             }
+            camera.orbit(40.0, -15.0);
+            assert!(at_center(&camera), "orbit keeps the pivot at the board's centre");
         }
     }
 
