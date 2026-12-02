@@ -27,8 +27,10 @@ The rows are built from the same holes as the drill files, so their counts alway
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline
 drawing (cut-outs included; open outline lines are not the edge and are left out)
-as its vertices, `min` and `max` are the lower-left and upper-right corners of
-the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
+as its vertices. When a contour has curved edges, `arcs` maps its zero-based contour
+index to those edges, each with an `edge` index, output-frame `center` and winding
+`direction`. The `min` and `max` corners include the extrema of those curves;
+`width_nm` and `height_nm` are the overall dimensions,
 and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
@@ -85,6 +87,7 @@ To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
 The `last_fabrication_export` field in `inspect_editor` reports the last
 successful desktop export path for the current project opening.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
-details, preflight findings, or an error. A failed read preserves the previous
-package. Use `app.set_fabrication_layer` with the exact member filename to set
-visibility in that pane, and `view.fit` to frame the package.
+details, preflight findings, or an error. The review displays native circular
+Gerber strokes with short segments. A failed read preserves the previous package.
+Use `app.set_fabrication_layer` with the exact member filename to set visibility
+in that pane, and `view.fit` to frame the package.

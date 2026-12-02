@@ -325,5 +325,9 @@ exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
 repeated `arcs` arguments and repeated members of an arc or its center, in both
 single requests and JSON-RPC batches. A closed path
 without arcs needs at least three vertices; a closed curved path needs at least
-two. `pcb.export_fabrication` refuses boards containing curved drawings rather
-than exporting straight chords.
+two. `pcb.export_fabrication` plots closed outlines, mask, paste and silkscreen
+curves as native Gerber arcs (`G02`/`G03` with `G75*`); open outline drawings
+and documentation-only layers are omitted. If two endpoints of a plotted arc
+are less than 2 µm apart, export fails without returning partial files.
+`app.open_fabrication_package` displays exported circular strokes as short
+segments; the Gerber files themselves retain their circular interpolation.
