@@ -131,9 +131,7 @@ struct Obstacle {
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
 fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
-    let (core, radius) = contour.rounded_core().ok_or("Circular copper has no convex core")?;
-    let points: Vec<_> = core.iter().map(|p| [p.x_nm, p.y_nm]).collect();
-    Regions::rounded_core(&points, radius + margin as f64).map_err(|e| e.to_string())
+    contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
 }
 
 /// Test the actual copper boundary, including a circular track's authored end cap.

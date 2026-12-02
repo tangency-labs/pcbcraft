@@ -265,12 +265,12 @@ pub enum PadContour {
     RoundedRectangle { radius: f32 },
     Circle,
     Oval,
-    Polygon { points: Vec<Pos2>, radius: f32 },
+    Polygon { points: Vec<Pos2>, radius: f32, triangles: Option<Vec<[u32; 3]>> },
 }
 
 /// Tessellate a physical contour in its own rotated axes without inflating its copper bounds.
 pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
-    if let PadContour::Polygon { points, radius } = &pad.contour {
+    if let PadContour::Polygon { points, radius, .. } = &pad.contour {
         return rounded_polygon(points, *radius);
     }
     let Some(corners) = pad.copper else { return Vec::new() };
@@ -667,7 +667,7 @@ pub fn footprint_in_bounds(
     for pad in pads {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
         if let Some(points) = pad.copper {
-            p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+            paint_pad_copper(p, pad, color);
             match slots.as_deref_mut() {
                 Some(slots) if pad.plated_slot.is_some() => {
                     slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed: copper_focused });
@@ -690,6 +690,20 @@ pub fn footprint_in_bounds(
         FontId::proportional(reference.size),
         copper_emphasis(t.board_ink, (selected || highlighted).then_some(true)),
     );
+}
+
+/// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
+pub fn paint_pad_copper(p: &egui::Painter, pad: &PadDrawing, color: Color32) {
+    if let PadContour::Polygon { points, triangles: Some(triangles), .. } = &pad.contour {
+        let mut mesh = egui::Mesh::default();
+        for &point in points {
+            mesh.colored_vertex(point, color);
+        }
+        mesh.indices.extend(triangles.iter().flatten().copied());
+        p.add(egui::Shape::mesh(mesh));
+    } else {
+        p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+    }
 }
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.

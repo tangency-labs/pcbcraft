@@ -1580,7 +1580,14 @@ pub(super) fn pad_ink(
         PadShape::Circle => board::PadContour::Circle,
         PadShape::Oval => board::PadContour::Oval,
         PadShape::Polygon { points, stroke_nm } => {
-            board::PadContour::Polygon { points: points.iter().copied().map(at).collect(), radius: *stroke_nm as f32 * scale / 2. }
+            use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
+            let triangles = if shape.needs_concave_format() {
+                let local: Vec<_> = points.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect();
+                Some(polygon_triangles(&local).unwrap_or_default())
+            } else {
+                None
+            };
+            board::PadContour::Polygon { points: points.iter().copied().map(at).collect(), radius: *stroke_nm as f32 * scale / 2., triangles }
         }
     }
 }

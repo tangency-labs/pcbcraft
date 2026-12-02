@@ -236,9 +236,9 @@ impl Preview {
     }
 
     /// Tessellate draft copper and apertures through the existing PCB pad renderer.
-    fn contour(&self, land: PadLand) -> Vec<Pos2> {
+    fn pad_drawing(&self, land: PadLand) -> board::PadDrawing {
         let contour = crate::board_canvas::pad_ink(&land.shape, land.corner_radius_nm, self.scale, |point| self.point(point));
-        board::pad_contour(&board::PadDrawing {
+        board::PadDrawing {
             number: String::new(),
             center: self.point(land.center),
             copper: Some(land.corners.map(|point| self.point(point))),
@@ -248,7 +248,7 @@ impl Preview {
             plated_slot: None,
             through_hole: false,
             net: None,
-        })
+        }
     }
 
     /// Draw the physical opening with the same scale as its surrounding copper.
@@ -287,7 +287,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {
-        preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+        board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
     }
     if let Some(diameter) = pad.drill_nm {
         preview.opening(pad.center, diameter);
@@ -296,7 +296,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
         preview.slot(slot);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(egui::Shape::closed_line(preview.contour(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(egui::Shape::closed_line(board::pad_contour(&preview.pad_drawing(aperture)), Stroke::new(1.5, tokens.board_ink)));
     }
 }
 
@@ -342,7 +342,7 @@ fn footprint_preview(
             _ => pad.default_copper_land(),
         };
         if let Some(land) = land {
-            preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+            board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
         }
         if let Some(diameter) = pad.drill_nm {
             preview.opening(pad.center, diameter);

@@ -120,8 +120,7 @@ pub(super) fn visit(
                 if faces.is_empty() {
                     return Ok(());
                 }
-                let (core, radius) = land.rounded_core();
-                let mut copper = Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?;
+                let mut copper = land.contour().planar_region(board1_xy, 0)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 if let Some(slot) = pad.plated_slot {
                     let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;

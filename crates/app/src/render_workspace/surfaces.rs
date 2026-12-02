@@ -67,8 +67,7 @@ pub(super) fn visit(
             let mut openings = drill_openings.clone();
             for footprint in &footprints {
                 for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
-                    let (core, radius) = land.rounded_core();
-                    openings.push(Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?);
+                    openings.push(land.contour().planar_region(board1_xy, 0)?);
                 }
                 for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.layer == mask.id) {
                     if !graphic.triangles.is_empty() {

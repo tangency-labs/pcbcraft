@@ -309,7 +309,7 @@ pub fn import_with_settings(mut imported: Imported, text: &str, settings: Option
         if !definition.layer_artwork.is_empty()
             || !definition.fields.is_empty()
             || definition.process.is_some()
-            || definition.pads.iter().any(|pad| pad.process.is_some())
+            || definition.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
@@ -729,7 +729,7 @@ fn convert_pad(
         let points: std::sync::Arc<[_]> =
             polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
         if !PadShape::valid_polygon(&points, polygon.stroke_nm) {
-            return Err("custom pad polygon must be simple and strictly convex".into());
+            return Err("custom pad outline must be simple, and a concave outline must have zero stroke".into());
         }
         let contour = crate::board::geometry::Contour::polygon(points.clone(), polygon.stroke_nm);
         let [width, height] = pad.size_nm;
@@ -739,7 +739,7 @@ fn convert_pad(
                 // Test an enclosing integer rectangle when a half-width falls between nanometres.
                 let x = (width + 1) / 2;
                 let y = (height + 1) / 2;
-                [(-x, -y), (-x, y), (x, -y), (x, y)].into_iter().all(|(x_nm, y_nm)| contour.boundary_margin_nm(Point { x_nm, y_nm }) >= 0.)
+                contour.encloses_centered_rectangle(x, y)
             }
         };
         if !anchor_covered {
@@ -1521,6 +1521,39 @@ mod tests {
         (gr_line (start 2 18) (end 25 18) (layer "Edge.Cuts"))
         (gr_line (start 2 1) (end 2 18) (layer "Edge.Cuts"))
         (gr_circle (center 20 5) (end 21 5) (layer "Edge.Cuts"))"#;
+
+    #[test]
+    fn concave_custom_pad_retains_the_notch_through_reopen_and_fabrication() {
+        use crate::board::fabrication::review::{LayerRole, Mark, Package};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+          (footprint "Original:Concave" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd custom (at 0 0) (size 0.3 0.3) (layers "F.Cu" "F.Mask")
+              (options (clearance outline) (anchor rect))
+              (primitives (gr_poly (pts (xy -1 -1) (xy 2 -1) (xy 2 0.5) (xy 0.5 0.5) (xy 0.5 2) (xy -1 2))
+                (width 0) (fill yes))))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Concave fixture").unwrap(), source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        let editor = crate::authoring::Item::from_footprint(definition).unwrap();
+        assert!(editor.footprint().unwrap().pads[0].shape.needs_concave_format());
+        let board = project.boards().next().unwrap();
+        let land = board.footprints().next().unwrap().pads[0].default_copper_land().unwrap();
+        let notch = Point { x_nm: 11_000_000, y_nm: 11_000_000 };
+        assert!(!land.contains_point(notch));
+        assert!(land.contains_point(Point { x_nm: 11_000_000, y_nm: 10_000_000 }));
+        let material = land.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).unwrap();
+        assert_eq!(material.area().unwrap().value_nm2.round() as i64, 6_750_000_000_000);
+
+        let artifact = crate::board::fabrication::zip(&board.fabrication_outputs().unwrap()).unwrap();
+        let package = Package::read(&artifact).unwrap();
+        let front = package.layers.iter().find(|layer| layer.role == LayerRole::TopCopper).unwrap();
+        assert!(front.marks.iter().any(|mark| matches!(mark, Mark::Polygon(points) if points.len() == 6
+            && points.contains(&Point { x_nm: 10_500_000, y_nm: -10_500_000 }))));
+    }
 
     #[test]
     fn footprint_and_pad_thermal_settings_keep_their_precedence_on_import() {

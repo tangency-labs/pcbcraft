@@ -144,6 +144,15 @@ impl PadStack {
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.is_polygon()))
     }
 
+    /// Whether any override needs the format-14 outline semantics.
+    pub(super) fn has_concave_polygon(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
+    }
+
     /// Transform the authored orientations and offset vectors around the pad's own center.
     pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
         let zero = Point { x_nm: 0, y_nm: 0 };

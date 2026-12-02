@@ -60,6 +60,9 @@ fn aperture(present: bool, inherited: bool, mut geometry: LandGeometry, margin: 
     if dx == 0 && dy == 0 {
         return Ok((!inherited).then(|| shape(geometry)));
     }
+    if geometry.shape.needs_concave_format() {
+        return Err("a nonzero clearance on a concave pad opening cannot be represented exactly");
+    }
     let old_min = geometry.width_nm.min(geometry.height_nm);
     geometry.width_nm += 2 * dx;
     geometry.height_nm += 2 * dy;

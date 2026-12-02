@@ -82,8 +82,10 @@ trapezoids and compound shapes. A compound shape keeps its anchor and
 primitive geometry, and can retain a pad-number box and authored thermal spoke
 positions. The native implementation must resolve their union against the pad
 anchor and the complete hole and use the resolved outline consistently for
-routing, DRC, pours and fabrication. Existing convex polygon and ordinary
-shape records retain their meaning.
+routing, DRC, pours and fabrication. A single simple concave outline with
+zero stroke is supported in format 14. Its cut-in corners remain open in
+layout, pours and fabrication. Existing convex polygon and ordinary shape
+records retain their meaning.
 
 `mechanical_slots` carries non-plated obround openings independent of the
 electrical pads. The centre, width, length and rotation of a finished slot are

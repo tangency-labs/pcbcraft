@@ -138,7 +138,7 @@ pub enum PadShape {
     RoundedRectangle,
     Circle,
     Oval,
-    /// Convex land outline relative to the pad anchor, with an optional round boundary stroke.
+    /// Simple land outline relative to the pad anchor. A convex outline may have a round stroke.
     Polygon {
         points: Arc<[Point]>,
         stroke_nm: i64,
@@ -165,22 +165,17 @@ impl PadShape {
         if t.mirror_x != t.mirror_y { self.map_polygon(|p| Point { y_nm: -p.y_nm, ..p }) } else { self.clone() }
     }
 
-    /// Build a convex outline with unique vertices and no degenerate or crossed edges.
+    /// Recognize an unexpanded simple outline outside the historical convex pad format.
+    pub fn needs_concave_format(&self) -> bool {
+        matches!(self, Self::Polygon { points, .. } if !super::geometry::polygon::strictly_convex(points))
+    }
+
+    /// Validate bounded geometry before an authored pad reaches the board.
     pub fn valid_polygon(points: &[Point], stroke_nm: i64) -> bool {
-        if !(3..=32).contains(&points.len())
-            || !(0..=MAX_OFFSET_NM).contains(&stroke_nm)
-            || !points.iter().all(|p| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.x_nm) && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.y_nm))
-        {
-            return false;
-        }
-        let cross = |a: Point, b: Point, p: Point| {
-            i128::from(b.x_nm - a.x_nm) * i128::from(p.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(p.x_nm - a.x_nm)
-        };
-        let side = cross(points[0], points[1], points[2]).signum();
-        side != 0
-            && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).enumerate().all(|(i, (a, b))| {
-                points.iter().copied().enumerate().all(|(j, p)| j == i || j == (i + 1) % points.len() || cross(a, b, p).signum() == side)
-            })
+        (3..=32).contains(&points.len())
+            && (0..=MAX_OFFSET_NM).contains(&stroke_nm)
+            && points.iter().all(|p| (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.x_nm) && (-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&p.y_nm))
+            && (super::geometry::polygon::strictly_convex(points) || stroke_nm == 0 && super::geometry::polygon::simple(points))
     }
 }
 
@@ -385,7 +380,7 @@ impl RectPad {
     /// does not change the drawn copper. Convexity and bounds are checked before insertion.
     pub fn polygon(number: String, vertices: &[Point]) -> Result<Self, String> {
         if !PadShape::valid_polygon(vertices, 0) {
-            return Err("Draw a convex pad with 3 to 32 distinct vertices.".into());
+            return Err("Draw a simple pad outline with 3 to 32 distinct vertices.".into());
         }
         let extent = |axis: fn(&Point) -> i64| {
             let min = vertices.iter().map(axis).min().unwrap_or_default();
@@ -431,6 +426,13 @@ impl RectPad {
         self.shape.is_polygon()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.is_polygon())
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_polygon())
+    }
+
+    /// Detect extended polygons in the default land or a layer-specific override.
+    pub(crate) fn has_concave_polygon(&self) -> bool {
+        self.shape.needs_concave_format()
+            || self.opposite_copper.as_ref().is_some_and(|land| land.shape.needs_concave_format())
+            || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
     /// Get the reusable shape shared by simple pads and individual padstack lands.
@@ -512,6 +514,9 @@ impl RectPad {
     /// Copper must enclose the complete opening, not only its width. Positive but small
     /// rings are permitted here and reported by the board's annular-ring rule.
     fn encloses_slot(&self, slot: super::slot::PlatedSlot) -> bool {
+        if self.shape.needs_concave_format() {
+            return false;
+        }
         let land = self.land().place(self.center, &|p| p).contour();
         slot.resolve(self.center, 0, false).is_some_and(|hole| hole.annular_ring_nm(&land) > 0.)
     }
@@ -644,7 +649,7 @@ impl FootprintDefinition {
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
-            || self.pads.iter().any(|pad| pad.process.is_some())
+            || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
@@ -652,9 +657,7 @@ impl FootprintDefinition {
             return Ok(());
         }
         if has_format_14_content {
-            return Err(format!(
-                "footprint user artwork, named fields, outline paths, mechanical slots and pad process rules require {USER_ARTWORK_FORMAT}"
-            ));
+            return Err(format!("extended footprint artwork, concave pads, outline paths, slots and process rules require {USER_ARTWORK_FORMAT}"));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
         if (self.format == POLYGON_PAD_FORMAT) != has_polygon {
