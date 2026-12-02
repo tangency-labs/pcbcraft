@@ -770,12 +770,12 @@ pub(super) fn show(
         } else {
             projection
         };
-        let shift = reference_shift(&footprint, camera, rect);
+        let editor_label = editor_reference(&footprint, camera, rect);
         let label_visible = rect.intersects(bounds)
             || if footprint.physical_reference {
                 graphics.iter().any(|graphic| graphic.reference && rect.intersects(graphic.bounds()))
             } else {
-                rect.intersects(board::footprint_reference_bounds(&p, bounds, &footprint.reference, shift))
+                rect.intersects(board::footprint_reference_bounds(&p, bounds, editor_label))
             };
         if (pads.is_empty() && graphics.is_empty() && footprint.non_plated_holes.is_empty()) || !label_visible {
             continue;
@@ -843,13 +843,12 @@ pub(super) fn show(
             &p,
             &pads,
             &graphics,
-            if footprint.physical_reference { "" } else { &footprint.reference },
+            editor_label,
             center,
             color,
             selected_footprint,
             emphasized,
             focus.is_some(),
-            shift,
             bounds,
             reference_overview,
             Some(&mut slots),
@@ -1083,13 +1082,12 @@ fn place_group(
                 ui.painter(),
                 &pads,
                 &graphics,
-                if footprint.physical_reference { "" } else { &footprint.reference },
+                editor_reference(&footprint, camera, response.rect),
                 camera.screen(footprint.position, response.rect),
                 color,
                 true,
                 false,
                 false,
-                reference_shift(&footprint, camera, response.rect),
                 bounds,
                 None,
                 Some(&mut slots),
@@ -1245,7 +1243,7 @@ fn reference_bounds(
 ) -> Rect {
     if !footprint.physical_reference {
         return if bounds.is_finite() {
-            board::footprint_reference_bounds(painter, bounds, &footprint.reference, reference_shift(footprint, camera, rect))
+            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect))
         } else {
             Rect::NOTHING
         };
@@ -1288,6 +1286,20 @@ fn reference_shift(footprint: &FootprintView<'_>, camera: &Camera, rect: Rect) -
     let (x_nm, y_nm) = repose(local.x_nm, local.y_nm, (0, false), (footprint.rotation, footprint.bottom));
     let origin = pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET;
     camera.screen(Point { x_nm, y_nm }, rect) - camera.screen(origin, rect)
+}
+
+/// The editor-only reference label of `footprint` at the camera's current zoom.
+///
+/// Its painter, hit bounds and visibility cull all take this value, so they agree at every zoom.
+/// Footprints with generated silkscreen lettering get empty text: their physical lettering is
+/// the visible reference and the editor label is not painted.
+fn editor_reference<'a>(footprint: &'a FootprintView<'_>, camera: &Camera, rect: Rect) -> board::EditorReference<'a> {
+    let px_per_mm = camera.unit_step() * 1_000_000.0 / pcbcraft_engine::schematic::GRID_NM as f32;
+    board::EditorReference {
+        text: if footprint.physical_reference { "" } else { &footprint.reference },
+        shift: reference_shift(footprint, camera, rect),
+        size: board::editor_reference_size(px_per_mm),
+    }
 }
 
 /// Capture a visible reference on mouse-down or M, keeping the grab point stable under mirroring

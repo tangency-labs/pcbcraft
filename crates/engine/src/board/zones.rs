@@ -95,6 +95,29 @@ pub struct Zone {
     pub options: Options,
 }
 
+impl Zone {
+    /// Whether `at` lies in the authored zone, including the outer edge and excluding cutouts
+    /// and their edges. The test uses exact integer arithmetic.
+    pub fn contains(&self, at: Point) -> bool {
+        outline_contains(&self.points, at) && !self.holes.iter().any(|hole| outline_contains(hole, at))
+    }
+}
+
+/// Count crossings of a ray toward +x, including points on the outline itself.
+fn outline_contains(points: &[Point], at: Point) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let side = orient(a, b, at);
+        if side == 0 && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm) {
+            return true;
+        }
+        if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) && ((b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0)) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// A board-local rule area that excludes derived zone copper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

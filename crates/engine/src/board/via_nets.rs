@@ -104,6 +104,66 @@ impl BoardView<'_> {
     }
 }
 
+/// Give a via placed without a chosen net the net of the authored zones containing its centre.
+/// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
+/// already touches decides first: when it has a net, the via stays automatic. One distinct active
+/// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
+/// refuse the placement and name the nets, so the caller chooses one explicitly. Returns the
+/// assigned address, or `None` when the via stays automatic.
+pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
+    let Some(placed) = next.board.vias.iter().find(|v| v.id == via).cloned() else {
+        return Ok(None);
+    };
+    let at = placed.at;
+    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
+    if nets.is_empty() {
+        return Ok(None);
+    }
+    let target = next.board_target().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let view = next.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    // Copper whose membership cannot be resolved keeps the automatic result: zones never guess.
+    // Only a via that touches copper needs the board's islands to learn that copper's net.
+    let Ok(touches) = super::track::via_touches_copper(view, &placed) else {
+        return Ok(None);
+    };
+    if touches {
+        let Ok((_, contacted)) = view.copper_with_nets() else {
+            return Ok(None);
+        };
+        if contacted.contains_key(&via) {
+            return Ok(None);
+        }
+    }
+    let rows = next.inspect_net_registry().unwrap_or(Value::Null);
+    let name = |net: Uuid| {
+        rows["nets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == json!(net)))
+            .and_then(|row| row["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "an unnamed net".to_owned(), str::to_owned)
+    };
+    if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
+        return Err(CommandError::InvalidParams(format!(
+            "A zone here belongs to {}, which is {}; choose the via net explicitly.",
+            name(net),
+            next.zone_net_state(net)
+        )));
+    }
+    let mut nets = nets.into_iter();
+    let (Some(net), None) = (nets.next(), nets.next()) else {
+        let names: Vec<_> =
+            next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| name(zone.net)).collect::<BTreeSet<_>>().into_iter().collect();
+        return Err(CommandError::InvalidParams(format!("Zones of several nets contain this point ({}); choose the via net.", names.join(", "))));
+    };
+    let address = NetAddress { project: next.id, scope: next.net_scope(), net };
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    if let Some(placed) = board.vias.iter_mut().find(|v| v.id == via) {
+        placed.net_assignment = Some(address);
+    }
+    Ok(Some(address))
+}
+
 /// One node's intrinsic intent: pad membership or an active authored via target, never a name.
 pub(super) fn node_membership(project: &Project, lands: &[Land], tracks: usize, vias: &[Via], memberships: &Memberships) -> Vec<Option<usize>> {
     node_membership_counts(project, lands, tracks, vias, 0, memberships)

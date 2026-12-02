@@ -441,6 +441,31 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
     }
 
+    /// Resolve only placements with a physical pad whose default or layer-specific copper bounds meet `reach`
+    /// (`[min_x, min_y, max_x, max_y]` in nm), so a local contact test projects nearby
+    /// footprints alone and builds no accepted-net index when none is near.
+    pub(super) fn footprints_meeting(self, reach: [f64; 4]) -> impl Iterator<Item = FootprintView<'a>> {
+        let bounds_meet = move |bounds: [f64; 4]| bounds[0] <= reach[2] && bounds[2] >= reach[0] && bounds[1] <= reach[3] && bounds[3] >= reach[1];
+        let meets = move |footprint: &&'a super::Footprint| {
+            let definition = self.project.board.definition_for(footprint);
+            footprint.projected_pads(definition).any(|(_, _, physical)| {
+                physical.is_some_and(|pad| {
+                    let default = pad.land().place(pad.center, &|point| footprint.point(point));
+                    if bounds_meet(default.contour().bounds()) {
+                        return true;
+                    }
+                    if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
+                        return false;
+                    }
+                    let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
+                    resolve_pad_stack(footprint, pad, &layers)
+                        .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
+                })
+            })
+        };
+        self.resolve_footprints(self.project.board.footprints().iter().filter(meets))
+    }
+
     /// Find a canonical placement without resolving geometry or accepted-net membership.
     pub(super) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;
