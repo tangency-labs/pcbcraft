@@ -372,8 +372,9 @@ impl PcbApp {
     }
     /// Render any definition pane in its scoped rectangle, including mixed project/library splits.
     /// A pane pass that changes its document's revision clears the shell message and library
-    /// notice, so an older error does not stay next to the edited drawing.
-    pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId) {
+    /// notice, so an older error does not stay next to the edited drawing. The navigation bar
+    /// keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn library_pane(&mut self, ui: &mut Ui, view: ViewId, covered: &[egui::Rect]) {
         let Some(id) = self.bind_library_view(view) else { return };
         // Mixed hosts can be framed by a project or Library workspace rather than
         // library_frame, so enforce the source mutation boundary here as well.
@@ -390,6 +391,7 @@ impl PcbApp {
         let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
         let (name, blocked) = (self.canvas_name(view, "Library canvas"), self.navigation_blocked());
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        doc.host_cards = covered.to_vec();
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
         let grid = self.preferences.definition_grid();

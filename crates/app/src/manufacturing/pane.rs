@@ -9,7 +9,8 @@ use pcbcraft_engine::{
 
 impl PcbApp {
     /// Render only inside this pane. The review never reads the editable board for geometry.
-    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId) {
+    /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
@@ -106,7 +107,7 @@ impl PcbApp {
         }
         // The artwork has no selection to frame, so the bar steps the zoom and fits; Fit frames
         // above it.
-        let bar = canvas_navigation::layout(canvas, false);
+        let bar = canvas_navigation::layout(pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered), false);
         ui.scope_builder(egui::UiBuilder::new().id_salt("manufacturing_canvas").max_rect(canvas), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(canvas));
             state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));

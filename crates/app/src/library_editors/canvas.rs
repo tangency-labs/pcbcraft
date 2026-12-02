@@ -753,7 +753,8 @@ impl Document {
         let t = Tokens::get();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
-        let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &covered), false);
+        let cards = [&covered[..], &self.host_cards].concat();
+        let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
         let covered = [covered[0], covered[1], bar.rect];
         self.navigation_bar = Some(bar);
         let response = ui.interact(area, ui.scope_id().with("library_canvas"), egui::Sense::click_and_drag());

@@ -1733,11 +1733,11 @@ impl PcbApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
-                    self.render_pane(ui, id, (!focused_pane).then_some(area));
+                    self.render_pane(ui, id, (!focused_pane).then_some(area), &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.manufacturing.is_some()) {
-                    self.manufacturing_pane(ui, id);
+                    self.manufacturing_pane(ui, id, &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.library.is_some()) {
@@ -1745,7 +1745,7 @@ impl PcbApp {
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.definition.is_some()) {
-                    self.library_pane(ui, id);
+                    self.library_pane(ui, id, &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(EditorView::unavailable) {

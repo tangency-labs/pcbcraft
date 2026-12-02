@@ -597,7 +597,7 @@ impl PcbApp {
     }
 
     /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
-    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>) {
+    pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
@@ -737,19 +737,24 @@ impl PcbApp {
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
         solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
+        // The bar sits clear of the cards, the compass and what the window floats over the pane;
+        // the view has no selection to frame. Fit and the notices keep above it.
+        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
+        let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
+            let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
             let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
-            let aspect = canvas.width() / canvas.height();
             let pixels_per_point = ui.ctx().pixels_per_point();
             let image_rect = canvas.round_to_pixels(pixels_per_point);
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
-                state.camera.fit_aspect(bounds, f64::from(aspect));
+                fit_clear(&mut state.camera, bounds, canvas, clear);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -779,8 +784,6 @@ impl PcbApp {
                 }
                 ui.ctx().request_repaint();
             }
-            // The bar sits clear of the cards and the compass; the view has no selection to frame.
-            let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &[browser, layers_panel, filters_panel, navigator]), false);
             bar_rect = bar.rect;
             if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
                 state.fit |= navigate_bar(&mut state.camera, command);
@@ -823,19 +826,19 @@ impl PcbApp {
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
             if let Some(error) = &state.error {
-                chrome::render_notice(ui, canvas, error, false);
+                chrome::render_notice(ui, notices, error, false);
             } else if updating {
                 let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
-                chrome::render_notice(ui, canvas, progress, true);
+                chrome::render_notice(ui, notices, progress, true);
             } else if state.empty {
-                chrome::render_notice(ui, canvas, "No visible board geometry.", false);
+                chrome::render_notice(ui, notices, "No visible board geometry.", false);
             } else if let Some(error) = &trace.error {
-                chrome::render_notice(ui, canvas, error, false);
+                chrome::render_notice(ui, notices, error, false);
             } else if trace.pending
                 && trace.submitted.is_some()
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
-                chrome::render_notice(ui, canvas, message, true);
+                chrome::render_notice(ui, notices, message, true);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -897,6 +900,19 @@ fn update_trace(
             ctx.request_repaint();
         }
     }
+}
+
+/// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free: frame them
+/// for the clear area's shape, widen the view by the share of the height the bar takes, then
+/// move the picture to the clear area's centre.
+fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
+    let clear = if clear.is_positive() { clear } else { canvas };
+    if !camera.fit_aspect(bounds, f64::from(clear.width() / clear.height())) {
+        return;
+    }
+    camera.zoom_at(f64::from(canvas.height() / clear.height()), None);
+    let shift = clear.center() - canvas.center();
+    camera.pan(f64::from(shift.x), f64::from(shift.y), f64::from(canvas.height()));
 }
 
 /// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
@@ -1018,6 +1034,25 @@ mod tests {
         assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
         assert!(navigate_bar(&mut camera, Command::Fit));
         assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
+
+    /// Fit frames the board inside the area the bar leaves clear, not behind the bar.
+    #[test]
+    fn fit_keeps_the_board_above_the_navigation_bar() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+        let clear = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 150.));
+        let bounds = Bounds { min: Vec3::new(-50., -40., 0.), max: Vec3::new(50., 40., 2.) };
+        let mut camera = Camera::default();
+        fit_clear(&mut camera, &bounds, canvas, clear);
+        let radius = bounds.diagonal();
+        for x in [bounds.min.x, bounds.max.x] {
+            for y in [bounds.min.y, bounds.max.y] {
+                for z in [bounds.min.z, bounds.max.z] {
+                    let (sx, sy, _) = camera.to_screen(Vec3::new(x, y, z), 400., 300., radius).unwrap();
+                    assert!((0.0..=400.0).contains(&sx) && (0.0..=150.0).contains(&sy), "({x}, {y}, {z}) at ({sx}, {sy})");
+                }
+            }
+        }
     }
 
     /// Add an outline contour through the same revision-checked command used by the PCB editor.
