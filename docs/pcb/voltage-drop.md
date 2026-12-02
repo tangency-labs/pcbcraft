@@ -53,6 +53,8 @@ under both plating bounds. The model's boundaries are explicit, never silent:
 - **Pad and pin barrels are not modeled**; vias are.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.
+- A net with more than 4096 copper objects refuses: the contact walk is
+  quadratic, and the cap keeps any single request well under a second.
 
 ## Commands
 

@@ -492,8 +492,17 @@ impl Session {
         // share one report frame so every outcome stays inspectable.
         let source_node = graph.pads.get(&source).copied();
         let load_nodes: Option<Vec<usize>> = loads.iter().map(|(pad, _)| graph.pads.get(pad).copied()).collect();
-        let (status, reason, drop_rows, edge_rows, findings) = if !graph.reasons.is_empty() {
-            ("unknown", graph.reasons.first().cloned(), Vec::new(), Vec::new(), Vec::new())
+        // Model refusals outrank missing facts: a refused analysis is unsupported
+        // whatever else is unknown, and every reason in the fired bucket is named.
+        let unsolved = if !graph.refusals.is_empty() {
+            Some(("unsupported", graph.refusals.clone()))
+        } else if !graph.reasons.is_empty() {
+            Some(("unknown", graph.reasons.clone()))
+        } else {
+            None
+        };
+        let (status, reason, drop_rows, edge_rows, findings) = if let Some((status, reasons)) = unsolved {
+            (status, Some(reasons), Vec::new(), Vec::new(), Vec::new())
         } else if let (Some(source_node), Some(load_nodes)) = (source_node, load_nodes) {
             let solve_loads: Vec<voltage_drop::Load> =
                 load_nodes.iter().zip(&loads).map(|(node, (_, current))| voltage_drop::Load { node: *node, current_a: *current }).collect();
@@ -557,14 +566,14 @@ impl Session {
                 }
                 Err(voltage_drop::FlowError::ParallelPaths) => (
                     "unsupported",
-                    Some("parallel copper paths share current and a tree cannot split it".to_owned()),
+                    Some(vec!["parallel copper paths share current and a tree cannot split it".to_owned()]),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                 ),
                 Err(voltage_drop::FlowError::UnreachableLoad) => (
                     "unsupported",
-                    Some("a load pad is not reachable from the source through routed copper".to_owned()),
+                    Some(vec!["a load pad is not reachable from the source through routed copper".to_owned()]),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -593,7 +602,7 @@ impl Session {
                 "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
                 "max_drop": params.get("max_drop"),
                 "status": status,
-                "reasons": if reason.is_some() { json!([reason]) } else { json!([]) },
+                "reasons": reason.unwrap_or_default(),
                 "method": {
                     "name": "dc_tree_v1",
                     "resistivity": {

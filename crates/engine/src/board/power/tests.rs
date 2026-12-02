@@ -673,6 +673,49 @@ mod command {
             assert!(report["reasons"][0].as_str().unwrap().contains("parallel"));
         }
 
+        /// A track crossing a zone without an endpoint inside it refuses the
+        /// analysis: the zone parallels only part of the track, so joining both
+        /// ends would short resistance that is still there.
+        #[test]
+        fn zone_crossing_is_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let net = target["net"].as_str().unwrap();
+            let net_uuid: uuid::Uuid = net.parse().unwrap();
+            let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+            session
+                .apply(
+                    crate::ADD_DRAWING,
+                    &json!({"board":board,"layer":edge,"points":[
+                        {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                        {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                        "closed":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::board::zones::ADD_ZONE,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
+                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
+                        "net":net_uuid,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // A via-assigned track crossing the zone with both endpoints outside it.
+            let crossing_start = crate::schematic::Point { x_nm: 5_000_000, y_nm: 0 };
+            let crossing_end = crate::schematic::Point { x_nm: 5_000_000, y_nm: 4_000_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":crossing_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session.apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[crossing_start,crossing_end],"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+            session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("crosses a filled zone"));
+        }
+
         /// A zone-fed path is one equipotential node: the drop is exactly zero and
         /// the fill's contacts carry the connectivity.
         #[test]

@@ -22,6 +22,10 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// Copper objects one net may carry before the pairwise contact walk refuses;
+/// the contact prefilter keeps a capped net well under a second.
+pub(crate) const MAX_NET_COPPER: usize = 4096;
+
 /// Which copper an edge's resistance comes from, for report rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EdgeKind {
@@ -44,13 +48,17 @@ pub(crate) struct GraphEdge {
     pub kind: EdgeKind,
 }
 
-/// The net's solved-shape graph plus the named reasons that leave it unknown.
+/// The net's solved-shape graph plus the named reasons that leave it unsolved.
 pub(crate) struct RoutedGraph {
     pub node_count: usize,
     pub edges: Vec<GraphEdge>,
     /// Node index of each pad on the net, keyed by its geometry name `footprint:pad`.
     pub pads: BTreeMap<String, usize>,
-    /// Nonempty when part of the net could not be resolved; drops stay unknown.
+    /// Model refusals — parallel-shaped boundaries the analysis will not guess
+    /// around. One refusal leaves the net `unsupported`.
+    pub refusals: Vec<String>,
+    /// Missing facts — unspecified thickness or distances. Unknowns leave the
+    /// net's drops `unknown`, never guessed.
     pub reasons: Vec<String>,
 }
 
@@ -75,6 +83,7 @@ struct Builder {
     nodes: BTreeMap<NodeKey, usize>,
     parent: Vec<usize>,
     splits: BTreeMap<usize, Vec<Split>>,
+    refusals: Vec<String>,
     reasons: Vec<String>,
 }
 
@@ -118,6 +127,13 @@ impl Builder {
             self.reasons.push(text.to_owned());
         }
     }
+
+    /// Record a model refusal; see [`RoutedGraph::refusals`].
+    fn refusal(&mut self, text: &str) {
+        if !self.refusals.iter().any(|existing| existing == text) {
+            self.refusals.push(text.to_owned());
+        }
+    }
 }
 
 /// Build the routed graph of one board net membership.
@@ -129,7 +145,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
     let fill = view.filled_zones().and_then(|result| result.ok());
     let project = view.project();
-    let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), reasons: Vec::new() };
+    let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
 
     // Authored records by geometry name for widths, lengths and endpoints.
     let tracks: BTreeMap<Uuid, &Track> = view.tracks().iter().map(|track| (track.id, track)).collect();
@@ -161,6 +177,15 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             member_items.push(index);
         }
     }
+    if member_items.len() > MAX_NET_COPPER {
+        return Ok(RoutedGraph {
+            node_count: 0,
+            edges: Vec::new(),
+            pads: BTreeMap::new(),
+            refusals: vec![format!("the net has more than {MAX_NET_COPPER} copper objects for this analysis")],
+            reasons: Vec::new(),
+        });
+    }
 
     // Allocate pad and splittable-endpoint nodes up front; via layer nodes are
     // allocated lazily by contacts so their existence marks a contacted layer.
@@ -186,12 +211,26 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     }
 
     // Contacts: every same-net item pair whose contours overlap on a shared layer.
+    // The axis-aligned bounds prefilter keeps the quadratic walk cheap for the
+    // far-apart pairs; the capsule test decides the rest.
+    let bounds: Vec<[f64; 4]> = member_items.iter().map(|&index| geometry.items[index].contour.bounds()).collect();
     for outer in 0..member_items.len() {
         for inner in outer + 1..member_items.len() {
             let (a, b) = (member_items[outer], member_items[inner]);
             let (left, right) = (&geometry.items[a], &geometry.items[b]);
             let shared = left.layers.iter().filter(|layer| right.layers.contains(layer)).count();
-            if shared == 0 || !left.contour.overlaps(&right.contour) {
+            if shared == 0 {
+                continue;
+            }
+            let (outer_bounds, inner_bounds) = (bounds[outer], bounds[inner]);
+            if outer_bounds[2] < inner_bounds[0]
+                || inner_bounds[2] < outer_bounds[0]
+                || outer_bounds[3] < inner_bounds[1]
+                || inner_bounds[3] < outer_bounds[1]
+            {
+                continue;
+            }
+            if !left.contour.overlaps(&right.contour) {
                 continue;
             }
             join_pair(&mut builder, &geometry, a, b, &tracks, &arcs)?;
@@ -227,7 +266,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                     let start_inside = inside(start);
                     let end_inside = inside(end);
                     if !start_inside && !end_inside {
-                        builder.reason("a track crosses a filled zone without an endpoint inside it");
+                        builder.refusal("a track crosses a filled zone without an endpoint inside it");
                         continue;
                     }
                     for (point, is_inside) in [(start, start_inside), (end, end_inside)] {
@@ -354,7 +393,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                     }
                 }
                 super::Barrel::Unsupported => {
-                    builder.reason("a via drill is too small for the published plating range");
+                    builder.refusal("a via drill is too small for the published plating range");
                 }
             }
         }
@@ -387,7 +426,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     for (name, node) in pad_nodes {
         pads.insert(name, compact(&mut builder, node, &mut remap));
     }
-    Ok(RoutedGraph { node_count: remap.len(), edges: final_edges, pads, reasons: builder.reasons })
+    Ok(RoutedGraph { node_count: remap.len(), edges: final_edges, pads, refusals: builder.refusals, reasons: builder.reasons })
 }
 
 /// Join one overlapping same-net item pair at a shared contact point.
@@ -432,7 +471,7 @@ fn join_pair(
                     return Ok(Some(builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm })));
                 }
                 if arcs.contains_key(&id) {
-                    builder.reason("a track is contacted midway along an arc");
+                    builder.refusal("a track is contacted midway along an arc");
                     return Ok(None);
                 }
                 // Split the straight track at the contact: place the point on the
@@ -496,4 +535,30 @@ fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: 
         distance += (*thickness)?;
     }
     Some(distance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_NET_COPPER, stackup_distance};
+    use uuid::Uuid;
+
+    /// Partial barrel heights come from the strata strictly between the copper
+    /// layers, and one unknown dielectric leaves the distance unknown.
+    #[test]
+    fn stackup_distance_sums_intervening_strata() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let strata = [Some(35_000), Some(1_550_000), Some(35_000), Some(2_000_000), Some(35_000)];
+        let layers = [Some(a), None, Some(b), None, Some(c)];
+        assert_eq!(stackup_distance(&strata, &layers, a, b), Some(1_550_000));
+        assert_eq!(stackup_distance(&strata, &layers, b, c), Some(2_000_000));
+        assert_eq!(stackup_distance(&strata, &layers, a, c), Some(3_585_000));
+        assert_eq!(stackup_distance(&strata, &layers, a, a), Some(0));
+        let unknown = [Some(35_000), None, Some(35_000)];
+        let unknown_layers = [Some(a), None, Some(b)];
+        assert_eq!(stackup_distance(&unknown, &unknown_layers, a, b), None);
+        // The comb fixture exercises 2002 edges, so the cap must stay above it.
+        assert_eq!(MAX_NET_COPPER, 4096);
+    }
 }
