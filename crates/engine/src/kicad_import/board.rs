@@ -702,6 +702,26 @@ mod tests {
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
+    /// An omitted island policy drops disconnected copper just like explicit mode zero.
+    #[test]
+    fn imported_zones_keep_kicad_default_island_removal() {
+        for (mode, expected) in [("", true), ("(island_removal_mode 0)", true), ("(island_removal_mode 1)", false)] {
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Island policy")
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {mode})
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source).unwrap();
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let view = reopened.boards().next().unwrap();
+            let [zone] = view.zones() else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.remove_unconnected_islands, expected, "{mode}");
+        }
+    }
+
     /// Saved reference geometry can corroborate contacts or report a changed physical partition.
     #[test]
     fn compares_cached_zone_contacts_with_native_refill() {

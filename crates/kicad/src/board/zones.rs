@@ -100,8 +100,8 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     }
     let island_mode = fill.map(|f| optional_word(f, "island_removal_mode")).transpose()?.flatten();
     let remove_unconnected_islands = match island_mode {
-        None | Some("1") => false,
-        Some("0") => true,
+        None | Some("0") => true,
+        Some("1") => false,
         Some("2") => return Err("isolated-island area threshold has no equivalent native rule"),
         _ => return Err("unknown island removal mode"),
     };
