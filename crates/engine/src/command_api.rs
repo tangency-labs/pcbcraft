@@ -361,12 +361,17 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     }
 }
 
-/// Whether two JSON values are equal under JSON Schema equality (where `1` and `1.0` are equal).
+/// Compare JSON values under JSON Schema equality, including numerically equal values nested
+/// within arrays and objects.
 fn json_schema_equal(a: &Value, b: &Value) -> bool {
-    if a.is_number() && b.is_number() {
-        return number_order(a, b) == Some(std::cmp::Ordering::Equal);
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => number_order(a, b) == Some(std::cmp::Ordering::Equal),
+        (Value::Array(left), Value::Array(right)) => left.len() == right.len() && left.iter().zip(right).all(|(a, b)| json_schema_equal(a, b)),
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len() && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| json_schema_equal(value, other)))
+        }
+        _ => a == b,
     }
-    a == b
 }
 
 /// A new `if`/`then` without `else` is compatible when its object guard cannot

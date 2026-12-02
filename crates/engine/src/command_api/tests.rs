@@ -1137,3 +1137,16 @@ fn all_of_conditions_for_newly_added_enum_variants_are_compatible() {
     let changes = compare("app.library_edit", &contract_of(&command(existing)), &contract_of(&command(changed)));
     assert!(changes.iter().any(|c| c.breaking), "changing an existing allOf: {changes:?}");
 }
+
+/// An added conditional can restrict an old enum value even when equivalent numbers inside
+/// an array or object use different JSON spellings.
+#[test]
+fn all_of_guards_on_equivalent_composite_values_are_breaking() {
+    for (member, guard) in [(json!([1]), json!({"const": [1.0]})), (json!({"value": [1]}), json!({"enum": [{"value": [1.0]}]}))] {
+        let old = json!({"type": "object", "properties": {"op": {"enum": [member]}}, "required": ["op"]});
+        let mut new = old.clone();
+        new["allOf"] = json!([{"if": {"properties": {"op": guard}, "required": ["op"]}, "then": false}]);
+        let changes = differences(old, new);
+        assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.allOf")), "{changes:?}");
+    }
+}
