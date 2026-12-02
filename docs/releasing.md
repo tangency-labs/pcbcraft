@@ -57,8 +57,9 @@ commit. Pull requests and branch CI still build the browser app for validation.
 After this workflow reaches `main`, open the `github-pages` environment in
 GitHub's repository settings before publishing the first stable release. Under
 **Deployment branches and tags**, add `v*.*.*` as a tag rule and remove the old `main`
-branch rule. The deployment job checks GitHub's latest stable release and the
-tagged commit immediately before deploying the site.
+branch rule. Deployment jobs queue and run one at a time, so an older build
+that finishes late cannot replace a waiting deployment. Each job checks
+GitHub's latest stable release and the tagged commit before deploying the site.
 
 ## Nightly builds
 
