@@ -41,6 +41,7 @@ enum TargetSortKey<'a> {
     Derived(&'a Anchor),
 }
 
+/// Project a class target into a deterministic sort key for tie-breaking shared names.
 fn target_sort_key(target: &ClassTarget) -> TargetSortKey<'_> {
     match target {
         ClassTarget::Persistent { project, scope, net } => TargetSortKey::Persistent(*project, *scope, *net),
