@@ -485,6 +485,7 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
 /// area and visibility cull always match the drawn text. An empty `text` paints nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct EditorReference<'a> {
+    /// The designator to show; empty when the footprint has silkscreen reference lettering.
     pub text: &'a str,
     /// Screen offset of the label from its default anchor above the footprint.
     pub shift: egui::Vec2,
