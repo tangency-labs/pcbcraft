@@ -590,3 +590,46 @@ fn catalog_edit_of_an_open_item_names_its_open_revision_when_another_is_selected
     assert_eq!(app.library_editors.documents.len(), 1);
     assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open symbol, open at revision {base}; its edits were kept.").as_str()));
 }
+
+/// A conflicting catalog revision is refused even when its identity is already open: the live
+/// `app.library_catalog_edit` command follows the disabled Edit in Parts Library and does not
+/// switch to the open document, which keeps its edits and stays in the background.
+#[test]
+fn catalog_edit_refuses_a_conflicting_selection_whose_identity_is_open() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+        // A second source publishes different content under the same library, item and revision.
+        let twin = temp.path().join("twin");
+        let manifest = pcbcraft_storage::library::publishing::read_manifest(std::path::Path::new(&app.library_sources.registered[0].path)).unwrap();
+        pcbcraft_storage::library::publishing::create(&twin, &manifest).unwrap();
+        let mut item = (*edited).clone();
+        item.revision = base;
+        let prepared = engine::prepare(Arc::new(item), &manifest, base - 1, None, true).unwrap();
+        pcbcraft_storage::library::publishing::publish(&twin, &prepared).unwrap();
+        app.session.install_library_source("twin-source", Arc::new(pcbcraft_storage::library::load(&twin).unwrap())).unwrap();
+        app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        let key = app.views.active.library.as_ref().unwrap().selected_key().unwrap().clone();
+        assert_eq!(key.revision, base, "{noun}");
+        assert!(app.session.libraries().conflicting(&key), "{noun}: the fixture must select a conflicting revision");
+        let (active, shown) = (app.library_editors.active, app.views.active.definition);
+
+        let refused = app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap_err();
+        assert!(refused.contains("conflicting revision"), "{noun}: {refused}");
+        assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+        assert_eq!((app.library_editors.active, app.views.active.definition), (active, shown), "{noun}: nothing is focused or shown");
+        assert_ne!(app.views.active.definition, Some(id), "{noun}: the open document must not be shown");
+        assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+        assert_eq!(app.library_editors.notice(), None, "{noun}");
+    }
+}

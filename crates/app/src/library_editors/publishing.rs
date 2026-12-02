@@ -790,14 +790,17 @@ impl PcbApp {
         if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy instead.".into());
         }
+        // A conflicting catalog revision is refused before anything is shown, including an
+        // already open document of the same identity: Parts Library disables Edit for it, and the
+        // part and orderable paths refuse it in the same order.
+        if project.is_none() && self.session.libraries().conflicting(key) {
+            return Err("Resolve this item's conflicting revision before editing.".into());
+        }
         let selected_revision = key.revision;
         if !copy && let Some(id) = self.library_editors.open_definition_with_key(key) {
             return self.switch_to_open_definition(ctx, id, selected_revision);
         }
         let catalog = self.session.libraries();
-        if project.is_none() && catalog.conflicting(key) {
-            return Err("Resolve this item's conflicting revision before editing.".into());
-        }
         let inventory = project.map(|_| self.project_library_inventory()).transpose()?;
         let pinned = inventory.as_ref().and_then(|inventory| inventory.item(key));
         let mut published_symbol = None;
