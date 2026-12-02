@@ -1,5 +1,5 @@
 # Drafts skip builds; ordinary PR pushes run repository checks and a quick compile.
-# approved-for-ci runs affected native checks; broad platforms run on main, merge groups and nightly.
+# approved-for-ci runs affected native checks; broad checks qualify main and release builds.
 name: CI
 run-name: "CI: ${{ github.sha }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'approved-for-ci' && ' (labels)' || '' }}"
 
@@ -8,7 +8,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
   merge_group:
   push:
-    branches: [main]
+    branches: [main, release]
   schedule:
     - cron: '23 6 * * *'
   workflow_dispatch:
@@ -159,7 +159,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 75
+    timeout-minutes: 105
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
@@ -221,7 +221,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
     runs-on: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 105
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
@@ -355,6 +355,14 @@ jobs:
     with:
       artifact-prefix: pcbcraft-nightly-${{ github.sha }}
       nightly: true
+
+  prepare-release:
+    name: Prepare desktop release
+    needs: [changes, checks]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/release' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
 
   nightly-release:
     name: Publish Nightly prerelease

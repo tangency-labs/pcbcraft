@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,80 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(select.select("pull_request", None), select.full())
         self.assertEqual(select.select("push", ["crates/engine/src/board/drc.rs"]), select.full())
 
+    def test_release_push_qualifies_even_a_documentation_change(self):
+        paths = ["README.md"]
+        release = select.plan("push", {"ref": "refs/heads/release"}, paths)
+        self.assertEqual(release["mode"], "full")
+        self.assertTrue(all(release[key] == "true" for key in select.OUTPUTS))
+        self.assertEqual(select.plan("push", {"ref": "refs/heads/main"}, paths)["mode"], "docs")
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("jq"), "requires Bash and jq")
+class ReleaseDraftTests(unittest.TestCase):
+    """Run the draft stage with GitHub reads and writes recorded locally."""
+
+    def stage(self, *, version="0.1.0", branch_sha="built-sha", tagged_sha="", release=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release").mkdir()
+            (root / "release" / "SHA256SUMS.txt").touch()
+            gh = root / "gh"
+            gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'release':\n"
+                "    print(json.dumps(args))\n"
+                "elif 'git/ref/heads/release' in args[1]:\n"
+                "    print(os.environ['FIXTURE_BRANCH_SHA'])\n"
+                "elif 'git/matching-refs/tags' in args[1]:\n"
+                "    ref = 'refs/tags/v' + os.environ['RELEASE_VERSION']\n"
+                "    print(json.dumps([{'ref': ref}] if os.environ['FIXTURE_TAG_SHA'] else []))\n"
+                "elif 'commits/refs/tags' in args[1]:\n"
+                "    print(os.environ['FIXTURE_TAG_SHA'])\n"
+                "elif args[1] == '--paginate':\n"
+                "    print(os.environ['FIXTURE_RELEASES'])\n"
+                "else:\n"
+                "    sys.exit(f'Unexpected GitHub call: {args}')\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            env = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
+                   "GITHUB_REPOSITORY": "tangency-labs/pcbcraft", "GITHUB_SHA": "built-sha",
+                   "RELEASE_VERSION": version, "FIXTURE_BRANCH_SHA": branch_sha, "FIXTURE_TAG_SHA": tagged_sha,
+                   "FIXTURE_RELEASES": json.dumps([] if release is None else [release])}
+            return subprocess.run(["bash", str(ROOT / "scripts/ci/stage-release.sh")], cwd=root,
+                                  env=env, capture_output=True, text=True)
+
+    def test_new_release_is_a_draft_for_the_exact_built_commit(self):
+        for version in ("0.1.0", "0.2.0-rc.1"):
+            with self.subTest(version=version):
+                result = self.stage(version=version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = json.loads(result.stdout)
+                self.assertEqual(args[:3], ["release", "create", f"v{version}"])
+                self.assertEqual(args[args.index("--target") + 1], "built-sha")
+                self.assertIn("--draft", args)
+                self.assertEqual("--prerelease" in args, "-rc." in version)
+
+    def test_retries_replace_only_matching_draft_assets(self):
+        release = {"tag_name": "v0.1.0", "draft": True, "target_commitish": "built-sha"}
+        result = self.stage(release=release)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[:3], ["release", "upload", "v0.1.0"])
+
+    def test_refuses_superseded_build_wrong_tag_and_existing_release(self):
+        saved_draft = {"tag_name": "v0.1.0", "draft": True, "target_commitish": "other-sha"}
+        for inputs, message in (
+            ({"branch_sha": "other-sha"}, "Release has moved"),
+            ({"tagged_sha": "other-sha"}, "Release tag v0.1.0 points to"),
+            ({"release": saved_draft}, "targets a different commit"),
+            ({"release": {**saved_draft, "draft": False}}, "already published"),
+        ):
+            with self.subTest(inputs=inputs):
+                result = self.stage(**inputs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(result.stdout, "")
 
 class GitComparisonTests(unittest.TestCase):
     """Renames/deletions and unusual filenames use Git data, never shell-interpolated paths."""

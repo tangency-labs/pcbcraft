@@ -1,0 +1,398 @@
+//! Request-local current-capacity evaluation for routed copper.
+//!
+//! The evaluation applies the published IPC-2221 current-capacity
+//! relationship for rectangular copper cross-sections. It is pure
+//! computation over resolved geometry: the command adapter supplies the
+//! addressed net's segment widths, the stackup's finished copper
+//! thicknesses and each layer's outer or inner classification, and
+//! receives per-segment statuses that report unknown inputs instead of
+//! guessing them.
+
+use super::{
+    setup::{BoardSetup, ThicknessBasis},
+    view::{BoardView, NetCounterpart},
+};
+use crate::{
+    CommandError, Session,
+    nets::{ClassTarget, State},
+};
+use pcbcraft_units::quantity::{Quantity, decimal};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Check one addressed net's routed tracks against a requested current.
+pub const TRACK_CAPACITY: &str = "pcb.analyze_track_capacity";
+
+/// Version of the track-capacity report contract, raised when the report shape changes.
+pub(crate) const REPORT_VERSION: u8 = 1;
+
+/// Rows listed across segments and findings together, matching the design-check report's
+/// deterministic cap. Findings are listed first from half the budget because they are the
+/// actionable rows; segments fill the remainder, so the two lists can never exceed the
+/// budget together. Totals and omitted counts keep the rest reviewable.
+const MAX_LISTED: usize = 1000;
+
+/// The IPC-2221 current-capacity constant for outer copper layers, which
+/// shed heat into air.
+///
+/// The relationship and both constants are published in IPC-2221 (the
+/// chart reproduced as figure 6-4 of IPC-2221B) and in independent public
+/// derivations such as the smps.us PCB calculator page and the
+/// projectslearner.com worked example. IPC-2152 later superseded these
+/// charts for conservative sizing; this evaluation does not claim
+/// IPC-2152 equivalence and reports its method so callers can see that.
+pub(crate) const IPC2221_K_OUTER: f64 = 0.048;
+
+/// The IPC-2221 current-capacity constant for inner copper layers, which
+/// are buried between dielectrics and shed heat less readily.
+pub(crate) const IPC2221_K_INNER: f64 = 0.024;
+
+/// The IPC-2221 temperature-rise exponent.
+const RISE_EXPONENT: f64 = 0.44;
+
+/// The IPC-2221 cross-sectional-area exponent, with the area in square mils.
+const AREA_EXPONENT: f64 = 0.725;
+
+/// Which IPC-2221 constant applies to a copper layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopperClass {
+    /// The first or last copper layer of the stackup.
+    Outer,
+    /// A copper layer between the outer pair.
+    Inner,
+}
+
+impl CopperClass {
+    /// The stable command-vocabulary name of the class.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Outer => "outer",
+            Self::Inner => "inner",
+        }
+    }
+}
+
+/// The evaluation outcome for one routed track segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentStatus {
+    /// The requested current is within the calculated capacity. A request
+    /// exactly equal to the capacity is within it, matching the clearance
+    /// convention that an exact match passes.
+    Within,
+    /// The requested current exceeds the calculated capacity.
+    Exceeded,
+    /// The layer's copper thickness is unspecified, so no capacity is
+    /// calculated. This is a reported unknown, never a pass.
+    UnknownThickness,
+}
+
+impl SegmentStatus {
+    /// The stable command-vocabulary name of the status.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Within => "within",
+            Self::Exceeded => "exceeded",
+            Self::UnknownThickness => "unknown_thickness",
+        }
+    }
+}
+
+/// The evaluated current capacity of one routed track segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SegmentCapacity {
+    /// The finished copper thickness the evaluation used, in nanometres,
+    /// or `None` when it is unknown.
+    pub(crate) thickness_nm: Option<i64>,
+    /// The calculated capacity in amperes, or `None` when unknown.
+    pub(crate) capacity_a: Option<f64>,
+    /// Whether the requested current is within the calculated capacity.
+    pub(crate) status: SegmentStatus,
+}
+
+/// Calculate the current capacity of a rectangular copper cross-section
+/// under the published IPC-2221 relationship
+/// `I = k · ΔT^0.44 · A^0.725`, with the area `A` in square mils.
+///
+/// `width_nm` and `thickness_nm` must be positive and `rise_k` must be
+/// finite and positive. [`evaluate`] guards the dimensions it forwards
+/// here; the command adapter validates quantities before evaluation.
+pub(crate) fn ipc2221_capacity_a(width_nm: i64, thickness_nm: i64, rise_k: f64, class: CopperClass) -> f64 {
+    let mils = pcbcraft_units::NM_PER_MIL as f64;
+    let area_mil_sq = width_nm as f64 / mils * (thickness_nm as f64 / mils);
+    let k = match class {
+        CopperClass::Outer => IPC2221_K_OUTER,
+        CopperClass::Inner => IPC2221_K_INNER,
+    };
+    k * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
+}
+
+/// Evaluate one routed track segment against a requested current.
+///
+/// A layer whose finished copper thickness is unspecified evaluates to
+/// [`SegmentStatus::UnknownThickness`] with no capacity value. A specified
+/// thickness that is not positive would poison the fractional exponents
+/// with `NaN`, so it is treated as unknown as well rather than producing a
+/// meaningless result; the stackup's own validation refuses such values,
+/// making this a defensive guard. `width_nm` is positive by track
+/// validation, and `rise_k` and `requested_a` are finite and nonnegative,
+/// with `rise_k` positive, because the command adapter rejects invalid
+/// quantities before evaluation.
+pub(crate) fn evaluate(width_nm: i64, thickness_nm: Option<i64>, rise_k: f64, class: CopperClass, requested_a: f64) -> SegmentCapacity {
+    match thickness_nm.filter(|thickness| *thickness > 0) {
+        None => SegmentCapacity { thickness_nm: None, capacity_a: None, status: SegmentStatus::UnknownThickness },
+        Some(thickness) => {
+            let capacity = ipc2221_capacity_a(width_nm, thickness, rise_k, class);
+            let status = if requested_a > capacity { SegmentStatus::Exceeded } else { SegmentStatus::Within };
+            SegmentCapacity { thickness_nm: Some(thickness), capacity_a: Some(capacity), status }
+        }
+    }
+}
+
+/// The stackup facts a capacity evaluation needs, collected once per query.
+struct StackFacts {
+    /// Finished copper thickness with its basis per layer; a layer without
+    /// a stratum, or one whose thickness is unspecified, is absent.
+    thickness: BTreeMap<Uuid, (i64, Option<ThicknessBasis>)>,
+    /// The outer copper layers: the first and last of the physical stack.
+    outer: BTreeSet<Uuid>,
+}
+
+impl StackFacts {
+    /// Collect from a board setup; a board without a setup knows nothing,
+    /// which leaves every segment at `unknown_thickness`.
+    fn collect(setup: Option<&BoardSetup>) -> Self {
+        let mut facts = Self { thickness: BTreeMap::new(), outer: BTreeSet::new() };
+        let Some(setup) = setup else { return facts };
+        let layers: Vec<_> = setup.copper_stack().collect();
+        if let (Some(first), Some(last)) = (layers.first(), layers.last()) {
+            facts.outer.insert(first.layer);
+            facts.outer.insert(last.layer);
+        }
+        for layer in layers {
+            if let Some(finished) = layer.finished {
+                facts.thickness.insert(layer.layer, (finished.thickness_nm, finished.basis));
+            }
+        }
+        facts
+    }
+
+    /// The IPC-2221 class of one copper layer. A layer outside the stackup
+    /// has no thickness either, so its class never matters.
+    fn class(&self, layer: Uuid) -> CopperClass {
+        if self.outer.contains(&layer) { CopperClass::Outer } else { CopperClass::Inner }
+    }
+}
+
+/// The per-segment rows and findings of one net's capacity report.
+pub(crate) struct CapacityRows {
+    segments: Vec<Value>,
+    findings: Vec<Value>,
+}
+
+impl BoardView<'_> {
+    /// Evaluate every routed track segment of one board net membership against a
+    /// requested current.
+    ///
+    /// Straight and arc tracks are both evaluated, since capacity depends only on
+    /// the cross-section. Segments follow the board's stored track order. Vias,
+    /// pads and zone copper are not checked and the method block names that. A
+    /// board whose copper presentation is unavailable, such as one carrying
+    /// teardrops, refuses with that reason instead of guessing.
+    pub(crate) fn track_capacity(self, membership: usize, current_a: f64, rise_k: f64) -> Result<CapacityRows, CommandError> {
+        let presentation = self.copper_presentation(false).map_err(CommandError::Unavailable)?;
+        let facts = StackFacts::collect(self.project().board_setup());
+        let mut rows = CapacityRows { segments: Vec::new(), findings: Vec::new() };
+        let straight = self.tracks().iter().map(|track| (track.id, track.layer, track.width_nm));
+        let curved = self.arc_tracks().iter().map(|arc| (arc.id, arc.layer, arc.width_nm));
+        for (id, layer, width_nm) in straight.chain(curved) {
+            let Some(island) = presentation.copper.island_for(&id) else { continue };
+            if presentation.net_memberships.get(island) != Some(&Some(membership)) {
+                continue;
+            }
+            let (thickness, basis) = facts.thickness.get(&layer).copied().unzip();
+            let class = facts.class(layer);
+            let evaluated = evaluate(width_nm, thickness, rise_k, class, current_a);
+            if evaluated.status == SegmentStatus::Exceeded {
+                let capacity = evaluated.capacity_a.unwrap_or_default();
+                rows.findings.push(json!({
+                    "kind": "track_capacity",
+                    "message": format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity),
+                    "items": [id.to_string()],
+                    "detail": {"capacity": {"value": format!("{capacity}"), "unit": "A"}, "layer_class": class.as_str()},
+                }));
+            }
+            rows.segments.push(json!({
+                "id": id,
+                "layer": layer,
+                "layer_class": class.as_str(),
+                "width_nm": width_nm,
+                "thickness_nm": evaluated.thickness_nm,
+                "thickness_basis": basis,
+                "capacity": evaluated.capacity_a.map(|capacity| json!({"value": format!("{capacity}"), "unit": "A"})),
+                "status": evaluated.status.as_str(),
+            }));
+        }
+        Ok(rows)
+    }
+}
+
+/// Parse one `{value, unit}` parameter as an exact canonical decimal in the
+/// quantity's base unit and return its numeric value.
+///
+/// Only the base-unit spelling is accepted, matching the authored-intent
+/// command's quantity convention; callers scale before sending.
+fn quantity_value(params: &Value, name: &str, quantity: Quantity) -> Result<f64, CommandError> {
+    let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} quantity is required.")))?;
+    let value = input
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs an exact decimal value.")))?;
+    let unit =
+        input.get("unit").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs its unit.")))?;
+    if unit != quantity.unit() || !decimal(value) {
+        return Err(CommandError::InvalidParams(format!("Expected an exact canonical decimal in {}.", quantity.unit())));
+    }
+    let parsed: f64 = value.parse().map_err(|_| CommandError::InvalidParams(format!("The {name} quantity is out of range.")))?;
+    if !parsed.is_finite() {
+        return Err(CommandError::InvalidParams(format!("The {name} quantity is out of range.")));
+    }
+    Ok(parsed)
+}
+
+/// Describe the `{value, unit}` shape of one typed quantity parameter.
+fn quantity_schema(unit: &str) -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["value","unit"],"properties":{
+        "value":{"type":"string","maxLength":38},
+        "unit":{"const":unit}
+    }})
+}
+
+/// Validate the requested-current parameter shape independently of a project.
+pub(crate) fn validate_current(value: &Value) -> Result<(), &'static str> {
+    validate_quantity(value, Quantity::Current)
+}
+
+/// Validate the temperature-rise parameter shape independently of a project.
+pub(crate) fn validate_temperature(value: &Value) -> Result<(), &'static str> {
+    validate_quantity(value, Quantity::Temperature)
+}
+
+/// Describe the requested-current parameter for the command catalog.
+pub(crate) fn current_schema() -> Value {
+    quantity_schema(Quantity::Current.unit())
+}
+
+/// Describe the temperature-rise parameter for the command catalog.
+pub(crate) fn temperature_schema() -> Value {
+    quantity_schema(Quantity::Temperature.unit())
+}
+
+fn validate_quantity(value: &Value, quantity: Quantity) -> Result<(), &'static str> {
+    let value_ok = value.get("value").and_then(Value::as_str).is_some_and(decimal);
+    let unit_ok = value.get("unit").and_then(Value::as_str) == Some(quantity.unit());
+    if value_ok && unit_ok { Ok(()) } else { Err("requires an exact decimal value with the expected base unit") }
+}
+
+impl Session {
+    /// Read one addressed net's routed-track current capacity without changing
+    /// revision, history or saved bytes. The result remains available when MCP
+    /// suppresses ordinary project inspection.
+    pub(crate) fn track_capacity_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+        // Both target kinds resolve through the current schematic connectivity: a persistent
+        // identity through its record's primary anchor, a derived chooser anchor directly.
+        let (anchor, persistent) = match target {
+            ClassTarget::Persistent { project: owner, scope, net } => {
+                if owner != project.id || scope != project.net_scope() {
+                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+                }
+                let record = project.net_registry.record(net).ok_or_else(|| CommandError::NotFound("Unknown net identity.".into()))?;
+                if !matches!(record.state, State::Active {}) {
+                    return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
+                }
+                (record.primary.clone(), Some(net))
+            }
+            ClassTarget::Derived { anchor } => {
+                if anchor.project != project.id || anchor.scope != project.net_scope() {
+                    return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
+                }
+                (anchor, None)
+            }
+        };
+        let current_a = quantity_value(params, "current", Quantity::Current)?;
+        if current_a < 0. {
+            return Err(CommandError::InvalidParams("The requested current cannot be negative.".into()));
+        }
+        let rise_k = quantity_value(params, "temperature_rise", Quantity::Temperature)?;
+        if rise_k <= 0. {
+            return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
+        }
+        let connectivity = project.borrowed_electrical_connectivity();
+        let index = project
+            .anchor_endpoint(&anchor)
+            .and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint))
+            .ok_or_else(|| CommandError::Unavailable("The net's current connectivity is unavailable.".into()))?;
+        // A net placed through terminals reconciles through the whole-net counterpart. A
+        // net whose board presence is an explicit via assignment has no terminal counterpart,
+        // so its intent membership names the same island authority; a pending update stays a
+        // refusal rather than being quietly overridden by an assignment. Derived targets
+        // have no registered identity, so they cannot resolve through an assignment.
+        let membership = match view.net_counterparts().schematic_to_board(index) {
+            NetCounterpart::Matched(membership) => membership,
+            NetCounterpart::PendingUpdate => {
+                return Err(CommandError::Unavailable("A board update is pending; review it before analyzing track capacity.".into()));
+            }
+            NetCounterpart::Unavailable => persistent
+                .and_then(|net| project.board_intent_memberships().ids.get(&net).copied())
+                .ok_or_else(|| CommandError::Unavailable("The net has no board counterpart to analyze.".into()))?,
+        };
+        let name = view.net_membership_name(membership);
+        let rows = view.track_capacity(membership, current_a, rise_k)?;
+        // Findings are the actionable rows, so they are listed first from half the shared
+        // budget and segments fill the remainder; both totals and omitted counts are
+        // reported so a truncated net stays reviewable within the reply limit.
+        let total_segments = rows.segments.len();
+        let total_findings = rows.findings.len();
+        let listed_findings = total_findings.min(MAX_LISTED / 2);
+        let listed_segments = total_segments.min(MAX_LISTED - listed_findings);
+        let segments_omitted = total_segments - listed_segments;
+        let findings_omitted = total_findings - listed_findings;
+        let segments = rows.segments;
+        let findings = rows.findings;
+        Ok(json!({
+            "revision": self.revision(),
+            "track_capacity": {
+                "version": REPORT_VERSION,
+                "board": board,
+                "net": {"target": params["target"], "name": name},
+                "requested_current": {"value": params["current"]["value"], "unit": "A", "provenance": "request"},
+                "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
+                "method": {
+                    "name": "ipc2221_v1",
+                    "formula": "I = k * temperature_rise^0.44 * area_mil^0.725",
+                    "constants": {"outer_k": IPC2221_K_OUTER, "inner_k": IPC2221_K_INNER},
+                    "sources": [
+                        "IPC-2221B figure 6-4 current-capacity chart",
+                        "https://www.smps.us/pcb-calculator.html",
+                        "https://projectslearner.com/pcb-design/trace-width-current-ipc2221"
+                    ],
+                    "not_checked": ["vias", "pads", "zones"],
+                    "assumption": "every segment is checked against the full requested current; branch currents are not resolved"
+                },
+                "segments": segments.into_iter().take(listed_segments).collect::<Vec<_>>(),
+                "segment_total": total_segments,
+                "segments_omitted": segments_omitted,
+                "findings": findings.into_iter().take(listed_findings).collect::<Vec<_>>(),
+                "finding_total": total_findings,
+                "findings_omitted": findings_omitted
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

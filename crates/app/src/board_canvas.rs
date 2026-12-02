@@ -1631,7 +1631,15 @@ fn geometry_for_box(
         .drawings()
         .into_iter()
         .filter(|d| filters.graphics && !state.hidden_layers.contains(&d.layer.to_string()))
-        .filter(|d| stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, d.stroke_nm.map_or(0., radius)))
+        .filter(|d| {
+            let width = d.stroke_nm.map_or(0., radius);
+            if d.text.is_some() {
+                let paths = d.text_paths();
+                let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
+                return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
+            }
+            stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
+        })
         .map(|d| d.id)
         .collect();
     let tracks = project

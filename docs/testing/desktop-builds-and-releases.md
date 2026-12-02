@@ -39,7 +39,7 @@ alongside the platform checks. Main pushes, the scheduled CI run and manual
 full runs on `main` can all produce these nightlies. Download the
 `pcbcraft-nightly-<commit>-<platform>` artifacts from the CI run within 14 days.
 The app bar shows the version and Git's abbreviated commit hash, for example
-`v0.1.0 nightly (a1b2c3d)`. Manual preview artifacts are also available for
+`v0.1.1 nightly (a1b2c3d)`. Manual preview artifacts are also available for
 selected revisions.
 
 When all checks and all three platform package builds succeed and the commit
@@ -54,25 +54,8 @@ release of the same workspace version has a higher package revision.
 
 ## Prepare a release
 
-1. Set `[workspace.package].version` in the root `Cargo.toml` if the release
-   needs a new version. Run `cargo update --workspace` and merge the manifest
-   and lockfile changes into `main`.
-2. Confirm that full CI passed on the current `main` commit. If needed, run
-   **CI** manually on `main` and wait for it to finish.
-3. In GitHub, open **Actions**, select **Prepare release**, and click
-   **Run workflow** with `main` selected. Compare the commit in the run title
-   with the one that passed CI. The workflow builds Linux x86-64, Windows x64,
-   and macOS Apple silicon from that commit in parallel.
-4. After the workflow succeeds, open the draft under **Releases**. Verify and
-   [qualify the downloads](#qualify-the-downloads), review the release notes,
-   and publish the draft when ready.
-
-The workflow reads the version from the selected commit. After it verifies the
-packages, it creates the corresponding tag, such as `v0.1.0`, on that commit
-and attaches the packages and `SHA256SUMS.txt` to the draft. A prerelease
-version such as `0.1.0-rc.1` creates a prerelease draft. You can rerun a failed
-attempt from its Actions run. An existing tag must point to the same commit,
-and only a draft's assets can be refreshed.
+See [Releasing PCBcraft](../releasing.md) for workspace versioning, release
+branch qualification, and GitHub draft publication.
 
 ## Build locally
 

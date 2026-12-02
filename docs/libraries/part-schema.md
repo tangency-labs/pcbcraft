@@ -418,7 +418,7 @@ typed values. Category and manufacturer semantics remain engine-owned.
 
 Record `revision` identifies a new immutable item revision. A `format` or schema
 version changes when a parser needs a different structural contract. The app
-release version advances independently and remains 0.1.0. Project format 15
+release version advances independently. Project format 15
 adds part selections to the storage vocabulary. It supports format 14's board
 folders and retains a historical flat layout until ordinary first-save migration.
 Projects without the new data retain their low-level encoding and no-op saves;

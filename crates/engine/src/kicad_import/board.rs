@@ -204,9 +204,18 @@ pub fn import(mut imported: Imported, text: &str) -> Result<Imported, CommandErr
     project.board = Arc::new(board);
     project.numeric_id_high_water = Some(next);
     outline::import(&mut project, &source.edges, &mut imported.report)?;
-    silkscreen::import(&mut project, &source.silk_polygons, &mut imported.report)?;
+    silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
     routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
-    zones::import(&mut project, &source.zones, &source.net_names, &copper, &source_nets, source.zone_record_count, &mut imported.report)?;
+    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+    zones::import(
+        &mut project,
+        &source.zones,
+        &source.net_names,
+        &copper,
+        &source_nets,
+        source.zone_record_count - complete_keepouts,
+        &mut imported.report,
+    )?;
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
@@ -608,6 +617,88 @@ mod tests {
         assert_eq!(logo.points[1], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
     }
 
+    #[test]
+    fn board_text_keeps_its_style_across_edit_reopen_and_gerber() {
+        use crate::{
+            Session,
+            board::{drawing::VerticalAlign, setup::Side},
+            schematic::TextAlign,
+        };
+        const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text.kicad_pcb"));
+        let source = format!(
+            r#"{}
+            (gr_text "Custom" (at 5 5) (layer "F.SilkS") (effects (font (face "Custom") (size 1 1))))
+            (gr_text "Outside silk" (at 5 5) (layer "Dwgs.User") (effects (font (size 1 1))))
+            (gr_text_box "Boxed" (start 1 2) (end 3 4) (layer "F.SilkS") (effects (font (size 1 1)))))"#,
+            SOURCE.trim_end().strip_suffix(')').unwrap()
+        );
+        let imported = import(super::super::import(SCHEMATIC, "Board text").unwrap(), &source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("custom fonts")));
+        assert!(imported.report.notes().any(|(note, _)| note.contains("text box")));
+        assert!(imported.report.notes().any(|(note, _)| note.contains("outside silkscreen")));
+
+        let target = imported.project.board_target().unwrap();
+        let view = imported.project.board_view(target).unwrap();
+        let drawings = view.drawings();
+        let layers = view.layers();
+        let text_on = |side| {
+            drawings
+                .iter()
+                .find(|drawing| drawing.text.is_some() && layers.iter().any(|layer| layer.id == drawing.layer && layer.side == Some(side)))
+                .unwrap()
+        };
+        let front = text_on(Side::Front);
+        let back = text_on(Side::Back);
+        let style = front.text.as_ref().unwrap();
+        assert_eq!(style.content, "FL");
+        assert_eq!(style.horizontal, TextAlign::Start);
+        assert_eq!(style.vertical, VerticalAlign::Top);
+        assert_eq!((style.height_nm, style.width_nm, front.stroke_nm), (1_400_000, 1_000_000, Some(150_000)));
+        assert_eq!(style.rotation_mdeg, 90_000);
+        assert!(back.text.as_ref().unwrap().mirrored);
+        // The KiCad reference Gerbers place the rotated label above its anchor and the
+        // mirrored label to the left of its anchor in the source board's Y-down frame.
+        assert!(front.text_paths().iter().flatten().all(|p| p.y_nm < 10_000_000));
+        assert!(back.text_paths().iter().flatten().all(|p| p.x_nm < 20_000_000));
+
+        let mut session = Session::default();
+        session.open_snapshot(imported.project);
+        let mut edited = style.clone();
+        edited.content = "REV 2".to_owned();
+        session
+            .apply(
+                crate::SET_DRAWING,
+                &json!({"drawing":front.id,"points":front.points,"closed":false,"text":edited,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let bytes = crate::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.board_view(target).unwrap();
+        let drawings = view.drawings();
+        let edited_front = drawings.iter().find(|drawing| drawing.id == front.id).unwrap();
+        assert_eq!(edited_front.text.as_ref(), Some(&edited));
+        assert!(drawings.contains(back));
+        let fabricated = view.fabrication().unwrap();
+        let frame = fabricated.origin.frame();
+        for (drawing, suffix) in [(edited_front, "Silkscreen_Top.gbr"), (back, "Silkscreen_Bottom.gbr")] {
+            let gerber = &fabricated.files.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
+            for path in drawing.text_paths() {
+                for (i, point) in path.iter().enumerate() {
+                    let point = frame.to_output(*point);
+                    let code = if path.len() == 1 {
+                        "03"
+                    } else if i == 0 {
+                        "02"
+                    } else {
+                        "01"
+                    };
+                    let command = format!("X{}Y{}D{code}*", point.x_nm, point.y_nm);
+                    assert!(gerber.lines().any(|line| line == command), "{suffix} omitted {command}");
+                }
+            }
+        }
+    }
+
     /// A linked polygon encodes a QR-style finder ring with a clear interior.
     #[test]
     fn imports_linked_silkscreen_without_filling_holes() {
@@ -914,6 +1005,48 @@ mod tests {
         let refused = import_fixture(&invalid);
         assert!(refused.report.notes().any(|(note, _)| note.contains("Split clearance") && note.contains("strictly inside")));
         assert!(refused.project.boards().next().unwrap().zones().is_empty());
+    }
+
+    /// Check priorities, both kinds of holes, thermals and the pour keepout on reopened copper.
+    #[test]
+    fn imported_pour_keepout_matches_qualified_ki_cad_fixture() {
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/zone-keepout.kicad_pcb"));
+        let imported = import(super::super::import(SCHEMATIC, "Pour keepout").unwrap(), source).unwrap();
+        let notes = imported.report.notes().collect::<Vec<_>>();
+        assert!(notes.iter().any(|(note, _)| note.contains("native refill matches") && note.contains("routed copper connectivity")), "{notes:?}");
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = reopened.boards().next().unwrap();
+        assert_eq!(view.zones().len(), 2);
+        let [keepout] = view.pour_keepouts() else { panic!("expected a preserved copper pour keepout") };
+        assert!(keepout.name.contains("Clear beside route"));
+        assert_eq!(keepout.layers.len(), 1);
+        let thermal = view.zones().iter().find(|zone| zone.options.priority == 1).unwrap();
+        assert_eq!(thermal.holes.len(), 1);
+        assert_eq!(thermal.options.connection, board::zones::Connection::Thermal);
+        assert_eq!(thermal.options.spoke_width_nm, 400_000);
+
+        let fill = board::fill::compute(view).unwrap();
+        let [high, low] = fill.zones.as_slice() else { panic!("expected two filled zones") };
+        assert_ne!(high.net, low.net);
+        assert_eq!(low.id, thermal.id);
+        assert!(!high.islands.is_empty());
+        assert!(low.islands.iter().any(|island| !island.contacts.is_empty()));
+        let covered = |point| low.islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true));
+        assert!(covered([15_000_000, 10_000_000]));
+        assert!(covered([9_450_000, 10_000_000]), "west thermal spoke");
+        assert!(!covered([9_600_000, 10_400_000]), "thermal gap between spokes");
+        for point in [[13_000_000, 9_000_000], [18_000_000, 10_000_000], [20_000_000, 5_000_000], [10_000_000, 6_000_000]] {
+            assert!(!covered(point), "{point:?} must remain outside the lower-priority zone copper");
+        }
+        assert_eq!(crate::persistence::encode_packed(reopened).unwrap(), bytes);
+
+        let extra_rule = source.replace("(tracks allowed)", "(tracks not_allowed)");
+        assert_ne!(source, extra_rule);
+        let partial = import(super::super::import(SCHEMATIC, "Partial rule area").unwrap(), &extra_rule).unwrap();
+        assert_eq!(partial.project.boards().next().unwrap().pour_keepouts().len(), 1);
+        assert!(partial.report.notes().any(|(note, _)| note.contains("Clear beside route") && note.contains("restrictions left out (tracks)")));
+        assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
     }
 
     /// Refill an imported thermal zone after reopening its board with an enclosed cutout.

@@ -185,6 +185,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
     }
     let board = Board {
         zones: copy_items(&source.zones).await,
+        pour_keepouts: copy_items(&source.pour_keepouts).await,
         ownership: source.ownership.clone(),
         pad_override_format: source.pad_override_format,
         baseline: source.baseline.clone(),
@@ -244,6 +245,7 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             closed: drawing.closed,
             filled: drawing.filled,
             stroke_nm: drawing.stroke_nm,
+            text: drawing.text.clone(),
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })

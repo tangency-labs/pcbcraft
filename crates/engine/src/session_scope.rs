@@ -84,6 +84,7 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::power::TRACK_CAPACITY
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN

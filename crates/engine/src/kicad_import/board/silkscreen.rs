@@ -4,18 +4,18 @@ use super::local;
 use crate::{
     CommandError, Project,
     board::{
-        drawing::{Drawing, validate_limits},
+        drawing::{Drawing, Text, VerticalAlign, validate_limits},
         setup::{LayerPurpose, Side},
     },
     kicad_import::Report,
 };
 use pcbcraft_geometry::substrate::{BoardPoint, split_linked_polygon};
-use pcbcraft_kicad::board::SilkPolygon;
+use pcbcraft_kicad::board::{SilkPolygon, SilkText};
 use std::sync::Arc;
 
 /// Keep simple polygons whole and import each linked fill atomically as a set of simple pieces.
-pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &mut Report) -> Result<(), CommandError> {
-    if polygons.is_empty() {
+pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], labels: &[SilkText], report: &mut Report) -> Result<(), CommandError> {
+    if polygons.is_empty() && labels.is_empty() {
         return Ok(());
     }
     let mut drawings = project.board.drawings.clone().unwrap_or_default();
@@ -34,6 +34,7 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
             closed: true,
             filled: polygon.filled,
             stroke_nm: polygon.stroke_nm,
+            text: None,
         };
         let before = drawings.items.len();
         let mut collapsed = false;
@@ -51,6 +52,7 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
                         closed: true,
                         filled: true,
                         stroke_nm: None,
+                        text: None,
                     });
                 }
                 if drawings.items[before..].iter().any(|piece| piece.validate().is_err()) {
@@ -65,6 +67,49 @@ pub(super) fn import(project: &mut Project, polygons: &[SilkPolygon], report: &m
             report.note("board silkscreen polygon left out because the board drawing limit was reached");
         } else if collapsed {
             report.note("board silkscreen polygon repaired by collapsing contour edges up to 2 nm long");
+        }
+    }
+    for label in labels {
+        let side = if label.bottom { Side::Back } else { Side::Front };
+        let layer = setup
+            .layers()
+            .iter()
+            .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+            .ok_or_else(|| CommandError::InvalidParams("KiCad silkscreen has no matching native face".into()))?;
+        use crate::schematic::TextAlign;
+        let drawing = Drawing {
+            id: crate::fresh_id()?,
+            layer: layer.id,
+            points: vec![local(label.at, false)],
+            closed: false,
+            filled: false,
+            stroke_nm: Some(label.thickness_nm),
+            text: Some(Text {
+                content: label.content.clone(),
+                height_nm: label.height_nm,
+                width_nm: label.width_nm,
+                rotation_mdeg: label.rotation_mdeg,
+                horizontal: match label.horizontal {
+                    -1 => TextAlign::Start,
+                    1 => TextAlign::End,
+                    _ => TextAlign::Middle,
+                },
+                vertical: match label.vertical {
+                    -1 => VerticalAlign::Top,
+                    1 => VerticalAlign::Bottom,
+                    _ => VerticalAlign::Middle,
+                },
+                mirrored: label.mirrored,
+            }),
+        };
+        if let Err(reason) = drawing.validate() {
+            report.note(&format!("board silkscreen text {:?} left out: {reason}", label.content));
+            continue;
+        }
+        drawings.items.push(drawing);
+        if validate_limits(&drawings.items).is_err() {
+            drawings.items.pop();
+            report.note("board silkscreen text left out because the board drawing limit was reached");
         }
     }
     drawings.validate(project).map_err(CommandError::InvalidParams)?;
