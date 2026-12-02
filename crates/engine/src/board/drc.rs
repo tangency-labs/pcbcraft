@@ -55,7 +55,7 @@ pub enum Kind {
     ViaNetUnresolved,
     /// Assigned policy could not be captured, so checking cannot establish a complete result.
     UnsupportedNetClasses,
-    /// Circular copper prevents complete checking; this finding replaces partial results.
+    /// Unsupported or invalid copper prevents complete checking.
     UnsupportedGeometry,
     /// One physical copper island joins copper with distinct intended nets, independently of
     /// the clearance rule, including when the required clearance is zero.
@@ -175,7 +175,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 }
 
 /// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
-/// objects. The pair is taken in name order, so the marker does not depend on object order.
+/// objects, or at the sweep midpoint for circular copper. Canonical name order breaks ties.
 fn clearance_marker(a: &Item, b: &Item) -> Point {
     let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
     first.contour.gap_midpoint(&second.contour)
@@ -238,7 +238,8 @@ fn capture_class_rules(
         return Some(context);
     }
     use crate::net_classes::Property::*;
-    let tracks: std::collections::BTreeSet<_> = view.tracks().iter().map(|track| track.id.to_string()).collect();
+    let tracks: std::collections::BTreeSet<_> =
+        view.tracks().iter().map(|track| track.id).chain(view.arc_tracks().iter().map(|arc| arc.id)).map(|id| id.to_string()).collect();
     let vias: std::collections::BTreeSet<_> = view.vias().iter().map(|via| via.id.to_string()).collect();
     let mut conflicts = BTreeMap::<(usize, String), Vec<String>>::new();
     for (name, &index) in &context.objects {
@@ -292,26 +293,32 @@ impl BoardView<'_> {
         self.check_design_resolved(effective)
     }
 
+    /// Report an unavailable check without publishing partial findings.
+    fn unsupported_geometry(self, effective: &super::rules::Effective, message: String) -> Report {
+        let mut found = Findings::default();
+        found.push(Violation {
+            kind: Kind::UnsupportedGeometry,
+            message,
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: self
+                .arc_tracks()
+                .iter()
+                .map(|arc| arc.id.to_string())
+                .chain(self.teardrops().iter().map(|record| record.id.to_string()))
+                .collect(),
+            nets: Vec::new(),
+        });
+        found.finish(effective.values, effective.sources.clone())
+    }
+
     /// Sync and incremental checks retain identical request provenance and object policy.
     fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
-        if let Err(message) = self.require_linear_copper() {
-            found.push(Violation {
-                kind: Kind::UnsupportedGeometry,
-                message,
-                at: Point { x_nm: 0, y_nm: 0 },
-                items: self
-                    .arc_tracks()
-                    .iter()
-                    .map(|arc| arc.id.to_string())
-                    .chain(self.teardrops().iter().map(|record| record.id.to_string()))
-                    .collect(),
-                nets: Vec::new(),
-            });
-            return found.finish(rules, effective.sources);
-        }
-        let geometry = BoardGeometry::new(self);
+        let geometry = match self.require_no_teardrops().and_then(|()| BoardGeometry::try_with_arcs(self)) {
+            Ok(geometry) => geometry,
+            Err(message) => return self.unsupported_geometry(&effective, message),
+        };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
@@ -361,14 +368,16 @@ impl BoardView<'_> {
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
     fn check_dimensions(self, rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
-        for track in self.tracks() {
-            let rules = context.map_or(rules, |context| context.limits_for(&track.id.to_string(), rules));
-            if track.width_nm < rules.min_track_width_nm {
+        let tracks = self.tracks().iter().map(|track| (track.id, track.width_nm, midpoint(track.start, track.end)));
+        let arcs = self.arc_tracks().iter().map(|arc| (arc.id, arc.width_nm, arc.start));
+        for (id, width, at) in tracks.chain(arcs) {
+            let rules = context.map_or(rules, |context| context.limits_for(&id.to_string(), rules));
+            if width < rules.min_track_width_nm {
                 found.push(Violation {
                     kind: Kind::TrackWidth,
-                    message: format!("Track is {} wide, below the {} minimum", mm(track.width_nm as f64), mm(rules.min_track_width_nm as f64)),
-                    at: midpoint(track.start, track.end),
-                    items: vec![track.id.to_string()],
+                    message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
+                    at,
+                    items: vec![id.to_string()],
                     nets: Vec::new(),
                 });
             }
@@ -500,7 +509,7 @@ impl BoardView<'_> {
                 });
             }
         }
-        let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: &[] };
+        let copper = super::track::CopperItems { lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
         self.collect_shorts(copper, members, |node| (items[node].name.clone(), items[node].at), found);
     }
 
@@ -614,7 +623,13 @@ impl BoardView<'_> {
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
-            if crosses || distance < rules.edge_clearance_nm as f64 {
+            let required = rules.edge_clearance_nm as f64;
+            let below = if item.contour.arc_geometry().is_some() {
+                distance < required - super::arc::geometry::CONTACT_TOLERANCE_NM
+            } else {
+                distance < required
+            };
+            if crosses || below {
                 found.push(Violation {
                     kind: Kind::EdgeClearance,
                     message: if crosses {
@@ -736,6 +751,12 @@ fn edge_marker(edges: &[OutlineEdge], contour: &Contour) -> Option<Point> {
     Some(contour.gap_midpoint(&Contour::capsule(edge.start, edge.end, 0.)))
 }
 
+/// Use the authored endpoints to locate off-board arc copper. Edge distances separately
+/// catch any part of the sweep crossing the outline between those anchors.
+fn outline_anchors(contour: &Contour) -> [Point; 4] {
+    contour.arc_geometry().map_or(contour.core, |arc| [arc.start_point(), arc.end_point(), arc.start_point(), arc.end_point()])
+}
+
 impl Outline {
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
@@ -759,7 +780,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        contour.core.iter().all(|point| self.on_board(*point))
+        outline_anchors(contour).into_iter().all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -782,7 +803,7 @@ impl Outline {
     /// an outline edge, so copper starting on the outline is marked where it is outside; when
     /// every off-board anchor touches an edge, it is the first one.
     pub(super) fn off_board(&self, contour: &Contour) -> Option<(Point, Vec<Uuid>)> {
-        let mut off = contour.core.iter().copied().filter(|point| !self.on_board(*point));
+        let mut off = outline_anchors(contour).into_iter().filter(|point| !self.on_board(*point));
         let point = off.next()?;
         let on_edge = |p: Point| self.edges.iter().any(|edge| courtyard::segments_meet(p, p, edge.start, edge.end));
         let marker = std::iter::once(point).chain(off).find(|p| !on_edge(*p)).unwrap_or(point);
@@ -796,7 +817,7 @@ impl Outline {
     /// off-board anchor lies outside every closed contour. Nesting depth counts distinct
     /// enclosing components so meeting outer contours do not outrank a nested cut-out.
     fn innermost_cut_out(&self, contour: &Contour) -> Option<Uuid> {
-        let point = contour.core.iter().copied().find(|point| !self.on_board(*point))?;
+        let point = outline_anchors(contour).into_iter().find(|point| !self.on_board(*point))?;
         let enclosing: Vec<(usize, &[Point], Uuid)> = self
             .polygons
             .iter()
@@ -923,7 +944,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {
             overrides = json!({});

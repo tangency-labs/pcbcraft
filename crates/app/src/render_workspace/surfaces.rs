@@ -66,7 +66,7 @@ pub(super) fn visit(
             let mut openings = drill_openings.clone();
             for footprint in &footprints {
                 for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
-                    let (core, radius) = land.contour().rounded_core();
+                    let (core, radius) = land.rounded_core();
                     openings.push(Regions::rounded_core(&core.map(board1_xy), radius)?);
                 }
             }
