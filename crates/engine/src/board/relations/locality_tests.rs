@@ -319,6 +319,8 @@ fn add_pad_columns(s: &mut Session, count: i64) {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
+            process: None,
         })
         .collect();
     d.validate().unwrap();
