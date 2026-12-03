@@ -28,6 +28,7 @@ impl ModelFiles {
         Self { folder, known: BTreeMap::new(), remaining: TOTAL_HASH_BUDGET }
     }
 
+    /// Reuse the lookup result for the same portable project-relative locator.
     pub(super) fn resolve(&mut self, source: &str) -> Option<Asset> {
         let relative = source.strip_prefix("${KIPRJMOD}/").unwrap_or(source);
         if !is_portable_path(relative) {
@@ -38,6 +39,7 @@ impl ModelFiles {
     }
 }
 
+/// Hash one supported regular file inside the board directory within the remaining byte budget.
 fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
     let ext = Path::new(relative).extension()?.to_str()?.to_ascii_lowercase();
     let media_type = match ext.as_str() {

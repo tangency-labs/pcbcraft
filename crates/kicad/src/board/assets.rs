@@ -13,6 +13,7 @@ pub struct BodyModel {
     pub visible: Option<bool>,
 }
 
+/// Read model provenance and its authored transform without resolving the path.
 pub(super) fn body_model(node: &Node<'_>) -> Result<BodyModel, &'static str> {
     let path = node
         .text(0)
@@ -49,6 +50,8 @@ pub(super) fn body_model(node: &Node<'_>) -> Result<BodyModel, &'static str> {
     Ok(BodyModel { path: path.into(), offset_nm, rotation_mdeg, scale_ppm, opacity_ppm, visible })
 }
 
+/// Return None for a missing transform and an error for a duplicate field,
+/// malformed coordinates or failed unit conversion.
 fn axes<T>(node: &Node<'_>, key: &'static str, convert: impl Fn(f64) -> Option<T>) -> Result<Option<[T; 3]>, &'static str> {
     unique(node, key)?
         .map(|field| {

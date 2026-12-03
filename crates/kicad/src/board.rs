@@ -526,7 +526,7 @@ fn read_field(item: &Node<'_>) -> Option<Field> {
     let name = item.text(0)?;
     let value = item.text(1)?;
     let annotation_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_annotation_layer(layer));
-    if matches!(name, "Reference" | "Value") && annotation_layer.is_none() {
+    if name == "Reference" && annotation_layer.is_none() {
         return None;
     }
     if name.trim().is_empty()
@@ -724,12 +724,29 @@ fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
         return None;
     }
     let (points, stroke_nm) = pad_polygon_piece(first)?;
-    if !rest.is_empty() && (stroke_nm != 0 || !matches!(optional_word(options, "clearance").ok()?, None | Some("outline"))) {
+    let clearance = optional_word(options, "clearance").ok()?;
+    if !matches!(clearance, None | Some("outline" | "convexhull")) || (!rest.is_empty() && (stroke_nm != 0 || clearance == Some("convexhull"))) {
+        return None;
+    }
+    if clearance == Some("convexhull") && !convex_pad_outline(&points) {
         return None;
     }
     let additional =
         rest.iter().map(|piece| pad_polygon_piece(piece).and_then(|(points, stroke)| (stroke == 0).then_some(points))).collect::<Option<Vec<_>>>()?;
     Some(CustomPolygon { anchor, points, stroke_nm, additional })
+}
+
+/// Convex-hull clearance can use the copper outline only when the two coincide.
+fn convex_pad_outline(points: &[Point]) -> bool {
+    let count = points.len();
+    let turns = (0..count).map(|i| {
+        let (a, b, c) = (points[i], points[(i + 1) % count], points[(i + 2) % count]);
+        let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+        let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
+        (x * v - y * u).signum()
+    });
+    let mut nonzero = turns.filter(|turn| *turn != 0);
+    nonzero.next().is_some_and(|side| nonzero.all(|turn| turn == side))
 }
 
 fn pad_polygon_piece(piece: &Node<'_>) -> Option<(Vec<Point>, i64)> {
@@ -763,7 +780,17 @@ fn pad_polygon_piece(piece: &Node<'_>) -> Option<(Vec<Point>, i64)> {
         }
         _ => return None,
     };
-    Some((points, stroke_nm))
+    let count = points.len();
+    // Remove only redundant vertices on a straight edge, preserving reversals for validation.
+    let points: Vec<_> = (0..count)
+        .filter_map(|i| {
+            let (a, b, c) = (points[(i + count - 1) % count], points[i], points[(i + 1) % count]);
+            let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+            let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
+            (!(x * v == y * u && x * u + y * v > 0)).then_some(b)
+        })
+        .collect();
+    (points.len() >= 3).then_some((points, stroke_nm))
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.

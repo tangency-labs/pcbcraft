@@ -47,6 +47,7 @@ pub(super) struct LocalOutline {
     pub open: Vec<Vec<Point>>,
 }
 
+/// Assemble the closed contours and, when allowed, retain open paths for placed profile assembly.
 pub(super) fn contours(edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<LocalOutline, CommandError> {
     if edges.is_empty() {
         return Ok(LocalOutline::default());

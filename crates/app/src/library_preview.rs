@@ -1,6 +1,9 @@
 //! Definition previews share the physical board painter without creating a project placement.
 use pcbcraft_chrome::{board, properties};
-use pcbcraft_engine::board::definition::{CopperBinding, FootprintDefinition, GraphicPurpose};
+use pcbcraft_engine::board::{
+    definition::{CopperBinding, FootprintDefinition, GraphicPurpose},
+    user_artwork::{self, Path},
+};
 
 /// Preview navigation is local presentation state and never changes a pinned definition.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +110,7 @@ impl FootprintProjection {
 }
 
 /// Fit all physical features while retaining the existing margins on pads and artwork.
-fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
+fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, paths: &[Path], zoom: f32, pan: egui::Vec2) -> FootprintProjection {
     let mut extent = definition
         .pads
         .iter()
@@ -117,6 +120,11 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom
     for artwork in &definition.artwork {
         for p in artwork.graphic.paths().iter().flatten() {
             extent = extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + artwork.graphic.stroke_nm as f32);
+        }
+    }
+    for path in paths {
+        for point in &path.points {
+            extent = extent.max(point.x_nm.abs().max(point.y_nm.abs()) as f32 + path.stroke_nm as f32 / 2.);
         }
     }
     for hole in &definition.non_plated_holes {
@@ -132,7 +140,8 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, zoom
 
 /// Draw the pinned physical geometry and return the projection for any selection overlay.
 fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
-    let projection = footprint_projection(rect, definition, zoom, pan);
+    let paths: Vec<_> = user_artwork::paths(&definition.layer_artwork, &definition.fields, None, |_| true).map(|(_, path)| path).collect();
+    let projection = footprint_projection(rect, definition, &paths, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
     let corners = |center: pcbcraft_engine::schematic::Point, width: i64, height: i64, rotation: u16| {
@@ -205,6 +214,15 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
             });
         }
     }
+    graphics.extend(paths.into_iter().map(|path| board::GraphicDrawing {
+        triangles: path.triangles,
+        color: None,
+        points: path.points.into_iter().map(at).collect(),
+        style: board::GraphicStyle::Fabrication,
+        closed: path.closed,
+        stroke_width: Some(path.stroke_nm as f32 * scale),
+        reference: false,
+    }));
     board::footprint(painter, &pads, &graphics, "", projection.origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
     for hole in &definition.non_plated_holes {
         board::non_plated_hole(painter, at(hole.center), hole.diameter_nm as f32 * scale / 2.0, false);
@@ -332,7 +350,7 @@ mod tests {
         let center = Point { x_nm: 8_000_000, y_nm: 0 };
         definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000, machining: Vec::new() });
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
-        let projection = footprint_projection(rect, &definition, 1., egui::Vec2::ZERO);
+        let projection = footprint_projection(rect, &definition, &[], 1., egui::Vec2::ZERO);
         let edge = projection.at(center).x + 2_000_000. * projection.scale;
         assert!((edge - rect.right()).abs() < 0.01);
     }

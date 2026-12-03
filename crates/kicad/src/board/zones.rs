@@ -144,10 +144,12 @@ pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout
     read_keepout_rules(node, label, false)
 }
 
+/// Read footprint-local copper restrictions for later transformation with the placement.
 pub(super) fn read_footprint_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
     read_keepout_rules(node, label, true)
 }
 
+/// Decode layer membership and restrict the result to supported all-net keepout rules.
 fn read_keepout_rules(node: &Node<'_>, label: String, footprint: bool) -> Result<PourKeepout, &'static str> {
     let rules = unique(node, "keepout")?.ok_or("missing keepout rules")?;
     let pours = optional_word(rules, "copperpour")? == Some("not_allowed");

@@ -2,7 +2,8 @@
 
 use super::{Error, Node, Point, point, required_word, unique};
 
-/// An outline primitive in board coordinates. Stroke width is presentation only.
+/// An outline centerline in the owner’s coordinates: board space for board records and
+/// footprint-local space for footprint records. Stroke width is presentation only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edge {
     Line(Point, Point),

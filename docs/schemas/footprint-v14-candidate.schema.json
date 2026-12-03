@@ -49,6 +49,10 @@
     {"required": ["outline_segments"]},
     {"required": ["rule_areas"]},
     {"required": ["layer_artwork"]},
+    {
+      "required": ["fields"],
+      "properties": {"fields": {"contains": {"required": ["layer", "visible"], "properties": {"visible": {"const": true}}}}}
+    },
     {"required": ["artwork"]},
     {"required": ["silkscreen"]},
     {"properties": {"graphics": {"minItems": 1}}}
@@ -712,7 +716,7 @@
         "path": {
           "type": "string",
           "maxLength": 512,
-          "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![\\s\\S])"
+          "pattern": "^(?!.*\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![\\s\\S])"
         }
       },
       "required": ["id", "sha256", "media_type", "storage", "path"]

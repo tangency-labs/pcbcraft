@@ -162,8 +162,11 @@ reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
 New editor exports use `pcbcraft-footprint/7` for ordinary footprints,
-`pcbcraft-footprint/8` for legacy opposite-face lands, and
-`pcbcraft-footprint/9` for per-layer copper or process openings. Use the
+`pcbcraft-footprint/8` for legacy opposite-face lands,
+`pcbcraft-footprint/9` for per-layer copper or process openings, and
+`pcbcraft-footprint/10` for convex polygon pads. Extended geometry and records
+such as concave pads, non-plated slots, and user-layer artwork use
+[`pcbcraft-footprint/14`](footprint-schema-v14.md). Use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.

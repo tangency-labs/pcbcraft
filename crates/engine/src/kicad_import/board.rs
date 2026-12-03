@@ -42,6 +42,7 @@ pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> 
 /// Import the board, resolve process clearances in pad, footprint, then board order, and
 /// recompute zone comparisons. Unsupported pad classes receive addressed omission notes.
 /// Unrepresentable apertures return the footprint, pad and process layer without publishing a partial project.
+/// Keep model locators as unresolved provenance. Use the model-resolving import entry point to supply bytes or identities.
 pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
     import_with_model_files(imported, text, settings, &mut |_| None)
 }
@@ -167,7 +168,7 @@ pub fn import_with_model_files(
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
             fields: Vec::new(),
-            process: convert_pad_process(footprint.pad_process, bottom),
+            process: convert_pad_process(footprint.pad_process, bottom, source.version),
             outline_cutouts: normalize_outline(closed),
             outline_segments: normalize_outline(open),
             graphics: Vec::new(),
@@ -222,11 +223,7 @@ pub fn import_with_model_files(
                 let machining = convert_machining(pad.machining, bottom);
                 if drill.oval {
                     if !machining.is_empty() {
-                        imported.report.note(&format!(
-                            "footprint {:?}, pad record {}: non-plated slot post-machining left out",
-                            footprint.reference,
-                            index + 1
-                        ));
+                        return Err(pad_error("post-machining on non-plated slots is unsupported"));
                     }
                     let [x, y] = drill.size_nm;
                     let local_angle = if bottom { 180_000 - angle } else { angle };
@@ -263,7 +260,8 @@ pub fn import_with_model_files(
             } else {
                 fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
             };
-            let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, clearances).map_err(|why| pad_error(&why))?;
+            let native =
+                convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, (clearances, source.version)).map_err(|why| pad_error(&why))?;
             if !native.machining.is_empty() {
                 imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
             }
@@ -654,7 +652,7 @@ fn convert_footprint_keepouts(
 }
 
 /// Keep the source-local policy so editing a footprint still changes inherited pad behavior.
-fn convert_pad_process(source: source::PadProcess, bottom: bool) -> Option<board::pad_process::Process> {
+fn convert_pad_process(source: source::PadProcess, bottom: bool, version: u32) -> Option<board::pad_process::Process> {
     use board::pad_process::{Connection, Process};
     let zone_connection = match source.connection {
         Some(0) => Some(Connection::None),
@@ -664,7 +662,7 @@ fn convert_pad_process(source: source::PadProcess, bottom: bool) -> Option<board
         _ => None,
     };
     let process = Process {
-        clearance_nm: source.clearance_nm,
+        clearance_nm: source.clearance_nm.filter(|&value| process::has_explicit_zero(version) || value != 0),
         zone_connection,
         thermal_gap_nm: source.gap_nm,
         thermal_spoke_width_nm: source.spoke_width_nm,
@@ -920,8 +918,10 @@ fn bind_user_layer(
     if layer.visibility == board::user_artwork::Visibility::Board
         && let Some(setup) = board.setup.as_mut()
     {
-        let uuid = board::user_artwork::board_layer_id(target, &layer.id);
-        if !setup.layers().iter().any(|existing| existing.id == uuid) {
+        let uuid = board::user_artwork::board_layer_id(target, &layer);
+        if !setup.layers().iter().any(|existing| {
+            existing.id == uuid || (existing.purpose == board::setup::LayerPurpose::User && existing.name.eq_ignore_ascii_case(&layer.name))
+        }) {
             *setup = setup.with_technical_layer_id(uuid, layer.name.clone(), board::setup::LayerPurpose::User, None)?;
         }
     }
@@ -952,7 +952,7 @@ fn convert_pad(
     angle: i32,
     bottom: bool,
     copper: &[String],
-    clearances: process::Clearances,
+    (clearances, version): (process::Clearances, u32),
 ) -> Result<RectPad, String> {
     if pad.altered_shape && pad.polygon.is_none() && pad.straight_corners.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
@@ -1085,7 +1085,7 @@ fn convert_pad(
         machining: convert_machining(pad.machining, bottom),
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
-        process: convert_pad_process(pad.pad_process, bottom),
+        process: convert_pad_process(pad.pad_process, bottom, version),
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -1919,6 +1919,26 @@ mod tests {
     }
 
     #[test]
+    fn zero_copper_clearance_preserves_legacy_inheritance_and_modern_override() {
+        let source = |version, footprint_clearance| {
+            format!(
+                r#"(kicad_pcb (version {version})
+          (footprint "Original:Clearance" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (clearance {footprint_clearance})
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (clearance 0))))"#
+            )
+        };
+        let convert = |version, clearance| {
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Clearance fixture").unwrap(), &source(version, clearance)).unwrap();
+            let definition = imported.project.board.definitions.values().next().unwrap();
+            (definition.process.and_then(|p| p.clearance_nm), definition.pads[0].process.and_then(|p| p.clearance_nm))
+        };
+        assert_eq!(convert(20240201, "0.6"), (Some(600_000), None));
+        assert_eq!(convert(20240201, "0"), (None, None));
+        assert_eq!(convert(20240202, "0"), (Some(0), Some(0)));
+    }
+
+    #[test]
     fn footprint_dimension_board_anchors_reopen_and_follow_placement() {
         use crate::board::user_artwork::{Artwork, Dimension, DimensionUnits};
         let source = r#"(kicad_pcb (version 20260206)
@@ -2296,6 +2316,23 @@ mod tests {
         session.apply(DELETE_FOOTPRINTS, &json!({"footprints":[footprint.id],"expected_revision":session.revision()})).unwrap();
         let snapshot = session.snapshot().unwrap();
         assert_eq!(snapshot.boards().next().unwrap().profile_drawings().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn footprint_cutout_works_with_a_stock_profile_authored_as_open_paths() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_line (start 5 5) (end 55 5) (layer "Edge.Cuts"))
+          (gr_line (start 55 5) (end 55 55) (layer "Edge.Cuts"))
+          (gr_line (start 55 55) (end 5 55) (layer "Edge.Cuts"))
+          (gr_line (start 5 55) (end 5 5) (layer "Edge.Cuts"))
+          (footprint "Original:Opening" (layer "F.Cu") (at 15 20) (attr board_only) (property "Reference" "H9")
+            (fp_rect (start -1 -1) (end 1 1) (layer "Edge.Cuts"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Closed footprint opening").unwrap(), source).unwrap();
+        let mut session = crate::Session::default();
+        session.open_snapshot(imported.project);
+        let board = session.project().unwrap().boards().next().unwrap();
+        assert_eq!(board.profile_drawings().unwrap().len(), 2);
+        assert!(board.fabrication_outputs().is_ok());
     }
 
     #[test]

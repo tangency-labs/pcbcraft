@@ -256,12 +256,20 @@ pub(super) fn show(
             (pads, graphics, bounds)
         })
         .collect();
+    let interactive = |footprint: &FootprintView<'_>| {
+        visible
+            || !footprint.non_plated_holes.is_empty()
+            || !footprint.mechanical_slots.is_empty()
+            || footprint.user_graphics.iter().any(|graphic| colors.user.contains_key(&graphic.layer))
+    };
     let hit_bounds: Vec<_> = projections.iter().map(|(_, _, bounds)| *bounds).collect();
     let selectable = |footprint: &FootprintView<'_>| filters.footprints && filters.permits_lock(footprint.locked);
     let hit = |pointer: egui::Pos2| {
-        footprints.iter().zip(&hit_bounds).rev().find_map(|(footprint, bounds)| {
-            (selectable(footprint) && footprint_interactive(visible, footprint) && bounds.contains(pointer)).then_some(footprint)
-        })
+        footprints
+            .iter()
+            .zip(&hit_bounds)
+            .rev()
+            .find_map(|(footprint, bounds)| (selectable(footprint) && interactive(footprint) && bounds.contains(pointer)).then_some(footprint))
     };
     let copper_kinds = crate::board_tracks::Kinds::from(filters);
     let lost_focus = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -327,7 +335,7 @@ pub(super) fn show(
                     .iter()
                     .zip(&hit_bounds)
                     .rev()
-                    .filter(|(footprint, bounds)| selectable(footprint) && footprint_interactive(visible, footprint) && bounds.contains(pointer))
+                    .filter(|(footprint, bounds)| selectable(footprint) && interactive(footprint) && bounds.contains(pointer))
                     .map(|(footprint, _)| footprint.id.clone()),
                 pads_at(pointer).filter(|_| filters.pads),
             )
@@ -556,9 +564,7 @@ pub(super) fn show(
                 drag_origin.and_then(hit)
             } else if moving || rotating || flipping {
                 hovered.or_else(|| {
-                    (state.selection.len() == 1)
-                        .then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && footprint_interactive(visible, f)))
-                        .flatten()
+                    (state.selection.len() == 1).then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && interactive(f))).flatten()
                 })
             } else {
                 None
@@ -1510,11 +1516,6 @@ fn slot_screen(slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, camera: &
     (slot.cap_centres().map(|end| camera.screen(end, rect)), radius)
 }
 
-/// When copper is hidden, keep through openings interactive; preserve copper-only behavior otherwise.
-fn footprint_interactive(copper_visible: bool, footprint: &FootprintView<'_>) -> bool {
-    copper_visible || !footprint.non_plated_holes.is_empty() || !footprint.mechanical_slots.is_empty()
-}
-
 /// A through opening held back until every footprint in the pass has painted its copper.
 enum Opening {
     /// Projected centre, radius and selection of a non-plated hole.
@@ -1968,7 +1969,6 @@ mod tests {
         assert!(pads.is_empty() && graphics.is_empty());
         let bounds = visible_footprint_bounds(&footprint, &pads, &graphics, &camera, rect);
         assert!(bounds.contains(camera.screen(hole.center, rect)));
-        assert!(footprint_interactive(false, &footprint));
         let all = all_visible(view, &state, crate::selection_filters::Filters::default(), &appearance);
         assert!(all.footprints.contains(&footprint.id));
         let (pads, graphics) = drawing(&footprint, &camera, rect, true, &FootprintColors::new(&appearance, view, None, &Default::default()));
@@ -1976,7 +1976,6 @@ mod tests {
         footprint.non_plated_holes.clear();
         let without = visible_footprint_bounds(&footprint, &pads, &graphics, &camera, rect);
         assert!(with_hole.top() < without.top());
-        assert!(!footprint_interactive(false, &footprint));
     }
 
     /// The real board and rotated group-preview painters put the first drill over the second pad.

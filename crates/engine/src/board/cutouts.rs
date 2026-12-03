@@ -96,23 +96,28 @@ impl BoardView<'_> {
     /// Resolve the authored profile and footprint-owned paths without consuming either owner.
     pub(super) fn resolve_profile(self, outline: &mut Vec<Drawing>, owned: &[Drawing]) -> Result<(), String> {
         let (cutouts, segments): (Vec<_>, Vec<_>) = owned.iter().cloned().partition(|drawing| drawing.closed);
-        if let Some(first) = segments.first() {
+        if let Some(first) = segments.first().or_else(|| cutouts.first().filter(|_| outline.iter().any(|drawing| !drawing.closed))) {
             let paths: Vec<_> = outline.iter().chain(&segments).map(|drawing| path(&drawing.points, drawing.closed)).collect();
-            let contours = substrate::outline_contours(&paths)
-                .map_err(|error| format!("Footprint outline segments do not form a valid Board Outline: {error}"))?;
-            *outline = contours
-                .into_iter()
-                .enumerate()
-                .map(|(index, points)| Drawing {
-                    id: compatibility_id(self.target.board, format!("pcbcraft:joined-outline:1:{index}").as_bytes()),
-                    layer: first.layer,
-                    points: points.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect(),
-                    closed: true,
-                    filled: false,
-                    stroke_nm: None,
-                    text: None,
-                })
-                .collect();
+            let contours = match substrate::outline_contours(&paths) {
+                Ok(contours) => Some(contours),
+                Err(_) if segments.is_empty() && outline.iter().any(|drawing| drawing.closed) => None,
+                Err(error) => return Err(format!("Footprint outline paths do not form a valid Board Outline: {error}")),
+            };
+            if let Some(contours) = contours {
+                *outline = contours
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, points)| Drawing {
+                        id: compatibility_id(self.target.board, format!("pcbcraft:joined-outline:1:{index}").as_bytes()),
+                        layer: first.layer,
+                        points: points.into_iter().map(|BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect(),
+                        closed: true,
+                        filled: false,
+                        stroke_nm: None,
+                        text: None,
+                    })
+                    .collect();
+            }
         }
         Self::check_footprint_cutouts(outline, &cutouts)?;
         outline.extend(cutouts);

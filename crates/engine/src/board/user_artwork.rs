@@ -176,6 +176,37 @@ pub struct Path {
     pub triangles: Vec<[u32; 3]>,
 }
 
+impl Artwork {
+    pub(crate) fn translate(&mut self, transform: crate::library_graphics::Transform) -> Result<(), String> {
+        let move_at = |at: &mut Point| -> Result<(), String> {
+            *at = transform.point(*at)?;
+            Ok(())
+        };
+        match self {
+            Self::Shape { shape, .. } => *shape = shape.transformed(transform)?,
+            Self::Text { text, .. } => move_at(&mut text.at)?,
+            Self::Dimension(note) => {
+                if let Some(at) = &mut note.label_at {
+                    move_at(at)?;
+                }
+                match &mut note.dimension {
+                    Dimension::Aligned { from, to, .. } | Dimension::Orthogonal { from, to, .. } | Dimension::Leader { from, to, .. } => {
+                        move_at(from)?;
+                        move_at(to)?;
+                    }
+                    Dimension::Radial { center, end, leader_end } => {
+                        move_at(center)?;
+                        move_at(end)?;
+                        move_at(leader_end)?;
+                    }
+                    Dimension::Center { at, .. } => move_at(at)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Text {
     /// Adapt the footprint's local text to the same solid lettering used by board drawings.
     fn drawing(&self, component: Option<(&str, &str)>, fields: &[Field]) -> drawing::Drawing {
@@ -374,14 +405,14 @@ pub(super) fn validate(layers: &[Layer], artwork: &[Artwork], fields: &[Field]) 
     Ok(())
 }
 
-/// An imported layer uses a stable identity independent of its editable board name.
-pub(crate) fn board_layer_id(board: Uuid, id: &str) -> Uuid {
-    drawing::compatibility_id(board, format!("pcbcraft:footprint-user-layer:1\0{id}").as_bytes())
+/// Distinguish imports that use the same slot for different board layers.
+pub(crate) fn board_layer_id(board: Uuid, layer: &Layer) -> Uuid {
+    drawing::compatibility_id(board, format!("pcbcraft:footprint-user-layer:2\0{}\0{}", layer.id, layer.name.to_ascii_lowercase()).as_bytes())
 }
 
 /// Resolve a board-visible layer against its imported identity or a compatible authored name.
 pub(super) fn bound_layer(project: &Project, layer: &Layer) -> Option<Uuid> {
-    let id = board_layer_id(project.board_target()?.board, &layer.id);
+    let id = board_layer_id(project.board_target()?.board, layer);
     let layers = project.board.setup.as_ref()?.layers();
     layers
         .iter()

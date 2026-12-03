@@ -4,6 +4,8 @@ use pcbcraft_geometry::planar::{Edge, Regions};
 
 use super::{PadShape, Point, source};
 
+/// Return one native contour for the union. Disjoint pieces, holes and boundaries
+/// that cannot be retained at whole-nanometre precision are rejected.
 pub(super) fn straight_outline(custom: &source::CustomPolygon, size_nm: [i64; 2]) -> Result<Vec<Point>, String> {
     let simple = |source: &[pcbcraft_kicad::Point]| {
         let points: Vec<_> = source.iter().map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm }).collect();

@@ -147,6 +147,6 @@ pub fn is_portable_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..") && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            !part.is_empty() && !part.ends_with('.') && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         })
 }

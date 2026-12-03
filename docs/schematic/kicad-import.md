@@ -72,13 +72,17 @@ footprint, pad and process layer in the error.
 
 The clearance rules were checked against KiCad 10.0.8 Gerber exports from
 hand-written boards, including the two file versions at the zero-override
-boundary. The importer uses independently implemented geometry.
+boundary. DRC on a pair of pads also confirmed that a zero copper clearance
+inherits through board version 20240201 and overrides from 20240202. The
+importer uses independently implemented geometry.
 
-A custom SMD pad with one filled, strictly convex polygon can be imported when
-its circular or rectangular anchor lies entirely inside the stroked polygon.
-The converter keeps the pad number, outline, stroke, orientation and source
-layer membership. Mask and paste use the resolved process clearances. Other
-custom primitive combinations still stop import with a pad reference.
+A custom SMD pad can use a filled straight-edged polygon or a union of filled,
+unstroked straight polygons and rectangles. The result must have a single simple
+outline that covers the anchor. A single convex polygon may have a stroke.
+The converter preserves pad numbering, orientation and layer membership. Mask and
+paste use the resolved process clearances where the native opening can represent
+them. Unsupported geometry such as curved primitives, disconnected unions, or
+a convex-hull clearance on concave copper stops import with a pad reference.
 
 Board-only logos can carry supported stroke artwork. A footprint with no
 supported pads, holes, artwork or outline paths reports an error with its
@@ -139,7 +143,7 @@ endpoints and keeps nested cutouts as separate contours. It reports when it
 joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
 other open, branched, touching, or crossing boundaries. Native outline drawings
 use straight segments, so curved edges become chords with a 10 µm tolerance
-before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
+before endpoint repair. Unsupported footprint-local Edge.Cuts records stop import
 with the source footprint reference.
 
 The stackup preserves the source copper layer order, declared finished thickness,

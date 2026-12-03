@@ -138,9 +138,17 @@ pub(super) fn visit(
                 }
                 let mut copper = land.contour().planar_region(board1_xy, 0)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
-                if let Some(slot) = pad.plated_slot {
-                    let opening = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
-                    copper = copper.boolean(&opening, Operation::Difference)?;
+                if let Some(bounds) = copper.bounds_nm() {
+                    for slot in pad.plated_slot.iter().chain(&footprint.mechanical_slots) {
+                        let ends = slot.cap_centres().map(board1_xy);
+                        let radius = slot.width_nm() as f64 * 0.5;
+                        if (0..2).all(|axis| {
+                            ends[0][axis].min(ends[1][axis]) as f64 - radius <= bounds[axis + 2]
+                                && ends[0][axis].max(ends[1][axis]) as f64 + radius >= bounds[axis]
+                        }) {
+                            copper = copper.boolean(&Regions::rounded_core(&ends, radius)?, Operation::Difference)?;
+                        }
+                    }
                 }
                 if recesses.is_empty() {
                     let mesh = copper.display_mesh(CHORD_NM)?;

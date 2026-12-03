@@ -426,6 +426,10 @@ pub enum Action {
         objects: Vec<u64>,
         transform: crate::library_graphics::Transform,
     },
+    /// Rebase the drawing and its footprint-local geometry at the given anchor.
+    SetOrigin {
+        at: Point,
+    },
     Duplicate {
         objects: Vec<u64>,
         offset: Point,
@@ -1318,6 +1322,7 @@ impl Session {
                             next.objects.insert(id, primitive.transformed(transform)?);
                         }
                     }
+                    Action::SetOrigin { at } => next.set_origin(at)?,
                     Action::Duplicate { objects, offset } => {
                         let originals = operations::selected(&next, &objects)?;
                         operations::paste(&mut next, &originals, offset, &mut cursor)?;
@@ -1542,6 +1547,54 @@ enum Planned {
 }
 
 /// Stable snake-case operation name matching the serialized [`Action`] tag.
+impl Item {
+    fn set_origin(&mut self, at: Point) -> Result<(), String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        if at == zero {
+            return Ok(());
+        }
+        let offset =
+            Point { x_nm: at.x_nm.checked_neg().ok_or("X coordinate overflow.")?, y_nm: at.y_nm.checked_neg().ok_or("Y coordinate overflow.")? };
+        let transform = crate::library_graphics::Transform { pivot: zero, offset, quarter_turns: 0, mirror_x: false, mirror_y: false };
+        for primitive in self.objects.values_mut() {
+            *primitive = primitive.transformed(transform)?;
+        }
+        if self.kind != Kind::Footprint {
+            return Ok(());
+        }
+        if self.reference_font.is_some() {
+            self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
+        }
+        for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
+            *at = transform.point(*at)?;
+        }
+        for area in &mut self.rule_areas {
+            for at in area.boundary.iter_mut().chain(area.holes.iter_mut().flatten()) {
+                *at = transform.point(*at)?;
+            }
+        }
+        for slot in &mut self.mechanical_slots {
+            slot.center = transform.point(slot.center)?;
+        }
+        for item in &mut self.layer_artwork {
+            item.translate(transform)?;
+        }
+        for at in self.fields.iter_mut().filter_map(|field| field.at.as_mut()) {
+            *at = transform.point(*at)?;
+        }
+        for image in &mut self.reference_images {
+            image.center = transform.point(image.center)?;
+        }
+        for model in &mut self.imported_body_models {
+            use crate::library::parts::PointNm;
+            let current = model.offset.unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
+            let moved = transform.point(Point { x_nm: current.x_nm, y_nm: current.y_nm })?;
+            model.offset = Some(PointNm { x_nm: moved.x_nm, y_nm: moved.y_nm, ..current });
+        }
+        Ok(())
+    }
+}
+
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -1553,6 +1606,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",
         Action::Transform { .. } => "transform",
+        Action::SetOrigin { .. } => "set_origin",
         Action::Duplicate { .. } => "duplicate",
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
@@ -1659,6 +1713,54 @@ fn bounded_text(mut text: String, limit: usize) -> String {
 mod tests {
     use super::*;
     /// Rotate and reflect offset vectors without translating them or tying their angle to the base land.
+    #[test]
+    fn set_origin_rebases_primitives_and_footprint_owned_geometry_together() {
+        use crate::board::{
+            slot::MechanicalSlot,
+            user_artwork::{Artwork, Dimension, DimensionNote, LayerRef, LocalSide, TechnicalPurpose},
+        };
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.outline_segments.push(vec![point(2_000_000, 4_000_000), point(5_000_000, 4_000_000)]);
+        item.mechanical_slots.push(MechanicalSlot {
+            center: point(5_000_000, 6_000_000),
+            width_nm: 500_000,
+            length_nm: 1_500_000,
+            rotation_mdeg: 45_000,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+        item.layer_artwork.push(Artwork::Dimension(Box::new(DimensionNote {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+            dimension: Dimension::Aligned { from: point(2_000_000, 4_000_000), to: point(5_000_000, 4_000_000), offset_nm: 1_000_000 },
+            style: None,
+            units: None,
+            precision: None,
+            prefix: None,
+            suffix: None,
+            override_text: None,
+            label_at: Some(point(4_000_000, 3_000_000)),
+        })));
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        let (id, primitive) = before.objects.iter().next().unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let after = session.snapshot();
+        let anchor = primitive.anchor();
+        assert_eq!(after.objects[id].anchor(), point(anchor.x_nm - 2_000_000, anchor.y_nm - 4_000_000));
+        assert_eq!(after.outline_segments[0], vec![point(0, 0), point(3_000_000, 0)]);
+        assert_eq!(after.mechanical_slots[0].center, point(3_000_000, 2_000_000));
+        let Artwork::Dimension(note) = &after.layer_artwork[0] else { panic!("missing dimension") };
+        assert_eq!(note.dimension, Dimension::Aligned { from: point(0, 0), to: point(3_000_000, 0), offset_nm: 1_000_000 });
+        assert_eq!(note.label_at, Some(point(2_000_000, -1_000_000)));
+        session.execute(session.revision(), Action::Undo).unwrap();
+        let restored = session.snapshot();
+        assert_eq!(restored.outline_segments, before.outline_segments);
+        assert_eq!(restored.mechanical_slots, before.mechanical_slots);
+        assert_eq!(restored.layer_artwork, before.layer_artwork);
+    }
+
     #[test]
     fn pad_stack_features_follow_authoring_transform() {
         use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};

@@ -319,7 +319,8 @@ fn zone_fill(
         if connection == Connection::Solid {
             continue;
         }
-        let gap = thermal_gap.max(if connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
+        let isolation_gap = if connection == Connection::None { rules.clearance_nm.max(pad.object.local_clearance_nm) } else { 0 };
+        let gap = thermal_gap.max(isolation_gap) + CLEARANCE_RESERVE_NM;
         let b = pad.object.contour.bounds();
         let angle_mdeg = pad.process.thermal_spoke_angle_mdeg.unwrap_or_default();
         let extra = if angle_mdeg == 0 { 0 } else { spoke_width };

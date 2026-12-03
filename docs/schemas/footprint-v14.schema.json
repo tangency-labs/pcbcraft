@@ -380,7 +380,7 @@
         "path": {
           "type": "string",
           "maxLength": 512,
-          "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![\\s\\S])"
+          "pattern": "^(?!.*\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![\\s\\S])"
         }
       },
       "required": [
@@ -1263,6 +1263,11 @@
         }
       },
       "allOf": [
+        {"not": {"required": ["drill_nm", "plated_slot"]}},
+        {
+          "if": {"anyOf": [{"required": ["drill_nm"]}, {"required": ["plated_slot"]}]},
+          "then": {"properties": {"copper": {"const": "all_copper"}}}
+        },
         {"if": {"required": ["machining"]}, "then": {"required": ["drill_nm"]}},
         {
           "if": {

@@ -168,11 +168,15 @@ pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
 
 /// Check that every added cutout is a distinct void and leaves the existing exteriors intact.
 pub fn validate_outline_cutouts(outline: &[OutlinePath], cutouts: &[OutlinePath]) -> Result<()> {
+    if cutouts.is_empty() {
+        return outline_regions(closed_loops(outline)?).map(|_| ());
+    }
+    let contours = closed_loops(cutouts)?;
     let original = outline_regions(closed_loops(outline)?)?;
     let combined: Vec<_> = outline.iter().chain(cutouts).cloned().collect();
     let resolved = outline_regions(closed_loops(&combined)?)?;
     if !original.iter().map(|region| &region.outer).eq(resolved.iter().map(|region| &region.outer))
-        || cutouts.iter().any(|cutout| !resolved.iter().any(|region| region.holes.contains(&cutout.points)))
+        || contours.iter().any(|cutout| !resolved.iter().any(|region| region.holes.contains(cutout)))
     {
         return Err(invalid("footprint cutouts must be enclosed by board material and clear of other contours"));
     }

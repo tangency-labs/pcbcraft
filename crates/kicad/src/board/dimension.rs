@@ -66,9 +66,11 @@ pub(super) fn read(node: &Node<'_>) -> Option<Dimension> {
     let precision = number("precision");
     let source_text = read_word("override_value").map(str::to_owned);
     let suffix_format = number("units_format").unwrap_or(1);
-    let simplify_label = suffix_format != 1 || read_word("suppress_zeros") == Some("yes") || precision.is_some_and(|value| value > 6);
-    // Keep the authored text when the source's formatting policy has no direct native equivalent.
-    let override_text = if simplify_label { text.as_ref().map(|text| text.content.clone()).or(source_text) } else { source_text };
+    let simplify_label = suffix_format != 1 || read_word("suppress_zeroes") == Some("yes") || precision.is_some_and(|value| value >= 6);
+    // Source display text already includes the prefix, suffix and units.
+    let authored_label = text.as_ref().filter(|text| !text.content.is_empty()).filter(|_| simplify_label || source_text.is_some());
+    let uses_authored_label = authored_label.is_some();
+    let override_text = authored_label.map(|text| text.content.clone()).or(source_text);
     let simplified_style = simplify_label
         || text.as_ref().is_some_and(|text| text.thickness_nm != stroke_nm)
         || style.args().iter().any(|entry| match entry.head() {
@@ -83,9 +85,9 @@ pub(super) fn read(node: &Node<'_>) -> Option<Dimension> {
         stroke_nm,
         text,
         units,
-        precision: precision.filter(|value| *value <= 6),
-        prefix: (!simplify_label).then(|| read_word("prefix").map(str::to_owned)).flatten(),
-        suffix: (!simplify_label).then(|| read_word("suffix").map(str::to_owned)).flatten(),
+        precision: precision.filter(|value| *value < 6),
+        prefix: (!uses_authored_label).then(|| read_word("prefix").map(str::to_owned)).flatten(),
+        suffix: (!uses_authored_label).then(|| read_word("suffix").map(str::to_owned)).flatten(),
         override_text,
         simplified_style,
     })

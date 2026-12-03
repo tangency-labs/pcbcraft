@@ -2,12 +2,14 @@
 
 use super::{Node, nm, optional_word, unique};
 
+/// A face recess specified independently of the through opening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cut {
     Counterbore { diameter_nm: i64, depth_nm: i64 },
     Countersink { diameter_nm: i64, angle_mdeg: u32 },
 }
 
+/// Optional cuts on the physical front and back faces of a KiCad hole.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PostMachining {
     pub front: Option<Cut>,
@@ -15,6 +17,7 @@ pub struct PostMachining {
 }
 
 impl PostMachining {
+    /// Read at most one record per physical face. A written `none` leaves that face unmachined.
     pub(super) fn read(node: &Node<'_>) -> Result<Self, &'static str> {
         Ok(Self {
             front: unique(node, "front_post_machining")?.map(cut).transpose()?.flatten(),
@@ -23,6 +26,7 @@ impl PostMachining {
     }
 }
 
+/// Decode a bounded recess or report the unsupported mode or invalid dimension.
 fn cut(node: &Node<'_>) -> Result<Option<Cut>, &'static str> {
     let dimension = |key| {
         let source: f64 = optional_word(node, key)?.ok_or(key)?.parse().map_err(|_| key)?;

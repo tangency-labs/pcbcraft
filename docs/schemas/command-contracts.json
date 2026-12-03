@@ -15902,6 +15902,7 @@
                   "edit_pins",
                   "delete",
                   "transform",
+                  "set_origin",
                   "duplicate",
                   "paste",
                   "array",
