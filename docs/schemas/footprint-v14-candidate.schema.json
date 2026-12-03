@@ -42,6 +42,7 @@
     "reference_images": ["assets"]
   },
   "anyOf": [
+    {"required": ["reference_images"]},
     {"properties": {"pads": {"minItems": 1}}},
     {"required": ["non_plated_holes"]},
     {"required": ["mechanical_slots"]},
@@ -82,6 +83,7 @@
           "properties": {"kind": {"const": "copper"}, "layer": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"}},
           "required": ["kind", "layer"]
         },
+        {"$ref": "urn:pcbcraft:schema:footprint:14#/$defs/outer_copper_layer"},
         {
           "type": "object",
           "additionalProperties": false,
@@ -271,7 +273,7 @@
           "required": ["kind", "layer", "shape"],
           "allOf": [
             {
-              "if": {"properties": {"layer": {"properties": {"kind": {"const": "copper"}}}}},
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
               "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
               "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
             }
@@ -290,7 +292,7 @@
           "required": ["kind", "layer", "text"],
           "allOf": [
             {
-              "if": {"properties": {"layer": {"properties": {"kind": {"const": "copper"}}}}},
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
               "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
               "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
             }
@@ -766,6 +768,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "source_layer": {"type": "string", "minLength": 1, "maxLength": 64},
         "asset": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
         "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
         "width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},

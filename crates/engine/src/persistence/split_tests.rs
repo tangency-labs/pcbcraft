@@ -419,7 +419,7 @@ fn rejects_bad_manifests_and_extra_archive_entries() {
     edit(&mut unsupported, "manifest.json", |value| {
         value["assets"] = json!([{"path":format!("assets/{}", "0".repeat(64)), "size_bytes":0, "sha256":"0".repeat(64)}]);
     });
-    assert!(decode_packed(&zip_files(&unsupported, "", false)).err().unwrap().contains("bundled assets are not yet supported"));
+    assert!(decode_packed(&zip_files(&unsupported, "", false)).err().unwrap().contains("missing manifest part"));
     for path in ["notes.txt", "__MACOSX", "../evil", "/evil", "C:/evil", "library/symbols/starter/unused.r1.json", "second/project.json"] {
         let mut bad = documents(&session());
         bad.insert(path.to_owned(), b"{}".to_vec());
@@ -435,6 +435,47 @@ fn rejects_bad_manifests_and_extra_archive_entries() {
     let mut asset = documents(&session());
     asset.insert(format!("assets/{}", "0".repeat(64)), Vec::new());
     assert!(decode_packed(&zip_files(&asset, "", false)).is_err());
+}
+
+#[test]
+fn binary_project_assets_round_trip_in_their_own_manifest_list() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = b"unique anchored asset bytes";
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let path = format!("assets/{hash}");
+    let mut input = documents(&session());
+    input.insert(path.clone(), bytes.to_vec());
+    let project = decode_documents(&input).unwrap();
+    assert_eq!(project.asset_payload(&path), Some(bytes.as_slice()));
+    assert_eq!(encode_documents(project.clone()).unwrap()[&path], bytes);
+    let packed = encode_packed(project).unwrap();
+    let reopened = decode_packed(&packed).unwrap();
+    assert_eq!(reopened.project.asset_payload(&path), Some(bytes.as_slice()));
+    assert_eq!(reopened.documents[&path], bytes);
+    assert_eq!(encode_packed(reopened.project).unwrap(), packed);
+
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    let mut entries = Documents::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        entries.insert(file.name().unwrap().into_owned(), content);
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert_eq!(manifest["assets"], json!([{"path":path,"size_bytes":bytes.len(),"sha256":hash}]));
+    assert!(manifest["parts"].as_array().unwrap().iter().all(|record| record["path"] != path));
+    entries.get_mut(&path).unwrap()[0] ^= 1;
+    assert!(decode_packed(&zip_files(&entries, "", false)).err().unwrap().contains("digest mismatch"));
+    assert!(
+        decode_documents(&{
+            input.get_mut(&path).unwrap()[0] ^= 1;
+            input
+        })
+        .unwrap_err()
+        .contains("SHA-256 path")
+    );
 }
 
 /// ZIP links and payloads over per-part limits are refused before document adoption.
@@ -1360,6 +1401,8 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         process: None,
         outline_cutouts: Vec::new(),
         outline_segments: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
         rule_areas: Vec::new(),
         assets: Vec::new(),
         imported_body_models: Vec::new(),
@@ -1440,6 +1483,8 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         process: None,
         outline_cutouts: Vec::new(),
         outline_segments: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
         rule_areas: Vec::new(),
         assets: Vec::new(),
         imported_body_models: Vec::new(),

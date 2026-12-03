@@ -23,6 +23,10 @@ impl Bounds {
             return Self::from_arc(arc);
         }
         let xy = contour.bounds();
+        if contour.resolved_regions().is_some() {
+            let [left, top, right, bottom] = xy;
+            return Self { min: [left, top, left + top, left - bottom], max: [right, bottom, right + bottom, right - top] };
+        }
         let vertices = contour.vertices();
         let (first, rest) = (&vertices[0], &vertices[1..]);
         let plus = first.x_nm + first.y_nm;

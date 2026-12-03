@@ -187,6 +187,8 @@
         "$ref": "#/$defs/reference_image"
       }
     },
+    "net_ties": {"$ref": "#/$defs/pad_groups"},
+    "jumper_groups": {"$ref": "#/$defs/pad_groups"},
     "rule_areas": {
       "type": "array",
       "minItems": 1,
@@ -212,6 +214,7 @@
     "reference_images": ["assets"]
   },
   "anyOf": [
+    {"required": ["reference_images"]},
     {
       "properties": {
         "pads": {
@@ -279,6 +282,26 @@
     }
   ],
   "$defs": {
+    "pad_groups": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "pads"],
+        "properties": {
+          "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+          "pads": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 128,
+            "uniqueItems": true,
+            "items": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"}
+          }
+        }
+      }
+    },
     "machining_operations": {
       "type": "array",
       "minItems": 1,
@@ -507,6 +530,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "source_layer": {"type": "string", "minLength": 1, "maxLength": 64},
         "asset": {
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"
         },
@@ -587,6 +611,7 @@
               "enum": [
                 "mask",
                 "paste",
+                "adhesive",
                 "fabrication"
               ]
             },
@@ -602,8 +627,40 @@
             "purpose",
             "side"
           ]
-        }
+        },
+        {"$ref": "#/$defs/outer_copper_layer"}
       ]
+    },
+    "outer_copper_layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "side", "owner"],
+      "properties": {
+        "kind": {"const": "copper"},
+        "side": {"enum": ["mounting", "opposite"]},
+        "owner": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "number"],
+              "properties": {
+                "kind": {"const": "pad"},
+                "number": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"}
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": {"const": "net_tie"},
+                "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"}
+              }
+            }
+          ]
+        }
+      }
     },
     "user_layer": {
       "type": "object",
@@ -1187,9 +1244,444 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 100000000
+        },
+        "mask_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "paste_margin_nm": {
+          "type": "integer",
+          "minimum": -100000000,
+          "maximum": 100000000
+        },
+        "paste_ratio_ppm": {
+          "type": "integer",
+          "minimum": -1000000,
+          "maximum": 1000000
         }
       },
       "minProperties": 1
+    },
+    "pad_shape": {
+      "anyOf": [
+        {
+          "enum": [
+            "rectangle",
+            "rounded_rectangle",
+            "circle",
+            "oval"
+          ]
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon_shape"
+        },
+        {
+          "$ref": "#/$defs/compound_shape"
+        },
+        {
+          "$ref": "#/$defs/modified_shape"
+        }
+      ]
+    },
+    "modified_shape": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "chamfered_rectangle": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "rounding_ppm": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000
+                },
+                "chamfer_ppm": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000
+                },
+                "chamfered": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "boolean"
+                  }
+                },
+                "offset_nm": {
+                  "type": "integer",
+                  "minimum": -100000000,
+                  "maximum": 100000000
+                }
+              },
+              "required": [
+                "rounding_ppm",
+                "chamfer_ppm",
+                "chamfered"
+              ]
+            }
+          },
+          "required": [
+            "chamfered_rectangle"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "trapezoid": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "delta_nm": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "type": "integer",
+                    "minimum": -100000000,
+                    "maximum": 100000000
+                  }
+                },
+                "offset_nm": {
+                  "type": "integer",
+                  "minimum": -100000000,
+                  "maximum": 100000000
+                }
+              },
+              "required": [
+                "delta_nm"
+              ]
+            }
+          },
+          "required": [
+            "trapezoid"
+          ]
+        }
+      ]
+    },
+    "compound_shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compound": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "anchor": {
+                  "enum": [
+                    "circle",
+                    "rectangle"
+                  ]
+                },
+                "primitives": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "line"
+                          },
+                          "stroke_nm": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100000000
+                          },
+                          "start": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          },
+                          "end": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "stroke_nm",
+                          "start",
+                          "end"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "arc"
+                          },
+                          "stroke_nm": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100000000
+                          },
+                          "start": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          },
+                          "mid": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          },
+                          "end": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "stroke_nm",
+                          "start",
+                          "mid",
+                          "end"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "circle"
+                          },
+                          "stroke_nm": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100000000
+                          },
+                          "center": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          },
+                          "end": {
+                            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                          },
+                          "filled": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "stroke_nm",
+                          "center",
+                          "end",
+                          "filled"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "polygon"
+                          },
+                          "stroke_nm": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 100000000
+                          },
+                          "points": {
+                            "type": "array",
+                            "minItems": 3,
+                            "maxItems": 64,
+                            "items": {
+                              "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+                            }
+                          },
+                          "filled": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "stroke_nm",
+                          "points",
+                          "filled"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "anchor",
+                "primitives"
+              ]
+            },
+            "offset_nm": {
+              "type": "integer",
+              "minimum": -100000000,
+              "maximum": 100000000
+            },
+            "paste_anchor_height_nm": {
+              "description": "Final height of the centered rectangular anchor joined after erosion, for a compound paste opening.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            }
+          },
+          "required": [
+            "geometry"
+          ]
+        }
+      },
+      "required": [
+        "compound"
+      ]
+    },
+    "land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape"
+      ],
+      "properties": {
+        "width_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "height_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "rotation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 359
+        },
+        "shape": {
+          "$ref": "#/$defs/pad_shape"
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "corner_radius_nm"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "offset_land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "geometry",
+        "offset"
+      ],
+      "properties": {
+        "geometry": {
+          "$ref": "#/$defs/land"
+        },
+        "offset": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        }
+      }
+    },
+    "pad_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "copper": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "layer",
+              "feature"
+            ],
+            "properties": {
+              "layer": {
+                "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"
+              },
+              "feature": {
+                "$ref": "#/$defs/feature"
+              }
+            }
+          }
+        },
+        "mounting_mask": {
+          "$ref": "#/$defs/feature"
+        },
+        "mounting_paste": {
+          "$ref": "#/$defs/feature"
+        },
+        "opposite_mask": {
+          "$ref": "#/$defs/feature"
+        },
+        "opposite_paste": {
+          "$ref": "#/$defs/feature"
+        }
+      },
+      "minProperties": 1
+    },
+    "feature": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "omitted"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "land"
+          ],
+          "properties": {
+            "kind": {
+              "const": "shape"
+            },
+            "land": {
+              "$ref": "#/$defs/offset_land"
+            }
+          }
+        }
+      ]
     },
     "pad": {
       "type": "object",
@@ -1220,19 +1712,7 @@
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
         },
         "shape": {
-          "anyOf": [
-            {
-              "enum": [
-                "rectangle",
-                "rounded_rectangle",
-                "circle",
-                "oval"
-              ]
-            },
-            {
-              "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon_shape"
-            }
-          ]
+          "$ref": "#/$defs/pad_shape"
         },
         "copper": {
           "enum": [
@@ -1249,14 +1729,14 @@
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
         },
         "pad_stack": {
-          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/pad_stack"
+          "$ref": "#/$defs/pad_stack"
         },
         "machining": {"$ref": "#/$defs/machining_operations"},
         "plated_slot": {
           "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
         },
         "opposite_copper": {
-          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/land"
+          "$ref": "#/$defs/land"
         },
         "process": {
           "$ref": "#/$defs/process"

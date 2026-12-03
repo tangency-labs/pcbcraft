@@ -715,7 +715,7 @@ fn route_target(
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
         let land = pad.copper_land_on(layer?)?;
-        let corners = land.corners.map(|corner| camera.screen(corner, rect));
+        let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
         let center = if pad.through_hole { pad.center } else { land.center };
         let distance = camera.screen(center, rect).distance(pointer);

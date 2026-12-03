@@ -105,9 +105,41 @@ The copied configuration passes `--wait 630`, so the client outlasts that wait. 
 has not started applying its result when the wait ends, the reply is `cancelled` with the wait
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the
 wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
-changed: inspect the project before retrying. Any other request that runs out of time closes without a reply, which the
-client reports as `no_reply`, because it may already have run. If you start the server by
-hand with a shorter `--wait`, a long design check can end in `no_reply` before the editor answers.
+changed: inspect the project before retrying. Any other request that runs out of time closes
+without a reply, which the client reports as `no_reply`, because it may already have run. When you start the bridge
+yourself, with `--connect` or `--connection-file`, pass `--wait 630` too: with a shorter wait,
+a long design check can end in `no_reply` before the editor answers.
+
+### Start a local connection from the command line
+
+For a script that needs the desktop editor, reserve a new connection file path
+in a private local directory. With `MCP_CONNECTION` set to that path, launch the
+editor.
+
+```sh
+pcbcraft --live-mcp-connection-file "$MCP_CONNECTION" path/to/project.pc
+```
+
+Once the file appears, start the CLI bridge in a separate process with its
+standard input and output connected to your MCP client.
+
+```sh
+pcbcraft-cli mcp --connection-file "$MCP_CONNECTION"
+```
+
+The editor waits for the requested project to open before publishing the file.
+Omit the project path to connect to the Home window.
+If opening the project or creating the private file fails, the connection stays
+off. PCBcraft never replaces an existing connection file.
+
+The file contains the ephemeral loopback port and a credential that allows local
+clients to inspect and edit the project and control editor windows. The flag
+applies only to the current launch. **Help (?) → Connect AI assistants… →
+Disable connection** revokes the credential and removes the file. Closing the
+editor normally does the same. If a crash leaves a stale file, remove it before
+reusing the path.
+
+### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
@@ -286,9 +318,10 @@ Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
-`ui.window`, `ui.resize` and queued pointer, keyboard, text and wheel input
-through `execute`. See [UI automation](automation/ui-automation.md) for named targets,
-window-local coordinates, window sizes, completion tickets and cancellation.
+`ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
+wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
+of its views as MCP image content. See [UI automation](automation/ui-automation.md) for named targets,
+window-local coordinates, window sizes, screenshots, completion tickets and cancellation.
 These calls interact with ordinary controls, including dialogs, and may author
 edits or reach file controls. Headless sessions cannot run them.
 

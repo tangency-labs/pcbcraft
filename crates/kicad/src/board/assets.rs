@@ -1,6 +1,6 @@
 //! Read footprint reference metadata without resolving the referenced files.
 
-use super::{Node, nm, optional_word, unique};
+use super::{Node, Point, nm, optional_word, pose, unique};
 
 /// Model placement as written by modern KiCad in a footprint record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,45 @@ pub(super) fn body_model(node: &Node<'_>) -> Result<BodyModel, &'static str> {
         _ => return Err("duplicate model visibility"),
     };
     Ok(BodyModel { path: path.into(), offset_nm, rotation_mdeg, scale_ppm, opacity_ppm, visible })
+}
+
+/// An inline source image with its original encoded payload and footprint-local pose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceImage {
+    pub position: Point,
+    pub rotation_mdeg: u32,
+    pub layer: String,
+    pub scale_ppm: u32,
+    pub data_base64: String,
+}
+
+pub(super) fn reference_image(node: &Node<'_>) -> Result<ReferenceImage, &'static str> {
+    const MAX_BASE64_BYTES: usize = 8 * 1024 * 1024;
+
+    let at = unique(node, "at")?.and_then(pose).ok_or("invalid reference image position")?;
+    let layer = optional_word(node, "layer")?.filter(|layer| (1..=64).contains(&layer.len())).ok_or("invalid reference image layer")?;
+    let scale_ppm = optional_word(node, "scale")?.map_or(Ok(1_000_000), |value| {
+        let scale: f64 = value.parse().map_err(|_| "invalid reference image scale")?;
+        let ppm = (scale * 1_000_000.).round();
+        (1. ..=100_000_000.).contains(&ppm).then_some(ppm as u32).ok_or("invalid reference image scale")
+    })?;
+    let data = unique(node, "data")?.ok_or("reference image has no inline data")?;
+    let length = data.args().iter().try_fold(0_usize, |size, line| {
+        let word = line.word().ok_or("invalid reference image data")?;
+        size.checked_add(word.len()).filter(|length| *length <= MAX_BASE64_BYTES).ok_or("reference image exceeds the inline data limit")
+    })?;
+    if length == 0 || !length.is_multiple_of(4) {
+        return Err("invalid reference image data");
+    }
+    let mut data_base64 = String::with_capacity(length);
+    for word in data.args().iter().filter_map(Node::word) {
+        data_base64.push_str(word);
+    }
+    let payload = data_base64.trim_end_matches('=');
+    if data_base64.len() - payload.len() > 2 || !payload.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')) {
+        return Err("invalid reference image data");
+    }
+    Ok(ReferenceImage { position: at.position, rotation_mdeg: at.angle_mdeg.rem_euclid(360_000) as u32, layer: layer.into(), scale_ppm, data_base64 })
 }
 
 /// Return None for a missing transform and an error for a duplicate field,

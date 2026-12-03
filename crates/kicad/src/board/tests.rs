@@ -35,6 +35,41 @@ fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
 }
 
 #[test]
+fn reads_net_tie_and_jumper_records_without_merging_their_pad_sets() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Synthetic:Two bridges" (layer "F.Cu") (at 10 10) (property "Reference" "NT1")
+          (net_tie_pad_groups "01, 02" "A B, S2, S\\,3" "orphan")
+          (jumper_pad_groups ("P1" "P2") ("3" "4" "5"))
+          (duplicate_pad_numbers_are_jumpers yes)
+          (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
+          (pad "01" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "Analog"))
+          (pad "02" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "Digital"))))"#;
+    let board = read_board(source).unwrap();
+    let footprint = &board.footprints[0];
+    assert_eq!(footprint.net_tie_pad_groups, [vec!["01", "02"], vec!["A B", "S2", "S,3"]]);
+    assert_eq!(footprint.jumper_pad_groups, [vec!["P1", "P2"], vec!["3", "4", "5"]]);
+    assert!(footprint.duplicate_pad_numbers_are_jumpers);
+    assert!(footprint.artwork.iter().any(|artwork| artwork.layer == "F.Cu" && artwork.filled && artwork.stroke_nm == 0));
+    assert!(board.notes.iter().any(|(note, count)| note.contains("NT1") && note.contains("group 3") && count == 1));
+}
+
+#[test]
+fn footprint_reference_image_preserves_its_inline_data_and_local_pose() {
+    let source = r#"(kicad_pcb (version 20260206)
+           (footprint "Synthetic:Reference image" (layer "F.Cu") (at 10 10) (property "Reference" "I1")
+             (image (at 1 2) (scale 1.5) (layer "F.Fab") (data "iVBORw0K" "Ggo="))
+             (image (at 1 2) (scale 1) (layer "F.Fab") (data "a=b!"))))"#;
+    let parsed = read_board(source).unwrap();
+    let [image] = parsed.footprints[0].images.as_slice() else { panic!("expected the valid encoded record") };
+    assert_eq!(image.position, Point { x_nm: 1_000_000, y_nm: 2_000_000 });
+    assert_eq!(image.rotation_mdeg, 0);
+    assert_eq!(image.layer, "F.Fab");
+    assert_eq!(image.scale_ppm, 1_500_000);
+    assert_eq!(image.data_base64, "iVBORw0KGgo=");
+    assert!(parsed.notes.iter().any(|(note, count)| note.contains("I1") && note.contains("image 2") && count == 1));
+}
+
+#[test]
 fn reads_legacy_reference_and_code_with_name() {
     let text = r#"(kicad_pcb (version 20221018)
       (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (tstamp "old-id")
@@ -237,4 +272,28 @@ fn reports_markup_in_silkscreen_text_and_imports_plain_labels() {
     let [label] = board.silk_text.as_slice() else { panic!("expected one plain label") };
     assert_eq!(label.content, "RESET");
     assert!(board.notes.iter().any(|(note, count)| count == 3 && note.contains("overbar, superscript, and subscript")));
+}
+
+#[test]
+fn reads_custom_pad_ring_line_and_arc_without_collapsing_them_to_points() {
+    let input = r#"(kicad_pcb (version 20260206)
+        (footprint "Original:Compound" (layer "F.Cu") (at 0 0) (attr board_only) (property "Reference" "H1")
+          (pad "1" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu")
+            (options (clearance outline) (anchor rect))
+            (primitives
+              (gr_circle (center 1 0) (end 2 0) (width 0.15) (fill no))
+              (gr_line (start 0 0) (end 1 0) (width 0.2))
+              (gr_arc (start 2 0) (mid 1 1) (end 0 0) (width 0.25))
+              (gr_poly (pts (xy -1 -1) (xy 3 -1) (xy 3 2) (xy -1 2)) (width 0) (fill yes))))))"#;
+    use super::custom::{Anchor, Clearance, Primitive, Shape};
+    let board = super::read_board(input).unwrap();
+    let custom = board.footprints[0].pads[0].custom.as_ref().unwrap();
+    assert_eq!((custom.anchor, custom.clearance), (Anchor::Rectangle, Clearance::Outline));
+    let [ring, line, arc, polygon] = custom.primitives.as_slice() else { panic!("missing compound primitives") };
+    assert!(matches!(ring, Primitive { shape: Shape::Circle { .. }, stroke_nm: 150_000, filled: false }));
+    assert!(matches!(line, Primitive { shape: Shape::Line { .. }, stroke_nm: 200_000, filled: false }));
+    assert!(matches!(arc, Primitive { shape: Shape::Arc { .. }, stroke_nm: 250_000, filled: false }));
+    assert!(matches!(polygon, Primitive { shape: Shape::Polygon(_), stroke_nm: 0, filled: true }));
+    assert!(custom.polygon_land().is_none());
+    assert!(custom.circle_land().is_none());
 }

@@ -231,6 +231,12 @@ impl Propagation<'_> {
             let result = query.probe_membership_excluding(contour, layers, nets, |i| self.replaced.contains(&self.chains.owner[i]))?;
             self.stats.candidate_hits += result.decisions.len();
             for hit in result.decisions {
+                if query.is_tie_bridge(hit.second) {
+                    if hit.clearance_violation || hit.conflicting_nets {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 let owner = self.chains.owner[hit.second];
                 let object = &query.objects()[hit.second];
                 if object.mechanical && hit.clearance_violation {

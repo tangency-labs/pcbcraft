@@ -193,7 +193,7 @@ fn points(primitive: &Primitive) -> Vec<Point> {
         ],
         Primitive::Polyline { points } => points.clone(),
         Primitive::Pad { pad } => {
-            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec());
+            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.bounds_points().to_vec());
             if let Some(diameter) = pad.drill_nm {
                 let radius = (diameter + 1) / 2;
                 points.extend([-radius, radius].map(|delta| Point { x_nm: pad.center.x_nm + delta, y_nm: pad.center.y_nm + delta }));
@@ -811,9 +811,11 @@ impl Document {
                 .into_iter()
                 .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
         }));
+        let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
             grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
@@ -1643,6 +1645,7 @@ fn paint(
                     copper: land.as_ref().map(|land| land.corners.map(at)),
                     contour: crate::board_canvas::pad_ink(
                         land.as_ref().map_or(&pad.shape, |land| &land.shape),
+                        land.as_ref().and_then(|land| land.analytic_material()),
                         land.as_ref().map_or(pad.corner_radius_nm, |land| land.corner_radius_nm),
                         scale,
                         at,
@@ -1768,11 +1771,17 @@ fn hit(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect,
         Primitive::Pad { pad } => {
             let drill = pad.drill_nm.unwrap_or(0) as f32 * scale / 2.;
             let near_drill = pointer.distance(at(pad.center)) <= drill.max(authoring::PICK_PADDING);
-            let on_land = pad.mounting_land().and_then(|land| {
-                let center = land.place(pad.center, &|point| point)?.center;
-                Some(rectangle(center, land.geometry.width_nm, land.geometry.height_nm, land.geometry.rotation, true))
+            let on_land = pad.mounting_land().is_some_and(|source| {
+                let Some(land) = source.place(pad.center, &|point| point) else { return false };
+                if let Some(material) = land.analytic_material() {
+                    let offset = (pointer - at(land.center)) / scale;
+                    let point = [land.center.x_nm as f64 + f64::from(offset.x), land.center.y_nm as f64 + f64::from(offset.y)];
+                    let padding_nm = f64::from(authoring::PAD_PICK_PADDING / scale);
+                    return material.signed_point_margin_nm(point).is_ok_and(|margin| margin.is_some_and(|distance| distance <= padding_nm));
+                }
+                rectangle(land.center, land.size_nm.0, land.size_nm.1, source.geometry.rotation, true)
             });
-            near_drill || on_land.unwrap_or(false)
+            near_drill || on_land
         }
         Primitive::NonPlatedHole { hole } => pointer.distance(at(hole.center)) <= (hole.diameter_nm as f32 * scale / 2.).max(authoring::PICK_PADDING),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation, false),

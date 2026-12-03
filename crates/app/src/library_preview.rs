@@ -117,6 +117,13 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, path
         .map(|p| (p.center, p.width_nm, p.height_nm))
         .chain(definition.graphics.iter().map(|g| (g.center, g.width_nm, g.height_nm)))
         .fold(1_000_000.0_f32, |extent, (p, w, h)| extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + w.max(h) as f32));
+    for pad in &definition.pads {
+        if let Some(land) = pad.mounting_land().and_then(|land| land.place(pad.center, &|point| point)) {
+            for point in land.bounds_points() {
+                extent = extent.max(point.x_nm.abs().max(point.y_nm.abs()) as f32);
+            }
+        }
+    }
     for artwork in &definition.artwork {
         for p in artwork.graphic.paths().iter().flatten() {
             extent = extent.max(p.x_nm.abs().max(p.y_nm.abs()) as f32 + artwork.graphic.stroke_nm as f32);
@@ -144,40 +151,38 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     let projection = footprint_projection(rect, definition, &paths, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
-    let corners = |center: pcbcraft_engine::schematic::Point, width: i64, height: i64, rotation: u16| {
-        let angle = (rotation as f32).to_radians();
+    let corners = |center, width: i64, height: i64, rotation: u16| {
+        let (sin, cos) = f32::from(rotation).to_radians().sin_cos();
         [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| {
             let (x, y) = (x * width as f32 * scale, y * height as f32 * scale);
-            at(center) + egui::vec2(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos())
+            at(center) + egui::vec2(x * cos - y * sin, x * sin + y * cos)
         })
     };
     let pads: Vec<_> = definition
         .pads
         .iter()
-        .map(|pad| board::PadDrawing {
-            number: pad.number.clone(),
-            center: at(pad.center),
-            copper: Some(if pad.plated_slot.is_some() {
-                pad.local_corners().map(at)
-            } else {
-                corners(pad.center, pad.width_nm, pad.height_nm, pad.rotation)
-            }),
-            color: Some(if pad.copper == CopperBinding::AllCopper {
-                pcbcraft_chrome::Tokens::get().board_through
-            } else {
-                board::copper_color(Some(true))
-            }),
-            contour: crate::board_canvas::pad_ink(&pad.shape, pad.corner_radius_nm, scale, |point| {
-                let (x, y) = pcbcraft_engine::board::rotate(point.x_nm, point.y_nm, pad.rotation);
-                at(pcbcraft_engine::schematic::Point { x_nm: x + pad.center.x_nm, y_nm: y + pad.center.y_nm })
-            }),
-            drill_radius: pad.drill_nm.map(|d| d as f32 * scale / 2.0),
-            plated_slot: pad
-                .plated_slot
-                .and_then(|slot| slot.resolve(pad.center, 0, false))
-                .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
-            through_hole: pad.copper == CopperBinding::AllCopper,
-            net: None,
+        .map(|pad| {
+            let land = pad.mounting_land().and_then(|land| land.place(pad.center, &|point| point));
+            board::PadDrawing {
+                number: pad.number.clone(),
+                center: at(pad.center),
+                copper: land.as_ref().map(|land| land.corners.map(at)),
+                color: Some(if pad.copper == CopperBinding::AllCopper {
+                    pcbcraft_chrome::Tokens::get().board_through
+                } else {
+                    board::copper_color(Some(true))
+                }),
+                contour: land.as_ref().map_or(board::PadContour::Rectangle, |land| {
+                    crate::board_canvas::pad_ink(&land.shape, land.analytic_material(), land.corner_radius_nm, scale, at)
+                }),
+                drill_radius: pad.drill_nm.map(|d| d as f32 * scale / 2.0),
+                plated_slot: pad
+                    .plated_slot
+                    .and_then(|slot| slot.resolve(pad.center, 0, false))
+                    .map(|slot| (slot.cap_centres().map(at), slot.width_nm() as f32 * scale / 2.0)),
+                through_hole: pad.copper == CopperBinding::AllCopper,
+                net: None,
+            }
         })
         .collect();
     let mut graphics: Vec<_> = definition
