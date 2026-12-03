@@ -1435,22 +1435,71 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     let no_fill = edit(&mut h, CHECK, request.clone());
     let geometry = &no_fill["reference_copper"]["references"][0]["geometry"];
     assert_eq!(geometry["state"], "uncovered", "{no_fill}");
-    assert!(geometry["findings"].as_array().unwrap().iter().any(|finding| finding["kind"] == "no_zone_fill"));
-    h.get_by_label("Show no-fill range");
+    let findings = geometry["findings"].as_array().unwrap();
+    let index = findings.iter().position(|finding| finding["kind"] == "no_zone_fill").unwrap();
+    let gap = format!("reference_copper:locate:{front}:{index}");
+    click_handle(&mut h, &gap);
+    let marker = location(&h).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::Finding);
+    assert_eq!(json!(marker.bounds_nm), findings[index]["bounds_nm"]);
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":section})).is_err());
+    let removed_generation = no_fill["reference_copper"]["fill_generation"].as_u64().unwrap();
     assert_eq!(h.state().session.revision(), revision + 1);
+
+    // Keep the selected route and active locator. Hold only fill computation so the real
+    // app-bar Undo and its automatic refill exercise both Pending and Ready in order.
+    h.state_mut().views.active.board.fills.pause_queue = true;
+    click_handle(&mut h, "button:Undo");
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert!(h.state().views.active.board.reference_check.open);
+    assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    let retired = |h: &mut Harness<'_, PcbApp>| {
+        assert!(location(h).is_none());
+        for handle in [&gap, &section] {
+            assert!(command(h, "ui.at", json!({"window":0,"handle":handle})).is_err());
+        }
+    };
+    retired(&mut h);
+    h.get_by_label("The board or fill changed. Check again before using the result.");
+    let captured_pending = edit(&mut h, CHECK, request.clone());
+    assert_eq!(captured_pending["reference_copper"]["references"][0]["status"], "pending");
+    assert!(captured_pending["reference_copper"]["fill_generation"].is_null());
+    select_check(&mut h);
+    let pending_copy = captured_pending["reference_copper"]["references"][0]["reason"].as_str().unwrap();
+    h.get_by_label(pending_copy);
+    retired(&mut h);
+
+    h.state_mut().views.active.board.fills.pause_queue = false;
+    h.run();
+    let restored = edit(&mut h, CHECK, request);
+    assert_ne!(restored["reference_copper"]["fill_generation"].as_u64().unwrap(), removed_generation);
+    assert_eq!(restored["reference_copper"]["references"], retained["reference_copper"]["references"]);
+    h.get_by_label(pending_copy); // The earlier check remains an observation, not a subscription.
+    retired(&mut h);
+    select_check(&mut h);
+    h.get_by_label("Retained zone fill spans the whole projection.");
+    assert!(h.query_by_label(pending_copy).is_none());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":gap})).is_err());
+    if command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
+        click_handle(&mut h, &section);
+    }
+    click_handle(&mut h, &witness);
+    let marker = location(&h).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
+    assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
+    assert_eq!(marker.zone, Some(zone));
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
     click_handle(&mut h, "reference_copper:close");
     select_zone(&mut h);
+    h.get_by_label("Filled copper");
     edit(&mut h, UNFILL_ZONES, json!({"board":target.board}));
     h.run();
     h.get_by_label("Unfilled");
-    assert_eq!(h.state().session.revision(), revision + 1);
-    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
-    refill(&mut h);
-    select_zone(&mut h);
-    h.get_by_label("Filled copper");
+    assert_eq!(h.state().session.revision(), revision + 2);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-    assert_eq!(edit(&mut h, CHECK, request)["reference_copper"]["references"], retained["reference_copper"]["references"]);
 }
 
 /// Zone Properties reports removed islands separately when the same successful pour retains copper.
