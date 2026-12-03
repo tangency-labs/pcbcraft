@@ -1030,6 +1030,14 @@ fn expired_reply(command: Option<&str>, wait: Duration) -> Value {
     failed_reply(&failure)
 }
 
+/// The reply to send for a deferred job. The editor answers a job it found expired with its
+/// own generic `cancelled` failure; once the deadline has passed, that becomes the same
+/// [`expired_reply`] the socket worker sends, naming the command and carrying `details.wait_s`.
+/// Results, other failures and cancellations before the deadline are sent unchanged.
+fn deferred_reply(answer: Value, deadline: Instant, command: Option<&str>, wait: Duration) -> Value {
+    if answer["code"] == ErrorCode::Cancelled.as_str() && Instant::now() >= deadline { expired_reply(command, wait) } else { answer }
+}
+
 /// Configure and authenticate one peer before submitting its request to the editor.
 /// Failed authentication, I/O or unexpected trailing input closes only this peer. A full editor
 /// queue gets a busy reply; the single-request exchange never leaves trailing bytes unread.
@@ -1081,12 +1089,13 @@ fn serve_peer(
             // client reports `no_reply` and inspects before retrying.
             if deferred {
                 let answer = response.try_recv().unwrap_or_else(|_| expired_reply(command.as_deref(), budget));
-                let _ = peer.send(&answer);
+                let _ = peer.send(&deferred_reply(answer, deadline, command.as_deref(), budget));
             }
             break;
         };
         match response.recv_timeout(wait) {
             Ok(response) => {
+                let response = if deferred { deferred_reply(response, deadline, command.as_deref(), budget) } else { response };
                 let _ = peer.send(&response);
                 break;
             }
@@ -1199,6 +1208,25 @@ mod tests {
         let _client = Connection::connect(endpoint.port, &endpoint.token, request.clone(), timeout)?;
         assert_eq!(endpoint.requests.recv_timeout(timeout).unwrap().body, request);
         Ok(())
+    }
+
+    /// Every deadline answer to a deferred job carries the command and `details.wait_s`, also
+    /// when the editor noticed the expiry first; other answers pass through unchanged (#794).
+    #[test]
+    fn deferred_deadline_answers_carry_the_wait() {
+        let wait = Duration::from_secs(600);
+        let generic = failed_reply(&Failure::new(ErrorCode::Cancelled, "The live request expired or disconnected before the editor received it"));
+        let past = Instant::now() - Duration::from_millis(1);
+        let replaced = deferred_reply(generic.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait);
+        assert_eq!(replaced["code"], "cancelled");
+        assert_eq!(replaced["details"]["wait_s"], 600);
+        assert!(replaced["error"].as_str().unwrap().contains(pcbcraft_engine::CHECK_DESIGN));
+        let future = Instant::now() + wait;
+        assert_eq!(deferred_reply(generic, future, Some(pcbcraft_engine::CHECK_DESIGN), wait)["details"], json!({}));
+        let result = json!({"result": {"total": 0}});
+        assert_eq!(deferred_reply(result.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait), result);
+        let busy = failed_reply(&Failure::new(ErrorCode::Busy, "A design check is already running"));
+        assert_eq!(deferred_reply(busy.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait), busy);
     }
 
     /// A design check is held for the deferred wait, not the short command wait (#794).
