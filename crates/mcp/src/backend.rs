@@ -318,17 +318,24 @@ impl Headless {
     }
 
     /// Run `file.save_as` or `file.save` when the host offered it, else `None` so ordinary
-    /// dispatch refuses it like any other window command.
+    /// dispatch refuses it like any other window command. A stated command API `version` is
+    /// checked first, as for every other command, so a call pinned to another version writes
+    /// nothing.
     fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
-        if request["command"] == SAVE_AS {
+        let command = if request["command"] == SAVE_AS {
+            SAVE_AS
+        } else if request["command"] == SAVE {
+            SAVE
+        } else {
+            return None;
+        };
+        let pinned = |api_version| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
+        if command == SAVE_AS {
             let write = self.save_as.as_mut()?;
-            return Some(write_copy(&self.session, write, &request["params"]));
+            return Some(pinned(self.api_version).and_then(|()| write_copy(&self.session, write, &request["params"])));
         }
-        if request["command"] == SAVE {
-            let write = self.save.as_mut()?;
-            return Some(save_in_place(&mut self.session, write, &request["params"]));
-        }
-        None
+        let write = self.save.as_mut()?;
+        Some(pinned(self.api_version).and_then(|()| save_in_place(&mut self.session, write, &request["params"])))
     }
 
     /// Install a trusted in-memory fixture source without granting MCP catalog mutation.
