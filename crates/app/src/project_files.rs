@@ -275,7 +275,8 @@ pub(super) enum Update {
 
 impl ProjectFiles {
     /// The read-only folder/archive path of the open project, for display only. `None` for an
-    /// untitled project or when the current snapshot is not the one adopted by the last open/save.
+    /// untitled project or when the open snapshot belongs to a different document than the last
+    /// open/save. The check compares document identity, so unsaved edits and renames keep it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn location(&self, session: &Session) -> Option<String> {
         let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;

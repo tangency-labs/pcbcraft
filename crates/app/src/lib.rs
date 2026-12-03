@@ -1726,9 +1726,10 @@ impl PcbApp {
         shell::status_bar(
             ui,
             |ui| {
-                ui.label(dim(name));
                 if let Some(location) = &location {
-                    ui.label(dim(format!(" · {location}")));
+                    ui.label(dim(name)).on_hover_text(format!("Location: {location}"));
+                } else {
+                    ui.label(dim(name));
                 }
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
@@ -1820,6 +1821,11 @@ impl PcbApp {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                }
+                // Last, so a long path truncates behind the errors, hints and notices instead of
+                // pushing them past the clip edge. Hovering the project name still shows it all.
+                if let Some(location) = &location {
+                    ui.label(dim(format!(" · {location}")));
                 }
             },
             |ui| {

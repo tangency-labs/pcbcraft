@@ -362,19 +362,20 @@ fn symlinked_folder_and_archive_startup_targets_open() {
 }
 
 /// The editor can name the location of the open copy, so two folders of the same project are
-/// distinguishable. Untitled projects have no location; a stale snapshot does not claim one.
+/// distinguishable. Untitled projects have no location; another document does not claim one.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_open_project_reports_its_location_for_display() {
     let (_copy, project_json) = dual_led_copy();
     let root = project_json.parent().unwrap().to_owned();
+    let expected = pcbcraft_storage::plain_path_if_equivalent(root.canonicalize().unwrap());
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(root.clone()));
     h.run();
     finish_file(&mut h);
     assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
     {
         let state = h.state();
-        assert_eq!(state.files.location(&state.session).as_deref(), Some(root.to_str().unwrap()));
+        assert_eq!(state.files.location(&state.session).as_deref(), Some(expected.to_str().unwrap()));
         assert!(state.files.has_location(&state.session));
         assert!(state.files.arrangement_location(&state.session).is_some());
     }
