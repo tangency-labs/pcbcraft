@@ -123,11 +123,7 @@ pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
 /// directories (`..`, filesystem roots and Windows drive/share roots) on this worker, where
 /// filesystem lookup may block. Named targets keep the ordinary parent normalization.
 pub(super) fn load(path: &Path) -> Result<Saved, String> {
-    let path = if path.file_name().is_none() {
-        fs::canonicalize(path).map(folder::plain_path_if_equivalent).map_err(|error| error.to_string())?
-    } else {
-        normalize(path)?
-    };
+    let path = if path.file_name().is_none() { pcbcraft_storage::canonical_path(path).map_err(|error| error.to_string())? } else { normalize(path)? };
     // Keep old recent-history entry paths usable after successful entry-point migration.
     if path.file_name().is_some_and(|name| name == "project.pc")
         && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
@@ -394,15 +390,13 @@ fn save_target(
 
 /// Canonicalize the parent directory so application instances use the same lock for the destination.
 /// The result is also what Recent projects show and store, so a Windows target comes back in its
-/// plain `C:\…` spelling, not `\\?\C:\…`, whenever Windows reads that spelling as the same file
-/// (#154). Otherwise, for example a name ending in a dot, or `CON.pc` on Windows 10 and
-/// earlier, it keeps `\\?\`.
+/// plain `C:\…` spelling, not `\\?\C:\…` (#154), and a mapped network drive keeps its letter, not
+/// `\\?\UNC\server\share\…`, whenever Windows reads that spelling as the same file. Otherwise, for
+/// example a name ending in a dot, or `CON.pc` on Windows 10 and earlier, it keeps `\\?\`.
 fn normalize(path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("Project file has no parent directory")?;
     let name = path.file_name().ok_or("Project file has no name")?;
-    // Check the whole target, not just the parent: the file name decides whether the plain
-    // spelling is safe.
-    fs::canonicalize(parent).map(|parent| pcbcraft_storage::plain_path_if_equivalent(parent.join(name))).map_err(|error| error.to_string())
+    pcbcraft_storage::canonical_target(parent, name).map_err(|error| error.to_string())
 }
 
 /// Read only regular files and enforce the size bound even if the file grows after opening.

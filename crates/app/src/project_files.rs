@@ -369,7 +369,7 @@ impl ProjectFiles {
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
             .spawn(move || {
-                let path = if resolve { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
+                let path = if resolve { pcbcraft_storage::canonical_path(&path).unwrap_or(path) } else { path };
                 let result = native::load(&path).map(Outcome::Opened).map_err(|error| format!("Could not open {}: {error}", path.display()));
                 let _ = send.send(result);
                 ctx.request_repaint();
