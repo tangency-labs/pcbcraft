@@ -36,6 +36,8 @@ mod designator_locks;
 mod detached_editors;
 mod display_units;
 mod editor_views;
+#[cfg(not(target_arch = "wasm32"))]
+mod example_projects;
 mod footprint_assignment;
 mod grab;
 mod grid_snap;

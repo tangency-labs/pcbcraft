@@ -17143,6 +17143,25 @@
       },
       "scope": "window"
     },
+    "file.open_example": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "example": {
+            "enum": [
+              "sensor-node",
+              "dual-led"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "example"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.save": {
       "params": {
         "additionalProperties": false,

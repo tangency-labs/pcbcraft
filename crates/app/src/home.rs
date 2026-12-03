@@ -21,6 +21,8 @@ enum Action {
     CloseProject,
     Preferences,
     About,
+    /// Open a fresh copy of the bundled example with this stable ID.
+    OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +45,7 @@ impl PcbApp {
     pub(super) fn home_page(&mut self, ui: &mut Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         self.files.recent.prepare_previews(ui.ctx());
+        self.example_previews.prepare(ui.ctx());
         let (mut navigation, mut start) = (None, None);
         home::page(ui, |ui| self.home_navigation(ui, &mut navigation), |ui| self.home_start(ui, &mut start));
         if let Some(action) = navigation.or(start) {
@@ -94,7 +97,8 @@ impl PcbApp {
         }
     }
 
-    /// The Start section: project actions, followed by desktop history from successful file jobs.
+    /// The Start section: project actions, the bundled examples, then desktop history from
+    /// successful file jobs.
     fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>) {
         home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
         let open_caption = if IN_BROWSER {
@@ -132,6 +136,7 @@ impl PcbApp {
                 }
             });
         });
+        self.home_examples(ui, action);
         #[cfg(not(target_arch = "wasm32"))]
         home::section(ui, "Recent projects", |ui| {
             let entries = self.files.recent.entries();
@@ -167,9 +172,48 @@ impl PcbApp {
         });
     }
 
-    /// Apply a Home action. New opens an Untitled project in the workspace at once. Open keeps Home
-    /// up until the project is opened, so cancelling returns to it; saving returns to the workspace
-    /// like SolidCraft's start page.
+    /// Example project cards with their schematic previews. Each card is the live target
+    /// `home:example:<id>`, disabled like Open Project while a file job runs.
+    fn home_examples(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        let examples = &crate::example_projects::EXAMPLES;
+        home::section(ui, "Example projects", |ui| {
+            home::grid(ui, "example_projects", examples.len(), |ui, index, width| {
+                let Some(example) = examples.get(index) else { return };
+                let preview = self.example_previews.preview(example.id);
+                let state = match preview {
+                    Some(Some(preview)) if preview.is_empty() => home::PreviewState::Empty,
+                    Some(Some(_)) => home::PreviewState::Ready,
+                    Some(None) => home::PreviewState::Unavailable,
+                    None => home::PreviewState::Loading,
+                };
+                let card = home::ExampleCard { title: example.title, description: example.description, enabled: !self.files.busy(), preview: state };
+                let picked = home::example_card(ui, &example.target(), width, card, |painter, rect| {
+                    if let Some(Some(preview)) = preview {
+                        preview.paint(painter, rect, self.preferences.paper());
+                    }
+                });
+                if picked.clicked() {
+                    *action = Some(Action::OpenExample(example.id));
+                }
+            });
+        });
+    }
+
+    /// Start opening a fresh copy of the bundled example `id` after the unsaved-changes decision.
+    /// An unknown ID or a file job that is already running reports in the status bar and leaves
+    /// the open project and Home as they were.
+    pub(super) fn begin_example_open(&mut self, id: &str, ctx: &egui::Context) {
+        self.file_notice = None;
+        self.message = match crate::example_projects::find(id) {
+            Some(example) => self.files.open_example(example, self.session.revision(), ctx).err(),
+            None => Some(format!("There is no example project `{id}`.")),
+        };
+    }
+
+    /// Apply a Home action. New opens an Untitled project in the workspace at once. Open and the
+    /// example cards keep Home up until the project is opened, so cancelling returns to it; saving
+    /// returns to the workspace like SolidCraft's start page. Example and recent cards ask about
+    /// unsaved changes first and are ignored while a file job runs.
     fn home_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Back => self.home = false,
@@ -189,6 +233,11 @@ impl PcbApp {
             Action::Preferences => self.open_preferences(),
             Action::CloseProject => self.message = self.request_close_document(ctx).err(),
             Action::About => self.dialog = Dialog::About,
+            Action::OpenExample(id) => {
+                if !self.files.busy() {
+                    self.unless_unsaved(super::unsaved::Then::OpenExample(id), ctx);
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Action::OpenRecent(index) => {
                 if !self.files.busy()
