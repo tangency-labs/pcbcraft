@@ -414,6 +414,23 @@ mod tests {
 /// documents. Existing paths are never replaced; partial writes remove only our new folder.
 /// Registration belongs to the host and happens only after this function succeeds.
 pub fn install_bundle(bytes: &[u8], destination: &Path) -> Result<NativeSource, String> {
+    install(bytes, destination, Destination::NewFolder)
+}
+
+/// Where [`install`] may write a validated bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
+    /// Only a folder this call creates; any existing path is refused.
+    NewFolder,
+    /// A folder this call creates, or an existing empty real folder the person chose (#728).
+    NewOrEmptyFolder,
+}
+
+/// Validate a bundle, reserve its destination and write its documents with `create_new`, so no
+/// existing file is replaced. Symlinks are never followed as the destination. On a write failure
+/// a folder this call created is removed; in a chosen empty folder only the files and
+/// subfolders this call created are removed and the folder itself stays.
+pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) -> Result<NativeSource, String> {
     use std::io::Write;
     let documents = NativeSource::bundle_documents(bytes)?;
     let source = NativeSource::load(&documents)?;
@@ -421,14 +438,33 @@ pub fn install_bundle(bytes: &[u8], destination: &Path) -> Result<NativeSource, 
     let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
     let name = destination.file_name().filter(|name| *name != "." && *name != "..").ok_or("Choose a new folder name")?;
     let destination = parent.join(name);
-    fs::create_dir(&destination).map_err(|e| format!("Choose an unused destination; no existing folder is overwritten: {e}"))?;
-    let write = || -> Result<(), String> {
+    let created = match fs::create_dir(&destination) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => {
+            let metadata = fs::symlink_metadata(&destination).map_err(|e| e.to_string())?;
+            if !metadata.is_dir() {
+                return Err("Choose a folder for the library; this path is a file or a link. Nothing was written.".into());
+            }
+            if fs::read_dir(&destination).map_err(|e| e.to_string())?.next().is_some() {
+                return Err("Choose an empty folder for the library, or make a new one; this folder already contains files. Nothing was written.".into());
+            }
+            false
+        }
+        Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+    };
+    let mut written: Vec<std::path::PathBuf> = Vec::new();
+    let mut write = || -> Result<(), String> {
         for (relative, text) in &documents {
             let path = destination.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if let Some(folder) = path.parent() {
+                // Record each subfolder this call makes, outermost first, for cleanup.
+                let mut missing: Vec<_> = folder.ancestors().take_while(|ancestor| *ancestor != destination && !ancestor.exists()).map(Path::to_path_buf).collect();
+                fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+                missing.reverse();
+                written.extend(missing);
             }
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| e.to_string())?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
+            written.push(path);
             file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
         }
         let directories: std::collections::BTreeSet<_> = documents.keys().filter_map(|path| std::path::Path::new(path).parent()).collect();
@@ -439,7 +475,13 @@ pub fn install_bundle(bytes: &[u8], destination: &Path) -> Result<NativeSource, 
         super::folder::sync_dir(&parent)
     };
     if let Err(error) = write() {
-        return match fs::remove_dir_all(&destination) {
+        let cleanup = if created {
+            fs::remove_dir_all(&destination)
+        } else {
+            // Newest first, so files go before the subfolders that held them.
+            written.iter().rev().try_for_each(|path| if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) })
+        };
+        return match cleanup {
             Ok(()) => Err(error),
             Err(cleanup) => Err(format!("{error}; incomplete installation remains at {}: {cleanup}", destination.display())),
         };

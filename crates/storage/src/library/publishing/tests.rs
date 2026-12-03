@@ -223,3 +223,35 @@ fn publication_refuses_symlink_roots_directories_and_locks() {
         }
     }
 }
+
+/// New Library in a chosen empty folder writes the library there without a subfolder; a folder
+/// with anything in it, or a file at the path, is refused and left exactly as it was (#728).
+#[test]
+fn create_uses_an_empty_chosen_folder_and_refuses_an_occupied_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+
+    let empty = temp.path().join("MCU");
+    std::fs::create_dir(&empty).unwrap();
+    let source = create(&empty, &manifest).unwrap();
+    assert_eq!(source.items().len(), 0);
+    assert!(empty.join("library.json").is_file());
+    assert!(!empty.join("mcu").exists());
+    assert_eq!(super::super::load(&empty).unwrap().items().len(), 0);
+
+    let occupied = temp.path().join("notes");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("readme.txt"), "keep").unwrap();
+    let refusal = create(&occupied, &manifest).unwrap_err();
+    assert!(refusal.contains("empty folder"), "{refusal}");
+    assert_eq!(std::fs::read_dir(&occupied).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(occupied.join("readme.txt")).unwrap(), "keep");
+
+    let file = temp.path().join("file.txt");
+    std::fs::write(&file, "keep").unwrap();
+    assert!(create(&file, &manifest).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+
+    // A second library cannot be created in the folder the first one now fills.
+    assert!(create(&empty, &manifest).is_err());
+}
