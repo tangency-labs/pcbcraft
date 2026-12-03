@@ -346,6 +346,16 @@ fn a_layer_change_on_the_first_vertex_names_the_rule() {
     assert!(message.contains("set the starting layer with `layer`"), "{message}");
     let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(2, back), (2, front)]) else { panic!("refused") };
     assert!(message.starts_with("layer change 2 is at vertex 2; each change must be at a vertex from 3 to 3"), "{message}");
+    assert!(message.contains("Later changes must stay after it."), "{message}");
+    assert!(!message.contains("first vertex"), "{message}");
+    // With the previous change on the last vertex no vertex is left, which the message says
+    // instead of naming an empty range.
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(3, back), (3, front)]) else { panic!("refused") };
+    assert!(
+        message.starts_with("layer change 2 is at vertex 3; no vertex is left after the previous change at vertex 3 of the 4 points"),
+        "{message}"
+    );
+    assert!(message.contains("remove or move an earlier change, or add points"), "{message}");
 }
 
 /// A route may end on a via, ready for the other layer.
