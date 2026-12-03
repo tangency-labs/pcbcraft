@@ -164,6 +164,12 @@ the [clean-room contribution rules](AGENTS.md): published specifications and
 black-box observations are permitted; KiCad and other GPL EDA implementation
 sources are excluded.
 
+## Sponsors
+
+[![CI powered by Blacksmith](docs/sponsors/blacksmith-ci-powered.png)](https://www.blacksmith.sh/)
+
+Blacksmith sponsors PCBcraft's desktop Nightly and release builds.
+
 ## License
 
 MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT),

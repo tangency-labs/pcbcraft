@@ -128,6 +128,8 @@ const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
 const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
+#[cfg(not(target_arch = "wasm32"))]
+const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
@@ -325,7 +327,6 @@ enum Dialog {
     NewLibrary(library_editors::publishing::NewLibrary),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
-    OpenLocation,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
     Report(Box<issue_report::Draft>),
@@ -383,6 +384,8 @@ pub struct PcbApp {
     remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -556,7 +559,10 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            files: project_files::ProjectFiles::with_recent(cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref()),
+            files: project_files::ProjectFiles::with_desktop_history(
+                cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
+                cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
                 cc.storage.and_then(|s| s.get_string(ASSISTANT_LAYOUT_KEY)).as_deref(),
@@ -754,13 +760,9 @@ impl PcbApp {
         self.unless_unsaved(unsaved::Then::Open, ctx);
     }
 
-    /// Desktop users may choose an entry point, archive or folder; browsers pick an upload.
-    fn choose_open_location(&mut self, ctx: &egui::Context) {
-        if IN_BROWSER {
-            self.message = self.files.open(self.session.revision(), ctx, false).err();
-        } else {
-            self.dialog = Dialog::OpenLocation;
-        }
+    /// Start the platform picker after the unsaved-project decision has been made.
+    fn pick_project_file(&mut self, ctx: &egui::Context) {
+        self.message = self.files.open(&self.session, ctx).err();
         self.file_notice = None;
     }
 
@@ -2764,26 +2766,6 @@ impl PcbApp {
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
-            Dialog::OpenLocation => {
-                let mut selected = None;
-                let mut cancel = false;
-                let closing = shell::dialog(ctx, "open_location", "Open Project", |ui| {
-                    ui.vertical(|ui| {
-                        if pcbcraft_chrome::controls::named_button(ui, true, "Project file or archive…", "file:open:file").clicked() {
-                            selected = Some(false);
-                        }
-                        if pcbcraft_chrome::controls::named_button(ui, true, "Project folder…", "file:open:folder").clicked() {
-                            selected = Some(true);
-                        }
-                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", "file:open:cancel").clicked();
-                    });
-                });
-                if let Some(folder) = selected {
-                    self.message = self.files.open(self.session.revision(), ctx, folder).err();
-                } else if !(closing || cancel) {
-                    self.dialog = Dialog::OpenLocation;
-                }
-            }
             Dialog::SaveEncoding => {
                 let mut selected = None;
                 let mut cancel = false;
@@ -3010,7 +2992,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
     }
 
@@ -3070,11 +3052,13 @@ impl PcbApp {
         self.finish_waiting(ctx);
     }
 
-    /// Native timers must run even when the window has no paint pass.
+    /// Native timers must run even when the window has no paint pass. Held screenshots are
+    /// answered here too, so a window that stops painting still gets its timeout reply.
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
+        self.poll_remote_screenshots(ctx);
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework
@@ -3113,6 +3097,7 @@ impl PcbApp {
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();
@@ -3452,6 +3437,9 @@ impl eframe::App for PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
+            if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
+                storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
+            }
             storage.set_string(ASSISTANT_SETTINGS_KEY, self.assistant.settings_text());
             storage.set_string(ASSISTANT_LAYOUT_KEY, self.assistant.layout_setting());
         }

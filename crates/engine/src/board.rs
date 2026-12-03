@@ -13,20 +13,25 @@ pub mod assignment;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
+pub mod compound_pad;
 pub mod correspondence;
+mod cutouts;
 pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
 pub mod fill;
+pub mod footprint_assets;
 pub(crate) mod footprint_delta;
+pub mod footprint_rule_area;
 pub mod geometry;
 pub mod identity;
 pub mod land_pattern;
 mod library_migration;
 #[cfg(test)]
 mod lock_storage_tests;
+pub mod user_artwork;
 
 #[cfg(test)]
 std::thread_local! {
@@ -39,8 +44,11 @@ pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod pad_groups;
+pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
@@ -337,11 +345,22 @@ impl Footprint {
     }
     /// Resolve mechanical openings using the same mirror-then-rotate placement transform as pads.
     fn non_plated_holes<'a>(&'a self, definition: &'a definition::FootprintDefinition) -> impl Iterator<Item = definition::CircularNpth> + 'a {
-        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..*hole })
+        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..hole.clone() })
     }
 
     /// Publish immutable identity, mapping and resolved centers for GUI and MCP clients.
     /// Always include the `locked` boolean, including when false.
+    /// Finished non-plated openings in board coordinates.
+    fn mechanical_slots<'a>(
+        &'a self,
+        definition: &'a definition::FootprintDefinition,
+    ) -> impl Iterator<Item = (Point, slot::ResolvedPlatedSlot)> + 'a {
+        definition.mechanical_slots.iter().filter_map(move |slot| {
+            let at = self.point(slot.center);
+            Some((at, slot.resolve(at, self.rotation, self.bottom)?))
+        })
+    }
+
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
@@ -402,6 +421,15 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if !definition.mechanical_slots.is_empty() {
+                value["mechanical_slots"] = json!(
+                    self.mechanical_slots(definition)
+                        .map(|(center, slot)| json!({
+                            "center": center, "ends": slot.cap_centres(), "width_nm": slot.width_nm()
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({
@@ -558,6 +586,14 @@ impl Board {
         if !next.valid() {
             return Err("Replacement footprint is outside supported bounds.".into());
         }
+        if !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), next.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup".into());
+        }
         if let Some(baseline) = &mut self.baseline {
             Arc::make_mut(baseline).replace_reviewed_package(old, &assignment)?;
         }
@@ -570,6 +606,15 @@ impl Board {
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
             return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        if let Some(definition) = self.definition_for(&footprint)
+            && !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), footprint.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup");
         }
         self.append_saved(footprint)
     }

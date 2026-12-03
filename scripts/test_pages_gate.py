@@ -139,20 +139,21 @@ class PagesGateTests(unittest.TestCase):
         self.assertEqual(sum(source.count("trunk build --release --locked") for source in sources.values()), 1)
         self.assertEqual({path for path, source in sources.items() if "actions/deploy-pages@" in source}, {PAGES_RELEASE})
 
-    def test_nightly_packages_start_during_full_main_ci(self):
-        for event in ("push", "schedule", "workflow_dispatch"):
+    def test_nightly_packages_start_during_scheduled_or_manual_main_ci(self):
+        for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
                 self.assertTrue(job_allowed("nightly-packages", **{
                     "github.event_name": event, "needs.checks.result": "in_progress",
                 }))
         for changes in (
-            {"github.ref": "refs/heads/topic"},
+            {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic"},
+            {"github.event_name": "push"},
             {"github.event_name": "pull_request"},
             {"github.event_name": "merge_group"},
-            {"needs.changes.outputs.mode": "docs"},
-            {"needs.changes.result": "failure"},
-            {"needs.changes.result": "skipped"},
-            {"cancelled": True},
+            {"github.event_name": "schedule", "needs.changes.outputs.mode": "docs"},
+            {"github.event_name": "schedule", "needs.changes.result": "failure"},
+            {"github.event_name": "schedule", "needs.changes.result": "skipped"},
+            {"github.event_name": "schedule", "cancelled": True},
         ):
             with self.subTest(changes=changes):
                 self.assertFalse(job_allowed("nightly-packages", **changes))

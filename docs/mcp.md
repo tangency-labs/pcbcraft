@@ -275,9 +275,10 @@ Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
-`ui.window`, `ui.resize` and queued pointer, keyboard, text and wheel input
-through `execute`. See [UI automation](automation/ui-automation.md) for named targets,
-window-local coordinates, window sizes, completion tickets and cancellation.
+`ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
+wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
+of its views as MCP image content. See [UI automation](automation/ui-automation.md) for named targets,
+window-local coordinates, window sizes, screenshots, completion tickets and cancellation.
 These calls interact with ordinary controls, including dialogs, and may author
 edits or reach file controls. Headless sessions cannot run them.
 
@@ -328,6 +329,15 @@ requested current. The command is read-only, works headless and live, and
 keeps its report with `inspect: false`. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
+
+`pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
+pads over one addressed net's routed tree, with request-local currents and
+temperature rise, via barrels bounded by the published plating range, zones as
+ideal nodes, and branch currents resolved under both bounds. Parallel copper,
+zone crossings, mid-arc contacts and unspecified thickness are explicit
+statuses with reasons; the read-only, versioned report is identical headless
+and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
+and net resolution.
 
 ## MCP reference
 

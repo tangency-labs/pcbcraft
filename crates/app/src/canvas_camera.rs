@@ -934,13 +934,14 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         .flat_map(|pad| {
             let default = pad.default_copper_land();
             let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
-            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.corners))
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.bounds_points()))
         })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
+        .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

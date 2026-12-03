@@ -185,16 +185,19 @@ fn node_membership_counts(
 ) -> Vec<Option<usize>> {
     let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
     let graph = accepted.is_none().then(|| project.electrical_connectivity());
+    let jumpers = project.board_target().and_then(|target| project.board_view(target)).map(super::pad_groups::accepted_jumpers);
     lands
         .iter()
         .map(|land| {
             let pad = super::Pad::parse(&land.key.0, &land.key.1)?;
-            let (component, terminal) = project.board.component_pin_for(pad)?;
-            if let Some(accepted) = &accepted {
-                accepted.get(&(component, terminal)).copied()
-            } else {
-                graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
-            }
+            let assigned = project.board.component_pin_for(pad).and_then(|(component, terminal)| {
+                if let Some(accepted) = &accepted {
+                    accepted.get(&(component, terminal)).copied()
+                } else {
+                    graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
+                }
+            });
+            assigned.or_else(|| jumpers.as_ref()?.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
         })
         .chain(std::iter::repeat_n(None, tracks))
         .chain(vias.iter().map(|via| {

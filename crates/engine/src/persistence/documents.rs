@@ -435,7 +435,11 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH) || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+        || layout::is_board_path(path)
+        || layout::is_instances_path(path)
+        || super::assets::is_asset_path(path)
+    {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
@@ -1016,6 +1020,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from: None,
@@ -1607,7 +1612,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::POLYGON_PAD_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::USER_ARTWORK_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1653,7 +1658,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
-    if let Some(path) = documents.keys().find(|path| !used.contains(*path)) {
+    if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
         return Err(format!("{path}: unexpected or unused project document"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
@@ -1677,6 +1682,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    let payloads: super::assets::Payloads = documents
+        .iter()
+        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
+        .collect();
+    if !payloads.is_empty() && !current_format {
+        return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
+    }
+    for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
+        super::assets::check_references(definition, &payloads)?;
+    }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values() {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
+    project_data.asset_payloads = Arc::new(payloads);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -1828,6 +1853,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
     crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1908,6 +1934,9 @@ pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
 
 /// Apply the same native path and per-file limit when reading or finishing a document.
 fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if super::assets::is_asset_path(path) {
+        return super::assets::check_payload(path, bytes);
+    }
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
@@ -2904,12 +2933,28 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        super::assets::check_references(&definition, &self.project.asset_payloads)?;
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
                     } else {
+                        self.document_cursor = None;
+                        self.phase = ASSET_PAYLOADS;
+                    }
+                }
+                ASSET_PAYLOADS => {
+                    let assets = &self.project.asset_payloads;
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || assets.first_key_value(),
+                        |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        self.documents.insert(path.clone(), bytes.to_vec());
+                        self.document_cursor = Some(path.clone());
+                    } else {
+                        self.document_cursor = None;
                         self.phase = 32;
                     }
                 }
@@ -3124,6 +3169,7 @@ impl DocumentsEncoder {
 }
 
 const SHEET_TEXTS: u8 = 41;
+const ASSET_PAYLOADS: u8 = 42;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3373,6 +3419,7 @@ impl BoardChecks {
                     let has_padstacks =
                         !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
                     crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
+                    crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
                     self.has_board_only |= footprint.board_reference.is_some();
                     self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
                     self.index += 1;

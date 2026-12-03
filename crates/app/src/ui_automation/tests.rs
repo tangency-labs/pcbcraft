@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+mod screenshot;
 mod window_size;
 
 /// Use the ordinary resistor fixture and an explicitly enabled local endpoint.
@@ -76,6 +77,23 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(h.state().views.active.schematic.tool.is_none());
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// The named Home action starts the open job directly.
+#[test]
+fn named_home_open_starts_the_project_picker() {
+    let mut h = crate::tests::startup_harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:open_tile"})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "home:open_tile" && t["enabled"] == true), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"home:open_tile"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let files = h.state().files.inspect(h.state().session());
+    assert!(files["operation"]["kind"] == "open" || files["last"]["operation"] == "open", "{files}");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Parts Library's early content return still publishes the shared host's named

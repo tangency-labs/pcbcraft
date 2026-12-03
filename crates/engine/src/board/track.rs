@@ -12,6 +12,7 @@ use super::{
     arc::{ArcTrack, geometry::ArcGeometry},
     definition::PadShape,
     geometry::Contour as PadContour,
+    pad_groups::{DirectPadTies, allows_direct_pad_tie},
     pair_index::{Bounds as PairBounds, Hit, PairIndex, Search},
     setup::LayerPurpose,
     view::{BoardView, CopperLayers},
@@ -291,11 +292,19 @@ pub(super) struct Land {
     pub(super) asymmetric_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
+    analytic: Option<super::view::AnalyticLand>,
     corner_radius_nm: i64,
     size_nm: (i64, i64),
 }
 
 impl Land {
+    pub(super) fn validate_material(&self) -> Result<(), String> {
+        if self.shape.uses_analytic_material() && self.analytic.is_none() {
+            return Err(format!("Compound material for {} pad {} could not be placed in the board coordinate range.", self.key.0, self.key.1));
+        }
+        Ok(())
+    }
+
     /// Minimum ring at a centered round drill on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
         self.asymmetric_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
@@ -304,6 +313,9 @@ impl Land {
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
     /// Routing clearance treats the entire land as occupied, including the enclosed opening.
     pub(super) fn contour(&self) -> PadContour {
+        if let Some(super::view::AnalyticLand { regions, .. }) = &self.analytic {
+            return PadContour::from_regions(regions.clone(), self.center);
+        }
         PadContour::pad(self.center, self.corners, &self.shape, self.corner_radius_nm, self.size_nm)
     }
 }
@@ -328,6 +340,7 @@ impl<'a> BoardView<'a> {
             return Ok(fill.copper.clone());
         }
         let lands = lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
         Ok(islands_with_arcs(items)?.0)
     }
@@ -378,7 +391,7 @@ impl<'a> BoardView<'a> {
         };
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
-        let members = if join_pads { with_pad_contacts(&lands, &copper, members) } else { members };
+        let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
         let island_net: Vec<_> = members
@@ -478,6 +491,7 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
         asymmetric_drill,
         center: land.center,
         shape: land.shape,
+        analytic: land.analytic,
         corner_radius_nm: land.corner_radius_nm,
         size_nm: land.size_nm,
     };
@@ -569,29 +583,28 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
 /// node indices, numbered in that order.
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
     let items = CopperItems { lands, tracks, vias, arcs: &[] };
-    build_islands(items, false).unwrap_or_default()
+    build_islands(items, None).unwrap_or_default()
 }
 
 /// Union-find over lands, tracks, vias and circular arcs, numbered in that order.
 /// Fails closed if any arc fails geometric validation.
 pub(super) fn islands_with_arcs(items: CopperItems<'_>) -> Result<(Copper, Vec<Vec<usize>>), String> {
-    build_islands(items, false)
+    build_islands(items, None)
 }
 
 /// Union-find using pre-validated [`ArcGeometry`] values so callers that also inspect arc
 /// geometry do not convert each arc twice.
 pub(super) fn islands_with_arc_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry]) -> (Copper, Vec<Vec<usize>>) {
-    build_islands_with_geoms(items, arc_geoms, false)
+    build_islands_with_geoms(items, arc_geoms, None)
 }
 
-/// Join direct pad contacts onto existing islands without repeating track/via contact searches.
-/// The original island map remains available for the separate clearance check. Returned members
-/// retain canonical node ordering, independently of the pad sweep's contact order.
-pub(super) fn with_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+/// Join direct pad contacts while keeping intentional cross-net tie edges out of the
+/// logical roots. Routed contacts are already in `members` and are never removed.
+pub(super) fn with_logical_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>, ties: &DirectPadTies) -> Vec<Vec<usize>> {
     let contours: Vec<_> = lands.iter().map(Land::contour).collect();
     let bounds: Vec<_> = contours.iter().map(PadContour::bounds).collect();
     let mut parent: Vec<usize> = (0..members.len()).collect();
-    for_each_pad_contact(lands, &contours, &bounds, |i, j| join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]));
+    for_each_logical_pad_contact(lands, &contours, &bounds, ties, |i, j| join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]));
     let mut merged = BTreeMap::<usize, Vec<usize>>::new();
     for (island, nodes) in members.into_iter().enumerate() {
         merged.entry(find(&mut parent, island)).or_default().extend(nodes);
@@ -623,20 +636,20 @@ fn join(parent: &mut [usize], a: usize, b: usize) {
 }
 
 /// Build islands from copper contours and arcs. Footprint edit validation also joins direct pad pairs.
-fn build_islands(items: CopperItems<'_>, join_pad_pairs: bool) -> Result<(Copper, Vec<Vec<usize>>), String> {
+fn build_islands(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -> Result<(Copper, Vec<Vec<usize>>), String> {
     let arc_geoms = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-    Ok(build_islands_with_geoms(items, &arc_geoms, join_pad_pairs))
+    Ok(build_islands_with_geoms(items, &arc_geoms, pad_contacts))
 }
 
 /// Build islands from pre-validated arc geometries, reusing pad contours when sweeping pad pairs.
-fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], join_pad_pairs: bool) -> (Copper, Vec<Vec<usize>>) {
+fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], pad_contacts: Option<&DirectPadTies>) -> (Copper, Vec<Vec<usize>>) {
     #[cfg(test)]
     WHOLE_BOARD_ISLANDS.set(WHOLE_BOARD_ISLANDS.get() + 1);
     let pad_contours: Vec<_> = items.lands.iter().map(Land::contour).collect();
     let mut builder = IslandBuilder::with_arcs_and_pads(items, &pad_contours, arc_geoms);
     while !builder.step(usize::MAX) {}
-    if join_pad_pairs {
-        for_each_pad_contact(items.lands, &pad_contours, &builder.bounds[..items.lands.len()], |i, j| join(&mut builder.parent, i, j));
+    if let Some(ties) = pad_contacts {
+        for_each_logical_pad_contact(items.lands, &pad_contours, &builder.bounds[..items.lands.len()], ties, |i, j| join(&mut builder.parent, i, j));
     }
     builder.finish_with_arcs(items)
 }
@@ -690,7 +703,13 @@ impl CopperShape {
     fn touches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Linear(a), Self::Linear(b)) => a.touches(b),
-            (Self::Arc(a), Self::Linear(b)) | (Self::Linear(b), Self::Arc(a)) => a.touches_contour(b),
+            (Self::Arc(a), Self::Linear(b)) | (Self::Linear(b), Self::Arc(a)) => {
+                if b.resolved_regions().is_some() {
+                    PadContour::from_arc(*a).touches(b)
+                } else {
+                    a.touches_contour(b)
+                }
+            }
             (Self::Arc(a), Self::Arc(b)) => a.touches_arc(b),
         }
     }
@@ -741,6 +760,8 @@ pub(super) struct IslandBuilder {
     node: usize,
     /// That node's remaining neighbors to test.
     nearby: Nearby,
+    /// Intentional pad edges to omit when a resumable logical contact pass is requested.
+    direct_pad_ties: Vec<Option<(usize, usize)>>,
 }
 
 /// The lower-numbered nodes still to test against the current node.
@@ -823,7 +844,17 @@ impl IslandBuilder {
     /// Build on the chosen path; tests compare both paths on the same board.
     fn with_path(lands: usize, shapes: Vec<CopperShape>, bounds: Vec<[f64; 4]>, layers: Vec<Option<Vec<Uuid>>>, pairwise: bool) -> Self {
         let index = (!pairwise).then(|| PairIndex::from_bounds(shapes.iter().map(CopperShape::pair_bounds).collect()));
-        Self { parent: (0..shapes.len()).collect(), shapes, bounds, layers, index, search: Search::default(), node: lands, nearby: Nearby::Lookup }
+        Self {
+            parent: (0..shapes.len()).collect(),
+            shapes,
+            bounds,
+            layers,
+            index,
+            search: Search::default(),
+            node: lands,
+            nearby: Nearby::Lookup,
+            direct_pad_ties: Vec::new(),
+        }
     }
 
     /// The same builder forced onto one path, to check that both give the same islands.
@@ -832,7 +863,17 @@ impl IslandBuilder {
         let node = self.node;
         let mut builder = Self::with_path(0, self.shapes, self.bounds, self.layers, pairwise);
         (builder.parent, builder.node) = (self.parent, node);
+        builder.direct_pad_ties = self.direct_pad_ties;
         builder
+    }
+
+    /// Install a captured tie policy for the logical pad pass. `lands` must use this
+    /// builder's original pad order. Non-pad contacts never consult the policy.
+    pub(super) fn with_direct_pad_ties(mut self, lands: &[Land], ties: &DirectPadTies) -> Self {
+        if !ties.is_empty() {
+            self.direct_pad_ties = lands.iter().map(|land| ties.member(&land.key)).collect();
+        }
+        self
     }
 
     /// Resume direct pad contacts from legacy roots, preserving the separate clearance map.
@@ -900,7 +941,9 @@ impl IslandBuilder {
                 self.nearby = Nearby::Lookup;
                 continue;
             };
-            if self.routed_contact(i, j) {
+            if self.routed_contact(i, j)
+                && (i >= self.direct_pad_ties.len() || !allows_direct_pad_tie(self.direct_pad_ties[i], self.direct_pad_ties[j]))
+            {
                 join(&mut self.parent, i, j);
             }
         }
@@ -994,12 +1037,67 @@ fn for_each_pad_contact(lands: &[Land], contours: &[PadContour], bounds: &[[f64;
     }
 }
 
+/// Share the ordinary geometric narrow phase, omitting only approved direct pad edges.
+fn for_each_logical_pad_contact(
+    lands: &[Land],
+    contours: &[PadContour],
+    bounds: &[[f64; 4]],
+    ties: &DirectPadTies,
+    mut visit: impl FnMut(usize, usize),
+) {
+    if ties.is_empty() {
+        for_each_pad_contact(lands, contours, bounds, visit);
+        return;
+    }
+    for_each_pad_contact(lands, contours, bounds, |i, j| {
+        if !allows_direct_pad_tie(ties.member(&lands[i].key), ties.member(&lands[j].key)) {
+            visit(i, j);
+        }
+    });
+}
+
 /// Name the first two distinct nets joined by an island that contains one of the `added`
 /// tracks or vias, if any. Islands without new copper are ignored so pre-existing shorts
 /// do not block unrelated routes.
 #[cfg(test)]
 fn short(project: &Project, added: &BTreeSet<Uuid>) -> Option<(String, String)> {
     short_for_copper_edit(project, added, &BTreeSet::new()).unwrap()
+}
+
+/// Skip bridge validation on ordinary boards and boards with only unused tie definitions.
+fn has_placed_net_ties(project: &Project) -> bool {
+    let board = &project.board;
+    board.definitions.values().any(|definition| !definition.net_ties.is_empty())
+        && board.footprints().iter().any(|footprint| board.definition_for(footprint).is_some_and(|definition| !definition.net_ties.is_empty()))
+}
+
+/// Reject an unauthorized candidate bridge contact if the edit changed either endpoint
+/// or changed the ordinary connectivity that had previously allowed the contact.
+fn validate_tie_contacts(
+    before: &Project,
+    target: super::view::BoardTarget,
+    geometry: &super::clearance::BoardGeometry,
+    changed_copper: &BTreeSet<Uuid>,
+    changed_footprints: &BTreeSet<String>,
+) -> Result<(), CommandError> {
+    let contacts = geometry.unauthorized_tie_contacts();
+    if contacts.is_empty() {
+        return Ok(());
+    }
+    let changed = |name: &str| {
+        Uuid::parse_str(name).is_ok_and(|id| changed_copper.contains(&id))
+            || name.split_once(':').is_some_and(|(footprint, _)| changed_footprints.contains(footprint))
+    };
+    let error = |(bridge, other)| CommandError::InvalidParams(format!("Copper {other} makes an unauthorized contact with net tie {bridge}."));
+    if let Some(pair) = contacts.iter().copied().find(|(bridge, other)| changed(bridge) || changed(other)) {
+        return Err(error(pair));
+    }
+    let source_view = before.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let source = super::clearance::BoardGeometry::try_with_arcs(source_view).map_err(CommandError::InvalidParams)?;
+    if let Some(pair) = contacts.difference(&source.unauthorized_tie_contacts()).next() {
+        return Err(error(*pair));
+    }
+    Ok(())
 }
 
 /// Check the islands touching edited tracks, vias, circular arcs or footprint lands for shorts.
@@ -1019,7 +1117,8 @@ pub(crate) fn short_for_copper_edit(
     };
     let lands = lands(view);
     let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-    let (_, members) = build_islands(items, !footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some()))?;
+    let ties = (!footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some())).then(|| DirectPadTies::capture(view));
+    let (_, members) = build_islands(items, ties.as_ref())?;
     Ok(short_from_members_with_arcs(project, items, &members, added, footprints))
 }
 

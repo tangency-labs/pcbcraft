@@ -182,13 +182,30 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
     }
 }
 
+/// A `ui.screenshot` result as MCP image content followed by what the picture shows, which is
+/// also the structured result, so the agent sees the picture rather than its base64 text.
+/// Warnings join the metadata. A result without a picture is returned as text.
+fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
+    let picture = result.as_object_mut().and_then(|fields| fields.remove("png_base64"));
+    let mime = result.as_object_mut().and_then(|fields| fields.remove("mime_type"));
+    let (Some(Value::String(data)), Some(Value::String(mime))) = (picture, mime) else {
+        return text(&result);
+    };
+    if !warnings.is_empty() {
+        result["warnings"] = Value::Array(warnings);
+    }
+    json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
+}
+
 /// Preserve the first text part and append warning metadata only on warned success.
 fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
     if let Some(version) = args.get("version") {
         request["version"] = version.clone();
     }
+    let picture = args["command"] == "ui.screenshot";
     match backend.execute(request) {
+        Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
             let metadata = json!({"warnings": warnings});

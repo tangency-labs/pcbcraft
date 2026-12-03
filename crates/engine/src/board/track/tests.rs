@@ -22,6 +22,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
             asymmetric_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
             shape: shape.clone(),
+            analytic: None,
             corner_radius_nm,
             size_nm: (2 * half_x, 2 * half_y),
         };

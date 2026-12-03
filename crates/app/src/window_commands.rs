@@ -294,6 +294,18 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::LibraryAction => {
+                    let pad_groups = json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {"type": "string"},
+                                "pads": {"type": "array", "items": {"type": "string"}}
+                            },
+                            "required": ["id", "pads"]
+                        }
+                    });
                     json!({
                         "type": "object",
                         "properties": {
@@ -306,10 +318,19 @@ mod live {
                                     "edit_pins",
                                     "delete",
                                     "transform",
+                                    "set_origin",
                                     "duplicate",
                                     "paste",
                                     "array",
                                     "metadata",
+                                    "set_user_artwork",
+                                    "set_footprint_outline",
+                                    "set_footprint_fields",
+                                    "set_footprint_process",
+                                    "set_footprint_assets",
+                                    "set_footprint_pad_groups",
+                                    "set_footprint_rule_areas",
+                                    "set_mechanical_slots",
                                     "generate_courtyard",
                                     "undo",
                                     "redo"
@@ -346,8 +367,14 @@ mod live {
                                 },
                                 "required": ["changes"]
                             }
+                        }, {
+                            "if": {"properties": {"operation": {"const": "set_footprint_pad_groups"}}, "required": ["operation"]},
+                            "then": {
+                                "properties": {"net_ties": pad_groups, "jumper_groups": pad_groups},
+                                "required": ["net_ties", "jumper_groups"]
+                            }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -2528,6 +2555,12 @@ mod live {
                     }
                 }
             }
+            if let Some(items) = obj.get("items")
+                && let Some(values) = instance.as_array()
+                && !values.iter().all(|value| schema_accepts(items, value))
+            {
+                return false;
+            }
             if let Some(cond) = obj.get("if") {
                 if schema_accepts(cond, instance) {
                     if let Some(then_schema) = obj.get("then")
@@ -2616,6 +2649,22 @@ mod live {
                     "{source}: generate_courtyard with optional fields must be accepted"
                 );
                 assert!(!schema_accepts(schema, &json!({"clearance_nm": 250_000})), "{source}: missing operation must be rejected");
+                let groups = json!({"operation": "set_footprint_pad_groups", "net_ties": [], "jumper_groups": []});
+                assert!(schema_accepts(schema, &groups), "{source}: empty group arrays clear both lists");
+                for missing in ["net_ties", "jumper_groups"] {
+                    let mut incomplete = groups.clone();
+                    incomplete.as_object_mut().unwrap().remove(missing);
+                    assert!(!schema_accepts(schema, &incomplete), "{source}: {missing} is required");
+                }
+                for field in ["net_ties", "jumper_groups"] {
+                    let mut populated = groups.clone();
+                    populated[field] = json!([{"id": "join", "pads": ["1", "2"]}]);
+                    assert!(schema_accepts(schema, &populated), "{source}: {field} advertises the group structure");
+                    for malformed in [Value::Null, json!({"pads": []}), json!({"id": "join", "pads": "1"}), json!({"id": "join", "pads": [1]})] {
+                        populated[field] = json!([malformed]);
+                        assert!(!schema_accepts(schema, &populated), "{source}: {field} rejects invalid group items");
+                    }
+                }
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");

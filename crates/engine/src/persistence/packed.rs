@@ -73,6 +73,7 @@ pub struct PackedEncoder {
     documents: Documents,
     paths: Vec<String>,
     parts: Vec<Part>,
+    assets: Vec<Part>,
     index: usize,
     offset: usize,
     hash: Sha256,
@@ -91,7 +92,18 @@ impl PackedEncoder {
     fn with_method(documents: Documents, method: CompressionMethod) -> Result<Self, String> {
         super::documents::check_documents(&documents)?;
         let paths = documents.keys().cloned().collect();
-        Ok(Self { documents, paths, parts: Vec::new(), index: 0, offset: 0, hash: Sha256::new(), writer: None, finished: false, method })
+        Ok(Self {
+            documents,
+            paths,
+            parts: Vec::new(),
+            assets: Vec::new(),
+            index: 0,
+            offset: 0,
+            hash: Sha256::new(),
+            writer: None,
+            finished: false,
+            method,
+        })
     }
 
     /// Hash or copy one chunk, emitting a deterministic manifest and fixed ZIP metadata.
@@ -108,8 +120,12 @@ impl PackedEncoder {
                 self.finished = true;
                 return Ok(Some(bytes));
             }
-            let manifest = serde_json::to_vec(&Manifest { format: FORMAT.to_owned(), parts: std::mem::take(&mut self.parts), assets: Vec::new() })
-                .map_err(error)?;
+            let manifest = serde_json::to_vec(&Manifest {
+                format: FORMAT.to_owned(),
+                parts: std::mem::take(&mut self.parts),
+                assets: std::mem::take(&mut self.assets),
+            })
+            .map_err(error)?;
             if manifest.len() > MANIFEST_LIMIT {
                 return Err("project manifest exceeds its size limit".to_owned());
             }
@@ -131,11 +147,12 @@ impl PackedEncoder {
         } else {
             self.hash.update(&bytes[self.offset..end]);
             if end == bytes.len() {
-                self.parts.push(Part {
-                    path: path.clone(),
-                    size_bytes: bytes.len(),
-                    sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()),
-                });
+                let record = Part { path: path.clone(), size_bytes: bytes.len(), sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()) };
+                if super::assets::is_asset_path(path) {
+                    self.assets.push(record);
+                } else {
+                    self.parts.push(record);
+                }
             }
         }
         self.offset = end;
@@ -287,11 +304,14 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         check_manifest_format(&header, format)?;
         // Decode the original bytes so duplicate fields still fail typed validation.
         let manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
-        if !manifest.assets.is_empty() {
-            return Err("manifest.json: bundled assets are not yet supported".to_owned());
+        if format != FORMAT && !manifest.assets.is_empty() {
+            return Err("manifest.json: project assets require the current container format".into());
         }
         let mut listed = BTreeSet::new();
-        for part in manifest.parts {
+        for (is_asset, part) in manifest.parts.into_iter().map(|part| (false, part)).chain(manifest.assets.into_iter().map(|part| (true, part))) {
+            if super::assets::is_asset_path(&part.path) != is_asset {
+                return Err(format!("{}: manifest entry is in the wrong payload list", part.path));
+            }
             if !listed.insert(part.path.clone()) {
                 return Err(format!("manifest.json: duplicate part {}", part.path));
             }
