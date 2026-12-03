@@ -705,7 +705,8 @@ fn shared_zone_component(rows: &[ResultRow]) -> Option<bool> {
 }
 
 /// Render one projected track comparison and its exact engine findings, independent of whether
-/// the track was selected directly or is a transition leg.
+/// the track was selected directly or is a transition leg. Number multiple reported ranges for
+/// one foreign net without conflating the ranges or changing their locator handles.
 fn show_reference(
     ui: &mut Ui,
     board: BoardView<'_>,
@@ -753,11 +754,24 @@ fn show_reference(
                     FillBasis::Ready => "Uses current retained zone fill",
                 }));
             }
+            let mut foreign_ranges = std::collections::BTreeMap::<Uuid, (usize, usize)>::new();
+            for finding in &geometry.findings {
+                if let FindingKind::WrongNet { net, .. } = finding.kind {
+                    foreign_ranges.entry(net).or_default().1 += 1;
+                }
+            }
             for (index, finding) in geometry.findings.iter().enumerate() {
                 let (label, zone) = match &finding.kind {
                     FindingKind::MissingExpected if finished => ("Show expected-copper deficit".into(), None),
                     FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
-                    FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
+                    FindingKind::WrongNet { net, zone } => {
+                        let (position, total) = foreign_ranges.entry(*net).or_default();
+                        *position += 1;
+                        let name = display_net(*net);
+                        let label =
+                            if *total == 1 { format!("Reveal {name} zone") } else { format!("Reveal {name} zone · range {position} of {total}") };
+                        (label, Some(*zone))
+                    }
                     FindingKind::NoZoneFill => ("Show no-fill range".into(), None),
                     FindingKind::OutsideStock => ("Show range outside board stock".into(), None),
                     FindingKind::DrillOpening { object } => (format!("Show drill opening · {object}"), None),

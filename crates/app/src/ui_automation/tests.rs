@@ -1443,6 +1443,143 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     assert_eq!(edit(&mut h, CHECK, request)["reference_copper"]["references"], retained["reference_copper"]["references"]);
 }
 
+/// Two retained islands from one authored zone give two local witnesses. When both become
+/// wrong-net findings under another expected net, both actions must still be distinguishable.
+#[test]
+fn named_reference_distinguishes_two_islands_of_one_zone() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
+        board::{
+            reference_check::CHECK,
+            zones::{ADD_ZONE, SET_ZONE},
+        },
+        net_labels,
+        persistence::encode_documents,
+    };
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1100.));
+    let project = h.state().session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let ground_zone = view.zones()[0].id;
+    let (front, ground) = (view.zones()[0].layer, view.zones()[0].net);
+    let back = view.setup().unwrap().copper_stack().last().unwrap().layer;
+    let edit = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
+            params["expected_revision"] = json!(h.state().session.revision());
+        }
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    let rectangle =
+        |left, right, top, bottom| [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let new_net = edit(&mut h, net_labels::ADD, json!({"name":"DIVIDER","style":"global","x_nm":-50_000_000,"y_nm":0}));
+    let divider = new_net["project"]["net_registry"]["nets"].as_array().unwrap().iter().find(|net| net["name"] == "DIVIDER").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    edit(&mut h, SET_ZONE, json!({"board":target.board,"zone":ground_zone,"points":rectangle(-3_000_000,3_000_000,-2_800_000,-1_200_000)}));
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({"board":target.board,"layer":front,"net":divider,
+        "points":rectangle(-400_000,400_000,-3_300_000,-700_000),"options":{"priority":10,"connection":"solid","thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+    );
+    edit(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":target.board,"layer":back,"width_nm":250_000,
+        "points":[{"x_nm":-2_000_000,"y_nm":-2_000_000},{"x_nm":2_000_000,"y_nm":-2_000_000}]}),
+    );
+    edit(&mut h, REFILL_ZONES, json!({"board":target.board}));
+    let view = h.state().session.project().unwrap().board_view(target).unwrap();
+    let track = view.tracks()[0].id;
+    let ground_name = view.reference_net_names().find(|row| row.id == ground).unwrap().name.to_owned();
+    let fill = view.filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones.iter().find(|row| row.id == ground_zone).unwrap().islands.len(), 2);
+    let report = |h: &mut Harness<'_, PcbApp>, net| {
+        let report = edit(h, CHECK, json!({"board":target.board,"track":track,"references":{"above":{"layer":front,"net":net}}}));
+        let geometry = report["reference_copper"]["references"][0]["geometry"].clone();
+        assert_eq!(geometry["state"], "uncovered", "{report}");
+        geometry
+    };
+    let matched = report(&mut h, ground);
+    let foreign = report(&mut h, divider);
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().views.active.board.tracks.selected = [track].into();
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{front}"));
+    let choose = |h: &mut Harness<'_, PcbApp>, net| {
+        click_handle(h, "reference_copper:net");
+        click_handle(h, &format!("reference_copper:net:{net}"));
+        click_handle(h, "reference_copper:check");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().views.active.board.reference_check.pending() {
+            assert!(Instant::now() < deadline, "Reference check did not finish");
+            tick(h);
+            std::thread::yield_now();
+        }
+    };
+    choose(&mut h, ground);
+    assert!(h.query_by_label("Reveal DIVIDER zone").is_some(), "an unambiguous single range keeps its label");
+    let section = format!("reference_copper:matching:{front}");
+    click_handle(&mut h, &section);
+    let [a, b] = matched["matching"].as_array().unwrap().as_slice() else { panic!("expected two distinct groups: {matched}") };
+    assert_ne!(a["component"], b["component"]);
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: back });
+    let location = |h: &Harness<'_, PcbApp>| h.state().views.active.board.reference_check.location(&h.state().session, target, selection);
+    let locate = |h: &mut Harness<'_, PcbApp>, handle: &str, bounds: &Value| {
+        h.state_mut().views.active.board.set_layer(&front.to_string(), false, Some(false));
+        h.run();
+        click_handle(h, handle);
+        let marker = location(h).unwrap();
+        assert_eq!(json!(marker.bounds_nm), *bounds);
+        assert_eq!(marker.zone, Some(ground_zone));
+        assert_eq!(marker.layer, front);
+        assert!(!h.state().views.active.board.hidden_layers.contains(&front.to_string()));
+        assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+        marker.marker
+    };
+    for group in [a, b] {
+        assert_eq!(group["zone"], json!(ground_zone));
+        let id = group["component"]["floating"].as_u64().unwrap();
+        assert_eq!(locate(&mut h, &format!("{section}:zone-only:{id}"), &group["bounds_nm"]), crate::board_reference_check::Marker::MaterialWitness);
+    }
+    choose(&mut h, divider);
+    let findings: Vec<_> = foreign["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f["kind"] == "wrong_net" && f["zone"] == json!(ground_zone))
+        .collect();
+    let [(i, left), (j, right)] = findings.as_slice() else { panic!("expected two wrong-net findings from the same outline: {foreign}") };
+    assert_ne!(left["bounds_nm"], right["bounds_nm"]);
+    for (index, finding) in [(*i, *left), (*j, *right)] {
+        let handle = format!("reference_copper:locate:{front}:{index}");
+        assert_eq!(locate(&mut h, &handle, &finding["bounds_nm"]), crate::board_reference_check::Marker::Finding);
+    }
+    for range in [1, 2] {
+        let label = format!("Reveal {ground_name} zone · range {range} of 2");
+        assert!(h.query_by_label(&label).is_some(), "same-zone findings must have distinguishable labels");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("button:{label}")})).is_ok());
+    }
+    edit(&mut h, UNFILL_ZONES, json!({"board":target.board}));
+    assert!(location(&h).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("reference_copper:locate:{front}:{i}")})).is_err());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Build the four-layer transition through authored commands, including an accepted signal-net
 /// route and two retained reference zones. The nominated via is not on either signal leg.
 fn transition_fixture(session: &mut pcbcraft_engine::Session) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
